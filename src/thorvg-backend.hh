@@ -33,63 +33,31 @@ using namespace nanostl;
 #endif
 
 #include "nanopdf.hh"
+#include "render-backend.hh"
 
 namespace nanopdf {
 
-struct ThorVGRenderResult {
-  bool success{false};
-  std::string error;
-  std::vector<uint8_t> pixels;  // RGBA8888 format
-  uint32_t width{0};
-  uint32_t height{0};
-};
+// Backwards-compat aliases: legacy callers use these names, the actual
+// type lives in render-backend.hh now.
+using ThorVGRenderResult  = RenderResult;
+using ThorVGRenderOptions = RenderOptions;
 
-// Render options for output quality and format
-struct ThorVGRenderOptions {
-  // Output format
-  enum class Format {
-    PNG,
-    JPEG,
-    BMP,
-    TGA
-  };
-  Format format{Format::PNG};
-
-  // JPEG quality (1-100, only used for JPEG format)
-  int jpeg_quality{90};
-
-  // PNG compression level (0-9, higher = more compression but slower)
-  int png_compression{6};
-
-  // DPI scaling factor (72 = 1x, 144 = 2x, etc.)
-  float dpi{72.0f};
-
-  // Anti-aliasing (ThorVG always applies AA internally)
-  bool antialias{true};
-
-  // Background color (RGBA)
-  uint8_t bg_r{255}, bg_g{255}, bg_b{255}, bg_a{255};
-
-  // Optional progress reporting for dense pages.
-  RenderProgressCallback progress_callback;
-  size_t progress_object_threshold{100};
-  uint32_t progress_percent_step{1};
-};
-
-class ThorVGBackend {
+class ThorVGBackend : public RenderBackend {
 public:
   ThorVGBackend();
-  ~ThorVGBackend();
+  ~ThorVGBackend() override;
 
   // Initialize ThorVG with given canvas size
-  bool initialize(uint32_t width, uint32_t height);
+  bool initialize(uint32_t width, uint32_t height) override;
 
   // Render a PDF page
-  ThorVGRenderResult render_page(const Pdf& pdf, const Page& page);
+  ThorVGRenderResult render_page(const Pdf& pdf, const Page& page) override;
   void set_progress_callback(RenderProgressCallback callback,
                              size_t object_threshold = 100,
-                             uint32_t percent_step = 1);
-  void clear_progress_callback();
+                             uint32_t percent_step = 1) override;
+  void clear_progress_callback() override;
+
+  BackendKind kind() const override { return BackendKind::ThorVG; }
 
   // Direct drawing API for testing
   bool begin_scene();
@@ -112,16 +80,18 @@ public:
                 uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
 
   // Get rendered buffer
-  ThorVGRenderResult get_buffer();
+  ThorVGRenderResult get_buffer() override;
 
   // Save to PNG file
-  bool save_to_png(const std::string& filename);
+  bool save_to_png(const std::string& filename) override;
 
   // Save to file with options
-  bool save_to_file(const std::string& filename, const ThorVGRenderOptions& options = ThorVGRenderOptions());
+  bool save_to_file(const std::string& filename,
+                    const ThorVGRenderOptions& options = ThorVGRenderOptions()) override;
 
   // Render page with options (handles DPI scaling)
-  ThorVGRenderResult render_page(const Pdf& pdf, const Page& page, const ThorVGRenderOptions& options);
+  ThorVGRenderResult render_page(const Pdf& pdf, const Page& page,
+                                 const ThorVGRenderOptions& options) override;
 
 private:
   // Parse PDF content stream and convert to ThorVG shapes
