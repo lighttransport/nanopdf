@@ -276,7 +276,7 @@ struct Viewer {
   // Export.
   bool export_active = false;
   std::string export_buf;  // "path" or "path:1-5,7,9-12"
-  int export_mode = 0;     // 0=save annotated, 1=export with page range
+  int export_mode = 0;     // 0=save annotated, 1=export with page range, 5=encrypt
 
   // Revision history (Phase 6).
   bool revisions_loaded = false;
@@ -2332,8 +2332,39 @@ std::vector<int> parse_page_range(const std::string& spec, int max_page) {
   return pages;
 }
 
-// Export: save annotated (default), export with page range, or open URL.
+// Export: save annotated (default), export with page range, encrypt, or open URL.
 void do_export(Viewer& v, const std::string& raw) {
+  if (v.export_mode == 5) {
+    // Encrypt mode: re-import all pages with encryption.
+    std::string password = raw;
+    if (password.empty()) { v.toast = "No password given"; return; }
+    const nanopdf::Pdf* pdf = v.doc.pdf();
+    if (!pdf) { v.toast = "No PDF data"; return; }
+    nanopdf::PdfWriter w;
+    w.set_creator("nanopdf pdfview encrypted");
+    nanopdf::EncryptionConfig ec;
+    ec.algorithm = nanopdf::EncryptionAlgorithm::AES_256;
+    ec.user_password = password;
+    ec.owner_password = password;
+    ec.permissions = nanopdf::UserPermissions::all_allowed();
+    w.set_encryption(ec);
+    std::vector<int> all;
+    for (int i = 0; i < v.doc.page_count(); ++i) all.push_back(i);
+    int imported = w.import_pages_from(*pdf, all);
+    if (imported <= 0) { v.toast = "Encrypt failed: no pages imported"; return; }
+    std::string out = v.doc_path;
+    size_t dot = out.find_last_of('.');
+    out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".encrypted.pdf";
+    nanopdf::WriteResult wr = w.write_to_file(out);
+    if (wr.success) {
+      const char* slash = std::strrchr(out.c_str(), '/');
+      v.toast = std::string("Encrypted -> ") + (slash ? slash + 1 : out.c_str());
+      std::printf("pdfview: encrypted with AES-256 -> %s\n", out.c_str());
+    } else {
+      v.toast = "Encrypt failed: " + wr.error;
+    }
+    return;
+  }
   if (v.export_mode == 4) {
     // Print mode: send page range to lp.
     if (v.doc_path.empty()) { v.toast = "No document"; return; }
@@ -3812,6 +3843,16 @@ int main(int argc, char** argv) {
             dirty = true;
             break;
           }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'e' || k == 'E') &&
+              !(event.data.key.mods & LUI_MOD_SHIFT)) {
+            // Ctrl+E: Encrypt/save with password protection.
+            viewer.export_active = true;
+            viewer.export_buf.clear();
+            viewer.export_mode = 5;
+            viewer.toast = "Enter password for encrypted export:";
+            dirty = true;
+            break;
+          }
           // Page reordering: Ctrl+Shift+Up = move page up, Ctrl+Shift+Down = move page down.
           if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT)) {
             if (k == LUI_KEY_DOWN && viewer.page + 1 < viewer.doc.page_count()) {
@@ -4316,6 +4357,7 @@ int main(int argc, char** argv) {
             viewer.export_mode = 0;
             viewer.toast = "Export path[:page_range]  (enter to confirm, esc to cancel)";
             dirty = true;
+
           } else if (ch == '\'') {
             // Toggle redaction mode.
             viewer.redact_mode = !viewer.redact_mode;
