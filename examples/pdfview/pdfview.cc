@@ -146,6 +146,9 @@ struct Viewer {
   int sidebar_mode = 0;    // 0 = Outline, 1 = Pages (thumbnails), 2 = Marks
   int sidebar_scroll = 0;  // outline/list scroll offset (px), >= 0
   std::vector<bool> outline_expanded;  // per-bookmark expanded state (true=expanded)
+  std::string bookmark_filter;        // text to filter bookmarks by
+  bool bookmark_filtering = false;     // true when typing a bookmark filter
+  bool scroll_continuous = false;      // continuous scroll mode
   int thumb_scroll = 0;    // thumbnail strip scroll offset (px), >= 0
   int mouse_x = 0;         // last cursor position in physical px
   int mouse_y = 0;
@@ -594,11 +597,23 @@ int sidebar_panel_y() { return kToolbarH + kTabH; }
 
 void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   const int sb_w = kSidebarW;
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
   const std::vector<pdfview::Bookmark>& bm = v.doc.outline();
+  // Draw bookmark filter box when active.
+  int filter_h = 0;
+  if (v.bookmark_filtering) {
+    filter_h = lh + 8;
+    lvg_canvas_fill_rect(c, 4, panel_y - filter_h, sb_w - 8, filter_h - 2,
+                         LVG_COLOR_RGB(0x35, 0x3A, 0x40));
+    std::string fb = "Filter: " + v.bookmark_filter + "_";
+    lui_canvas_draw_text(c, 8, panel_y - filter_h + 4, fb.c_str(),
+                         (int)fb.size(), v.font, kAccent);
+  }
+  const int list_y = panel_y + filter_h;
   if (bm.empty()) {
     if (v.font) {
       const char* msg = "No bookmarks in this document";
-      lui_canvas_draw_text(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
+      lui_canvas_draw_text(c, 12, list_y + 10, msg, (int)std::strlen(msg),
                            v.font, kTextDim);
     }
     return;
@@ -607,13 +622,23 @@ void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   if (v.outline_expanded.size() != bm.size()) {
     v.outline_expanded.assign(bm.size(), true);
   }
-  // Build visible list (skip children of collapsed items).
-  // An item is visible if all ancestors are expanded.
+  // Build visible list (skip children of collapsed items, apply filter).
   std::vector<int> visible;
   std::vector<int> depth_stack;
   for (size_t i = 0; i < bm.size(); ++i) {
     while (!depth_stack.empty() && bm[i].depth < bm[(size_t)depth_stack.back()].depth) {
       depth_stack.pop_back();
+    }
+    // Apply text filter.
+    if (!v.bookmark_filter.empty()) {
+      std::string t = bm[i].title;
+      for (auto& c : t) c = (char)std::tolower((unsigned char)c);
+      std::string f = v.bookmark_filter;
+      for (auto& c : f) c = (char)std::tolower((unsigned char)c);
+      if (t.find(f) == std::string::npos) {
+        if (i < v.outline_expanded.size()) v.outline_expanded[i] = false;
+        continue;
+      }
     }
     bool visible_parent = true;
     for (int d : depth_stack) {
@@ -627,14 +652,13 @@ void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
     }
   }
   int nvis = (int)visible.size();
-  int avail = std::max(0, H - panel_y);
+  int avail = std::max(0, H - list_y);
   v.sidebar_scroll =
       clampi(v.sidebar_scroll, 0, std::max(0, nvis * kRowH - avail));
-  const int lh = v.font ? lui_font_line_height(v.font) : 14;
   for (int vi = 0; vi < nvis; ++vi) {
     size_t i = (size_t)visible[vi];
-    int ry = panel_y + vi * kRowH - v.sidebar_scroll;
-    if (ry + kRowH <= panel_y || ry >= H) continue;
+    int ry = list_y + vi * kRowH - v.sidebar_scroll;
+    if (ry + kRowH <= list_y || ry >= H) continue;
     const bool current = (bm[i].page == v.page);
     if (current) lvg_canvas_fill_rect(c, 0, ry, sb_w, kRowH, kSidebarSel);
     if (v.font) {
@@ -1377,13 +1401,27 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     }
 
     if (rp && rp->valid()) {
-      prefetch_adjacent_previews(v, preview_scale);
+      // In continuous scroll mode, prefetch all visible pages.
+      if (v.scroll_continuous) {
+        int n = v.doc.page_count();
+        double pgap = 12;
+      for (int pi = 0; pi < n; ++pi) {
+          double pw = 0, ph = 0;
+          v.doc.page_size_points(pi, &pw, &ph);
+          if (v.rotation == 90 || v.rotation == 270) std::swap(pw, ph);
+          float pzoom = fit_width_zoom(v, content_w);
+          if (!v.fit_width && pi == v.page) pzoom = v.zoom;
+          float render_scale = std::max(kMinZoom, pzoom);
+          v.doc.render(pi, render_scale);  // ensure cached
+        }
+        v.prefetched_epoch = v.render_epoch;
+      } else {
+        prefetch_adjacent_previews(v, preview_scale);
+      }
       if (v.rendered_epoch != v.render_epoch) {
         v.rendered_epoch = v.render_epoch;
         v.rendered_full = (rp->scale >= v.zoom - 1e-4f);
       }
-      // If we have stale pending state but this was a render miss, retry full on
-      // a later frame to avoid permanent starvation.
       if (!v.rendered_full && v.pending_full_epoch == v.render_epoch) {
         v.pending_full_at_ms = now + kPreviewRenderDelayMs;
       }
@@ -1398,7 +1436,72 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     else if (rev_view && v.rev_mode == 2 && v.diff_page.valid())
       show = &v.diff_page;
 
-    if (rp && rp->valid() && show && show->valid()) {
+    if (v.scroll_continuous && v.doc.loaded()) {
+      // Continuous scroll: render all visible pages stacked vertically.
+      int n = v.doc.page_count();
+      double page_gap = ui_px(12);
+      double total_h = 0;
+      std::vector<double> page_ys;  // top Y of each page in continuous space
+      for (int pi = 0; pi < n; ++pi) {
+        page_ys.push_back(total_h);
+        double pw = 0, ph = 0;
+        v.doc.page_size_points(pi, &pw, &ph);
+        if (v.rotation == 90 || v.rotation == 270) std::swap(pw, ph);
+        float pzoom = v.fit_width ? fit_width_zoom(v, content_w) : v.zoom;
+        float rs = std::max(kMinZoom, pzoom);
+        double page_disp_h = ph * rs;
+        total_h += page_disp_h + page_gap;
+      }
+      if (total_h <= content_h) total_h = content_h + 1;
+      int max_scroll = (int)(total_h - content_h);
+      v.scroll_y = clampi(v.scroll_y, 0, max_scroll);
+      // Determine current page based on scroll position.
+      int new_cur_page = 0;
+      for (int pi = 0; pi < n; ++pi) {
+        double pw2 = 0, ph2 = 0;
+        v.doc.page_size_points(pi, &pw2, &ph2);
+        if (v.rotation == 90 || v.rotation == 270) std::swap(pw2, ph2);
+        float pzoom2 = v.fit_width ? fit_width_zoom(v, content_w) : v.zoom;
+        float rs2 = std::max(kMinZoom, pzoom2);
+        double page_top2 = page_ys[pi] - v.scroll_y;
+        if (page_top2 < content_h / 2) new_cur_page = pi;
+      }
+      v.page = new_cur_page;
+      lvg_rect_t clip = lvg_rect_make(content_x, content_y, content_w, content_h);
+      lvg_canvas_set_clip(&c, &clip);
+      for (int pi = 0; pi < n; ++pi) {
+        double pw = 0, ph = 0;
+        v.doc.page_size_points(pi, &pw, &ph);
+        if (v.rotation == 90 || v.rotation == 270) std::swap(pw, ph);
+        float pzoom = (v.fit_width && pi != v.page) ? fit_width_zoom(v, content_w) : v.zoom;
+        float rs = std::max(kMinZoom, pzoom);
+        const pdfview::RenderedPage* prp = v.doc.render(pi, rs);
+        if (!prp || !prp->valid()) continue;
+        const lvg_surface_t* pdisp = rotated_surface(v, prp);
+        double pw_disp = pdisp->width, ph_disp = pdisp->height;
+        double page_top = page_ys[pi] - v.scroll_y;
+        double page_bot = page_top + ph_disp;
+        if (page_bot < content_y || page_top > content_y + content_h) continue; // culled
+        int px = content_x + (content_w - (int)pw_disp) / 2;
+        int py = content_y + (int)page_top;
+        v.page_px = px;
+        v.page_py = py;
+        v.page_scale = rs;
+        int shadow = ui_px(4);
+        lvg_canvas_fill_rect(&c, px + shadow, py + shadow, (int)pw_disp, (int)ph_disp, kPageShadow);
+        lvg_canvas_draw_image(&c, px, py, (int)pw_disp, (int)ph_disp, pdisp, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+        // Draw page annotations (simplified - just markups for now).
+        for (const auto& m : v.markups) {
+          if (m.page != pi) continue;
+          for (const auto& q : m.quads) {
+            int sx, sy, sw, sh;
+            map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
+            lvg_canvas_fill_rect(&c, sx, sy, sw, sh, LVG_COLOR_ARGB(0x66, 0xFF, 0xE0, 0x00));
+          }
+        }
+      }
+      lvg_canvas_reset_clip(&c);
+    } else if (rp && rp->valid() && show && show->valid()) {
       const lvg_surface_t* disp = rotated_surface(v, show);
       const int pw = disp->width;   // displayed (post-rotation) dimensions
       const int ph = disp->height;
@@ -1911,6 +2014,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         "drag select  Ctrl+C copy  Ctrl+D delete page  Ctrl+F search results",
         "Ctrl+Shift+C copy all page text  Ctrl+Shift+Up/Down reorder pages",
         "\\ stamp image  Ctrl+Shift+F flatten  Ctrl+E encrypt",
+        "9 continuous scroll  / in outline = filter bookmarks",
         "h u x q  highlight/underline/strikethrough/squiggly",
         "m click type  note    Ctrl+M click type free text",
         "F11 reading mode (hide chrome)",
@@ -2232,7 +2336,6 @@ void save_flattened(Viewer& v) {
       for (const auto& q : m.quads) {
         int sx, sy, sw, sh;
         map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
-        int t = std::max(1, (int)(2 * scale));
         lvg_color_t col = LVG_COLOR_ARGB(
             m.type == nanopdf::MarkupType::Highlight ? 0x66 : 0xFF,
             (int)(m.r * 255), (int)(m.g * 255), (int)(m.b * 255));
@@ -3813,6 +3916,16 @@ int main(int argc, char** argv) {
             viewer.toast.clear();
             dirty = true;
           }
+          if (viewer.bookmark_filtering) {
+            if (k == LUI_KEY_ESCAPE) {
+              viewer.bookmark_filtering = false;
+              viewer.bookmark_filter.clear();
+            } else if (k == LUI_KEY_BACKSPACE && !viewer.bookmark_filter.empty()) {
+              viewer.bookmark_filter.pop_back();
+            }
+            dirty = true;
+            break;
+          }
           if (viewer.freetext_typing) {
             if (k == LUI_KEY_ESCAPE) {
               if (!viewer.freetexts.empty() && viewer.freetexts.back().text.empty())
@@ -4292,6 +4405,13 @@ int main(int argc, char** argv) {
             }
             break;
           }
+          if (viewer.bookmark_filtering) {
+            if ((unsigned char)ch >= 0x20 && viewer.bookmark_filter.size() < 60) {
+              viewer.bookmark_filter += event.data.text.text;
+              dirty = true;
+            }
+            break;
+          }
           if (viewer.freetext_typing) {
             if ((unsigned char)ch >= 0x20 && !viewer.freetexts.empty() &&
                 viewer.freetexts.back().text.size() < 240) {
@@ -4327,11 +4447,18 @@ int main(int argc, char** argv) {
             viewer.goto_buf.clear();
             dirty = true;
           } else if (ch == '/') {
-            viewer.search_active = true;
-            viewer.query.clear();
-            viewer.match_page = -1;
-            viewer.match_quads.clear();
-            viewer.match_index = -1;
+            if (!viewer.doc.loaded()) { dirty = true; break; }
+            // If in outline sidebar mode, filter bookmarks instead.
+            if (viewer.show_sidebar && viewer.sidebar_mode == 0 && has_outline(viewer)) {
+              viewer.bookmark_filtering = true;
+              viewer.bookmark_filter.clear();
+            } else {
+              viewer.search_active = true;
+              viewer.query.clear();
+              viewer.match_page = -1;
+              viewer.match_quads.clear();
+              viewer.match_index = -1;
+            }
             dirty = true;
           } else if (ch == 'n') {
             if (viewer.match_page >= 0 &&
@@ -4360,6 +4487,18 @@ int main(int argc, char** argv) {
             viewer.zoom = clampf(viewer.zoom / kZoomStep, kMinZoom, kMaxZoom);
             schedule_page_render(viewer);
             dirty = true;
+          } else if (ch == '9') {
+            // Toggle continuous scroll mode.
+            if (viewer.doc.loaded()) {
+              viewer.scroll_continuous = !viewer.scroll_continuous;
+              viewer.toast = viewer.scroll_continuous ? "Continuous scroll  ·  9 to toggle"
+                                                       : "Single page mode";
+              if (viewer.scroll_continuous) {
+                viewer.fit_width = true;  // best with fit-width
+              }
+              schedule_page_render(viewer);
+              dirty = true;
+            }
           } else if (ch == '0') {
             // When in shape mode, toggle fill alpha; otherwise fit-width.
             if (viewer.shape_placing) {
