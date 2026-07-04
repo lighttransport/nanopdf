@@ -31,6 +31,11 @@ extern "C" {
 #include "pdf_debug.hh"
 #include "pdf_sign.hh"
 
+extern "C" {
+int stbi_write_png_to_func(void (*write_func)(void*, void*, int), void* context,
+                           int w, int h, int comp, const void* data, int stride);
+}
+
 #if PDFVIEW_HAVE_NFD
 extern "C" {
 #include <nfd.h>
@@ -52,6 +57,8 @@ int stbi_write_png(const char* filename, int w, int h, int comp,
                    const void* data, int stride_in_bytes);
 int stbi_write_jpg(const char* filename, int w, int h, int comp,
                    const void* data, int quality);
+unsigned char* stbi_load(char const *filename, int *x, int *y, int *comp, int req_comp);
+void stbi_image_free(void *retval_from_stbi_load);
 }
 
 namespace {
@@ -189,6 +196,20 @@ struct Viewer {
   bool freetext_placing = false;
   bool freetext_typing = false;
 
+  // Image stamp annotations.
+  struct ImageStamp {
+    int page;
+    double x, y;            // bottom-left in page space
+    double w, h;            // display size in page points
+    std::vector<uint32_t> argb;  // image pixels
+    int img_w = 0, img_h = 0;
+    lvg_surface_t surf{};   // wrapping surface for rendering
+    bool surf_valid = false;
+  };
+  std::vector<ImageStamp> image_stamps;
+  bool stamp_placing = false;
+  std::string stamp_path;
+
   // Freehand/ink annotation.
   struct InkStroke {
     int page;
@@ -223,7 +244,7 @@ struct Viewer {
   double shape_place_x = 0, shape_place_y = 0;
 
   // Annotation undo/redo stack (stores counts of each type).
-  enum AnnoOp { AnnoMarkup, AnnoNote, AnnoShape, AnnoInk, AnnoFreeText };
+  enum AnnoOp { AnnoMarkup, AnnoNote, AnnoShape, AnnoInk, AnnoFreeText, AnnoStamp };
   struct AnnoAction {
     AnnoOp op;
     size_t index;  // index in the relevant vector (only for restore)
@@ -536,7 +557,7 @@ void update_status(Viewer& v) {
                       v.bookmarks[v.page])
                          ? "\xe2\x98\x85 "  // filled star
                          : "";
-  int nannot = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size());
+  int nannot = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() + v.freetexts.size() + v.image_stamps.size());
   // Current outline section.
   std::string section;
   if (v.doc.loaded()) section = outline_title_for_page(v.doc.outline(), v.page);
@@ -754,7 +775,7 @@ void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
   const int row_h = kRowH;
   int avail = std::max(0, H - panel_y);
-  int total = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() + v.freetexts.size());
+  int total = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() + v.freetexts.size() + v.image_stamps.size());
   v.sidebar_scroll = clampi(v.sidebar_scroll, 0, std::max(0, total * row_h - avail));
   if (!v.font) return;
   if (total == 0) {
@@ -811,6 +832,11 @@ void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   for (const auto& ft : v.freetexts) {
     lvg_color_t fc = LVG_COLOR_ARGB(0xFF, (int)(ft.r*255), (int)(ft.g*255), (int)(ft.b*255));
     draw_row(idx, "Text", ft.page, ft.page == v.page, fc);
+    ++idx;
+  }
+  for (size_t i = 0; i < v.image_stamps.size(); ++i) {
+    lvg_color_t ic = LVG_COLOR_RGB(0x44, 0xAA, 0xFF);
+    draw_row(idx, "Stamp", v.image_stamps[i].page, v.image_stamps[i].page == v.page, ic);
     ++idx;
   }
 }
@@ -913,6 +939,7 @@ std::vector<InfoLine> build_info_lines(Viewer& v) {
     for (const auto& s : v.shapes) if (s.page == v.page) ++n_on_page;
     for (const auto& ik : v.ink_strokes) if (ik.page == v.page) ++n_on_page;
     for (const auto& ft : v.freetexts) if (ft.page == v.page) ++n_on_page;
+    for (const auto& is : v.image_stamps) if (is.page == v.page) ++n_on_page;
     if (n_on_page > 0) {
       std::snprintf(buf, sizeof(buf), "Annotations on page: %d", n_on_page);
       L.push_back({buf, false});
@@ -1596,6 +1623,19 @@ void draw(Viewer& v, lvg_surface_t* surf) {
             }
           }
         }
+        // Image stamp annotations.
+        for (const auto& is : v.image_stamps) {
+          if (is.page != v.page || !is.surf_valid) continue;
+          int sx, sy, sx2, sy2;
+          pdf_to_screen(v, is.x, is.y, &sx, &sy);
+          pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
+          int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
+          int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
+          if (iw > 2 && ih > 2) {
+            lvg_canvas_draw_image(&c, ix, iy, iw, ih, &is.surf, nullptr,
+                                  LVG_IMAGE_FILTER_BILINEAR);
+          }
+        }
         // Redaction marks.
         for (const auto& r : v.redactions) {
           if (r.page != v.page) continue;
@@ -1870,6 +1910,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         "[ ] rotate           s screenshot  e export    . bookmark",
         "drag select  Ctrl+C copy  Ctrl+D delete page  Ctrl+F search results",
         "Ctrl+Shift+C copy all page text  Ctrl+Shift+Up/Down reorder pages",
+        "\\ stamp image  Ctrl+Shift+F flatten  Ctrl+E encrypt",
         "h u x q  highlight/underline/strikethrough/squiggly",
         "m click type  note    Ctrl+M click type free text",
         "F11 reading mode (hide chrome)",
@@ -2167,6 +2208,142 @@ bool reorder_pages(Viewer& v, lui_window_t* win, const std::vector<int>& new_ord
   return load_document(v, win, tmp.c_str());
 }
 
+// Save flattened: render each page with annotations into a new PDF as images.
+void save_flattened(Viewer& v) {
+  if (!v.doc.loaded()) { v.toast = "No document"; return; }
+  int npages = v.doc.page_count();
+  float scale = 1.5f;  // ~150 DPI
+  nanopdf::PdfWriter w;
+  w.set_creator("nanopdf pdfview flattened");
+  for (int p = 0; p < npages; ++p) {
+    const pdfview::RenderedPage* rp = v.doc.render(p, scale);
+    if (!rp || !rp->valid()) continue;
+    // Copy ARGB pixels and draw annotation overlays.
+    std::vector<uint32_t> pixels = rp->argb;  // copy
+    lvg_surface_t surf = lvg_surface_wrap(pixels.data(), rp->width, rp->height, rp->width);
+    lvg_canvas_t c;
+    lvg_canvas_init(&c, &surf);
+    // Temporarily set v.page to p so pdf_to_screen works correctly.
+    int saved_page = v.page;
+    v.page = p;
+    // Draw markups.
+    for (const auto& m : v.markups) {
+      if (m.page != p) continue;
+      for (const auto& q : m.quads) {
+        int sx, sy, sw, sh;
+        map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
+        int t = std::max(1, (int)(2 * scale));
+        lvg_color_t col = LVG_COLOR_ARGB(
+            m.type == nanopdf::MarkupType::Highlight ? 0x66 : 0xFF,
+            (int)(m.r * 255), (int)(m.g * 255), (int)(m.b * 255));
+        lvg_canvas_fill_rect(&c, sx, sy, sw, sh, col);
+      }
+    }
+    // Draw shapes.
+    for (const auto& s : v.shapes) {
+      if (s.page != p) continue;
+      lvg_color_t stroke = LVG_COLOR_ARGB(
+          0xFF, (int)(s.r * 255), (int)(s.g * 255), (int)(s.b * 255));
+      int sx1, sy1, sx2, sy2;
+      pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
+      pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
+      int lw = std::max(1, (int)(s.line_width * scale + 0.5f));
+      int rx = std::min(sx1, sx2), ry = std::min(sy1, sy2);
+      int rw = std::abs(sx2 - sx1), rh = std::abs(sy2 - sy1);
+      if (s.fill_alpha > 0) {
+        lvg_color_t fill = LVG_COLOR_ARGB((int)(s.fill_alpha * 255),
+            (int)(s.fill_r * 255), (int)(s.fill_g * 255), (int)(s.fill_b * 255));
+        lvg_canvas_fill_rect(&c, rx, ry, rw, rh, fill);
+      }
+      lvg_canvas_fill_rect(&c, rx, ry, rw, lw, stroke);
+      lvg_canvas_fill_rect(&c, rx, ry + rh - lw, rw, lw, stroke);
+      lvg_canvas_fill_rect(&c, rx, ry, lw, rh, stroke);
+      lvg_canvas_fill_rect(&c, rx + rw - lw, ry, lw, rh, stroke);
+    }
+    // Draw ink strokes.
+    for (const auto& ik : v.ink_strokes) {
+      if (ik.page != p || ik.points.size() < 2) continue;
+      lvg_color_t icol = LVG_COLOR_ARGB(
+          0xFF, (int)(ik.r * 255), (int)(ik.g * 255), (int)(ik.b * 255));
+      for (size_t i = 1; i < ik.points.size(); ++i) {
+        int x1, y1, x2, y2;
+        pdf_to_screen(v, ik.points[i-1].first, ik.points[i-1].second, &x1, &y1);
+        pdf_to_screen(v, ik.points[i].first, ik.points[i].second, &x2, &y2);
+        double dx = x2 - x1, dy = y2 - y1;
+        double len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.5) continue;
+        double nx = -dy / len * ik.line_width * scale * 0.5;
+        double ny = dx / len * ik.line_width * scale * 0.5;
+        std::vector<lvg_pointf_t> seg = {
+            {(float)(x1 + nx), (float)(y1 + ny)},
+            {(float)(x1 - nx), (float)(y1 - ny)},
+            {(float)(x2 - nx), (float)(y2 - ny)},
+            {(float)(x2 + nx), (float)(y2 + ny)},
+        };
+        int scl[] = {4};
+        lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1, icol, LVG_FILL_RULE_NONZERO);
+      }
+    }
+    // Draw freetext.
+    for (const auto& ft : v.freetexts) {
+      if (ft.page != p) continue;
+      int sx, sy, sx2, sy2;
+      pdf_to_screen(v, ft.x, ft.y, &sx, &sy);
+      pdf_to_screen(v, ft.x + ft.w, ft.y + ft.h, &sx2, &sy2);
+      int fx = std::min(sx, sx2), fy = std::min(sy, sy2);
+      (void)fy;
+      if (v.font) {
+        lvg_color_t fc = LVG_COLOR_ARGB(
+            0xFF, (int)(ft.r * 255), (int)(ft.g * 255), (int)(ft.b * 255));
+        lui_canvas_draw_text(&c, fx + 2, fy + 2, ft.text.c_str(),
+                             (int)ft.text.size(), v.font, fc);
+      }
+    }
+    // Draw image stamps.
+    for (const auto& is : v.image_stamps) {
+      if (is.page != p || !is.surf_valid) continue;
+      int sx, sy, sx2, sy2;
+      pdf_to_screen(v, is.x, is.y, &sx, &sy);
+      pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
+      int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
+      int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
+      if (iw > 2 && ih > 2) {
+        lvg_canvas_draw_image(&c, ix, iy, iw, ih, &is.surf, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+      }
+    }
+    v.page = saved_page;
+    // Convert ARGB to RGB for ImageData.
+    std::vector<uint8_t> rgb((size_t)rp->width * rp->height * 3);
+    for (int y = 0; y < rp->height; ++y) {
+      const uint32_t* row = pixels.data() + (size_t)y * rp->width;
+      uint8_t* dst = rgb.data() + (size_t)y * rp->width * 3;
+      for (int x = 0; x < rp->width; ++x) {
+        dst[x * 3 + 0] = (uint8_t)((row[x] >> 16) & 0xFF);
+        dst[x * 3 + 1] = (uint8_t)((row[x] >> 8) & 0xFF);
+        dst[x * 3 + 2] = (uint8_t)(row[x] & 0xFF);
+      }
+    }
+    nanopdf::ImageData img;
+    img.raw_data = std::move(rgb);
+    img.width = rp->width;
+    img.height = rp->height;
+    img.channels = 3;
+    img.format = nanopdf::ImageFormat::Unknown;
+    w.add_image_page_fit(img, 0);
+  }
+  std::string out = v.doc_path;
+  size_t dot = out.find_last_of('.');
+  out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".flattened.pdf";
+  nanopdf::WriteResult wr = w.write_to_file(out);
+  if (wr.success) {
+    const char* slash = std::strrchr(out.c_str(), '/');
+    v.toast = std::string("Flattened -> ") + (slash ? slash + 1 : out.c_str());
+    std::printf("pdfview: flattened %d pages -> %s\n", npages, out.c_str());
+  } else {
+    v.toast = "Flatten failed: " + wr.error;
+  }
+}
+
 // Apply redaction marks to a Pdf and return the redacted output.
 bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
                               const std::vector<Viewer::RedactionMark>& marks,
@@ -2332,8 +2509,62 @@ std::vector<int> parse_page_range(const std::string& spec, int max_page) {
   return pages;
 }
 
-// Export: save annotated (default), export with page range, encrypt, or open URL.
+// Export: save annotated (default), export with page range, encrypt, stamp, or open URL.
 void do_export(Viewer& v, const std::string& raw) {
+  if (v.export_mode == 6) {
+    // Image stamp mode: load the selected image.
+    std::string path = raw;
+    if (path.empty()) {
+      // Try zenity for file dialog.
+      FILE* fp = popen("zenity --file-selection --file-filter=\"Images (*.png *.jpg)\" --title=\"Select image to stamp\" 2>/dev/null", "r");
+      if (fp) {
+        char buf[4096] = {0};
+        if (fgets(buf, sizeof(buf), fp)) {
+          size_t n = strlen(buf);
+          while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) buf[--n] = 0;
+          if (n > 0) path = buf;
+        }
+        pclose(fp);
+      }
+      if (path.empty()) { v.toast = "No image selected"; return; }
+    }
+    // Load the image.
+    int w = 0, h = 0, nch = 0;
+    unsigned char* data = stbi_load(path.c_str(), &w, &h, &nch, 4);
+    if (!data) { v.toast = std::string("Cannot load: ") + path; return; }
+    // Store in image_stamps.
+    Viewer::ImageStamp is;
+    is.page = v.page;
+    is.img_w = w; is.img_h = h;
+    // Scale image to fit within ~200pt wide on the page.
+    double page_w = 612, page_h = 792;
+    v.doc.page_size_points(v.page, &page_w, &page_h);
+    double max_dim = std::min(page_w * 0.4, 200.0);
+    double scale = std::min(max_dim / w, max_dim / h);
+    is.w = w * scale; is.h = h * scale;
+    // Place at center of viewport.
+    double left, bottom, right, top;
+    v.doc.page_box(v.page, &left, &bottom, &right, &top);
+    is.x = left + (right - left - is.w) / 2;
+    is.y = bottom + (top - bottom - is.h) / 2;
+    // Convert RGBA to ARGB for our rendering.
+    is.argb.resize((size_t)w * h);
+    for (int y = 0; y < h; ++y) {
+      const unsigned char* src = data + (size_t)y * w * 4;
+      for (int x = 0; x < w; ++x) {
+        unsigned char r = src[x*4+0], g = src[x*4+1], b = src[x*4+2], a = src[x*4+3];
+        is.argb[(size_t)y * w + x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+      }
+    }
+    stbi_image_free(data);
+    is.surf = lvg_surface_wrap(is.argb.data(), w, h, w);
+    is.surf_valid = true;
+    v.image_stamps.push_back(is);
+    // Enter placement mode - click on page to place.
+    v.stamp_placing = true;
+    v.toast = "Image loaded: click on the page to place it";
+    return;
+  }
   if (v.export_mode == 5) {
     // Encrypt mode: re-import all pages with encryption.
     std::string password = raw;
@@ -2587,6 +2818,8 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   v.note_typing = false;
   v.freetext_placing = false;
   v.freetext_typing = false;
+  v.image_stamps.clear();
+  v.stamp_placing = false;
   v.shape_placing = false;
   v.editing_field = false;
   v.redact_mode = false;
@@ -3783,10 +4016,18 @@ int main(int argc, char** argv) {
             viewer.shapes.clear();
             viewer.ink_strokes.clear();
             viewer.freetexts.clear();
+            viewer.image_stamps.clear();
             viewer.undo_stack.clear();
             viewer.redo_stack.clear();
             viewer.anno_sel = -1;
             viewer.toast = "Cleared " + std::to_string(n) + " annotation(s)";
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT) && (k == 'F' || k == 'f')) {
+            // Ctrl+Shift+F: Flatten all annotations into a new PDF (bake).
+            if (viewer.doc.loaded()) save_flattened(viewer);
+            else viewer.toast = "Open a document first";
             dirty = true;
             break;
           }
@@ -3933,6 +4174,16 @@ int main(int argc, char** argv) {
                     viewer.undo_stack.push_back({Viewer::AnnoFreeText, i});
                     viewer.redo_stack.clear();
                     viewer.freetexts.erase(viewer.freetexts.begin() + (long)i);
+                    removed = true; break;
+                  } ++idx;
+                }
+              }
+              if (!removed) {
+                for (size_t i = 0; i < viewer.image_stamps.size(); ++i) {
+                  if (idx == viewer.anno_sel) {
+                    viewer.undo_stack.push_back({Viewer::AnnoStamp, i});
+                    viewer.redo_stack.clear();
+                    viewer.image_stamps.erase(viewer.image_stamps.begin() + (long)i);
                     removed = true; break;
                   } ++idx;
                 }
@@ -4236,7 +4487,18 @@ int main(int argc, char** argv) {
             viewer.anno_line_width = std::min(8.0f, viewer.anno_line_width + 0.5f);
             viewer.toast = std::string("Line width: ") +
                            std::to_string((int)(viewer.anno_line_width * 10) / 10.0f) + "pt";
-            dirty = true;
+             dirty = true;
+          } else if (ch == '\\') {
+            // Image stamp: place an image on the page.
+            if (!viewer.doc.loaded()) { viewer.toast = "Open a document first"; dirty = true; }
+            else {
+              viewer.stamp_placing = true;
+              viewer.export_active = true;
+              viewer.export_buf.clear();
+              viewer.export_mode = 6;
+              viewer.toast = "Enter image path, or Enter to browse:";
+              dirty = true;
+            }
           } else if (ch == '?') {
             viewer.show_help = !viewer.show_help;
             dirty = true;
@@ -4307,8 +4569,10 @@ int main(int argc, char** argv) {
                 viewer.shapes.pop_back();
               } else if (act.op == Viewer::AnnoInk && !viewer.ink_strokes.empty()) {
                 viewer.ink_strokes.pop_back();
-              } else if (act.op == Viewer::AnnoFreeText && !viewer.freetexts.empty()) {
+              } else               if (act.op == Viewer::AnnoFreeText && !viewer.freetexts.empty()) {
                 viewer.freetexts.pop_back();
+              } else if (act.op == Viewer::AnnoStamp && !viewer.image_stamps.empty()) {
+                viewer.image_stamps.pop_back();
               }
               viewer.redo_stack.push_back(act);
               viewer.toast = "Undid annotation  ·  'y' redo";
@@ -4330,8 +4594,10 @@ int main(int argc, char** argv) {
                 viewer.shapes.push_back(viewer.shapes[act.index]);
               } else               if (act.op == Viewer::AnnoInk && act.index < viewer.ink_strokes.size()) {
                 viewer.ink_strokes.push_back(viewer.ink_strokes[act.index]);
-              } else if (act.op == Viewer::AnnoFreeText && act.index < viewer.freetexts.size()) {
+              } else               if (act.op == Viewer::AnnoFreeText && act.index < viewer.freetexts.size()) {
                 viewer.freetexts.push_back(viewer.freetexts[act.index]);
+              } else if (act.op == Viewer::AnnoStamp && act.index < viewer.image_stamps.size()) {
+                viewer.image_stamps.push_back(viewer.image_stamps[act.index]);
               }
               viewer.undo_stack.push_back(act);
               viewer.toast = "Redid annotation";
@@ -4554,7 +4820,7 @@ int main(int argc, char** argv) {
                   dirty = true;
                 }
               } else if (viewer.sidebar_mode == 2) {
-                int total = (int)(viewer.markups.size() + viewer.notes.size() + viewer.shapes.size() + viewer.ink_strokes.size() + viewer.freetexts.size());
+                int total = (int)(viewer.markups.size() + viewer.notes.size() + viewer.shapes.size() + viewer.ink_strokes.size() + viewer.freetexts.size() + viewer.image_stamps.size());
                 int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
                 if (row >= 0 && row < total) {
                   // Build annotation page array.
@@ -4581,6 +4847,11 @@ int main(int argc, char** argv) {
                   if (apage < 0) {
                     for (const auto& ft : viewer.freetexts) {
                       if (idx == row) { apage = ft.page; break; } ++idx;
+                    }
+                  }
+                  if (apage < 0) {
+                    for (const auto& is : viewer.image_stamps) {
+                      if (idx == row) { apage = is.page; break; } ++idx;
                     }
                   }
                   if (apage >= 0) {
@@ -4680,6 +4951,22 @@ int main(int argc, char** argv) {
                 break;
               }
             }
+          }
+          // Image stamp placement.
+          if (viewer.stamp_placing && !viewer.image_stamps.empty() &&
+              my >= kToolbarH && mx >= content_x &&
+              mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            viewer.image_stamps.back().x = gx - viewer.image_stamps.back().w / 2;
+            viewer.image_stamps.back().y = gy - viewer.image_stamps.back().h / 2;
+            viewer.image_stamps.back().page = viewer.page;
+            viewer.stamp_placing = false;
+            viewer.undo_stack.push_back({Viewer::AnnoStamp, viewer.image_stamps.size() - 1});
+            viewer.redo_stack.clear();
+            viewer.toast = "Image placed  ·  'z' undo  ·  'w' save  ·  '\\' stamp";
+            dirty = true;
+            break;
           }
           // Free text placement.
           if (viewer.freetext_placing && my >= kToolbarH && mx >= content_x &&
