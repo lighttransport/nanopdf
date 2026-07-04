@@ -2415,6 +2415,11 @@ struct PdfWriter::Impl {
     AddHighlight,
     AddTextMarkup,
     AddLink,
+    AddSquare,
+    AddCircle,
+    AddLine,
+    AddInk,
+    AddFreeText,
     Delete
   };
 
@@ -2434,6 +2439,21 @@ struct PdfWriter::Impl {
 
     // For AddLink:
     LinkConfig link_config;
+
+    // For AddSquare:
+    SquareConfig square_config;
+
+    // For AddCircle:
+    CircleConfig circle_config;
+
+    // For AddLine:
+    LineConfig line_config;
+
+    // For AddInk:
+    InkConfig ink_config;
+
+    // For AddFreeText:
+    FreeTextConfig freetext_config;
 
     // For Delete:
     int annot_index{0};
@@ -4202,6 +4222,13 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
           const bool is_markup =
               (upd->update_type == Impl::AnnotationUpdateType::AddHighlight ||
                upd->update_type == Impl::AnnotationUpdateType::AddTextMarkup);
+          const bool is_shape =
+              (upd->update_type == Impl::AnnotationUpdateType::AddSquare ||
+               upd->update_type == Impl::AnnotationUpdateType::AddCircle ||
+               upd->update_type == Impl::AnnotationUpdateType::AddLine ||
+               upd->update_type == Impl::AnnotationUpdateType::AddInk ||
+               upd->update_type == Impl::AnnotationUpdateType::AddFreeText);
+          const bool needs_ap = is_markup || is_shape;
           TextMarkupConfig markup_cfg;
           double mk_minx = 0, mk_miny = 0, mk_maxx = 0, mk_maxy = 0;
           if (is_markup) {
@@ -4226,7 +4253,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
           }
 
           int annot_obj_id = impl_->next_obj_id++;
-          const int ap_obj_id = is_markup ? impl_->next_obj_id++ : 0;
+          const int ap_obj_id = needs_ap ? impl_->next_obj_id++ : 0;
           new_annot_obj_ids.push_back(annot_obj_id);
 
           size_t annot_offset = base_offset + impl_->output.tellp();
@@ -4339,72 +4366,359 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
 
             impl_->output << "/F 4\n";
             impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddSquare) {
+            const auto& sc = upd->square_config;
+            impl_->output << "/Subtype /Square\n";
+            impl_->output << "/Rect [" << format_number(sc.x) << " "
+                          << format_number(sc.y) << " "
+                          << format_number(sc.x + sc.width) << " "
+                          << format_number(sc.y + sc.height) << "]\n";
+            impl_->output << "/C [" << format_number(sc.r) << " "
+                          << format_number(sc.g) << " "
+                          << format_number(sc.b) << "]\n";
+            impl_->output << "/W " << format_number(sc.line_width) << "\n";
+            if (sc.fill_alpha > 0) {
+              impl_->output << "/IC [" << format_number(sc.fill_r) << " "
+                            << format_number(sc.fill_g) << " "
+                            << format_number(sc.fill_b) << "]\n";
+            }
+            if (sc.alpha < 1.0) {
+              impl_->output << "/CA " << format_number(sc.alpha) << "\n";
+            }
+            if (!sc.contents.empty()) {
+              impl_->output << "/Contents "
+                            << impl_->format_pdf_string_for_object(
+                                   annot_obj_id, sc.contents)
+                            << "\n";
+            }
+            impl_->output << "/F " << (sc.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            if (ap_obj_id) {
+              impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
+            }
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddCircle) {
+            const auto& cc = upd->circle_config;
+            double x = cc.cx - cc.rx, y = cc.cy - cc.ry;
+            double w = cc.rx * 2, h = cc.ry * 2;
+            impl_->output << "/Subtype /Circle\n";
+            impl_->output << "/Rect [" << format_number(x) << " "
+                          << format_number(y) << " "
+                          << format_number(x + w) << " "
+                          << format_number(y + h) << "]\n";
+            impl_->output << "/C [" << format_number(cc.r) << " "
+                          << format_number(cc.g) << " "
+                          << format_number(cc.b) << "]\n";
+            impl_->output << "/W " << format_number(cc.line_width) << "\n";
+            if (cc.fill_alpha > 0) {
+              impl_->output << "/IC [" << format_number(cc.fill_r) << " "
+                            << format_number(cc.fill_g) << " "
+                            << format_number(cc.fill_b) << "]\n";
+            }
+            if (cc.alpha < 1.0) {
+              impl_->output << "/CA " << format_number(cc.alpha) << "\n";
+            }
+            if (!cc.contents.empty()) {
+              impl_->output << "/Contents "
+                            << impl_->format_pdf_string_for_object(
+                                   annot_obj_id, cc.contents)
+                            << "\n";
+            }
+            impl_->output << "/F " << (cc.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            if (ap_obj_id) {
+              impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
+            }
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddLine) {
+            const auto& lc = upd->line_config;
+            double x = std::min(lc.x1, lc.x2), y = std::min(lc.y1, lc.y2);
+            double w = std::max(lc.x1, lc.x2) - x;
+            double h = std::max(lc.y1, lc.y2) - y;
+            if (w < 0.01) w = 0.01;
+            if (h < 0.01) h = 0.01;
+            impl_->output << "/Subtype /Line\n";
+            impl_->output << "/Rect [" << format_number(x) << " "
+                          << format_number(y) << " "
+                          << format_number(x + w) << " "
+                          << format_number(y + h) << "]\n";
+            impl_->output << "/L [" << format_number(lc.x1) << " "
+                          << format_number(lc.y1) << " "
+                          << format_number(lc.x2) << " "
+                          << format_number(lc.y2) << "]\n";
+            impl_->output << "/C [" << format_number(lc.r) << " "
+                          << format_number(lc.g) << " "
+                          << format_number(lc.b) << "]\n";
+            impl_->output << "/W " << format_number(lc.line_width) << "\n";
+            if (lc.alpha < 1.0) {
+              impl_->output << "/CA " << format_number(lc.alpha) << "\n";
+            }
+            if (!lc.contents.empty()) {
+              impl_->output << "/Contents "
+                            << impl_->format_pdf_string_for_object(
+                                   annot_obj_id, lc.contents)
+                            << "\n";
+            }
+            impl_->output << "/F " << (lc.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            if (ap_obj_id) {
+              impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
+            }
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddInk) {
+            const auto& ic = upd->ink_config;
+            // Compute bounding box of all ink strokes.
+            double minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+            for (const auto& stroke : ic.strokes) {
+              for (const auto& pt : stroke) {
+                minx = std::min(minx, pt.first);
+                miny = std::min(miny, pt.second);
+                maxx = std::max(maxx, pt.first);
+                maxy = std::max(maxy, pt.second);
+              }
+            }
+            double w = std::max(0.01, maxx - minx);
+            double h = std::max(0.01, maxy - miny);
+            impl_->output << "/Subtype /Ink\n";
+            impl_->output << "/Rect [" << format_number(minx) << " "
+                          << format_number(miny) << " "
+                          << format_number(minx + w) << " "
+                          << format_number(miny + h) << "]\n";
+            impl_->output << "/InkList [";
+            for (size_t si = 0; si < ic.strokes.size(); ++si) {
+              if (si > 0) impl_->output << " ";
+              impl_->output << "[";
+              for (size_t pi = 0; pi < ic.strokes[si].size(); ++pi) {
+                if (pi > 0) impl_->output << " ";
+                impl_->output << format_number(ic.strokes[si][pi].first) << " "
+                              << format_number(ic.strokes[si][pi].second);
+              }
+              impl_->output << "]";
+            }
+            impl_->output << "]\n";
+            impl_->output << "/C [" << format_number(ic.r) << " "
+                          << format_number(ic.g) << " "
+                          << format_number(ic.b) << "]\n";
+            impl_->output << "/W " << format_number(ic.line_width) << "\n";
+            if (ic.alpha < 1.0) {
+              impl_->output << "/CA " << format_number(ic.alpha) << "\n";
+            }
+            impl_->output << "/F " << (ic.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            if (ap_obj_id) {
+              impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
+            }
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddFreeText) {
+            const auto& ftc = upd->freetext_config;
+            impl_->output << "/Subtype /FreeText\n";
+            impl_->output << "/Rect [" << format_number(ftc.x) << " "
+                          << format_number(ftc.y) << " "
+                          << format_number(ftc.x + ftc.width) << " "
+                          << format_number(ftc.y + ftc.height) << "]\n";
+            impl_->output << "/Contents "
+                          << impl_->format_pdf_string_for_object(
+                                 annot_obj_id, ftc.text)
+                          << "\n";
+            {
+              std::string da_str = std::to_string((int)ftc.font_size) + " Tf " +
+                                   format_number(ftc.r) + " " +
+                                   format_number(ftc.g) + " " +
+                                   format_number(ftc.b) + " rg";
+              impl_->output << "/DA (" << da_str << ")\n";
+            }
+            impl_->output << "/Q " << ftc.quadding << "\n";
+            impl_->output << "/C [" << format_number(ftc.r) << " "
+                          << format_number(ftc.g) << " "
+                          << format_number(ftc.b) << "]\n";
+            if (ftc.alpha < 1.0) {
+              impl_->output << "/CA " << format_number(ftc.alpha) << "\n";
+            }
+            impl_->output << "/F " << (ftc.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            if (ap_obj_id) {
+              impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
+            }
           }
 
           impl_->output << ">>\n";
           impl_->output << "endobj\n";
 
-          // Appearance stream (Form XObject) for the markup annotation. Drawn in
-          // BBox-local coordinates (origin = rect lower-left) with BBox [0 0 w h]
-          // so it maps onto the annotation Rect identically in nanopdf and
-          // spec-compliant viewers.
+          // Appearance stream for markup and shape annotations. Shapes write
+          // their own BBox/min-coords here since the layout differs from the
+          // per-quad markup approach.
           if (ap_obj_id) {
-            const double ox = mk_minx, oy = mk_miny;
-            std::ostringstream ap;
-            if (markup_cfg.type == MarkupType::Highlight) {
-              ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
-                 << " " << format_number(markup_cfg.b) << " rg\n";
-              ap << "/GS gs\n";  // Multiply blend so highlighted text shows through
-              for (const auto& q : markup_cfg.quads) {
-                double x = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
-                double y = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
-                double w = std::max({q.x1, q.x2, q.x3, q.x4}) - std::min({q.x1, q.x2, q.x3, q.x4});
-                double h = std::max({q.y1, q.y2, q.y3, q.y4}) - std::min({q.y1, q.y2, q.y3, q.y4});
-                ap << format_number(x) << " " << format_number(y) << " "
-                   << format_number(w) << " " << format_number(h) << " re\n";
-              }
-              ap << "f\n";
-            } else {
-              ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
-                 << " " << format_number(markup_cfg.b) << " RG\n1.2 w\n";
-              for (const auto& q : markup_cfg.quads) {
-                double x0 = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
-                double x1 = std::max({q.x1, q.x2, q.x3, q.x4}) - ox;
-                double yb = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
-                double yt = std::max({q.y1, q.y2, q.y3, q.y4}) - oy;
-                double ly = (markup_cfg.type == MarkupType::StrikeOut)
-                                ? (yb + yt) / 2.0 : yb + (yt - yb) * 0.08;
-                if (markup_cfg.type == MarkupType::Squiggly) {
-                  double amp = (yt - yb) * 0.12;
-                  double step = std::max(2.0, (yt - yb) * 0.4);
-                  ap << format_number(x0) << " " << format_number(ly) << " m\n";
-                  bool up = true;
-                  for (double xx = x0; xx <= x1; xx += step) {
-                    ap << format_number(xx) << " " << format_number(ly + (up ? amp : 0)) << " l\n";
-                    up = !up;
+            std::string ap_content;
+            double bbox_w = 0, bbox_h = 0;
+            bool need_multiply = false;
+
+            if (is_markup) {
+              const double ox = mk_minx, oy = mk_miny;
+              std::ostringstream ap;
+              if (markup_cfg.type == MarkupType::Highlight) {
+                ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
+                   << " " << format_number(markup_cfg.b) << " rg\n";
+                ap << "/GS gs\n";
+                for (const auto& q : markup_cfg.quads) {
+                  double x = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
+                  double y = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
+                  double w = std::max({q.x1, q.x2, q.x3, q.x4}) - std::min({q.x1, q.x2, q.x3, q.x4});
+                  double h = std::max({q.y1, q.y2, q.y3, q.y4}) - std::min({q.y1, q.y2, q.y3, q.y4});
+                  ap << format_number(x) << " " << format_number(y) << " "
+                     << format_number(w) << " " << format_number(h) << " re\n";
+                }
+                ap << "f\n";
+                need_multiply = true;
+              } else {
+                ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
+                   << " " << format_number(markup_cfg.b) << " RG\n1.2 w\n";
+                for (const auto& q : markup_cfg.quads) {
+                  double x0 = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
+                  double x1 = std::max({q.x1, q.x2, q.x3, q.x4}) - ox;
+                  double yb = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
+                  double yt = std::max({q.y1, q.y2, q.y3, q.y4}) - oy;
+                  double ly = (markup_cfg.type == MarkupType::StrikeOut)
+                                  ? (yb + yt) / 2.0 : yb + (yt - yb) * 0.08;
+                  if (markup_cfg.type == MarkupType::Squiggly) {
+                    double amp = (yt - yb) * 0.12;
+                    double step = std::max(2.0, (yt - yb) * 0.4);
+                    ap << format_number(x0) << " " << format_number(ly) << " m\n";
+                    bool up = true;
+                    for (double xx = x0; xx <= x1; xx += step) {
+                      ap << format_number(xx) << " " << format_number(ly + (up ? amp : 0)) << " l\n";
+                      up = !up;
+                    }
+                    ap << "S\n";
+                  } else {
+                    ap << format_number(x0) << " " << format_number(ly) << " m "
+                       << format_number(x1) << " " << format_number(ly) << " l S\n";
                   }
-                  ap << "S\n";
-                } else {
-                  ap << format_number(x0) << " " << format_number(ly) << " m "
-                     << format_number(x1) << " " << format_number(ly) << " l S\n";
                 }
               }
+              bbox_w = mk_maxx - mk_minx;
+              bbox_h = mk_maxy - mk_miny;
+              ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddSquare) {
+              const auto& sc = upd->square_config;
+              double w = sc.width, h = sc.height;
+              std::ostringstream ap;
+              if (sc.fill_alpha > 0) {
+                ap << format_number(sc.fill_r) << " " << format_number(sc.fill_g)
+                   << " " << format_number(sc.fill_b) << " rg\n"
+                   << "0 0 " << format_number(w) << " " << format_number(h) << " re\nf\n";
+              }
+              ap << format_number(sc.r) << " " << format_number(sc.g) << " "
+                 << format_number(sc.b) << " RG\n"
+                 << "q " << format_number(sc.line_width) << " w\n"
+                 << "0 0 " << format_number(w) << " " << format_number(h) << " re\nS\nQ\n";
+              bbox_w = w; bbox_h = h;
+              ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddCircle) {
+              const auto& cc = upd->circle_config;
+              double w = cc.rx * 2, h = cc.ry * 2;
+              double cx = cc.rx, cy = cc.ry;
+              std::ostringstream ap;
+              if (cc.fill_alpha > 0) {
+                ap << format_number(cc.fill_r) << " " << format_number(cc.fill_g)
+                   << " " << format_number(cc.fill_b) << " rg\n";
+              }
+              ap << format_number(cc.r) << " " << format_number(cc.g) << " "
+                 << format_number(cc.b) << " RG\n"
+                 << "q " << format_number(cc.line_width) << " w\n";
+              int segs = 60;
+              for (int i = 0; i <= segs; ++i) {
+                double a = 2 * 3.14159265 * i / segs;
+                double px = cx * std::cos(a), py = cy * std::sin(a);
+                ap << format_number(px) << " " << format_number(py);
+                ap << (i == 0 ? " m\n" : " l\n");
+              }
+              if (cc.fill_alpha > 0) ap << "f\n";
+              ap << "S\nQ\n";
+              bbox_w = w; bbox_h = h;
+              ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddLine) {
+              const auto& lc = upd->line_config;
+              double minx = std::min(lc.x1, lc.x2), miny = std::min(lc.y1, lc.y2);
+              double maxx = std::max(lc.x1, lc.x2), maxy = std::max(lc.y1, lc.y2);
+              bbox_w = std::max(0.01, maxx - minx);
+              bbox_h = std::max(0.01, maxy - miny);
+              std::ostringstream ap;
+              ap << format_number(lc.r) << " " << format_number(lc.g) << " "
+                 << format_number(lc.b) << " RG\n"
+                 << "q " << format_number(lc.line_width) << " w\n"
+                 << format_number(lc.x1 - minx) << " " << format_number(lc.y1 - miny)
+                 << " m\n"
+                 << format_number(lc.x2 - minx) << " " << format_number(lc.y2 - miny)
+                 << " l S\nQ\n";
+              ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddInk) {
+              const auto& ic = upd->ink_config;
+              double minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+              for (const auto& s : ic.strokes) {
+                for (const auto& p : s) {
+                  minx = std::min(minx, p.first);
+                  miny = std::min(miny, p.second);
+                  maxx = std::max(maxx, p.first);
+                  maxy = std::max(maxy, p.second);
+                }
+              }
+              bbox_w = std::max(0.01, maxx - minx);
+              bbox_h = std::max(0.01, maxy - miny);
+              std::ostringstream ap;
+              ap << format_number(ic.r) << " " << format_number(ic.g) << " "
+                 << format_number(ic.b) << " RG\n"
+                 << "q " << format_number(ic.line_width) << " w\n"
+                 << "1 j\n1 J\n";
+              for (const auto& stroke : ic.strokes) {
+                if (stroke.empty()) continue;
+                ap << format_number(stroke[0].first - minx) << " "
+                   << format_number(stroke[0].second - miny) << " m\n";
+                for (size_t pi = 1; pi < stroke.size(); ++pi) {
+                  ap << format_number(stroke[pi].first - minx) << " "
+                     << format_number(stroke[pi].second - miny) << " l\n";
+                }
+                ap << "S\n";
+              }
+              ap << "Q\n";
+              ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddFreeText) {
+              const auto& ftc = upd->freetext_config;
+              bbox_w = ftc.width;
+              bbox_h = ftc.height;
+              std::ostringstream ap;
+              double fs = std::max(4.0, ftc.font_size);
+              ap << "BT\n"
+                 << "/F1 " << format_number(fs) << " Tf\n"
+                 << format_number(ftc.r) << " " << format_number(ftc.g) << " "
+                 << format_number(ftc.b) << " rg\n";
+              double tx = 2, ty = ftc.height - fs - 2;
+              if (ftc.quadding == 1) tx = ftc.width / 2.0;
+              else if (ftc.quadding == 2) tx = ftc.width - 2;
+              ap << format_number(tx) << " " << format_number(ty) << " Td\n";
+              // Escape special PDF string chars.
+              std::string escaped;
+              for (char ch : ftc.text) {
+                if (ch == '(' || ch == ')' || ch == '\\') escaped += '\\';
+                escaped += ch;
+              }
+              ap << "(" << escaped << ") Tj\n"
+                 << "ET\n";
+              ap_content = ap.str();
             }
-            std::string ap_content = ap.str();
-            size_t ap_offset = base_offset + impl_->output.tellp();
-            new_obj_offsets.push_back({ap_obj_id, ap_offset});
-            impl_->output << ap_obj_id << " 0 obj\n<<\n";
-            impl_->output << "/Type /XObject /Subtype /Form /FormType 1\n";
-            impl_->output << "/BBox [0 0 " << format_number(mk_maxx - mk_minx)
-                          << " " << format_number(mk_maxy - mk_miny) << "]\n";
-            if (markup_cfg.type == MarkupType::Highlight) {
-              impl_->output << "/Resources << /ExtGState << /GS << /Type /ExtGState "
-                               "/BM /Multiply >> >> >>\n";
-            } else {
-              impl_->output << "/Resources << >>\n";
+
+            if (!ap_content.empty()) {
+              size_t ap_offset = base_offset + impl_->output.tellp();
+              new_obj_offsets.push_back({ap_obj_id, ap_offset});
+              impl_->output << ap_obj_id << " 0 obj\n<<\n"
+                            << "/Type /XObject /Subtype /Form /FormType 1\n"
+                            << "/BBox [0 0 " << format_number(bbox_w) << " "
+                            << format_number(bbox_h) << "]\n"
+                            << "/Resources << "
+                            << (need_multiply ? "/ExtGState << /GS << /Type /ExtGState /BM /Multiply >> >>"
+                                              : "")
+                            << (upd->update_type == Impl::AnnotationUpdateType::AddFreeText
+                                   ? "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+                                   : "")
+                            << " >>\n"
+                            << "/Length " << ap_content.size() << " >>\nstream\n"
+                            << ap_content << "endstream\nendobj\n";
             }
-            impl_->output << "/Length " << ap_content.size() << " >>\nstream\n"
-                          << ap_content << "endstream\nendobj\n";
           }
         }
         for (int widget_obj_id : signature_widgets) {
@@ -8928,6 +9242,61 @@ bool PdfWriter::add_link_to_existing_page(int page_index,
   update.update_type = Impl::AnnotationUpdateType::AddLink;
   update.page_index = page_index;
   update.link_config = config;
+  impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_square_to_existing_page(int page_index,
+                                              const SquareConfig& config) {
+  if (!impl_->has_existing) return false;
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddSquare;
+  update.page_index = page_index;
+  update.square_config = config;
+  impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_circle_to_existing_page(int page_index,
+                                              const CircleConfig& config) {
+  if (!impl_->has_existing) return false;
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddCircle;
+  update.page_index = page_index;
+  update.circle_config = config;
+  impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_line_to_existing_page(int page_index,
+                                            const LineConfig& config) {
+  if (!impl_->has_existing) return false;
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddLine;
+  update.page_index = page_index;
+  update.line_config = config;
+  impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_ink_to_existing_page(int page_index,
+                                           const InkConfig& config) {
+  if (!impl_->has_existing) return false;
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddInk;
+  update.page_index = page_index;
+  update.ink_config = config;
+  impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_free_text_to_existing_page(int page_index,
+                                                  const FreeTextConfig& config) {
+  if (!impl_->has_existing) return false;
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddFreeText;
+  update.page_index = page_index;
+  update.freetext_config = config;
   impl_->annotation_updates.push_back(update);
   return true;
 }
