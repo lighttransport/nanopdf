@@ -641,6 +641,75 @@ struct TextMarkupConfig {
 };
 
 // ============================================================
+// Shape Annotations (Square, Circle, Line)
+// ============================================================
+
+/// Square/rectangle annotation configuration
+struct SquareConfig {
+  int page = 0;
+  double x = 0, y = 0, width = 0, height = 0;
+  double r = 1.0, g = 0.0, b = 0.0;
+  double fill_r = 1.0, fill_g = 1.0, fill_b = 1.0;
+  double alpha = 1.0;
+  double fill_alpha = 0.0;   // 0 = no fill
+  double line_width = 1.0;
+  bool print = true;
+  std::string author;
+  std::string contents;
+};
+
+/// Circle/ellipse annotation configuration
+struct CircleConfig {
+  int page = 0;
+  double cx = 0, cy = 0, rx = 0, ry = 0;
+  double r = 1.0, g = 0.0, b = 0.0;
+  double fill_r = 1.0, fill_g = 1.0, fill_b = 1.0;
+  double alpha = 1.0;
+  double fill_alpha = 0.0;
+  double line_width = 1.0;
+  bool print = true;
+  std::string author;
+  std::string contents;
+};
+
+/// Line annotation configuration
+struct LineConfig {
+  int page = 0;
+  double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  double r = 1.0, g = 0.0, b = 0.0;
+  double alpha = 1.0;
+  double line_width = 1.0;
+  bool print = true;
+  std::string author;
+  std::string contents;
+};
+
+/// Ink/freehand annotation configuration
+struct InkConfig {
+  int page = 0;
+  std::vector<std::vector<std::pair<double,double>>> strokes;
+  double r = 1.0, g = 0.0, b = 0.0;
+  double alpha = 1.0;
+  double line_width = 1.0;
+  bool print = true;
+  std::string author;
+  std::string contents;
+};
+
+/// Free text annotation configuration
+struct FreeTextConfig {
+  int page = 0;
+  double x = 0, y = 0, width = 200, height = 30;
+  std::string text;
+  double font_size = 14.0;
+  double r = 0.0, g = 0.0, b = 0.0;
+  double alpha = 1.0;
+  int quadding = 0;  // 0=left, 1=center, 2=right
+  bool print = true;
+  std::string author;
+};
+
+// ============================================================
 // Watermarks
 // ============================================================
 
@@ -1590,6 +1659,41 @@ class PdfWriter {
   /// @return true if the annotation was queued
   bool add_link_to_existing_page(int page_index,
                                   const LinkConfig& config);
+
+  /// Add a square/rectangle annotation to an existing PDF page.
+  /// @param page_index  0-based page index
+  /// @param config      Square configuration with rect, color, fill
+  /// @return true if the annotation was queued
+  bool add_square_to_existing_page(int page_index,
+                                    const SquareConfig& config);
+
+  /// Add a circle/ellipse annotation to an existing PDF page.
+  /// @param page_index  0-based page index
+  /// @param config      Circle configuration with center, radii, color, fill
+  /// @return true if the annotation was queued
+  bool add_circle_to_existing_page(int page_index,
+                                    const CircleConfig& config);
+
+  /// Add a line annotation to an existing PDF page.
+  /// @param page_index  0-based page index
+  /// @param config      Line configuration with endpoints and color
+  /// @return true if the annotation was queued
+  bool add_line_to_existing_page(int page_index,
+                                  const LineConfig& config);
+
+  /// Add an ink/freehand annotation to an existing PDF page.
+  /// @param page_index  0-based page index
+  /// @param config      Ink configuration with stroke paths and color
+  /// @return true if the annotation was queued
+  bool add_ink_to_existing_page(int page_index,
+                                 const InkConfig& config);
+
+  /// Add a free text annotation to an existing PDF page.
+  /// @param page_index  0-based page index
+  /// @param config      Free text configuration with text and position
+  /// @return true if the annotation was queued
+  bool add_free_text_to_existing_page(int page_index,
+                                       const FreeTextConfig& config);
 
   /// Delete an annotation from an existing PDF page by index.
   /// The index corresponds to the order of annotations in the page's /Annots array.

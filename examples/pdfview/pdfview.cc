@@ -117,6 +117,8 @@ constexpr lvg_color_t kDbgSel = LVG_COLOR_ARGB(0x66, 0xFF, 0x40, 0xC0);    // se
 // X11 keysyms not given a LUI_KEY_* alias.
 constexpr int kKeyPageUp = 0xFF55;
 constexpr int kKeyPageDown = 0xFF56;
+constexpr int kKeyDelete = 0xFFFF;
+constexpr int kKeyF11 = 0xFF85;
 
 float clampf(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);
@@ -134,8 +136,9 @@ struct Viewer {
   int scroll_y = 0;
   bool fit_width = true;   // recompute zoom to fit content width each draw
   bool show_sidebar = true;
-  int sidebar_mode = 0;    // 0 = Outline, 1 = Pages (thumbnails)
-  int sidebar_scroll = 0;  // outline list scroll offset (px), >= 0
+  int sidebar_mode = 0;    // 0 = Outline, 1 = Pages (thumbnails), 2 = Marks
+  int sidebar_scroll = 0;  // outline/list scroll offset (px), >= 0
+  std::vector<bool> outline_expanded;  // per-bookmark expanded state (true=expanded)
   int thumb_scroll = 0;    // thumbnail strip scroll offset (px), >= 0
   int mouse_x = 0;         // last cursor position in physical px
   int mouse_y = 0;
@@ -150,12 +153,17 @@ struct Viewer {
   int match_page = -1;          // page the current matches belong to
   std::vector<nanopdf::TextQuad> match_quads;  // one bbox per match (page coords)
   int match_index = -1;         // currently focused match
+  bool search_case_sensitive = false;
+  std::vector<int> all_match_pages;    // page numbers for all matches across doc (populated lazily)
+  std::vector<std::string> all_match_texts;  // snippet text for each match (populated lazily)
+  bool search_all_done = false;   // true once all-match search is complete (reset on query change)
 
   // Text-markup annotations created this session (page + page-space quads).
   struct Markup {
     int page;
     std::vector<nanopdf::TextQuad> quads;
     nanopdf::MarkupType type;
+    float r = 1.0f, g = 1.0f, b = 0.0f;
   };
   std::vector<Markup> markups;
 
@@ -168,7 +176,68 @@ struct Viewer {
   std::vector<Note> notes;
   bool note_placing = false;  // waiting for a click to drop a note
   bool note_typing = false;   // editing notes.back().text
-  std::vector<char> anno_order;  // 'm'=markup / 'n'=note, in creation order (undo)
+
+  // Free text annotations (page + rect + text).
+  struct FreeTextAnno {
+    int page;
+    double x, y;            // bottom-left corner
+    double w = 200, h = 30; // size in page points
+    std::string text;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+  };
+  std::vector<FreeTextAnno> freetexts;
+  bool freetext_placing = false;
+  bool freetext_typing = false;
+
+  // Freehand/ink annotation.
+  struct InkStroke {
+    int page;
+    std::vector<std::pair<double,double>> points;  // page-space coords
+    float r = 1.0f, g = 0.0f, b = 0.0f;
+    float alpha = 1.0f;
+    float line_width = 2.0f;
+  };
+  std::vector<InkStroke> ink_strokes;
+  bool ink_drawing = false;
+  InkStroke* current_ink = nullptr;
+
+  // Shape annotations (rect, oval, line, arrow).
+  enum class ShapeKind { Rectangle, Oval, Line, Arrow };
+  struct ShapeAnno {
+    int page;
+    ShapeKind kind;
+    double x1, y1, x2, y2;  // page-space corners/endpoints
+    float r = 1.0f, g = 0.0f, b = 0.0f;  // stroke color
+    float fill_r = 1.0f, fill_g = 1.0f, fill_b = 1.0f;
+    float fill_alpha = 0.0f;
+    float line_width = 1.0f;
+    float alpha = 1.0f;
+  };
+  std::vector<ShapeAnno> shapes;
+  bool shape_placing = false;
+  ShapeKind shape_kind = ShapeKind::Rectangle;
+  float anno_color_r = 1.0f, anno_color_g = 0.0f, anno_color_b = 0.0f;
+  float anno_fill_alpha = 0.0f;
+  float anno_line_width = 1.0f;
+  int shape_place_page = -1;
+  double shape_place_x = 0, shape_place_y = 0;
+
+  // Annotation undo/redo stack (stores counts of each type).
+  enum AnnoOp { AnnoMarkup, AnnoNote, AnnoShape, AnnoInk, AnnoFreeText };
+  struct AnnoAction {
+    AnnoOp op;
+    size_t index;  // index in the relevant vector (only for restore)
+  };
+  std::vector<AnnoAction> undo_stack;
+  std::vector<AnnoAction> redo_stack;
+  int anno_sel = -1;  // selected annotation index in marks panel (-1 = none)
+
+  // Bookmarks (starred pages).
+  std::vector<bool> bookmarks;  // indexed by page, resized on document load
+
+  // Text extract panel data.
+  std::string extract_text;     // extracted text for current page
+  bool extract_dirty = true;    // re-extract on next draw
 
   // Drag selection.
   bool selecting = false;
@@ -177,7 +246,7 @@ struct Viewer {
   std::string sel_text;
   std::vector<nanopdf::TextQuad> sel_quads;  // selected segment bboxes (page coords)
 
-  // Right-side panel: 0 = hidden, 1 = info, 2 = revisions, 3 = debug.
+  // Right-side panel: 0 = hidden, 1 = info, 2 = revisions, 3 = debug, 4 = text extraction.
   int right_panel = 0;
   int info_scroll = 0;
 
@@ -187,6 +256,27 @@ struct Viewer {
   int debug_page = -1;                        // page the hits belong to
   int debug_sel = -1;                         // selected hit (drives dump)
   std::string debug_dump;                     // serialized object for the selection
+
+  // Form field editing.
+  int edit_field_page = -1;
+  int edit_field_index = -1;
+  bool editing_field = false;
+  std::string edit_field_buf;
+  std::string edit_field_name;
+  std::vector<const nanopdf::FormField*> edit_form_fields;
+
+  // Redaction.
+  struct RedactionMark {
+    int page;
+    double x1, y1, x2, y2;
+  };
+  std::vector<RedactionMark> redactions;
+  bool redact_mode = false;
+
+  // Export.
+  bool export_active = false;
+  std::string export_buf;  // "path" or "path:1-5,7,9-12"
+  int export_mode = 0;     // 0=save annotated, 1=export with page range
 
   // Revision history (Phase 6).
   bool revisions_loaded = false;
@@ -200,6 +290,7 @@ struct Viewer {
   float rev_cache_scale = 0.0f;
 
   bool show_help = false;  // keybinding help overlay
+  bool reading_mode = false;  // hide chrome for distraction-free reading
 
   // View rotation in degrees clockwise (0/90/180/270), applied to all pages.
   int rotation = 0;
@@ -430,11 +521,43 @@ float fit_page_zoom(Viewer& v, int content_w, int content_h) {
   return clampf(std::min(zw, zh), kMinZoom, kMaxZoom);
 }
 
+// Find the best outline section title for the given page. Returns the deepest
+// outline item at or before @page, or empty string.
+std::string outline_title_for_page(const std::vector<pdfview::Bookmark>& bm, int page) {
+  std::string best;
+  for (const auto& b : bm) {
+    if (b.page <= page && b.page >= 0) best = b.title;
+  }
+  return best;
+}
+
 void update_status(Viewer& v) {
-  std::snprintf(v.status, sizeof(v.status), "%s    %d / %d    %d%%",
+  const char* star = (v.doc.loaded() && v.page < (int)v.bookmarks.size() &&
+                      v.bookmarks[v.page])
+                         ? "\xe2\x98\x85 "  // filled star
+                         : "";
+  int nannot = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size());
+  // Current outline section.
+  std::string section;
+  if (v.doc.loaded()) section = outline_title_for_page(v.doc.outline(), v.page);
+  if (section.size() > 40) section = section.substr(0, 37) + "...";
+  const char* zmode = "";
+  if (v.doc.loaded()) {
+    if (v.fit_width) zmode = " \xe2\x86\x94";  // ↔ for fit-width
+    else {
+      double fp = fit_page_zoom(v, 800, 600);
+      if (std::fabs(v.zoom - fp) < 0.001f) zmode = " \xe2\x86\x95";  // ↕ for fit-page
+    }
+  }
+  std::snprintf(v.status, sizeof(v.status), "%s%s%s    %s%d / %d    %d%%%s    LightVG%s",
                 v.title.empty() ? "(no document)" : v.title.c_str(),
+                section.empty() ? "" : " > ",
+                section.empty() ? "" : section.c_str(),
+                star,
                 v.doc.loaded() ? v.page + 1 : 0, v.doc.page_count(),
-                (int)std::lround(v.zoom * 100.0f / (96.0f / 72.0f)));
+                (int)std::lround(v.zoom * 100.0f / (96.0f / 72.0f)),
+                zmode,
+                nannot > 0 ? "  \xe2\x9c\x8f" : "");
 }
 
 // The sidebar is shown for any loaded document (thumbnails always apply); the
@@ -459,18 +582,53 @@ void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
     }
     return;
   }
+  // Initialize expanded state if needed.
+  if (v.outline_expanded.size() != bm.size()) {
+    v.outline_expanded.assign(bm.size(), true);
+  }
+  // Build visible list (skip children of collapsed items).
+  // An item is visible if all ancestors are expanded.
+  std::vector<int> visible;
+  std::vector<int> depth_stack;
+  for (size_t i = 0; i < bm.size(); ++i) {
+    while (!depth_stack.empty() && bm[i].depth < bm[(size_t)depth_stack.back()].depth) {
+      depth_stack.pop_back();
+    }
+    bool visible_parent = true;
+    for (int d : depth_stack) {
+      if ((size_t)d >= v.outline_expanded.size() || !v.outline_expanded[(size_t)d]) {
+        visible_parent = false; break;
+      }
+    }
+    if (visible_parent) visible.push_back((int)i);
+    if (i < v.outline_expanded.size() && v.outline_expanded[i]) {
+      depth_stack.push_back((int)i);
+    }
+  }
+  int nvis = (int)visible.size();
   int avail = std::max(0, H - panel_y);
   v.sidebar_scroll =
-      clampi(v.sidebar_scroll, 0, std::max(0, (int)bm.size() * kRowH - avail));
+      clampi(v.sidebar_scroll, 0, std::max(0, nvis * kRowH - avail));
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
-  for (size_t i = 0; i < bm.size(); ++i) {
-    int ry = panel_y + (int)i * kRowH - v.sidebar_scroll;
+  for (int vi = 0; vi < nvis; ++vi) {
+    size_t i = (size_t)visible[vi];
+    int ry = panel_y + vi * kRowH - v.sidebar_scroll;
     if (ry + kRowH <= panel_y || ry >= H) continue;
     const bool current = (bm[i].page == v.page);
     if (current) lvg_canvas_fill_rect(c, 0, ry, sb_w, kRowH, kSidebarSel);
     if (v.font) {
-      const int tx = 12 + bm[i].depth * 14;
+      // Check if this item has children (next item has greater depth).
+      bool has_children = (i + 1 < bm.size() && bm[i + 1].depth > bm[i].depth);
+      bool expanded = (i < v.outline_expanded.size() && v.outline_expanded[i]);
+      const int indent = bm[i].depth * 14;
+      int icon_w = has_children ? 14 : 0;
+      const int tx = 12 + indent + icon_w;
       const int ty = ry + (kRowH - lh) / 2;
+      // Draw +/- toggle.
+      if (has_children && v.font) {
+        const char* icon = expanded ? "\xe2\x96\xbc" : "\xe2\x96\xb6";  // ▼ / ▶
+        lui_canvas_draw_text(c, 12 + indent, ty, icon, 3, v.font, kTextDim);
+      }
       int num_w = 0;
       char num[16] = {0};
       if (bm[i].page >= 0) {
@@ -497,6 +655,12 @@ void draw_thumb_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
     int cy = panel_y + i * kThumbCellH - v.thumb_scroll;
     if (cy + kThumbCellH <= panel_y || cy >= H) continue;  // cull off-screen
     const bool current = (i == v.page);
+    const bool bookmarked = (i < (int)v.bookmarks.size() && v.bookmarks[i]);
+    // Background highlight for the current page.
+    if (current) {
+      lvg_canvas_fill_rect(c, 0, cy, sb_w, kThumbCellH,
+                           LVG_COLOR_RGB(0x2A, 0x3A, 0x4A));
+    }
     const pdfview::RenderedPage* tp = v.doc.render_thumbnail(i, kThumbW);
     if (tp && tp->valid()) {
       float s = std::min((float)area_w / tp->width,
@@ -509,15 +673,19 @@ void draw_thumb_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
       lvg_canvas_draw_image(c, dx, dy, dw, dh, &tp->surface, nullptr,
                             LVG_IMAGE_FILTER_BILINEAR);
       lvg_color_t bc = current ? kAccent : kToolbarLine;
-      int t = current ? 2 : 1;  // frame thickness
+      int t = current ? 3 : 1;
       lvg_canvas_fill_rect(c, dx - t, dy - t, dw + 2 * t, t, bc);
       lvg_canvas_fill_rect(c, dx - t, dy + dh, dw + 2 * t, t, bc);
       lvg_canvas_fill_rect(c, dx - t, dy - t, t, dh + 2 * t, bc);
       lvg_canvas_fill_rect(c, dx + dw, dy - t, t, dh + 2 * t, bc);
     }
     if (v.font) {
-      char num[16];
-      std::snprintf(num, sizeof(num), "%d", i + 1);
+      char num[32];
+      if (bookmarked) {
+        std::snprintf(num, sizeof(num), "\xe2\x98\x85 %d", i + 1);
+      } else {
+        std::snprintf(num, sizeof(num), "%d", i + 1);
+      }
       int nw = lui_font_measure_text(v.font, num, (int)std::strlen(num));
       lui_canvas_draw_text(c, (sb_w - nw) / 2, cy + kThumbImgH + 6, num,
                            (int)std::strlen(num), v.font,
@@ -540,6 +708,12 @@ void draw_tab(Viewer& v, lvg_canvas_t* c, int x, int w, int y, const char* label
   }
 }
 
+void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H);
+void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
+void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
+std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
+                                                const std::string& q);
+bool load_document(Viewer& v, lui_window_t* win, const char* path);
 void draw_sidebar(Viewer& v, lvg_canvas_t* c, int H) {
   const int sb_w = kSidebarW;
   const int y0 = kToolbarH;
@@ -548,23 +722,97 @@ void draw_sidebar(Viewer& v, lvg_canvas_t* c, int H) {
   lvg_canvas_set_clip(c, &clip);
   lvg_canvas_fill_rect(c, 0, y0, sb_w, h, kSidebarBg);
 
-  // Tab bar: Outline | Pages. Both tabs are always clickable; the Outline panel
-  // shows an empty-state when the document has no bookmarks.
-  const int half = sb_w / 2;
-  draw_tab(v, c, 0, half, y0, "Outline", v.sidebar_mode == 0, true);
-  draw_tab(v, c, half, sb_w - half, y0, "Pages", v.sidebar_mode == 1, true);
+  // Tab bar: Outline | Pages | Marks.
+  const int third = sb_w / 3;
+  draw_tab(v, c, 0, third, y0, "Outline", v.sidebar_mode == 0, true);
+  draw_tab(v, c, third, third, y0, "Pages", v.sidebar_mode == 1, true);
+  int nm = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size());
+  char marks_label[32];
+  if (nm > 0)
+    std::snprintf(marks_label, sizeof(marks_label), "Marks(%d)", nm);
+  else
+    std::snprintf(marks_label, sizeof(marks_label), "Marks");
+  draw_tab(v, c, third * 2, sb_w - third * 2, y0, marks_label,
+           v.sidebar_mode == 2, nm > 0);
 
   const int panel_y = sidebar_panel_y();
   lvg_rect_t pclip = lvg_rect_make(0, panel_y, sb_w, std::max(0, H - panel_y));
   lvg_canvas_set_clip(c, &pclip);
   if (v.sidebar_mode == 0)
     draw_outline_panel(v, c, panel_y, H);
-  else
+  else if (v.sidebar_mode == 1)
     draw_thumb_panel(v, c, panel_y, H);
+  else
+    draw_marks_panel(v, c, panel_y, H);
   lvg_canvas_reset_clip(c);
 
   lvg_canvas_fill_rect(c, 0, panel_y - 1, sb_w, 1, kToolbarLine);  // tab sep
   lvg_canvas_fill_rect(c, sb_w - 1, y0, 1, h, kToolbarLine);       // divider
+}
+
+void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
+  const int row_h = kRowH;
+  int avail = std::max(0, H - panel_y);
+  int total = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() + v.freetexts.size());
+  v.sidebar_scroll = clampi(v.sidebar_scroll, 0, std::max(0, total * row_h - avail));
+  if (!v.font) return;
+  if (total == 0) {
+    const char* msg = "No annotations yet";
+    lui_canvas_draw_text(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
+                         v.font, kTextDim);
+    return;
+  }
+  int idx = 0;
+  auto draw_row = [&](int idx, const char* label, int page, bool is_current,
+                       lvg_color_t color) {
+    int ry = panel_y + idx * row_h - v.sidebar_scroll;
+    if (ry + row_h > panel_y && ry < H) {
+      if (v.anno_sel == idx)
+        lvg_canvas_fill_rect(c, 0, ry, kSidebarW, row_h, kSidebarSel);
+      // Color swatch.
+      lvg_canvas_fill_rect(c, 8, ry + (row_h - 10) / 2, 10, 10, color);
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "%s  p.%d", label, page + 1);
+      lvg_color_t col = is_current ? kTextColor : kSidebarText;
+      lui_canvas_draw_text(c, 24, ry + (row_h - lh) / 2, buf,
+                           (int)std::strlen(buf), v.font, col);
+    }
+  };
+  for (const auto& m : v.markups) {
+    const char* t = m.type == nanopdf::MarkupType::Underline ? "Underline"
+                    : m.type == nanopdf::MarkupType::StrikeOut ? "StrikeOut"
+                    : m.type == nanopdf::MarkupType::Squiggly ? "Squiggly"
+                                                              : "Highlight";
+    lvg_color_t mc = LVG_COLOR_ARGB(0xFF, (int)(m.r*255), (int)(m.g*255), (int)(m.b*255));
+    draw_row(idx, t, m.page, m.page == v.page, mc);
+    ++idx;
+  }
+  for (const auto& n : v.notes) {
+    lvg_color_t nc = LVG_COLOR_RGB(0xFF, 0xC8, 0x40);
+    draw_row(idx, "Note", n.page, n.page == v.page, nc);
+    ++idx;
+  }
+  for (const auto& s : v.shapes) {
+    const char* t = s.kind == Viewer::ShapeKind::Oval ? "Oval"
+                    : s.kind == Viewer::ShapeKind::Line ? "Line"
+                    : s.kind == Viewer::ShapeKind::Arrow ? "Arrow"
+                                                         : "Rect";
+    lvg_color_t sc = LVG_COLOR_ARGB(0xFF, (int)(s.r*255), (int)(s.g*255), (int)(s.b*255));
+    draw_row(idx, t, s.page, s.page == v.page, sc);
+    ++idx;
+  }
+  for (size_t i = 0; i < v.ink_strokes.size(); ++i) {
+    const auto& ik = v.ink_strokes[i];
+    lvg_color_t ic = LVG_COLOR_ARGB(0xFF, (int)(ik.r*255), (int)(ik.g*255), (int)(ik.b*255));
+    draw_row(idx, "Ink", ik.page, ik.page == v.page, ic);
+    ++idx;
+  }
+  for (const auto& ft : v.freetexts) {
+    lvg_color_t fc = LVG_COLOR_ARGB(0xFF, (int)(ft.r*255), (int)(ft.g*255), (int)(ft.b*255));
+    draw_row(idx, "Text", ft.page, ft.page == v.page, fc);
+    ++idx;
+  }
 }
 
 // ---- Right panel: document info / signatures / forms, and revisions --------
@@ -615,6 +863,18 @@ std::vector<InfoLine> build_info_lines(Viewer& v) {
 
   L.push_back({"Document", true});
   L.push_back({"File: " + v.title, false});
+  // Compute file size.
+  if (!v.doc.data().empty()) {
+    size_t sz = v.doc.data().size();
+    char szbuf[64];
+    if (sz >= 1048576)
+      std::snprintf(szbuf, sizeof(szbuf), "Size: %.1f MB", sz / 1048576.0);
+    else if (sz >= 1024)
+      std::snprintf(szbuf, sizeof(szbuf), "Size: %.0f KB", sz / 1024.0);
+    else
+      std::snprintf(szbuf, sizeof(szbuf), "Size: %zu B", sz);
+    L.push_back({szbuf, false});
+  }
   L.push_back({"Pages: " + std::to_string(v.doc.page_count()), false});
   double wpt = 0, hpt = 0;
   v.doc.page_size_points(v.page, &wpt, &hpt);
@@ -624,6 +884,40 @@ std::vector<InfoLine> build_info_lines(Viewer& v) {
   std::snprintf(buf, sizeof(buf), "PDF version: %d.%d", pdf->version_major,
                 pdf->version_minor);
   L.push_back({buf, false});
+  // Document statistics.
+  {
+    const nanopdf::TextPage* tp = v.doc.text_page(v.page);
+    if (tp) {
+      double l, b, r, t;
+      v.doc.page_box(v.page, &l, &b, &r, &t);
+      nanopdf::TextSelectionResult sel = tp->select_text_in_rect(l, b, r, t);
+      if (!sel.text.empty()) {
+        int chars = 0, words = 0;
+        bool in_word = false;
+        for (char ch : sel.text) {
+          if ((ch & 0xC0) != 0x80) ++chars;
+          if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+            in_word = false;
+          } else if (!in_word) { ++words; in_word = true; }
+        }
+        std::snprintf(buf, sizeof(buf), "Page stats: %d chars, %d words", chars, words);
+        L.push_back({buf, false});
+      }
+    }
+  }
+  // Annotation count per page.
+  {
+    int n_on_page = 0;
+    for (const auto& m : v.markups) if (m.page == v.page) ++n_on_page;
+    for (const auto& n : v.notes) if (n.page == v.page) ++n_on_page;
+    for (const auto& s : v.shapes) if (s.page == v.page) ++n_on_page;
+    for (const auto& ik : v.ink_strokes) if (ik.page == v.page) ++n_on_page;
+    for (const auto& ft : v.freetexts) if (ft.page == v.page) ++n_on_page;
+    if (n_on_page > 0) {
+      std::snprintf(buf, sizeof(buf), "Annotations on page: %d", n_on_page);
+      L.push_back({buf, false});
+    }
+  }
   const auto& di = cat.document_info;
   using pdfview::decode_pdf_text;
   if (!di.title.empty()) L.push_back({"Title: " + decode_pdf_text(di.title), false});
@@ -793,6 +1087,117 @@ void draw_debug_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   v.info_scroll = clampi(v.info_scroll, 0, std::max(0, total - (H - y0)));
 }
 
+void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
+  const int y0 = kToolbarH;
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
+  if (!v.font) return;
+  // Re-extract text if needed.
+  if (v.extract_dirty && v.doc.loaded()) {
+    const nanopdf::TextPage* tp = v.doc.text_page(v.page);
+    if (tp) {
+      double left, bottom, right, top;
+      v.doc.page_box(v.page, &left, &bottom, &right, &top);
+      nanopdf::TextSelectionResult sel = tp->select_text_in_rect(left, bottom, right, top);
+      v.extract_text = sel.text;
+    }
+    v.extract_dirty = false;
+  }
+  const char* hdr = "Text Extraction (page content)";
+  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  // Scroll region below header.
+  const int hdr_h = lh + 16;
+  int avail = std::max(0, H - y0 - hdr_h);
+  int line_h = lh + 2;
+  size_t nlines = 0;
+  if (!v.extract_text.empty()) {
+    for (char ch : v.extract_text) if (ch == '\n') ++nlines;
+    ++nlines;
+  }
+  int texth = (int)nlines * line_h;
+  v.info_scroll = clampi(v.info_scroll, 0, std::max(0, texth - avail));
+  int y = y0 + hdr_h - v.info_scroll;
+  if (!v.extract_text.empty()) {
+    size_t start = 0;
+    while (start <= v.extract_text.size()) {
+      size_t nl = v.extract_text.find('\n', start);
+      std::string line = v.extract_text.substr(
+          start, nl == std::string::npos ? std::string::npos : nl - start);
+      if (y + lh > y0 + hdr_h && y < H) {
+        std::string t = std::move(line);
+        lui_canvas_draw_text(c, x0 + 10, y, t.c_str(), (int)t.size(), v.font, kSidebarText);
+      }
+      y += line_h;
+      if (nl == std::string::npos) break;
+      start = nl + 1;
+    }
+  } else {
+    const char* msg = "(no text on this page or document not loaded)";
+    lui_canvas_draw_text(c, x0 + 12, y0 + hdr_h + 8, msg, (int)std::strlen(msg),
+                         v.font, kTextDim);
+  }
+}
+
+void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
+  const int y0 = kToolbarH;
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
+  if (!v.font) return;
+  const char* hdr = "Search Results";
+  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  const int hdr_h = lh + 16;
+  int avail = std::max(0, H - y0 - hdr_h);
+  int row_h = kRowH;
+  if (!v.search_all_done && !v.query.empty()) {
+    // Run multi-page search on first draw.
+    v.all_match_pages.clear();
+    v.all_match_texts.clear();
+    int n = v.doc.page_count();
+    for (int p = 0; p < n; ++p) {
+      std::vector<nanopdf::TextQuad> m = collect_matches(v, p, v.query);
+      if (!m.empty()) {
+        const nanopdf::TextPage* tp = v.doc.text_page(p);
+        if (tp) {
+          double left, bottom, right, top;
+          v.doc.page_box(p, &left, &bottom, &right, &top);
+          nanopdf::TextSelectionResult sel =
+              tp->select_text_in_rect(left, bottom, right, top);
+          // Find the match snippet.
+          size_t pos = 0;
+          while ((pos = sel.text.find(v.query, pos)) != std::string::npos) {
+            int start = (int)pos - 20;
+            if (start < 0) start = 0;
+            size_t len = (size_t)((int)pos + (int)v.query.size() + 30 - start);
+            if (start + len > sel.text.size()) len = sel.text.size() - start;
+            v.all_match_pages.push_back(p);
+            v.all_match_texts.push_back(sel.text.substr((size_t)start, len));
+            ++pos;
+          }
+        }
+      }
+    }
+    v.search_all_done = true;
+  }
+  int total = (int)v.all_match_pages.size();
+  v.info_scroll = clampi(v.info_scroll, 0, std::max(0, total * row_h - avail));
+  for (int i = 0; i < total; ++i) {
+    int ry = y0 + hdr_h + i * row_h - v.info_scroll;
+    if (ry + row_h <= y0 || ry >= H) continue;
+    char buf[256];
+    std::string txt = v.all_match_texts[i];
+    // Replace newlines with spaces for display.
+    for (char& ch : txt) if (ch == '\n') ch = ' ';
+    std::snprintf(buf, sizeof(buf), "p.%d: %s", v.all_match_pages[i] + 1,
+                  txt.c_str());
+    lui_canvas_draw_text(c, x0 + 10, ry + (row_h - lh) / 2, buf,
+                         (int)std::strlen(buf), v.font,
+                         v.match_page == v.all_match_pages[i] ? kTextColor : kSidebarText);
+  }
+  if (total == 0 && !v.query.empty()) {
+    const char* msg = "No matches found";
+    lui_canvas_draw_text(c, x0 + 12, y0 + hdr_h + 8, msg,
+                         (int)std::strlen(msg), v.font, kTextDim);
+  }
+}
+
 void draw_right_panel(Viewer& v, lvg_canvas_t* c, int W, int H) {
   const int w = kRightW;
   const int x0 = W - w;
@@ -806,6 +1211,10 @@ void draw_right_panel(Viewer& v, lvg_canvas_t* c, int W, int H) {
     draw_revisions_panel(v, c, x0, H);
   else if (v.right_panel == 3)
     draw_debug_panel(v, c, x0, H);
+  else if (v.right_panel == 4)
+    draw_text_panel(v, c, x0, H);
+  else if (v.right_panel == 5)
+    draw_search_panel(v, c, x0, H);
   lvg_canvas_reset_clip(c);
   lvg_canvas_fill_rect(c, x0, y0, 1, std::max(0, H - y0), kToolbarLine);
 }
@@ -889,11 +1298,12 @@ void draw(Viewer& v, lvg_surface_t* surf) {
 
   const int W = surf->width;
   const int H = surf->height;
-  const int content_x = sidebar_width(v);
-  const int right_w = right_width(v);
+  const int tool_h = v.reading_mode ? 0 : kToolbarH;
+  const int content_x = v.reading_mode ? 0 : sidebar_width(v);
+  const int right_w = (!v.reading_mode) ? right_width(v) : 0;
   const int content_w = std::max(0, W - content_x - right_w);
-  const int content_y = kToolbarH;
-  const int content_h = std::max(0, H - kToolbarH);
+  const int content_y = tool_h;
+  const int content_h = std::max(0, H - tool_h);
   const uint64_t now = now_ms();
 
   if (v.doc.loaded()) {
@@ -994,19 +1404,282 @@ void draw(Viewer& v, lvg_surface_t* surf) {
             int sx, sy, sw, sh;
             map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
             const int t = std::max(1, ui_px(2));
+            lvg_color_t col = LVG_COLOR_ARGB(
+                m.type == nanopdf::MarkupType::Highlight ? 0x66 : 0xFF,
+                (int)(m.r * 255), (int)(m.g * 255), (int)(m.b * 255));
             switch (m.type) {
               case nanopdf::MarkupType::Underline:
-                lvg_canvas_fill_rect(&c, sx, sy + sh - t, sw, t,
-                                     LVG_COLOR_RGB(0xD8, 0x20, 0x20));
+                lvg_canvas_fill_rect(&c, sx, sy + sh - t, sw, t, col);
                 break;
               case nanopdf::MarkupType::StrikeOut:
-                lvg_canvas_fill_rect(&c, sx, sy + sh / 2, sw, t,
-                                     LVG_COLOR_RGB(0xD8, 0x20, 0x20));
+                lvg_canvas_fill_rect(&c, sx, sy + sh / 2, sw, t, col);
                 break;
-              default:  // Highlight / Squiggly
-                lvg_canvas_fill_rect(&c, sx, sy, sw, sh,
-                                     LVG_COLOR_ARGB(0x66, 0xFF, 0xE0, 0x00));
+              case nanopdf::MarkupType::Squiggly: {
+                // Draw wavy line below the text.
+                int ly = sy + sh - sh / 4;
+                int amp = std::max(1, sh / 8);
+                int step = std::max(4, sh / 3);
+                // Draw segments approximated as small rects.
+                bool up = true;
+                for (int xx = sx; xx < sx + sw; xx += step) {
+                  int segw = std::min(step, sx + sw - xx);
+                  int yy = ly + (up ? -amp : 0);
+                  lvg_canvas_fill_rect(&c, xx, yy, segw, t, col);
+                  up = !up;
+                }
                 break;
+              }
+              default:  // Highlight
+                lvg_canvas_fill_rect(&c, sx, sy, sw, sh, col);
+                break;
+            }
+          }
+        }
+        // Shape annotations.
+        for (const auto& s : v.shapes) {
+          if (s.page != v.page) continue;
+          lvg_color_t stroke = LVG_COLOR_ARGB(
+              (int)(s.alpha * 255), (int)(s.r * 255),
+              (int)(s.g * 255), (int)(s.b * 255));
+          int sx1, sy1, sx2, sy2;
+          pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
+          pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
+          const int lw = std::max(1, (int)(s.line_width * v.page_scale + 0.5f));
+          if (s.kind == Viewer::ShapeKind::Rectangle) {
+            int rx = std::min(sx1, sx2), ry = std::min(sy1, sy2);
+            int rw = std::abs(sx2 - sx1), rh = std::abs(sy2 - sy1);
+            if (s.fill_alpha > 0) {
+              lvg_color_t fill = LVG_COLOR_ARGB(
+                  (int)(s.fill_alpha * 255), (int)(s.fill_r * 255),
+                  (int)(s.fill_g * 255), (int)(s.fill_b * 255));
+              lvg_canvas_fill_rect(&c, rx, ry, rw, rh, fill);
+            }
+            lvg_canvas_fill_rect(&c, rx, ry, rw, lw, stroke);
+            lvg_canvas_fill_rect(&c, rx, ry + rh - lw, rw, lw, stroke);
+            lvg_canvas_fill_rect(&c, rx, ry, lw, rh, stroke);
+            lvg_canvas_fill_rect(&c, rx + rw - lw, ry, lw, rh, stroke);
+          } else if (s.kind == Viewer::ShapeKind::Oval) {
+            // Approximate ellipse as a polygon with 32 segments.
+            int cx = (sx1 + sx2) / 2, cy = (sy1 + sy2) / 2;
+            int rx = std::abs(sx2 - sx1) / 2, ry = std::abs(sy2 - sy1) / 2;
+            if (rx < 1 || ry < 1) continue;
+            const int nsegs = 32;
+            std::vector<lvg_pointf_t> poly;
+            poly.reserve(nsegs + 1);
+            for (int i = 0; i <= nsegs; ++i) {
+              double a = 2.0 * 3.14159265 * i / nsegs;
+              poly.push_back({(float)(cx + rx * std::cos(a)),
+                              (float)(cy + ry * std::sin(a))});
+            }
+            if (s.fill_alpha > 0) {
+              lvg_color_t fill = LVG_COLOR_ARGB(
+                  (int)(s.fill_alpha * 255), (int)(s.fill_r * 255),
+                  (int)(s.fill_g * 255), (int)(s.fill_b * 255));
+              int clens[] = {nsegs + 1};
+              lvg_canvas_fill_polygonsf_ex(&c, poly.data(), nsegs + 1, clens, 1, fill,
+                                           LVG_FILL_RULE_NONZERO);
+            }
+            // Draw outline using filled rect segments (poor man's thick stroke).
+            for (int i = 0; i < nsegs; ++i) {
+              double a1 = 2.0 * 3.14159265 * i / nsegs;
+              double a2 = 2.0 * 3.14159265 * (i + 1) / nsegs;
+              double xa = cx + rx * std::cos(a1), ya = cy + ry * std::sin(a1);
+              double xb = cx + rx * std::cos(a2), yb = cy + ry * std::sin(a2);
+              double mx = (xa + xb) / 2.0, my = (ya + yb) / 2.0;
+              double dx = -my + cy, dy = mx - cx;
+              double dl = std::sqrt(dx * dx + dy * dy);
+              if (dl < 0.5) continue;
+              double nx = -dy / dl * lw * 0.5, ny = dx / dl * lw * 0.5;
+              std::vector<lvg_pointf_t> seg = {
+                  {(float)(xa + nx), (float)(ya + ny)},
+                  {(float)(xa - nx), (float)(ya - ny)},
+                  {(float)(xb - nx), (float)(yb - ny)},
+                  {(float)(xb + nx), (float)(yb + ny)},
+              };
+              int scl[] = {4};
+              lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1,
+                                           stroke, LVG_FILL_RULE_NONZERO);
+            }
+          } else if (s.kind == Viewer::ShapeKind::Line) {
+            // Draw line via a thin filled rect between the two points.
+            double dx = sx2 - sx1, dy = sy2 - sy1;
+            double len = std::sqrt(dx * dx + dy * dy);
+            if (len < 1.0) continue;
+            double nx = -dy / len * lw, ny = dx / len * lw;
+            std::vector<lvg_pointf_t> pts = {
+                {(float)(sx1 + nx), (float)(sy1 + ny)},
+                {(float)(sx1 - nx), (float)(sy1 - ny)},
+                {(float)(sx2 - nx), (float)(sy2 - ny)},
+                {(float)(sx2 + nx), (float)(sy2 + ny)},
+            };
+            int clens[] = {4};
+            lvg_canvas_fill_polygonsf_ex(&c, pts.data(), 4, clens, 1, stroke,
+                                         LVG_FILL_RULE_NONZERO);
+          } else if (s.kind == Viewer::ShapeKind::Arrow) {
+            // Line with arrowhead at the end.
+            double dx = sx2 - sx1, dy = sy2 - sy1;
+            double len = std::sqrt(dx * dx + dy * dy);
+            if (len < 1.0) continue;
+            double nx = -dy / len * lw, ny = dx / len * lw;
+            double ux = dx / len, uy = dy / len;
+            std::vector<lvg_pointf_t> pts = {
+                {(float)(sx1 + nx), (float)(sy1 + ny)},
+                {(float)(sx1 - nx), (float)(sy1 - ny)},
+                {(float)(sx2 - nx), (float)(sy2 - ny)},
+                {(float)(sx2 + nx), (float)(sy2 + ny)},
+            };
+            int clens[] = {4};
+            lvg_canvas_fill_polygonsf_ex(&c, pts.data(), 4, clens, 1, stroke,
+                                         LVG_FILL_RULE_NONZERO);
+            // Arrowhead at sx2,sy2.
+            double ah = std::max((double)lw * 3.5, 8.0);
+            double aw = ah * 0.5;
+            double bx = sx2 - ux * ah, by = sy2 - uy * ah;
+            std::vector<lvg_pointf_t> head = {
+                {(float)sx2, (float)sy2},
+                {(float)(bx - uy * aw), (float)(by + ux * aw)},
+                {(float)(bx + uy * aw), (float)(by - ux * aw)},
+            };
+            int hclens[] = {3};
+            lvg_canvas_fill_polygonsf_ex(&c, head.data(), 3, hclens, 1, stroke,
+                                         LVG_FILL_RULE_NONZERO);
+          }
+        }
+        // Form field highlights + values.
+        {
+          const nanopdf::Pdf* pdf = v.doc.pdf();
+          if (pdf && !pdf->catalog.form_fields.empty()) {
+            for (const auto& f : pdf->catalog.form_fields) {
+              if (!f || f->widgets.empty()) continue;
+              const auto& w = f->widgets[0];
+              if (w->rect.size() < 4) continue;
+              int sx1, sy1, sx2, sy2;
+              pdf_to_screen(v, w->rect[0], w->rect[1], &sx1, &sy1);
+              pdf_to_screen(v, w->rect[2], w->rect[3], &sx2, &sy2);
+              int fx = std::min(sx1, sx2), fy = std::min(sy1, sy2);
+              int fw = std::abs(sx2 - sx1), fh = std::abs(sy2 - sy1);
+              if (fw < 2 || fh < 2) continue;
+              lvg_color_t field_col = LVG_COLOR_ARGB(0x33, 0x4A, 0x9E, 0xFF);
+              lvg_canvas_fill_rect(&c, fx, fy, fw, fh, field_col);
+              lvg_canvas_fill_rect(&c, fx, fy, fw, 1, kAccent);
+              lvg_canvas_fill_rect(&c, fx, fy + fh - 1, fw, 1, kAccent);
+              lvg_canvas_fill_rect(&c, fx, fy, 1, fh, kAccent);
+              lvg_canvas_fill_rect(&c, fx + fw - 1, fy, 1, fh, kAccent);
+              // Draw field value text if present.
+              std::string val = value_to_string(f->field_value);
+              if (!val.empty() && v.font) {
+                std::string label = fit_text(v.font, val, fw - 6);
+                lui_canvas_draw_text(&c, fx + 3, fy + 2, label.c_str(),
+                                     (int)label.size(), v.font, kTextColor);
+              }
+            }
+          }
+        }
+        // Free text annotations.
+        for (size_t i = 0; i < v.freetexts.size(); ++i) {
+          const auto& ft = v.freetexts[i];
+          if (ft.page != v.page) continue;
+          int sx, sy, sx2, sy2;
+          pdf_to_screen(v, ft.x, ft.y, &sx, &sy);
+          pdf_to_screen(v, ft.x + ft.w, ft.y + ft.h, &sx2, &sy2);
+          int fx = std::min(sx, sx2), fy = std::min(sy, sy2);
+          int fw = std::abs(sx2 - sx), fh = std::abs(sy2 - sy);
+          lvg_canvas_fill_rect(&c, fx, fy, fw, fh, LVG_COLOR_ARGB(0x22, 0xFF, 0xFF, 0xFF));
+          lvg_color_t fc = LVG_COLOR_ARGB(
+              0xFF, (int)(ft.r * 255), (int)(ft.g * 255), (int)(ft.b * 255));
+          if (v.font) {
+            bool editing = v.freetext_typing && i == v.freetexts.size() - 1;
+            std::string txt = editing ? ft.text + "_" : ft.text;
+            if (!txt.empty()) {
+              lui_canvas_draw_text(&c, fx + 2, fy + 2, txt.c_str(),
+                                   (int)txt.size(), v.font, fc);
+            }
+          }
+        }
+        // Redaction marks.
+        for (const auto& r : v.redactions) {
+          if (r.page != v.page) continue;
+          int rx1, ry1, rx2, ry2;
+          pdf_to_screen(v, r.x1, r.y1, &rx1, &ry1);
+          pdf_to_screen(v, r.x2, r.y2, &rx2, &ry2);
+          int rx = std::min(rx1, rx2), ry = std::min(ry1, ry2);
+          int rw = std::abs(rx2 - rx1), rh = std::abs(ry2 - ry1);
+          lvg_canvas_fill_rect(&c, rx, ry, rw, rh, LVG_COLOR_RGB(0x00, 0x00, 0x00));
+          if (v.redact_mode) {
+            lvg_canvas_fill_rect(&c, rx, ry, rw, 2, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
+            lvg_canvas_fill_rect(&c, rx, ry + rh - 2, rw, 2, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
+            lvg_canvas_fill_rect(&c, rx, ry, 2, rh, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
+            lvg_canvas_fill_rect(&c, rx + rw - 2, ry, 2, rh, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
+          }
+        }
+        // Freehand/ink strokes.
+        for (const auto& ik : v.ink_strokes) {
+          if (ik.page != v.page || ik.points.size() < 2) continue;
+          lvg_color_t icol = LVG_COLOR_ARGB(
+              (int)(ik.alpha * 255), (int)(ik.r * 255),
+              (int)(ik.g * 255), (int)(ik.b * 255));
+          for (size_t i = 1; i < ik.points.size(); ++i) {
+            int x1, y1, x2, y2;
+            pdf_to_screen(v, ik.points[i-1].first, ik.points[i-1].second, &x1, &y1);
+            pdf_to_screen(v, ik.points[i].first, ik.points[i].second, &x2, &y2);
+            // Draw segment as a small line via filled polygon.
+            double dx = x2 - x1, dy = y2 - y1;
+            double len = std::sqrt(dx * dx + dy * dy);
+            if (len < 0.5) continue;
+            double nx = -dy / len * ik.line_width * v.page_scale * 0.5;
+            double ny = dx / len * ik.line_width * v.page_scale * 0.5;
+            std::vector<lvg_pointf_t> seg = {
+                {(float)(x1 + nx), (float)(y1 + ny)},
+                {(float)(x1 - nx), (float)(y1 - ny)},
+                {(float)(x2 - nx), (float)(y2 - ny)},
+                {(float)(x2 + nx), (float)(y2 + ny)},
+            };
+            int scl[] = {4};
+            lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1, icol,
+                                         LVG_FILL_RULE_NONZERO);
+          }
+        }
+        // Highlight the annotation selected in the marks panel.
+        if (v.anno_sel >= 0) {
+          int idx = 0;
+          for (const auto& m : v.markups) {
+            if (idx == v.anno_sel && m.page == v.page) {
+              for (const auto& q : m.quads) {
+                int sx, sy, sw, sh;
+                map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
+                lvg_canvas_fill_rect(&c, sx - 2, sy - 2, sw + 4, sh + 4,
+                                     LVG_COLOR_ARGB(0x88, 0x4A, 0x9E, 0xFF));
+              }
+              break;
+            }
+            ++idx;
+          }
+          if (idx <= v.anno_sel) {
+            for (const auto& n : v.notes) {
+              if (idx == v.anno_sel && n.page == v.page) {
+                int nx, ny;
+                pdf_to_screen(v, n.x, n.y, &nx, &ny);
+                int sz = std::max(16, ui_px(16));
+                lvg_canvas_fill_rect(&c, nx - 2, ny - sz - 2, sz + 4, sz + 4,
+                                     LVG_COLOR_ARGB(0x88, 0x4A, 0x9E, 0xFF));
+                break;
+              }
+              ++idx;
+            }
+          }
+          if (idx <= v.anno_sel) {
+            for (const auto& s : v.shapes) {
+              if (idx == v.anno_sel && s.page == v.page) {
+                int sx1, sy1, sx2, sy2;
+                pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
+                pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
+                int rx = std::min(sx1, sx2) - 2, ry = std::min(sy1, sy2) - 2;
+                int rw = std::abs(sx2 - sx1) + 4, rh = std::abs(sy2 - sy1) + 4;
+                lvg_canvas_fill_rect(&c, rx, ry, rw, rh,
+                                     LVG_COLOR_ARGB(0x88, 0x4A, 0x9E, 0xFF));
+                break;
+              }
+              ++idx;
             }
           }
         }
@@ -1070,7 +1743,8 @@ void draw(Viewer& v, lvg_surface_t* surf) {
 
   if (content_x > 0) draw_sidebar(v, &c, H);
 
-  // Toolbar (drawn last, spans full width).
+  // Toolbar (drawn last, spans full width). Hidden in reading mode.
+  if (!v.reading_mode) {
   lvg_canvas_fill_rect(&c, 0, 0, W, kToolbarH, kToolbarColor);
   lvg_canvas_fill_rect(&c, 0, kToolbarH - 1, W, 1, kToolbarLine);
   if (v.font) {
@@ -1188,15 +1862,24 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     static const char* kHelp[] = {
         "Keyboard shortcuts",
         "",
-        "o  open file        / type Enter  search     n/N next/prev",
+        "o  open file        / type Enter  search   n/N next/prev  c case",
+        "Shift+N/P  next/prev bookmark   Ctrl+arrows fine scroll",
         "<- -> j k  page      p NN Enter   go to page",
         "Home/End first/last  + - 0 1 f    zoom / fit",
         "b sidebar  t pages   i info       r revisions  g debug",
-        "[ ] rotate           s screenshot",
-        "drag select  Ctrl+C copy",
-        "h u x  highlight/underline/strikethrough selection",
-        "m click type  note   z undo       w save annotated copy",
-        "?  toggle this help  Esc close",
+        "[ ] rotate           s screenshot  e export    . bookmark",
+        "drag select  Ctrl+C copy  Ctrl+D delete page  Ctrl+F search results",
+        "Ctrl+Shift+C copy all page text  Ctrl+Shift+Up/Down reorder pages",
+        "h u x q  highlight/underline/strikethrough/squiggly",
+        "m click type  note    Ctrl+M click type free text",
+        "F11 reading mode (hide chrome)",
+        "a  shapes  ,/. line width  1-6 set color",
+        "0 fill toggle   ; freehand ink   z undo  y redo",
+        "Select annot in Marks tab: 1-6 change color  Delete remove",
+        "' redact   w save   u open URL   l print [page range]",
+        "v combine PDF   Ctrl+L link from selection  Ctrl+T text extract",
+        "Ctrl+Shift+A clear all annot  Delete remove  Marks click jump",
+        "Search results panel: click result to jump  ? help",
     };
     const int n = (int)(sizeof(kHelp) / sizeof(kHelp[0]));
     const int lh = lui_font_line_height(v.font) + ui_px(4);
@@ -1209,6 +1892,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
                            kHelp[i], (int)std::strlen(kHelp[i]), v.font,
                            i == 0 ? kAccent : kTextColor);
   }
+  }  // end !reading_mode
   if (!v.doc.loaded() && v.font && !v.show_help) {
     // Centered "Open file" button + drag-and-drop hint.
     const int lh = lui_font_line_height(v.font);
@@ -1298,6 +1982,51 @@ void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
   *sh = std::max(1, y1 - y0);
 }
 
+// Find which annotation (markup/note/shape) is at a screen point on the current page.
+// Returns the 0-based index in the combined marks list, or -1 if none.
+int hit_test_annotation(Viewer& v, int mx, int my) {
+  int idx = 0;
+  // Check shapes first (they have defined click areas).
+  for (const auto& s : v.shapes) {
+    if (s.page != v.page) { ++idx; continue; }
+    int sx1, sy1, sx2, sy2;
+    pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
+    pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
+    int rx = std::min(sx1, sx2), ry = std::min(sy1, sy2);
+    int rw = std::abs(sx2 - sx1), rh = std::abs(sy2 - sy1);
+    int margin = std::max(5, (rw + rh) / 20);
+    if (mx >= rx - margin && mx < rx + rw + margin &&
+        my >= ry - margin && my < ry + rh + margin) {
+      return idx;
+    }
+    ++idx;
+  }
+  // Check sticky notes.
+  for (const auto& n : v.notes) {
+    if (n.page != v.page) { ++idx; continue; }
+    int nx, ny;
+    pdf_to_screen(v, n.x, n.y, &nx, &ny);
+    int sz = std::max(16, ui_px(16));
+    if (mx >= nx && mx < nx + sz && my >= ny - sz && my < ny) {
+      return idx;
+    }
+    ++idx;
+  }
+  // Check markup annotations.
+  for (const auto& m : v.markups) {
+    if (m.page != v.page) { ++idx; continue; }
+    for (const auto& q : m.quads) {
+      int sx, sy, sw, sh;
+      map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
+      if (mx >= sx && mx < sx + sw && my >= sy && my < sy + sh) {
+        return idx;
+      }
+    }
+    ++idx;
+  }
+  return -1;
+}
+
 // Inverse map: a screen point to PDF user-space coords (rotation-aware).
 void screen_to_page(Viewer& v, int sx, int sy, double* gx, double* gy) {
   double left, bottom, right, top;
@@ -1316,9 +2045,31 @@ void screen_to_page(Viewer& v, int sx, int sy, double* gx, double* gy) {
   *gy = top - iy / s;
 }
 
+// Apply a color to the annotation selected in the marks panel (anno_sel).
+// Returns true if a color was applied.
+bool apply_color_to_annotation(Viewer& v, float r, float g, float b) {
+  if (v.shape_placing) {
+    v.anno_color_r = r; v.anno_color_g = g; v.anno_color_b = b;
+    return true;
+  }
+  if (v.anno_sel < 0) return false;
+  int idx = 0, target = v.anno_sel;
+  for (auto& m : v.markups) {
+    if (idx == target) { m.r = r; m.g = g; m.b = b; v.toast = "Annotation color updated"; return true; } ++idx;
+  }
+  for (size_t ni = 0; ni < v.notes.size(); ++ni) { ++idx; }  // notes don't have color
+  for (auto& s : v.shapes) {
+    if (idx == target) { s.r = r; s.g = g; s.b = b; v.toast = "Annotation color updated"; return true; } ++idx;
+  }
+  for (auto& ik : v.ink_strokes) {
+    if (idx == target) { ik.r = r; ik.g = g; ik.b = b; v.toast = "Annotation color updated"; return true; } ++idx;
+  }
+  return false;
+}
+
 // Collect one bounding box per match of @q on @page (PDF coords).
 std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
-                                               const std::string& q) {
+                                                const std::string& q) {
   std::vector<nanopdf::TextQuad> out;
   if (q.empty()) return out;
   const nanopdf::TextPage* tp = v.doc.text_page(page);
@@ -1326,6 +2077,12 @@ std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
   std::vector<int> starts = tp->find_text(q);
   int qlen = utf8_char_count(q);
   for (int s : starts) {
+    // If case-sensitive, verify the actual text matches case.
+    if (v.search_case_sensitive) {
+      nanopdf::TextSelectionResult verify =
+          tp->select_text_range((size_t)s, (size_t)qlen);
+      if (verify.text != q) continue;
+    }
     nanopdf::TextSelectionResult sel =
         tp->select_text_range((size_t)s, (size_t)qlen);
     out.push_back(sel.bounds);
@@ -1385,11 +2142,83 @@ void take_screenshot(Viewer& v, const lvg_surface_t* surf) {
   }
 }
 
+// Reorder pages: save a new PDF with pages in @new_order order and load it.
+// Returns true on success.
+bool reorder_pages(Viewer& v, lui_window_t* win, const std::vector<int>& new_order) {
+  const nanopdf::Pdf* pdf = v.doc.pdf();
+  if (!pdf || pdf->catalog.pages.empty()) return false;
+  // Verify the permutation covers all pages.
+  std::vector<int> check = new_order;
+  std::sort(check.begin(), check.end());
+  for (int i = 0; i < (int)pdf->catalog.pages.size(); ++i)
+    if (i >= (int)check.size() || check[i] != i) return false;
+  std::vector<uint8_t> output;
+  nanopdf::WriteResult wr = nanopdf::PdfWriter::split_pages(*pdf, new_order, output);
+  if (!wr.success) return false;
+  // Write to temp file and load.
+  std::string tmp = "/tmp/pdfview_reorder_XXXXXX.pdf";
+  int fd = mkstemps(&tmp[0], 4);
+  if (fd < 0) return false;
+  FILE* f = fdopen(fd, "wb");
+  if (!f) { close(fd); return false; }
+  std::fwrite(output.data(), 1, output.size(), f);
+  std::fclose(f);
+  // Load the reordered document.
+  return load_document(v, win, tmp.c_str());
+}
+
+// Apply redaction marks to a Pdf and return the redacted output.
+bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
+                              const std::vector<Viewer::RedactionMark>& marks,
+                              std::vector<uint8_t>& output,
+                              std::string& err) {
+  nanopdf::Pdf pdf;
+  if (!nanopdf::parse_from_memory(src_data.data(), src_data.size(), &pdf)) {
+    err = "parse failed"; return false;
+  }
+  pdf.load_document_structure();
+  // Add redaction annotations to the appropriate pages.
+  for (const auto& rm : marks) {
+    if (rm.page < 0 || rm.page >= (int)pdf.catalog.pages.size()) continue;
+    auto& page = pdf.catalog.pages[rm.page];
+    nanopdf::RedactionAnnotation ra;
+    ra.rect = {std::min(rm.x1, rm.x2), std::min(rm.y1, rm.y2),
+               std::max(rm.x1, rm.x2), std::max(rm.y1, rm.y2)};
+    ra.overlay_color_r = 0.0; ra.overlay_color_g = 0.0; ra.overlay_color_b = 0.0;
+    ra.has_overlay_color = true;
+    page.redaction_annotations.push_back(ra);
+  }
+  return nanopdf::PdfWriter::apply_redactions(pdf, output).success;
+}
+
 // Write the document plus this session's markup annotations to a sibling
 // "<name>.annotated.pdf" via a nanopdf incremental update. Sets v.toast.
 void save_markups(Viewer& v) {
-  if (v.markups.empty() && v.notes.empty()) {
+  if (v.markups.empty() && v.notes.empty() && v.shapes.empty() &&
+      v.ink_strokes.empty() && v.freetexts.empty() && v.redactions.empty()) {
     v.toast = "No annotations to save";
+    return;
+  }
+  // If we have redactions, use apply_redactions instead of incremental update.
+  if (!v.redactions.empty()) {
+    std::vector<uint8_t> redacted;
+    std::string err;
+    if (apply_redactions_to_doc(v.doc.data(), v.redactions, redacted, err)) {
+      std::string out = v.doc_path;
+      size_t dot = out.find_last_of('.');
+      out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".redacted.pdf";
+      FILE* f = std::fopen(out.c_str(), "wb");
+      if (f) {
+        std::fwrite(redacted.data(), 1, redacted.size(), f);
+        std::fclose(f);
+        v.toast = std::string("Redacted -> ") + out;
+        std::printf("pdfview: wrote %s (%zu bytes)\n", out.c_str(), redacted.size());
+      } else {
+        v.toast = "Redact write failed";
+      }
+    } else {
+      v.toast = "Redact failed: " + err;
+    }
     return;
   }
   nanopdf::PdfWriter w;
@@ -1407,23 +2236,64 @@ void save_markups(Viewer& v) {
     std::vector<nanopdf::QuadPoints> quads;
     for (const auto& q : m.quads)
       quads.push_back(nanopdf::quad_from_rect(q.x, q.y, q.width, q.height));
-    if (m.type == nanopdf::MarkupType::Highlight) {
-      nanopdf::HighlightConfig cfg;
-      cfg.page = m.page;
-      cfg.quads = quads;
-      cfg.color_preset = nanopdf::HighlightColor::Yellow;
-      cfg.subject = "Highlight";
-      w.add_highlight_to_existing_page(m.page, cfg);
-    } else {
-      nanopdf::TextMarkupConfig cfg;
-      cfg.page = m.page;
-      cfg.quads = quads;
-      cfg.type = m.type;
-      cfg.r = 0.85;
-      cfg.g = 0.1;
-      cfg.b = 0.1;  // red, like Preview underline/strikethrough
-      w.add_text_markup_to_existing_page(m.page, cfg);
+    nanopdf::TextMarkupConfig cfg;
+    cfg.page = m.page;
+    cfg.quads = quads;
+    cfg.type = m.type;
+    cfg.r = m.r; cfg.g = m.g; cfg.b = m.b;
+    cfg.alpha = (m.type == nanopdf::MarkupType::Highlight) ? 0.5 : 1.0;
+    w.add_text_markup_to_existing_page(m.page, cfg);
+  }
+  for (const auto& s : v.shapes) {
+    if (s.kind == Viewer::ShapeKind::Rectangle) {
+      nanopdf::SquareConfig cfg;
+      cfg.page = s.page;
+      cfg.x = std::min(s.x1, s.x2); cfg.y = std::min(s.y1, s.y2);
+      cfg.width = std::abs(s.x2 - s.x1); cfg.height = std::abs(s.y2 - s.y1);
+      cfg.r = s.r; cfg.g = s.g; cfg.b = s.b;
+      cfg.fill_r = s.fill_r; cfg.fill_g = s.fill_g; cfg.fill_b = s.fill_b;
+      cfg.fill_alpha = s.fill_alpha;
+      cfg.line_width = s.line_width;
+      w.add_square_to_existing_page(s.page, cfg);
+    } else if (s.kind == Viewer::ShapeKind::Oval) {
+      nanopdf::CircleConfig cfg;
+      cfg.page = s.page;
+      cfg.cx = (s.x1 + s.x2) / 2.0; cfg.cy = (s.y1 + s.y2) / 2.0;
+      cfg.rx = std::abs(s.x2 - s.x1) / 2.0; cfg.ry = std::abs(s.y2 - s.y1) / 2.0;
+      cfg.r = s.r; cfg.g = s.g; cfg.b = s.b;
+      cfg.fill_r = s.fill_r; cfg.fill_g = s.fill_g; cfg.fill_b = s.fill_b;
+      cfg.fill_alpha = s.fill_alpha;
+      cfg.line_width = s.line_width;
+      w.add_circle_to_existing_page(s.page, cfg);
+    } else if (s.kind == Viewer::ShapeKind::Line) {
+      nanopdf::LineConfig cfg;
+      cfg.page = s.page;
+      cfg.x1 = s.x1; cfg.y1 = s.y1; cfg.x2 = s.x2; cfg.y2 = s.y2;
+      cfg.r = s.r; cfg.g = s.g; cfg.b = s.b;
+      cfg.line_width = s.line_width;
+      w.add_line_to_existing_page(s.page, cfg);
     }
+  }
+  for (const auto& ik : v.ink_strokes) {
+    nanopdf::InkConfig cfg;
+    cfg.page = ik.page;
+    cfg.r = ik.r; cfg.g = ik.g; cfg.b = ik.b;
+    cfg.alpha = ik.alpha;
+    cfg.line_width = ik.line_width;
+    std::vector<std::vector<std::pair<double,double>>> strokes;
+    strokes.push_back(ik.points);
+    cfg.strokes = strokes;
+    w.add_ink_to_existing_page(ik.page, cfg);
+  }
+  for (const auto& ft : v.freetexts) {
+    nanopdf::FreeTextConfig cfg;
+    cfg.page = ft.page;
+    cfg.x = ft.x; cfg.y = ft.y;
+    cfg.width = ft.w; cfg.height = ft.h;
+    cfg.text = ft.text;
+    cfg.font_size = 14.0;
+    cfg.r = ft.r; cfg.g = ft.g; cfg.b = ft.b;
+    w.add_free_text_to_existing_page(ft.page, cfg);
   }
   std::string out = v.doc_path;
   size_t dot = out.find_last_of('.');
@@ -1431,12 +2301,237 @@ void save_markups(Viewer& v) {
   nanopdf::WriteResult wr = w.write_incremental_to_file(out);
   if (wr.success) {
     const char* slash = std::strrchr(out.c_str(), '/');
-    v.toast = std::string("Saved ") +
-              std::to_string(v.markups.size() + v.notes.size()) +
+    int n = (int)(v.markups.size() + v.notes.size() + v.shapes.size());
+    v.toast = std::string("Saved ") + std::to_string(n) +
               " annotation(s) -> " + (slash ? slash + 1 : out.c_str());
     std::printf("pdfview: wrote %s\n", out.c_str());
   } else {
     v.toast = "Save failed: " + wr.error;
+  }
+}
+
+// Parse a page range string like "1-5,7,9-12" and return 0-based indices.
+std::vector<int> parse_page_range(const std::string& spec, int max_page) {
+  std::vector<int> pages;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t comma = spec.find(',', pos);
+    std::string seg = spec.substr(pos, comma == std::string::npos ? comma : comma - pos);
+    pos = (comma == std::string::npos) ? spec.size() : comma + 1;
+    size_t dash = seg.find('-');
+    int a = std::atoi(seg.substr(0, dash).c_str()) - 1;
+    if (dash == std::string::npos) {
+      if (a >= 0 && a < max_page) pages.push_back(a);
+    } else {
+      int b = std::atoi(seg.substr(dash + 1).c_str()) - 1;
+      if (a > b) std::swap(a, b);
+      for (int i = std::max(0, a); i <= std::min(b, max_page - 1); ++i)
+        pages.push_back(i);
+    }
+  }
+  return pages;
+}
+
+// Export: save annotated (default), export with page range, or open URL.
+void do_export(Viewer& v, const std::string& raw) {
+  if (v.export_mode == 4) {
+    // Print mode: send page range to lp.
+    if (v.doc_path.empty()) { v.toast = "No document"; return; }
+    std::string range = raw.empty() || raw == "all" ? "" : raw;
+    std::string cmd = "lp";
+    if (!range.empty()) {
+      // Convert "1-5,7,9" to lp page range format "1-5,7,9"
+      cmd += " -o page-ranges=\"" + range + "\"";
+    }
+    cmd += " \"" + v.doc_path + "\" 2>/dev/null";
+    int rc = std::system(cmd.c_str());
+    if (rc == 0) {
+      const char* slash = std::strrchr(v.doc_path.c_str(), '/');
+      v.toast = std::string("Printing ") + (slash ? slash + 1 : v.doc_path.c_str()) +
+                (range.empty() ? "" : " pages " + range);
+    } else {
+      v.toast = "Print failed (lp not available?)";
+    }
+    return;
+  }
+  if (v.export_mode == 3) {
+    // Link mode: create a link annotation from the selected text.
+    if (v.sel_page >= 0 && !v.sel_quads.empty() && !raw.empty()) {
+      nanopdf::PdfWriter w;
+      std::string err;
+      if (w.load_existing(v.doc.data(), &err)) {
+        // Compute bounding rect of all selected quads.
+        double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (const auto& q : v.sel_quads) {
+          x0 = std::min(x0, q.x); y0 = std::min(y0, q.y);
+          x1 = std::max(x1, q.x + q.width); y1 = std::max(y1, q.y + q.height);
+        }
+        nanopdf::LinkConfig lc;
+        lc.x = x0; lc.y = y0;
+        lc.width = x1 - x0; lc.height = y1 - y0;
+        lc.uri = raw;
+        lc.action = nanopdf::LinkAction::URI;
+        lc.show_border = false;
+        w.add_link_to_existing_page(v.sel_page, lc);
+        std::string out = v.doc_path;
+        size_t dot = out.find_last_of('.');
+        out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".linked.pdf";
+        nanopdf::WriteResult wr = w.write_incremental_to_file(out);
+        if (wr.success) {
+          v.toast = "Link added -> " + out;
+          std::printf("pdfview: added link to %s\n", out.c_str());
+        } else {
+          v.toast = "Link save failed: " + wr.error;
+        }
+      } else {
+        v.toast = "Link failed: " + err;
+      }
+      v.sel_page = -1; v.sel_quads.clear(); v.sel_text.clear();
+    }
+    return;
+  }
+  if (v.export_mode == 2) {
+    // URL mode: download PDF via curl/wget and open it.
+    v.toast = std::string("Downloading: ") + raw + " ...";
+    std::printf("pdfview: downloading %s\n", raw.c_str());
+    std::string tmp = "/tmp/pdfview_url_XXXXXX";
+    int fd = mkstemp(&tmp[0]);
+    if (fd < 0) { v.toast = "Download failed: temp file error"; return; }
+    std::string cmd;
+    if (std::system("which curl >/dev/null 2>&1") == 0)
+      cmd = "curl -sLo \"" + tmp + "\" \"" + raw + "\" 2>/dev/null";
+    else if (std::system("which wget >/dev/null 2>&1") == 0)
+      cmd = "wget -qO \"" + tmp + "\" \"" + raw + "\" 2>/dev/null";
+    else
+      { close(fd); v.toast = "Download failed: need curl or wget"; return; }
+    int rc = std::system(cmd.c_str());
+    close(fd);
+    if (rc != 0) { v.toast = "Download failed"; return; }
+    if (v.doc.load_file(tmp.c_str())) {
+      const char* slash = std::strrchr(raw.c_str(), '/');
+      v.title = slash ? slash + 1 : raw.c_str();
+      v.doc_path = tmp;
+      v.page = 0;
+      v.scroll_x = v.scroll_y = 0;
+      v.fit_width = true;
+      v.rotation = 0;
+      v.bookmarks.assign(v.doc.page_count(), false);
+      schedule_page_render(v);
+      v.toast = std::string("Opened: ") + v.title;
+      std::printf("pdfview: loaded %s (%d pages)\n", v.title.c_str(), v.doc.page_count());
+    } else {
+      v.toast = "Downloaded PDF failed to load";
+    }
+    return;
+  }
+  std::string path = v.doc_path;
+  std::vector<int> page_indices;
+  bool has_range = false;
+  // Check for "path:range" syntax.
+  size_t colon = raw.find(':');
+  if (colon != std::string::npos) {
+    path = raw.substr(0, colon);
+    std::string range = raw.substr(colon + 1);
+    page_indices = parse_page_range(range, v.doc.page_count());
+    has_range = !page_indices.empty();
+  } else if (!raw.empty()) {
+    path = raw;
+  }
+  size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos || raw.find('.') == std::string::npos)
+    path += ".pdf";
+
+  if (has_range) {
+    // Export with page selection using split_pages.
+    std::vector<uint8_t> output;
+    const nanopdf::Pdf* pdf = v.doc.pdf();
+    if (!pdf) { v.toast = "Export failed: no PDF data"; return; }
+    nanopdf::WriteResult wr = nanopdf::PdfWriter::split_pages(*pdf, page_indices, output);
+    if (wr.success) {
+      FILE* f = std::fopen(path.c_str(), "wb");
+      if (f) {
+        std::fwrite(output.data(), 1, output.size(), f);
+        std::fclose(f);
+        const char* slash = std::strrchr(path.c_str(), '/');
+        v.toast = std::string("Exported ") + std::to_string(page_indices.size()) +
+                  " page(s) -> " + (slash ? slash + 1 : path.c_str());
+        std::printf("pdfview: exported %zu pages to %s\n", page_indices.size(), path.c_str());
+      } else {
+        v.toast = "Export failed: cannot write " + path;
+      }
+    } else {
+      v.toast = "Export failed: " + wr.error;
+    }
+  } else if (!v.redactions.empty()) {
+    // Apply redactions and export.
+    std::vector<uint8_t> redacted;
+    std::string err;
+    if (apply_redactions_to_doc(v.doc.data(), v.redactions, redacted, err)) {
+      std::string path = raw.empty() ? v.doc_path : raw;
+      size_t dot = path.find_last_of('.');
+      if (dot == std::string::npos) path += ".redacted.pdf";
+      else path = path.substr(0, dot) + ".redacted.pdf";
+      FILE* f = std::fopen(path.c_str(), "wb");
+      if (f) {
+        std::fwrite(redacted.data(), 1, redacted.size(), f);
+        std::fclose(f);
+        const char* slash = std::strrchr(path.c_str(), '/');
+        v.toast = std::string("Redacted -> ") + (slash ? slash + 1 : path.c_str());
+      } else {
+        v.toast = "Write failed";
+      }
+    } else {
+      v.toast = "Redact failed: " + err;
+    }
+  } else {
+    // Save annotated PDF as default.
+    nanopdf::PdfWriter w;
+    std::string err;
+    if (!w.load_existing(v.doc.data(), &err)) {
+      v.toast = "Export failed (load): " + err;
+      return;
+    }
+    // Add all markups/notes/shapes.
+    for (const auto& n : v.notes)
+      w.add_text_annotation_to_existing_page(n.page, n.x, n.y - 18, 18, 18, n.text);
+    for (const auto& m : v.markups) {
+      std::vector<nanopdf::QuadPoints> quads;
+      for (const auto& q : m.quads)
+        quads.push_back(nanopdf::quad_from_rect(q.x, q.y, q.width, q.height));
+      nanopdf::TextMarkupConfig cfg;
+      cfg.page = m.page; cfg.quads = quads; cfg.type = m.type;
+      cfg.r = m.r; cfg.g = m.g; cfg.b = m.b;
+      w.add_text_markup_to_existing_page(m.page, cfg);
+    }
+    for (const auto& s : v.shapes) {
+      if (s.kind == Viewer::ShapeKind::Rectangle) {
+        nanopdf::SquareConfig c;
+        c.page = s.page; c.x = std::min(s.x1,s.x2); c.y = std::min(s.y1,s.y2);
+        c.width = std::abs(s.x2-s.x1); c.height = std::abs(s.y2-s.y1);
+        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
+        c.fill_alpha = s.fill_alpha;
+        w.add_square_to_existing_page(s.page, c);
+      } else if (s.kind == Viewer::ShapeKind::Oval) {
+        nanopdf::CircleConfig c;
+        c.page = s.page; c.cx = (s.x1+s.x2)/2; c.cy = (s.y1+s.y2)/2;
+        c.rx = std::abs(s.x2-s.x1)/2; c.ry = std::abs(s.y2-s.y1)/2;
+        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
+        c.fill_alpha = s.fill_alpha;
+        w.add_circle_to_existing_page(s.page, c);
+      } else if (s.kind == Viewer::ShapeKind::Line) {
+        nanopdf::LineConfig c;
+        c.page = s.page; c.x1 = s.x1; c.y1 = s.y1; c.x2 = s.x2; c.y2 = s.y2;
+        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
+        w.add_line_to_existing_page(s.page, c);
+      }
+    }
+    nanopdf::WriteResult wr = w.write_incremental_to_file(path);
+    if (wr.success) {
+      const char* slash = std::strrchr(path.c_str(), '/');
+      v.toast = std::string("Exported -> ") + (slash ? slash + 1 : path.c_str());
+    } else {
+      v.toast = "Export failed: " + wr.error;
+    }
   }
 }
 
@@ -1451,9 +2546,24 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   v.doc_path = path;
   v.markups.clear();
   v.notes.clear();
-  v.anno_order.clear();
+  v.shapes.clear();
+  v.ink_strokes.clear();
+  v.ink_drawing = false;
+  v.current_ink = nullptr;
+  v.undo_stack.clear();
+  v.redo_stack.clear();
   v.note_placing = false;
   v.note_typing = false;
+  v.freetext_placing = false;
+  v.freetext_typing = false;
+  v.shape_placing = false;
+  v.editing_field = false;
+  v.redact_mode = false;
+  v.redactions.clear();
+  v.anno_sel = -1;
+  v.bookmarks.assign(v.doc.page_count(), false);
+  v.extract_text.clear();
+  v.extract_dirty = true;
   v.page = 0;
   v.scroll_x = 0;
   v.scroll_y = 0;
@@ -2439,6 +3549,29 @@ int main(int argc, char** argv) {
             viewer.toast.clear();
             dirty = true;
           }
+          if (viewer.freetext_typing) {
+            if (k == LUI_KEY_ESCAPE) {
+              if (!viewer.freetexts.empty() && viewer.freetexts.back().text.empty())
+                viewer.freetexts.pop_back();
+              viewer.freetext_typing = false;
+            } else if (k == LUI_KEY_RETURN) {
+              if (!viewer.freetexts.empty() && viewer.freetexts.back().text.empty())
+                viewer.freetexts.pop_back();
+              else {
+                viewer.undo_stack.push_back({Viewer::AnnoFreeText, viewer.freetexts.size() - 1});
+                viewer.redo_stack.clear();
+              }
+              viewer.freetext_typing = false;
+            } else if (k == LUI_KEY_BACKSPACE && !viewer.freetexts.empty() &&
+                       !viewer.freetexts.back().text.empty()) {
+              std::string& t = viewer.freetexts.back().text;
+              size_t i = t.size();
+              do { --i; } while (i > 0 && ((unsigned char)t[i] & 0xC0) == 0x80);
+              t.erase(i);
+            }
+            dirty = true;
+            break;
+          }
           if (viewer.note_typing) {
             if (k == LUI_KEY_ESCAPE) {
               if (!viewer.notes.empty() && viewer.notes.back().text.empty())
@@ -2447,8 +3580,11 @@ int main(int argc, char** argv) {
             } else if (k == LUI_KEY_RETURN) {
               if (!viewer.notes.empty() && viewer.notes.back().text.empty())
                 viewer.notes.pop_back();
-              else
-                viewer.anno_order.push_back('n');  // confirmed note
+              else {
+                // Note confirmed: push to undo stack.
+                viewer.undo_stack.push_back({Viewer::AnnoNote, viewer.notes.size() - 1});
+                viewer.redo_stack.clear();
+              }
               viewer.note_typing = false;
             } else if (k == LUI_KEY_BACKSPACE && !viewer.notes.empty() &&
                        !viewer.notes.back().text.empty()) {
@@ -2475,6 +3611,53 @@ int main(int argc, char** argv) {
             dirty = true;
             break;  // consume keys while the goto box is focused
           }
+          if (viewer.editing_field) {
+            if (k == LUI_KEY_ESCAPE) {
+              viewer.editing_field = false;
+              viewer.edit_field_buf.clear();
+            } else if (k == LUI_KEY_RETURN) {
+              // Save the form field value.
+              viewer.editing_field = false;
+              if (!viewer.edit_field_name.empty()) {
+                nanopdf::PdfWriter w;
+                std::string err;
+                if (w.load_existing(viewer.doc.data(), &err)) {
+                  w.set_field_value(viewer.edit_field_name, viewer.edit_field_buf);
+                  std::string out = viewer.doc_path;
+                  size_t dot = out.find_last_of('.');
+                  out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".annotated.pdf";
+                  nanopdf::WriteResult wr = w.write_incremental_to_file(out);
+                  if (wr.success) {
+                    viewer.toast = "Saved form field -> " + out;
+                  } else {
+                    viewer.toast = "Form save failed: " + wr.error;
+                  }
+                }
+              }
+              viewer.edit_field_buf.clear();
+            } else if (k == LUI_KEY_BACKSPACE && !viewer.edit_field_buf.empty()) {
+              size_t i = viewer.edit_field_buf.size();
+              do {
+                --i;
+              } while (i > 0 && ((unsigned char)viewer.edit_field_buf[i] & 0xC0) == 0x80);
+              viewer.edit_field_buf.erase(i);
+            }
+            dirty = true;
+            break;
+          }
+          if (viewer.export_active) {
+            if (k == LUI_KEY_ESCAPE) {
+              viewer.export_active = false;
+              viewer.export_buf.clear();
+            } else if (k == LUI_KEY_RETURN) {
+              viewer.export_active = false;
+              do_export(viewer, viewer.export_buf);
+            } else if (k == LUI_KEY_BACKSPACE && !viewer.export_buf.empty()) {
+              viewer.export_buf.pop_back();
+            }
+            dirty = true;
+            break;
+          }
           if (viewer.search_active) {
             // While typing a query, keys edit/commit the search.
             if (k == LUI_KEY_ESCAPE) {
@@ -2483,8 +3666,10 @@ int main(int argc, char** argv) {
               viewer.match_page = -1;
               viewer.match_quads.clear();
               viewer.match_index = -1;
+              viewer.search_all_done = false;
             } else if (k == LUI_KEY_RETURN) {
               viewer.search_active = false;
+              viewer.search_all_done = false;
               run_search(viewer, viewer.page, +1, content_h);
             } else if (k == LUI_KEY_BACKSPACE && !viewer.query.empty()) {
               size_t i = viewer.query.size();
@@ -2501,11 +3686,221 @@ int main(int argc, char** argv) {
             if (!viewer.sel_text.empty()) {
               lui_window_set_clipboard_text(win, viewer.sel_text.c_str());
               viewer.toast = "Copied " +
-                             std::to_string(utf8_char_count(viewer.sel_text)) +
-                             " chars to clipboard";
+                              std::to_string(utf8_char_count(viewer.sel_text)) +
+                              " chars to clipboard";
               dirty = true;
             }
             break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'l' || k == 'L')) {
+            // Ctrl+L: Create a link annotation from the current selection.
+            if (viewer.sel_page >= 0 && !viewer.sel_quads.empty()) {
+              viewer.export_active = true;
+              viewer.export_buf.clear();
+              viewer.export_mode = 3;
+              viewer.toast = "Enter link URL:  (enter to confirm, esc to cancel)";
+              dirty = true;
+            } else {
+              viewer.toast = "Select text first (Ctrl+L to link)";
+              dirty = true;
+            }
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT) && (k == 'C' || k == 'c')) {
+            // Ctrl+Shift+C: Copy all text from current page to clipboard.
+            if (viewer.doc.loaded()) {
+              const nanopdf::TextPage* tp = viewer.doc.text_page(viewer.page);
+              if (tp) {
+                double left, bottom, right, top;
+                viewer.doc.page_box(viewer.page, &left, &bottom, &right, &top);
+                nanopdf::TextSelectionResult sel = tp->select_text_in_rect(left, bottom, right, top);
+                if (!sel.text.empty()) {
+                  lui_window_set_clipboard_text(win, sel.text.c_str());
+                  size_t nchars = 0;
+                  for (char ch : sel.text) if ((ch & 0xC0) != 0x80) ++nchars;
+                  viewer.toast = "Copied " + std::to_string(nchars) + " chars to clipboard";
+                } else {
+                  viewer.toast = "No text on this page";
+                }
+              }
+              dirty = true;
+              break;
+            }
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'm' || k == 'M')) {
+            // Ctrl+M: Toggle free text annotation mode.
+            viewer.freetext_placing = !viewer.freetext_placing;
+            if (viewer.freetext_placing) {
+              viewer.note_placing = false;
+              viewer.shape_placing = false;
+              viewer.ink_drawing = false;
+              viewer.redact_mode = false;
+              viewer.toast = "Free text: click on page, type text, enter to confirm";
+            } else {
+              viewer.toast = "";
+            }
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT) && (k == 'A' || k == 'A')) {
+            // Ctrl+Shift+A: Clear all annotations.
+            int n = (int)(viewer.markups.size() + viewer.notes.size() +
+                          viewer.shapes.size() + viewer.ink_strokes.size() +
+                          viewer.freetexts.size());
+            viewer.markups.clear();
+            viewer.notes.clear();
+            viewer.shapes.clear();
+            viewer.ink_strokes.clear();
+            viewer.freetexts.clear();
+            viewer.undo_stack.clear();
+            viewer.redo_stack.clear();
+            viewer.anno_sel = -1;
+            viewer.toast = "Cleared " + std::to_string(n) + " annotation(s)";
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'f' || k == 'F')) {
+            // Ctrl+F: Toggle search results panel.
+            viewer.right_panel = (viewer.right_panel == 5) ? 0 : 5;
+            viewer.info_scroll = 0;
+            if (viewer.right_panel == 5) {
+              viewer.search_all_done = false;  // trigger re-search
+            }
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 't' || k == 'T')) {
+            // Ctrl+T: Toggle text extraction panel.
+            viewer.right_panel = (viewer.right_panel == 4) ? 0 : 4;
+            viewer.info_scroll = 0;
+            if (viewer.right_panel == 4) viewer.extract_dirty = true;
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'd' || k == 'D')) {
+            // Ctrl+D: Delete current page (export PDF without it).
+            if (viewer.doc.page_count() > 1) {
+              std::vector<int> keep;
+              for (int i = 0; i < viewer.doc.page_count(); ++i)
+                if (i != viewer.page) keep.push_back(i);
+              const nanopdf::Pdf* pdf = viewer.doc.pdf();
+              if (pdf) {
+                std::vector<uint8_t> out;
+                nanopdf::WriteResult wr =
+                    nanopdf::PdfWriter::split_pages(*pdf, keep, out);
+                if (wr.success) {
+                  std::string path = viewer.doc_path;
+                  size_t dot = path.find_last_of('.');
+                  path = (dot == std::string::npos ? path : path.substr(0, dot)) +
+                         ".reduced.pdf";
+                  FILE* f = std::fopen(path.c_str(), "wb");
+                  if (f) {
+                    std::fwrite(out.data(), 1, out.size(), f);
+                    std::fclose(f);
+                    viewer.toast = "Deleted page " + std::to_string(viewer.page + 1) +
+                                   " -> " + path;
+                  } else {
+                    viewer.toast = "Write failed";
+                  }
+                } else {
+                  viewer.toast = "Delete failed: " + wr.error;
+                }
+              }
+            } else {
+              viewer.toast = "Cannot delete the only page";
+            }
+            dirty = true;
+            break;
+          }
+          // Page reordering: Ctrl+Shift+Up = move page up, Ctrl+Shift+Down = move page down.
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT)) {
+            if (k == LUI_KEY_DOWN && viewer.page + 1 < viewer.doc.page_count()) {
+              std::vector<int> new_order;
+              for (int i = 0; i < viewer.doc.page_count(); ++i) new_order.push_back(i);
+              std::swap(new_order[viewer.page], new_order[viewer.page + 1]);
+              if (reorder_pages(viewer, win, new_order)) {
+                viewer.page = viewer.page + 1;  // follow the page
+                schedule_page_render(viewer);
+                viewer.toast = "Page moved down";
+              } else {
+                viewer.toast = "Reorder failed";
+              }
+              dirty = true;
+              break;
+            }
+            if (k == LUI_KEY_UP && viewer.page > 0) {
+              std::vector<int> new_order;
+              for (int i = 0; i < viewer.doc.page_count(); ++i) new_order.push_back(i);
+              std::swap(new_order[viewer.page], new_order[viewer.page - 1]);
+              if (reorder_pages(viewer, win, new_order)) {
+                viewer.page = viewer.page - 1;  // follow the page
+                schedule_page_render(viewer);
+                viewer.toast = "Page moved up";
+              } else {
+                viewer.toast = "Reorder failed";
+              }
+              dirty = true;
+              break;
+            }
+          }
+          if (k == kKeyDelete) {
+            // Delete the selected annotation from the marks panel.
+            if (viewer.anno_sel >= 0) {
+              int idx = 0;
+              bool removed = false;
+              for (size_t i = 0; i < viewer.markups.size(); ++i) {
+                if (idx == viewer.anno_sel) {
+                  viewer.undo_stack.push_back({Viewer::AnnoMarkup, i});
+                  viewer.redo_stack.clear();
+                  viewer.markups.erase(viewer.markups.begin() + (long)i);
+                  removed = true; break;
+                } ++idx;
+              }
+              if (!removed) {
+                for (size_t i = 0; i < viewer.notes.size(); ++i) {
+                  if (idx == viewer.anno_sel) {
+                    viewer.undo_stack.push_back({Viewer::AnnoNote, i});
+                    viewer.redo_stack.clear();
+                    viewer.notes.erase(viewer.notes.begin() + (long)i);
+                    removed = true; break;
+                  } ++idx;
+                }
+              }
+              if (!removed) {
+                for (size_t i = 0; i < viewer.shapes.size(); ++i) {
+                  if (idx == viewer.anno_sel) {
+                    viewer.undo_stack.push_back({Viewer::AnnoShape, i});
+                    viewer.redo_stack.clear();
+                    viewer.shapes.erase(viewer.shapes.begin() + (long)i);
+                    removed = true; break;
+                  } ++idx;
+                }
+              }
+              if (!removed) {
+                for (size_t i = 0; i < viewer.ink_strokes.size(); ++i) {
+                  if (idx == viewer.anno_sel) {
+                    viewer.undo_stack.push_back({Viewer::AnnoInk, i});
+                    viewer.redo_stack.clear();
+                    viewer.ink_strokes.erase(viewer.ink_strokes.begin() + (long)i);
+                    removed = true; break;
+                  } ++idx;
+                }
+              }
+              if (!removed) {
+                for (size_t i = 0; i < viewer.freetexts.size(); ++i) {
+                  if (idx == viewer.anno_sel) {
+                    viewer.undo_stack.push_back({Viewer::AnnoFreeText, i});
+                    viewer.redo_stack.clear();
+                    viewer.freetexts.erase(viewer.freetexts.begin() + (long)i);
+                    removed = true; break;
+                  } ++idx;
+                }
+              }
+              viewer.anno_sel = -1;
+              viewer.toast = "Annotation deleted  ·  'z' undo";
+              dirty = true;
+              break;
+            }
           }
           if (k == LUI_KEY_ESCAPE && viewer.show_help) {
             viewer.show_help = false;
@@ -2538,6 +3933,44 @@ int main(int argc, char** argv) {
           } else if (k == LUI_KEY_END) {
             go_to_page(viewer, viewer.doc.page_count() - 1);
             dirty = true;
+          } else if (k == kKeyF11) {
+            // Toggle reading mode (hide chrome for distraction-free viewing).
+            viewer.reading_mode = !viewer.reading_mode;
+            viewer.toast = viewer.reading_mode ? "Reading mode  ·  F11 to exit"
+                                                : "Reading mode off";
+            // In reading mode, hide sidebar.
+            if (viewer.reading_mode) {
+              viewer.show_sidebar = false;
+              viewer.right_panel = 0;
+            }
+            dirty = true;
+          } else if ((event.data.key.mods & LUI_MOD_SHIFT) && (k == 'n' || k == 'N')) {
+            // Shift+N: Next bookmarked page.
+            if (!viewer.bookmarks.empty()) {
+              int n = (int)viewer.bookmarks.size();
+              for (int i = viewer.page + 1; i < n; ++i) {
+                if (viewer.bookmarks[i]) { go_to_page(viewer, i); dirty = true; break; }
+              }
+            }
+          } else if ((event.data.key.mods & LUI_MOD_SHIFT) && (k == 'p' || k == 'P')) {
+            // Shift+P: Previous bookmarked page.
+            if (!viewer.bookmarks.empty()) {
+              for (int i = viewer.page - 1; i >= 0; --i) {
+                if (viewer.bookmarks[i]) { go_to_page(viewer, i); dirty = true; break; }
+              }
+            }
+          } else if ((event.data.key.mods & LUI_MOD_CTRL) && k == LUI_KEY_UP) {
+            viewer.scroll_y -= 20;  // fine scroll
+            dirty = true;
+          } else if ((event.data.key.mods & LUI_MOD_CTRL) && k == LUI_KEY_DOWN) {
+            viewer.scroll_y += 20;
+            dirty = true;
+          } else if ((event.data.key.mods & LUI_MOD_CTRL) && k == LUI_KEY_LEFT) {
+            viewer.scroll_x -= 20;
+            dirty = true;
+          } else if ((event.data.key.mods & LUI_MOD_CTRL) && k == LUI_KEY_RIGHT) {
+            viewer.scroll_x += 20;
+            dirty = true;
           } else if (k == LUI_KEY_UP) {
             viewer.scroll_y -= scroll_step;
             dirty = true;
@@ -2552,6 +3985,28 @@ int main(int argc, char** argv) {
           if (!viewer.toast.empty()) {  // any key dismisses a lingering toast
             viewer.toast.clear();
             dirty = true;
+          }
+          if (viewer.editing_field) {
+            if ((unsigned char)ch >= 0x20 && viewer.edit_field_buf.size() < 240) {
+              viewer.edit_field_buf += event.data.text.text;
+              dirty = true;
+            }
+            break;
+          }
+          if (viewer.export_active) {
+            if ((unsigned char)ch >= 0x20) {
+              viewer.export_buf += event.data.text.text;
+              dirty = true;
+            }
+            break;
+          }
+          if (viewer.freetext_typing) {
+            if ((unsigned char)ch >= 0x20 && !viewer.freetexts.empty() &&
+                viewer.freetexts.back().text.size() < 240) {
+              viewer.freetexts.back().text += event.data.text.text;
+              dirty = true;
+            }
+            break;
           }
           if (viewer.note_typing) {
             if ((unsigned char)ch >= 0x20 && !viewer.notes.empty() &&
@@ -2614,8 +4069,20 @@ int main(int argc, char** argv) {
             schedule_page_render(viewer);
             dirty = true;
           } else if (ch == '0') {
-            viewer.fit_width = true;
-            schedule_page_render(viewer);
+            // When in shape mode, toggle fill alpha; otherwise fit-width.
+            if (viewer.shape_placing) {
+              const float fills[] = {0.0f, 0.3f, 0.6f, 0.9f};
+              int cur = 0;
+              for (int i = 0; i < 4; ++i) {
+                if (std::fabs(viewer.anno_fill_alpha - fills[i]) < 0.05f) cur = (i + 1) % 4;
+              }
+              viewer.anno_fill_alpha = fills[cur];
+              viewer.toast = cur == 0 ? "Shape fill: off" :
+                              std::string("Shape fill: ") + std::to_string((int)(fills[cur] * 100)) + "%";
+            } else {
+              viewer.fit_width = true;
+              schedule_page_render(viewer);
+            }
             dirty = true;
           } else if (ch == '1') {
             viewer.fit_width = false;
@@ -2691,24 +4158,43 @@ int main(int argc, char** argv) {
             schedule_page_render(viewer);
             dirty = true;
           } else if (ch == 'h' || ch == 'H' || ch == 'u' || ch == 'U' ||
-                     ch == 'x' || ch == 'X') {
+                     ch == 'x' || ch == 'X' || ch == 'q' || ch == 'Q') {
             // Mark up the current text selection (h=highlight, u=underline,
-            // x=strikethrough).
+            // x=strikethrough, q=squiggly).
             if (viewer.sel_page >= 0 && !viewer.sel_quads.empty()) {
               nanopdf::MarkupType ty =
                   (ch == 'u' || ch == 'U')   ? nanopdf::MarkupType::Underline
                   : (ch == 'x' || ch == 'X') ? nanopdf::MarkupType::StrikeOut
+                  : (ch == 'q' || ch == 'Q') ? nanopdf::MarkupType::Squiggly
                                              : nanopdf::MarkupType::Highlight;
-              viewer.markups.push_back({viewer.sel_page, viewer.sel_quads, ty});
-              viewer.anno_order.push_back('m');
+              Viewer::Markup mk;
+              mk.page = viewer.sel_page;
+              mk.quads = viewer.sel_quads;
+              mk.type = ty;
+              mk.r = viewer.anno_color_r;
+              mk.g = viewer.anno_color_g;
+              mk.b = viewer.anno_color_b;
+              viewer.markups.push_back(mk);
+              viewer.undo_stack.push_back({Viewer::AnnoMarkup, viewer.markups.size() - 1});
+              viewer.redo_stack.clear();
               viewer.toast = "Annotated  ·  'z' undo  ·  'w' save copy";
               viewer.sel_page = -1;
               viewer.sel_quads.clear();
               viewer.sel_text.clear();
             } else {
               viewer.toast = "Select text first (h=highlight u=underline "
-                             "x=strikethrough)";
+                             "x=strikethrough q=squiggly)";
             }
+            dirty = true;
+          } else if (ch == ',' && (viewer.shape_placing || viewer.ink_drawing)) {
+            viewer.anno_line_width = std::max(0.5f, viewer.anno_line_width - 0.5f);
+            viewer.toast = std::string("Line width: ") +
+                           std::to_string((int)(viewer.anno_line_width * 10) / 10.0f) + "pt";
+            dirty = true;
+          } else if (ch == '.' && (viewer.shape_placing || viewer.ink_drawing)) {
+            viewer.anno_line_width = std::min(8.0f, viewer.anno_line_width + 0.5f);
+            viewer.toast = std::string("Line width: ") +
+                           std::to_string((int)(viewer.anno_line_width * 10) / 10.0f) + "pt";
             dirty = true;
           } else if (ch == '?') {
             viewer.show_help = !viewer.show_help;
@@ -2717,18 +4203,224 @@ int main(int argc, char** argv) {
             viewer.note_placing = true;
             viewer.toast = "Click on the page to place a note";
             dirty = true;
+          } else if (ch == 'a' || ch == 'A') {
+            // Cycle shape annotation mode: off -> rect -> oval -> line -> arrow -> off.
+            if (viewer.shape_placing) {
+              if (viewer.shape_kind == Viewer::ShapeKind::Rectangle)
+                viewer.shape_kind = Viewer::ShapeKind::Oval;
+              else if (viewer.shape_kind == Viewer::ShapeKind::Oval)
+                viewer.shape_kind = Viewer::ShapeKind::Line;
+              else if (viewer.shape_kind == Viewer::ShapeKind::Line)
+                viewer.shape_kind = Viewer::ShapeKind::Arrow;
+              else
+                viewer.shape_placing = false;
+            } else {
+              viewer.shape_placing = true;
+              viewer.shape_kind = Viewer::ShapeKind::Rectangle;
+            }
+            if (viewer.shape_placing) {
+              const char* sk = viewer.shape_kind == Viewer::ShapeKind::Rectangle ? "Rect"
+                              : viewer.shape_kind == Viewer::ShapeKind::Oval ? "Oval"
+                              : viewer.shape_kind == Viewer::ShapeKind::Line ? "Line"
+                                                                             : "Arrow";
+              viewer.toast = std::string("Shape: ") + sk +
+                             "  ·  drag on page  ·  '1-6' color  ·  'a' cycle";
+            } else {
+              viewer.toast = "Shapes off";
+            }
+            dirty = true;
+          } else if (ch == '1') {
+            if (!apply_color_to_annotation(viewer, 1.0f, 0.0f, 0.0f)) {
+              viewer.fit_width = false;
+              viewer.zoom = 96.0f / 72.0f;
+              schedule_page_render(viewer);
+            }
+            dirty = true;
+          } else if (ch == '2') {
+            apply_color_to_annotation(viewer, 0.0f, 0.7f, 0.0f);
+            dirty = true;
+          } else if (ch == '3') {
+            apply_color_to_annotation(viewer, 0.0f, 0.5f, 1.0f);
+            dirty = true;
+          } else if (ch == '4') {
+            apply_color_to_annotation(viewer, 1.0f, 1.0f, 0.0f);
+            dirty = true;
+          } else if (ch == '5') {
+            apply_color_to_annotation(viewer, 1.0f, 0.0f, 1.0f);
+            dirty = true;
+          } else if (ch == '6') {
+            apply_color_to_annotation(viewer, 0.0f, 1.0f, 1.0f);
+            dirty = true;
           } else if (ch == 'z' || ch == 'Z') {
             // Undo the most recently added annotation.
-            if (viewer.anno_order.empty()) {
+            if (viewer.undo_stack.empty()) {
               viewer.toast = "Nothing to undo";
             } else {
-              char last = viewer.anno_order.back();
-              viewer.anno_order.pop_back();
-              if (last == 'm' && !viewer.markups.empty())
+              Viewer::AnnoAction act = viewer.undo_stack.back();
+              viewer.undo_stack.pop_back();
+              if (act.op == Viewer::AnnoMarkup && !viewer.markups.empty()) {
                 viewer.markups.pop_back();
-              else if (last == 'n' && !viewer.notes.empty())
+              } else if (act.op == Viewer::AnnoNote && !viewer.notes.empty()) {
                 viewer.notes.pop_back();
-              viewer.toast = "Undid annotation";
+              } else               if (act.op == Viewer::AnnoShape && !viewer.shapes.empty()) {
+                viewer.shapes.pop_back();
+              } else if (act.op == Viewer::AnnoInk && !viewer.ink_strokes.empty()) {
+                viewer.ink_strokes.pop_back();
+              } else if (act.op == Viewer::AnnoFreeText && !viewer.freetexts.empty()) {
+                viewer.freetexts.pop_back();
+              }
+              viewer.redo_stack.push_back(act);
+              viewer.toast = "Undid annotation  ·  'y' redo";
+            }
+            dirty = true;
+          } else if (ch == 'y' || ch == 'Y') {
+            // Redo the most recently undone annotation.
+            if (viewer.redo_stack.empty()) {
+              viewer.toast = "Nothing to redo";
+            } else {
+              Viewer::AnnoAction act = viewer.redo_stack.back();
+              viewer.redo_stack.pop_back();
+              if (act.op == Viewer::AnnoMarkup && act.index < viewer.markups.size()) {
+                Viewer::Markup mk = viewer.markups[act.index];
+                viewer.markups.push_back(mk);
+              } else if (act.op == Viewer::AnnoNote && act.index < viewer.notes.size()) {
+                viewer.notes.push_back(viewer.notes[act.index]);
+              } else               if (act.op == Viewer::AnnoShape && act.index < viewer.shapes.size()) {
+                viewer.shapes.push_back(viewer.shapes[act.index]);
+              } else               if (act.op == Viewer::AnnoInk && act.index < viewer.ink_strokes.size()) {
+                viewer.ink_strokes.push_back(viewer.ink_strokes[act.index]);
+              } else if (act.op == Viewer::AnnoFreeText && act.index < viewer.freetexts.size()) {
+                viewer.freetexts.push_back(viewer.freetexts[act.index]);
+              }
+              viewer.undo_stack.push_back(act);
+              viewer.toast = "Redid annotation";
+            }
+            dirty = true;
+          } else if (ch == 'c' || ch == 'C') {
+            // Toggle search case sensitivity when search is active.
+            if (!viewer.query.empty() || viewer.search_active) {
+              viewer.search_case_sensitive = !viewer.search_case_sensitive;
+              viewer.toast = viewer.search_case_sensitive ? "Case: sensitive"
+                                                          : "Case: insensitive";
+              if (!viewer.query.empty()) {
+                viewer.match_page = -1;
+                viewer.match_quads.clear();
+                viewer.match_index = -1;
+              }
+            }
+            dirty = true;
+          } else if (ch == 'e' || ch == 'E') {
+            // Export dialog.
+            viewer.export_active = true;
+            viewer.export_buf.clear();
+            viewer.export_mode = 0;
+            viewer.toast = "Export path[:page_range]  (enter to confirm, esc to cancel)";
+            dirty = true;
+          } else if (ch == '\'') {
+            // Toggle redaction mode.
+            viewer.redact_mode = !viewer.redact_mode;
+            if (viewer.redact_mode) {
+              viewer.ink_drawing = false;
+              viewer.shape_placing = false;
+              viewer.note_placing = false;
+              viewer.toast = "Redact: drag to mark areas  ·  w to apply + save";
+            } else {
+              viewer.toast = "Redact off";
+            }
+            dirty = true;
+          } else if (ch == ';') {
+            // Toggle freehand/ink drawing mode.
+            viewer.ink_drawing = !viewer.ink_drawing;
+            if (viewer.ink_drawing) {
+              viewer.shape_placing = false;
+              viewer.note_placing = false;
+              viewer.toast = "Ink drawing: drag to draw  ·  ';' stop";
+            } else {
+              viewer.current_ink = nullptr;
+              viewer.toast = "Ink off";
+            }
+            dirty = true;
+          } else if (ch == '.') {
+            // Toggle bookmark for current page.
+            if (viewer.doc.loaded()) {
+              if (viewer.page < (int)viewer.bookmarks.size()) {
+                viewer.bookmarks[viewer.page] = !viewer.bookmarks[viewer.page];
+                viewer.toast = viewer.bookmarks[viewer.page]
+                                   ? "Page bookmarked  ·  '.' toggle"
+                                   : "Bookmark removed";
+                dirty = true;
+              }
+            }
+          } else if (ch == 'u' || ch == 'U') {
+            // Open URL: download and open a PDF from a URL.
+            viewer.export_active = true;
+            viewer.export_buf.clear();
+            viewer.export_mode = 2;  // URL mode
+            viewer.toast = "Enter PDF URL:  (enter to download, esc to cancel)";
+            dirty = true;
+          } else if (ch == 'v' || ch == 'V') {
+            // Combine: append another PDF to current document.
+            if (!viewer.doc_path.empty()) {
+              std::string cmd = "zenity --file-selection --file-filter=\"PDF files (*.pdf)\" --title=\"Select PDF to append\" 2>/dev/null";
+              FILE* fp = popen(cmd.c_str(), "r");
+              if (fp) {
+                char path[4096] = {0};
+                if (fgets(path, sizeof(path), fp)) {
+                  size_t n = strlen(path);
+                  while (n > 0 && (path[n-1] == '\n' || path[n-1] == '\r')) path[--n] = 0;
+                  if (n > 0) {
+                    // Load the second PDF and merge.
+                    std::vector<uint8_t> data1 = viewer.doc.data();
+                    FILE* f2 = std::fopen(path, "rb");
+                    if (f2) {
+                      std::fseek(f2, 0, SEEK_END);
+                      long n2 = std::ftell(f2);
+                      std::fseek(f2, 0, SEEK_SET);
+                      std::vector<uint8_t> data2((size_t)(n2 > 0 ? n2 : 0));
+                      if (n2 > 0) (void)std::fread(data2.data(), 1, (size_t)n2, f2);
+                      std::fclose(f2);
+                      std::vector<std::vector<uint8_t>> inputs = {data1, data2};
+                      std::vector<uint8_t> merged;
+                      nanopdf::WriteResult wr =
+                          nanopdf::PdfWriter::merge_pdfs(inputs, merged);
+                      if (wr.success) {
+                        std::string out = viewer.doc_path;
+                        size_t dot = out.find_last_of('.');
+                        out = (dot == std::string::npos ? out : out.substr(0, dot)) +
+                              ".merged.pdf";
+                        FILE* fo = std::fopen(out.c_str(), "wb");
+                        if (fo) {
+                          std::fwrite(merged.data(), 1, merged.size(), fo);
+                          std::fclose(fo);
+                          viewer.toast = std::string("Merged -> ") + out;
+                        } else {
+                          viewer.toast = "Merge write failed";
+                        }
+                      } else {
+                        viewer.toast = "Merge failed: " + wr.error;
+                      }
+                    } else {
+                      viewer.toast = "Cannot open selected file";
+                    }
+                  }
+                }
+                pclose(fp);
+              } else {
+                viewer.toast = "Combine dialog not available (install zenity)";
+              }
+            } else {
+              viewer.toast = "Open a document first";
+            }
+            dirty = true;
+          } else if (ch == 'l' || ch == 'L') {
+            // Print: show dialog for page range then send to lp.
+            if (!viewer.doc_path.empty()) {
+              viewer.export_active = true;
+              viewer.export_buf.clear();
+              viewer.export_mode = 4;  // print mode
+              viewer.toast = "Print: enter page range [all/1-5,7,9]  (enter to print, esc to cancel)";
+            } else {
+              viewer.toast = "No document to print";
             }
             dirty = true;
           } else if (ch == 'w' || ch == 'W') {
@@ -2740,7 +4432,12 @@ int main(int argc, char** argv) {
         case LUI_EVENT_MOUSE_MOVE: {
           viewer.mouse_x = (int)event.data.mouse_move.x;
           viewer.mouse_y = (int)event.data.mouse_move.y;
-          if (viewer.selecting) {
+          if (viewer.current_ink && viewer.current_ink->page == viewer.page) {
+            double gx, gy;
+            screen_to_page(viewer, viewer.mouse_x, viewer.mouse_y, &gx, &gy);
+            viewer.current_ink->points.push_back({gx, gy});
+            dirty = true;
+          } else if (viewer.selecting) {
             viewer.sel_x1 = viewer.mouse_x;
             viewer.sel_y1 = viewer.mouse_y;
             dirty = true;
@@ -2785,21 +4482,70 @@ int main(int argc, char** argv) {
           const int panel_y = sidebar_panel_y();
           if (content_x > 0 && mx < content_x) {  // sidebar
             if (my >= kToolbarH && my < panel_y) {
-              viewer.sidebar_mode = (mx < kSidebarW / 2) ? 0 : 1;
+              int tab = (mx < kSidebarW / 3) ? 0 : (mx < kSidebarW * 2 / 3) ? 1 : 2;
+              viewer.sidebar_mode = tab;
               dirty = true;
             } else if (my >= panel_y) {
               if (viewer.sidebar_mode == 0 && has_outline(viewer)) {
                 const std::vector<pdfview::Bookmark>& bm = viewer.doc.outline();
                 int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
-                if (row >= 0 && row < (int)bm.size() && bm[row].page >= 0) {
-                  go_to_page(viewer, bm[row].page);
-                  dirty = true;
+                if (row >= 0 && row < (int)bm.size()) {
+                  // Check if click is on the expand/collapse toggle area (indent area).
+                  if (bm[row].depth >= 0) {
+                    int indent = bm[row].depth * 14;
+                    int icon_x = 12 + indent;
+                    if (mx >= icon_x && mx < icon_x + 14) {
+                      viewer.outline_expanded[row] = !viewer.outline_expanded[row];
+                      dirty = true;
+                      break;
+                    }
+                  }
+                  if (bm[row].page >= 0) {
+                    go_to_page(viewer, bm[row].page);
+                    dirty = true;
+                  }
                 }
-              } else {
+              } else if (viewer.sidebar_mode == 1) {
                 int row = (my - panel_y + viewer.thumb_scroll) / kThumbCellH;
                 if (row >= 0 && row < viewer.doc.page_count()) {
                   go_to_page(viewer, row);
                   dirty = true;
+                }
+              } else if (viewer.sidebar_mode == 2) {
+                int total = (int)(viewer.markups.size() + viewer.notes.size() + viewer.shapes.size() + viewer.ink_strokes.size() + viewer.freetexts.size());
+                int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
+                if (row >= 0 && row < total) {
+                  // Build annotation page array.
+                  int idx = 0;
+                  int apage = -1;
+                  for (const auto& m : viewer.markups) {
+                    if (idx == row) { apage = m.page; break; } ++idx;
+                  }
+                  if (apage < 0) {
+                    for (const auto& n : viewer.notes) {
+                      if (idx == row) { apage = n.page; break; } ++idx;
+                    }
+                  }
+                  if (apage < 0) {
+                    for (const auto& s : viewer.shapes) {
+                      if (idx == row) { apage = s.page; break; } ++idx;
+                    }
+                  }
+                  if (apage < 0) {
+                    for (const auto& ik : viewer.ink_strokes) {
+                      if (idx == row) { apage = ik.page; break; } ++idx;
+                    }
+                  }
+                  if (apage < 0) {
+                    for (const auto& ft : viewer.freetexts) {
+                      if (idx == row) { apage = ft.page; break; } ++idx;
+                    }
+                  }
+                  if (apage >= 0) {
+                    go_to_page(viewer, apage);
+                    viewer.anno_sel = row;
+                    dirty = true;
+                  }
                 }
               }
             }
@@ -2829,6 +4575,21 @@ int main(int argc, char** argv) {
                       h.detail.empty() ? "(no PDF object)" : h.detail;
                 dirty = true;
               }
+            } else if (viewer.right_panel == 5 && my >= kToolbarH) {
+              // Click on a search result to jump to that page.
+              int lh = viewer.font ? lui_font_line_height(viewer.font) : 14;
+              int hdr_h = lh + 16;
+              int row_h = kRowH;
+              int idx = (my - kToolbarH - hdr_h + viewer.info_scroll) / row_h;
+              if (idx >= 0 && idx < (int)viewer.all_match_pages.size()) {
+                int target = viewer.all_match_pages[idx];
+                go_to_page(viewer, target);
+                // Also update the match_page/index to highlight it.
+                viewer.match_page = target;
+                viewer.match_quads = collect_matches(viewer, target, viewer.query);
+                viewer.match_index = 0;
+                dirty = true;
+              }
             }
             break;
           }
@@ -2839,6 +4600,61 @@ int main(int argc, char** argv) {
               my >= viewer.open_btn_y &&
               my < viewer.open_btn_y + viewer.open_btn_h) {
             open_via_dialog(viewer, win);
+            dirty = true;
+            break;
+          }
+          // Form field editing: click on a form field to edit it.
+          if (!viewer.note_placing && !viewer.shape_placing &&
+              viewer.right_panel == 1 && my >= kToolbarH &&
+              mx >= content_x && mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            const nanopdf::Pdf* pdf = viewer.doc.pdf();
+            if (pdf && !pdf->catalog.form_fields.empty()) {
+              int found = -1;
+              for (size_t i = 0; i < pdf->catalog.form_fields.size(); ++i) {
+                const auto& f = pdf->catalog.form_fields[i];
+                if (!f || f->widgets.empty()) continue;
+                const auto& w = f->widgets[0];
+                if (w->rect.size() >= 4 &&
+                    gx >= w->rect[0] && gx <= w->rect[2] &&
+                    gy >= w->rect[1] && gy <= w->rect[3]) {
+                  found = (int)i;
+                  break;
+                }
+              }
+              if (found >= 0) {
+                const auto& ff = pdf->catalog.form_fields[found];
+                viewer.editing_field = true;
+                viewer.edit_field_page = viewer.page;
+                viewer.edit_field_index = found;
+                viewer.edit_field_name = ff->partial_name;
+                viewer.edit_field_buf = (ff->field_value.type == nanopdf::Value::STRING)
+                                            ? ff->field_value.str : "";
+                viewer.toast = std::string("Editing: ") +
+                               (ff->partial_name.empty() ? "(unnamed)" : ff->partial_name) +
+                               "  (enter to confirm)";
+                dirty = true;
+                break;
+              }
+            }
+          }
+          // Free text placement.
+          if (viewer.freetext_placing && my >= kToolbarH && mx >= content_x &&
+              mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            Viewer::FreeTextAnno ft;
+            ft.page = viewer.page;
+            ft.x = gx; ft.y = gy;
+            ft.w = 200; ft.h = 30;
+            ft.r = viewer.anno_color_r;
+            ft.g = viewer.anno_color_g;
+            ft.b = viewer.anno_color_b;
+            viewer.freetexts.push_back(ft);
+            viewer.freetext_placing = false;
+            viewer.freetext_typing = true;
+            viewer.toast.clear();
             dirty = true;
             break;
           }
@@ -2853,6 +4669,72 @@ int main(int argc, char** argv) {
             viewer.toast.clear();
             dirty = true;
             break;
+          }
+          // Redaction mode: start marking area.
+          if (viewer.redact_mode && my >= kToolbarH && mx >= content_x &&
+              mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            // Use selecting mechanism to track the drag rect.
+            viewer.selecting = true;
+            viewer.sel_x0 = viewer.sel_x1 = mx;
+            viewer.sel_y0 = viewer.sel_y1 = my;
+            viewer.shape_place_page = viewer.page;
+            viewer.shape_place_x = gx;
+            viewer.shape_place_y = gy;
+            dirty = true;
+            break;
+          }
+          // Ink/freehand drawing: start a new stroke.
+          if (viewer.ink_drawing && my >= kToolbarH && mx >= content_x &&
+              mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            Viewer::InkStroke stroke;
+            stroke.page = viewer.page;
+            stroke.r = viewer.anno_color_r;
+            stroke.g = viewer.anno_color_g;
+            stroke.b = viewer.anno_color_b;
+            stroke.alpha = 1.0f;
+            stroke.line_width = viewer.anno_line_width;
+            stroke.points.push_back({gx, gy});
+            viewer.ink_strokes.push_back(stroke);
+            viewer.current_ink = &viewer.ink_strokes.back();
+            viewer.selecting = true;
+            viewer.sel_x0 = viewer.sel_x1 = mx;
+            viewer.sel_y0 = viewer.sel_y1 = my;
+            dirty = true;
+            break;
+          }
+          // Shape placement: record start point.
+          if (viewer.shape_placing && my >= kToolbarH && mx >= content_x &&
+              mx < W - right_w && viewer.doc.loaded()) {
+            double gx, gy;
+            screen_to_page(viewer, mx, my, &gx, &gy);
+            viewer.shape_place_page = viewer.page;
+            viewer.shape_place_x = gx;
+            viewer.shape_place_y = gy;
+            viewer.selecting = true;
+            viewer.sel_x0 = viewer.sel_x1 = mx;
+            viewer.sel_y0 = viewer.sel_y1 = my;
+            // Temporarily disable shape mode so the up handler creates the shape.
+            viewer.toast = "Drag to place shape";
+            dirty = true;
+            break;
+          }
+          // Click on annotation on page to select it in the marks panel.
+          if (!viewer.shape_placing && !viewer.note_placing) {
+            int hit = hit_test_annotation(viewer, mx, my);
+            if (hit >= 0) {
+              viewer.anno_sel = hit;
+              viewer.show_sidebar = true;
+              viewer.sidebar_mode = 2;  // Switch to marks tab.
+              if (viewer.right_panel == 0) {
+                viewer.toast = "Annotation selected  ·  Delete to remove  ·  Marks tab";
+              }
+              dirty = true;
+              break;
+            }
           }
           // Page area: begin a drag selection.
           if (my >= kToolbarH && mx >= content_x && mx < W - right_w &&
@@ -2876,6 +4758,52 @@ int main(int argc, char** argv) {
           // Tiny drag = click, not a selection.
           if (std::abs(viewer.sel_x1 - viewer.sel_x0) < ui_px(3) &&
               std::abs(viewer.sel_y1 - viewer.sel_y0) < ui_px(3)) {
+            dirty = true;
+            break;
+          }
+          // Finalize redaction mark.
+          if (viewer.redact_mode && viewer.selecting && viewer.shape_place_page >= 0 &&
+              !viewer.ink_drawing && !viewer.shape_placing) {
+            viewer.selecting = false;
+            double gx1, gy1;
+            screen_to_page(viewer, viewer.sel_x1, viewer.sel_y1, &gx1, &gy1);
+            Viewer::RedactionMark rm;
+            rm.page = viewer.shape_place_page;
+            rm.x1 = viewer.shape_place_x; rm.y1 = viewer.shape_place_y;
+            rm.x2 = gx1; rm.y2 = gy1;
+            viewer.redactions.push_back(rm);
+            viewer.shape_place_page = -1;
+            viewer.toast = "Redaction mark  ·  w to apply + save";
+            dirty = true;
+            break;
+          }
+          // Finalize ink stroke.
+          if (viewer.current_ink && viewer.selecting) {
+            viewer.selecting = false;
+            viewer.undo_stack.push_back({Viewer::AnnoInk, viewer.ink_strokes.size() - 1});
+            viewer.redo_stack.clear();
+            viewer.current_ink = nullptr;
+            viewer.toast = "Ink stroke  ·  ';' toggle  ·  'z' undo";
+            dirty = true;
+            break;
+          }
+          // Shape creation (when shape_placing was set and we tracked start point).
+          if (viewer.shape_placing && viewer.shape_place_page >= 0) {
+            double gx1, gy1;
+            screen_to_page(viewer, viewer.sel_x1, viewer.sel_y1, &gx1, &gy1);
+            Viewer::ShapeAnno sa;
+            sa.page = viewer.shape_place_page;
+            sa.kind = viewer.shape_kind;
+            sa.x1 = viewer.shape_place_x; sa.y1 = viewer.shape_place_y;
+            sa.x2 = gx1; sa.y2 = gy1;
+            sa.r = viewer.anno_color_r; sa.g = viewer.anno_color_g; sa.b = viewer.anno_color_b;
+            sa.fill_alpha = viewer.anno_fill_alpha;
+            sa.line_width = viewer.anno_line_width;
+            viewer.shapes.push_back(sa);
+            viewer.undo_stack.push_back({Viewer::AnnoShape, viewer.shapes.size() - 1});
+            viewer.redo_stack.clear();
+            viewer.shape_place_page = -1;
+            viewer.toast = "Shape added  ·  'z' undo  ·  'w' save copy";
             dirty = true;
             break;
           }
@@ -2926,8 +4854,10 @@ int main(int argc, char** argv) {
           } else if (content_x > 0 && viewer.mouse_x < content_x) {
             if (viewer.sidebar_mode == 0 && has_outline(viewer))
               viewer.sidebar_scroll += (int)(event.data.scroll.delta_y * ui_px(60));
-            else
+            else if (viewer.sidebar_mode == 1)
               viewer.thumb_scroll += (int)(event.data.scroll.delta_y * ui_px(120));
+            else
+              viewer.sidebar_scroll += (int)(event.data.scroll.delta_y * ui_px(60));
           } else {
             viewer.scroll_y += (int)(event.data.scroll.delta_y * ui_px(80));
             viewer.scroll_x += (int)(event.data.scroll.delta_x * ui_px(80));
