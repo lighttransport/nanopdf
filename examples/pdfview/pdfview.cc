@@ -23,6 +23,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,23 @@ constexpr int kKeyPageUp = 0xFF55;
 constexpr int kKeyPageDown = 0xFF56;
 constexpr int kKeyDelete = 0xFFFF;
 constexpr int kKeyF11 = 0xFF85;
+
+// Session persistence: save/restore last opened file.
+std::string session_path() {
+  const char* home = std::getenv("HOME");
+  return home ? (std::string(home) + "/.pdfview_session") : "/tmp/pdfview_session";
+}
+void save_session(const std::string& path, int page) {
+  std::ofstream f(session_path());
+  if (f.is_open()) { f << path << "\n" << page; }
+}
+bool load_session(std::string& path, int& page) {
+  std::ifstream f(session_path());
+  if (!f.is_open()) return false;
+  std::getline(f, path);
+  f >> page;
+  return !path.empty();
+}
 
 float clampf(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);
@@ -2373,6 +2391,7 @@ void go_to_page(Viewer& v, int page) {
   v.scroll_y = 0;
   v.scroll_x = 0;
   schedule_page_render(v);
+  save_session(v.doc_path, v.page);
 }
 
 int utf8_char_count(const std::string& s) {
@@ -3386,6 +3405,7 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
     if ((int)v.recent_files.size() > Viewer::kMaxRecent)
       v.recent_files.resize(Viewer::kMaxRecent);
   }
+  save_session(v.doc_path, v.page);
   if (win) lui_window_set_title(win, v.title.c_str());
   std::printf("pdfview: loaded %s (%d pages)\n", path, v.doc.page_count());
   return true;
@@ -4261,7 +4281,19 @@ int main(int argc, char** argv) {
                  kUiFontPath);
   }
 
+  bool has_initial = (initial_path != nullptr);
   if (initial_path) load_document(viewer, win, initial_path);
+  // Restore last session if no file was specified on the command line.
+  if (!has_initial) {
+    std::string sess_path;
+    int sess_page = 0;
+    if (load_session(sess_path, sess_page)) {
+      if (load_document(viewer, win, sess_path.c_str())) {
+        viewer.page = std::min(sess_page, std::max(0, viewer.doc.page_count() - 1));
+        schedule_page_render(viewer);
+      }
+    }
+  }
 
   bool running = true;
   bool dirty = true;
