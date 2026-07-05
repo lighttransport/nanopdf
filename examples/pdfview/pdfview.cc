@@ -307,6 +307,9 @@ struct Viewer {
   std::vector<RedactionMark> redactions;
   bool redact_mode = false;
 
+  // Double-click tracking.
+  uint64_t last_click_ms = 0;
+
   // Export.
   bool export_active = false;
   std::string export_buf;  // "path" or "path:1-5,7,9-12"
@@ -1569,8 +1572,6 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       if (v.scroll_continuous) {
         int n = v.doc.page_count();
         double gap = 12.0;
-        double scroll_top = v.scroll_y;
-        double scroll_bot = v.scroll_y + content_h;
         for (int pi = 0; pi < n; ++pi) {
           double pw = 0, ph = 0;
           v.doc.page_size_points(pi, &pw, &ph);
@@ -1632,7 +1633,6 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         v.doc.page_size_points(pi, &pw2, &ph2);
         if (v.rotation == 90 || v.rotation == 270) std::swap(pw2, ph2);
         float pzoom2 = v.fit_width ? fit_width_zoom(v, content_w) : v.zoom;
-        float rs2 = std::max(kMinZoom, pzoom2);
         double page_top2 = page_ys[pi] - v.scroll_y;
         if (page_top2 < content_h / 2) new_cur_page = pi;
       }
@@ -5205,6 +5205,43 @@ int main(int argc, char** argv) {
           int my = (int)event.data.mouse_button.y;
           viewer.mouse_x = mx;
           viewer.mouse_y = my;
+          // Double-click detection: edit note/freetext text.
+          uint64_t dc_now = now_ms();
+          bool is_double_click = (dc_now - viewer.last_click_ms < 500);
+          viewer.last_click_ms = dc_now;
+          if (is_double_click && viewer.doc.loaded() && my >= kToolbarH &&
+              mx >= content_x && mx < W - right_w && !viewer.export_active &&
+              !viewer.search_active && !viewer.goto_active) {
+            // Find the annotation at click position.
+            double dgx, dgy;
+            screen_to_page(viewer, mx, my, &dgx, &dgy);
+            // Check notes.
+            for (size_t ni = 0; ni < viewer.notes.size(); ++ni) {
+              auto& n = viewer.notes[ni];
+              if (n.page != viewer.page) continue;
+              if (std::abs(dgx - n.x) < 20 && std::abs(dgy - n.y) < 20) {
+                viewer.note_typing = true;
+                // Move this note to the back so typing edits the right one.
+                viewer.notes.push_back(n);
+                viewer.notes.erase(viewer.notes.begin() + (long)ni);
+                viewer.toast = "Edit note text  ·  Enter confirm  ·  Esc cancel";
+                dirty = true; break;
+              }
+            }
+            // Check freetext.
+            for (size_t fi = 0; fi < viewer.freetexts.size(); ++fi) {
+              auto& ft = viewer.freetexts[fi];
+              if (ft.page != viewer.page) continue;
+              if (dgx >= ft.x && dgx <= ft.x + ft.w && dgy >= ft.y && dgy <= ft.y + ft.h) {
+                viewer.freetext_typing = true;
+                viewer.freetexts.push_back(ft);
+                viewer.freetexts.erase(viewer.freetexts.begin() + (long)fi);
+                viewer.toast = "Edit text  ·  Enter confirm  ·  Esc cancel";
+                dirty = true; break;
+              }
+            }
+            if (dirty) break;
+          }
           if (viewer.doc.loaded() && my <= kToolbarH) {
             if (mx >= viewer.page_prev_btn_x &&
                 mx < viewer.page_prev_btn_x + viewer.page_prev_btn_w &&
