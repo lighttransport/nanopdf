@@ -343,6 +343,11 @@ struct Viewer {
 
   // View rotation in degrees clockwise (0/90/180/270), applied to all pages.
   int rotation = 0;
+
+  // Performance tracking.
+  uint64_t frame_count = 0;
+  uint64_t last_fps_time = 0;
+  float current_fps = 0.0f;
   std::vector<uint32_t> rot_argb;   // rotated copy of the current page
   lvg_surface_t rot_surface{};
   int rot_rotation = -1;
@@ -1466,6 +1471,8 @@ void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   line("Zoom:", (std::to_string((int)(v.zoom * 100.0 / (96.0 / 72.0))) + "%").c_str());
   line("Fit mode:", v.fit_width ? "Fit Width" : "Custom");
   line("Rotation:", (std::to_string(v.rotation) + "\xc2\xb0").c_str());
+  line("FPS:", (std::to_string((int)v.current_fps) + " (" +
+                std::to_string(v.doc.page_count() > 0 ? (int)(v.frame_count) : 0) + " frames)").c_str());
   // Show selected annotation color swatch if one is selected.
   if (v.anno_sel >= 0) {
     float cr2, cg2, cb2, ca2; bool hc2;
@@ -4279,6 +4286,14 @@ int main(int argc, char** argv) {
       draw(viewer, surface);
       lui_window_present(win);
       dirty = false;
+      // FPS tracking.
+      viewer.frame_count++;
+      uint64_t now_fps = now_ms();
+      if (now_fps - viewer.last_fps_time >= 1000) {
+        viewer.current_fps = viewer.frame_count * 1000.0f / (float)(now_fps - viewer.last_fps_time);
+        viewer.frame_count = 0;
+        viewer.last_fps_time = now_fps;
+      }
     }
 
     uint64_t now = now_ms();
@@ -4658,6 +4673,13 @@ int main(int argc, char** argv) {
             // Ctrl+Shift+F: Flatten all annotations into a new PDF (bake).
             if (viewer.doc.loaded()) save_flattened(viewer);
             else viewer.toast = "Open a document first";
+            dirty = true;
+            break;
+          }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'g' || k == 'G')) {
+            // Ctrl+G: Go to page dialog.
+            viewer.goto_active = true;
+            viewer.goto_buf.clear();
             dirty = true;
             break;
           }
