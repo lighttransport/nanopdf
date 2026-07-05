@@ -273,6 +273,8 @@ struct Viewer {
   // Text extract panel data.
   std::string extract_text;     // extracted text for current page
   bool extract_dirty = true;    // re-extract on next draw
+  std::string extract_search;   // search query within extracted text
+  bool extract_search_active = false;
 
   // Drag selection.
   bool selecting = false;
@@ -1063,6 +1065,15 @@ std::vector<InfoLine> build_info_lines(Viewer& v) {
       std::snprintf(buf, sizeof(buf), "Annotations on page: %d", n_on_page);
       L.push_back({buf, false});
     }
+    // Annotation stats by type across entire document.
+    int nm = (int)v.markups.size(), nn = (int)v.notes.size();
+    int ns = (int)v.shapes.size(), nk = (int)v.ink_strokes.size();
+    int nf = (int)v.freetexts.size(), ni = (int)v.image_stamps.size();
+    if (nm + nn + ns + nk + nf + ni > 0) {
+      std::snprintf(buf, sizeof(buf), "Markup:%d Note:%d Shape:%d Ink:%d Text:%d Stamp:%d",
+                    nm, nn, ns, nk, nf, ni);
+      L.push_back({buf, false});
+    }
   }
   const auto& di = cat.document_info;
   using pdfview::decode_pdf_text;
@@ -1248,36 +1259,52 @@ void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
     }
     v.extract_dirty = false;
   }
-  const char* hdr = "Text Extraction (page content)";
+  // Search within extracted text.
+  const char* hdr = v.extract_search_active
+                        ? "Search text: "
+                        : "Text Extraction  ·  Ctrl+Shift+C copy MD";
   lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
-  // Scroll region below header.
-  const int hdr_h = lh + 16;
+  int hdr_h = lh + 16;
+  if (v.extract_search_active) {
+    std::string sb = "Search: " + v.extract_search + "_";
+    lui_canvas_draw_text(c, x0 + 80, y0 + 8, sb.c_str(), (int)sb.size(), v.font, kAccent);
+    hdr_h = lh + 16;
+  }
   int avail = std::max(0, H - y0 - hdr_h);
   int line_h = lh + 2;
-  size_t nlines = 0;
+  // Build visible lines (filtered by search).
+  std::vector<std::string> lines;
   if (!v.extract_text.empty()) {
-    for (char ch : v.extract_text) if (ch == '\n') ++nlines;
-    ++nlines;
+    size_t st = 0;
+    while (st <= v.extract_text.size()) {
+      size_t nl = v.extract_text.find('\n', st);
+      std::string line = v.extract_text.substr(
+          st, nl == std::string::npos ? std::string::npos : nl - st);
+      if (!v.extract_search.empty()) {
+        std::string lc = line;
+        for (auto& c : lc) c = (char)std::tolower((unsigned char)c);
+        std::string sc = v.extract_search;
+        for (auto& c : sc) c = (char)std::tolower((unsigned char)c);
+        if (lc.find(sc) == std::string::npos) { if (nl == std::string::npos) break; st = nl + 1; continue; }
+      }
+      lines.push_back(line);
+      if (nl == std::string::npos) break;
+      st = nl + 1;
+    }
   }
-  int texth = (int)nlines * line_h;
+  int nlines = (int)lines.size();
+  int texth = nlines * line_h;
   v.info_scroll = clampi(v.info_scroll, 0, std::max(0, texth - avail));
   int y = y0 + hdr_h - v.info_scroll;
-  if (!v.extract_text.empty()) {
-    size_t start = 0;
-    while (start <= v.extract_text.size()) {
-      size_t nl = v.extract_text.find('\n', start);
-      std::string line = v.extract_text.substr(
-          start, nl == std::string::npos ? std::string::npos : nl - start);
+  if (!lines.empty()) {
+    for (const auto& line : lines) {
       if (y + lh > y0 + hdr_h && y < H) {
-        std::string t = std::move(line);
-        lui_canvas_draw_text(c, x0 + 10, y, t.c_str(), (int)t.size(), v.font, kSidebarText);
+        lui_canvas_draw_text(c, x0 + 10, y, line.c_str(), (int)line.size(), v.font, kSidebarText);
       }
       y += line_h;
-      if (nl == std::string::npos) break;
-      start = nl + 1;
     }
   } else {
-    const char* msg = "(no text on this page or document not loaded)";
+    const char* msg = v.extract_search.empty() ? "(no text on this page)" : "(no matching lines)";
     lui_canvas_draw_text(c, x0 + 12, y0 + hdr_h + 8, msg, (int)std::strlen(msg),
                          v.font, kTextDim);
   }
@@ -4342,6 +4369,16 @@ int main(int argc, char** argv) {
             viewer.toast.clear();
             dirty = true;
           }
+          if (viewer.extract_search_active) {
+            if (k == LUI_KEY_ESCAPE) {
+              viewer.extract_search_active = false;
+              viewer.extract_search.clear();
+            } else if (k == LUI_KEY_BACKSPACE && !viewer.extract_search.empty()) {
+              viewer.extract_search.pop_back();
+            }
+            dirty = true;
+            break;
+          }
           if (viewer.bookmark_filtering) {
             if (k == LUI_KEY_ESCAPE) {
               viewer.bookmark_filtering = false;
@@ -4625,7 +4662,16 @@ int main(int argc, char** argv) {
             break;
           }
           if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'f' || k == 'F')) {
-            // Ctrl+F: Toggle search results panel.
+            // If text extraction panel is open, search within extracted text.
+            if (viewer.right_panel == 4 && !viewer.extract_text.empty()) {
+              viewer.extract_search_active = !viewer.extract_search_active;
+              if (viewer.extract_search_active) {
+                viewer.extract_search.clear();
+              }
+              dirty = true;
+              break;
+            }
+            // Otherwise toggle search results panel.
             viewer.right_panel = (viewer.right_panel == 5) ? 0 : 5;
             viewer.info_scroll = 0;
             if (viewer.right_panel == 5) {
@@ -4932,6 +4978,13 @@ int main(int argc, char** argv) {
           if (viewer.export_active) {
             if ((unsigned char)ch >= 0x20) {
               viewer.export_buf += event.data.text.text;
+              dirty = true;
+            }
+            break;
+          }
+          if (viewer.extract_search_active) {
+            if ((unsigned char)ch >= 0x20 && viewer.extract_search.size() < 60) {
+              viewer.extract_search += event.data.text.text;
               dirty = true;
             }
             break;
