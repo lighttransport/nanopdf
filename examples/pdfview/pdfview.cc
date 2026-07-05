@@ -1302,10 +1302,80 @@ void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   }
 }
 
+// Look up an annotation by marks panel index and return its color components.
+// Returns true if found and sets r/g/b/alpha/has_color.
+bool get_anno_color(const Viewer& v, int anno_sel, float& r, float& g, float& b,
+                     float& alpha, bool& has_color) {
+  if (anno_sel < 0) return false;
+  int idx = 0;
+  for (const auto& m : v.markups) {
+    if (idx == anno_sel) { r = m.r; g = m.g; b = m.b; alpha = 1.0f; has_color = true; return true; } ++idx;
+  }
+  for (const auto& n : v.notes) { ++idx; }
+  for (const auto& s : v.shapes) {
+    if (idx == anno_sel) { r = s.r; g = s.g; b = s.b; alpha = s.alpha; has_color = true; return true; } ++idx;
+  }
+  for (const auto& ik : v.ink_strokes) {
+    if (idx == anno_sel) { r = ik.r; g = ik.g; b = ik.b; alpha = ik.alpha; has_color = true; return true; } ++idx;
+  }
+  for (const auto& ft : v.freetexts) {
+    if (idx == anno_sel) { r = ft.r; g = ft.g; b = ft.b; alpha = 1.0f; has_color = true; return true; } ++idx;
+  }
+  return false;
+}
+
+// Draw a small color swatch rectangle.
+void draw_swatch(lvg_canvas_t* c, int x, int y, int w, int h, float r, float g, float b) {
+  lvg_canvas_fill_rect(c, x, y, w, h, LVG_COLOR_ARGB(0xFF, (int)(r*255), (int)(g*255), (int)(b*255)));
+  lvg_canvas_fill_rect(c, x, y, w, 1, LVG_COLOR_RGB(0x88, 0x88, 0x88));
+  lvg_canvas_fill_rect(c, x, y + h - 1, w, 1, LVG_COLOR_RGB(0x88, 0x88, 0x88));
+  lvg_canvas_fill_rect(c, x, y, 1, h, LVG_COLOR_RGB(0x88, 0x88, 0x88));
+  lvg_canvas_fill_rect(c, x + w - 1, y, 1, h, LVG_COLOR_RGB(0x88, 0x88, 0x88));
+}
+
 void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   const int y0 = kToolbarH;
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
   if (!v.font) return;
+  // If an annotation is selected, show its properties instead of global settings.
+  if (v.anno_sel >= 0) {
+    float cr = 1, cg = 1, cb = 0, ca = 1;
+    bool has_col = false;
+    bool found = get_anno_color(v, v.anno_sel, cr, cg, cb, ca, has_col);
+    if (found) {
+      const char* hdr = "Annotation Properties";
+      lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+      int y = y0 + lh + 20;
+      auto line = [&](const char* label, const char* val) {
+        if (y + lh > y0 && y < H) {
+          lui_canvas_draw_text(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
+          lui_canvas_draw_text(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
+        }
+        y += lh + 4;
+      };
+      char col_str[32];
+      std::snprintf(col_str, sizeof(col_str), "RGB(%.0f,%.0f,%.0f)", cr*255, cg*255, cb*255);
+      line("Color:", col_str);
+      // Color swatch.
+      draw_swatch(c, x0 + 120, y - lh - 2, 30, 14, cr, cg, cb);
+      char f[16]; std::snprintf(f, sizeof(f), "%.1f", ca);
+      line("Alpha:", ca < 1.0f ? f : "1.0");
+      // Show hint for editing.
+      y += 8;
+      if (y + lh * 3 < H) {
+        const char* hint1 = "1-6: change color";
+        const char* hint2 = ",.: adjust line width";
+        const char* hint3 = "Delete: remove annotation";
+        lui_canvas_draw_text(c, x0 + 12, y, hint1, (int)std::strlen(hint1), v.font, kTextDim);
+        y += lh + 2;
+        lui_canvas_draw_text(c, x0 + 12, y, hint2, (int)std::strlen(hint2), v.font, kTextDim);
+        y += lh + 2;
+        lui_canvas_draw_text(c, x0 + 12, y, hint3, (int)std::strlen(hint3), v.font, kTextDim);
+      }
+      return;
+    }
+  }
+  // Default: show global settings.
   const char* hdr = "Settings";
   lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
   int y = y0 + lh + 20;
@@ -1327,6 +1397,18 @@ void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   line("Zoom:", (std::to_string((int)(v.zoom * 100.0 / (96.0 / 72.0))) + "%").c_str());
   line("Fit mode:", v.fit_width ? "Fit Width" : "Custom");
   line("Rotation:", (std::to_string(v.rotation) + "\xc2\xb0").c_str());
+  // Show selected annotation color swatch if one is selected.
+  if (v.anno_sel >= 0) {
+    float cr2, cg2, cb2, ca2; bool hc2;
+    if (get_anno_color(v, v.anno_sel, cr2, cg2, cb2, ca2, hc2) && hc2) {
+      y += 8;
+      {
+        std::string sel_str = "anno #" + std::to_string(v.anno_sel);
+        line("Selected:", sel_str.c_str());
+      }
+      draw_swatch(c, x0 + 120, y - lh - 2, 30, 14, cr2, cg2, cb2);
+    }
+  }
 }
 
 void draw_right_panel(Viewer& v, lvg_canvas_t* c, int W, int H) {
@@ -4910,6 +4992,12 @@ int main(int argc, char** argv) {
             dirty = true;
           } else if (ch == '6') {
             apply_color_to_annotation(viewer, 0.0f, 1.0f, 1.0f);
+            dirty = true;
+          } else if (ch == '7') {
+            apply_color_to_annotation(viewer, 1.0f, 0.5f, 0.0f);  // Orange
+            dirty = true;
+          } else if (ch == '8') {
+            apply_color_to_annotation(viewer, 0.5f, 0.0f, 0.5f);  // Purple
             dirty = true;
           } else if (ch == 'z' || ch == 'Z') {
             // Undo the most recently added annotation.
