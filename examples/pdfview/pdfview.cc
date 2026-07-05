@@ -265,6 +265,7 @@ struct Viewer {
   std::vector<AnnoAction> undo_stack;
   std::vector<AnnoAction> redo_stack;
   int anno_sel = -1;  // selected annotation index in marks panel (-1 = none)
+  int anno_sel_last = -1;  // previous selection for scroll-to tracking
 
   // Bookmarks (starred pages).
   std::vector<bool> bookmarks;  // indexed by page, resized on document load
@@ -309,6 +310,12 @@ struct Viewer {
 
   // Double-click tracking.
   uint64_t last_click_ms = 0;
+
+  // Recent files.
+  std::vector<std::string> recent_files;
+  static constexpr int kMaxRecent = 10;
+  bool recent_active = false;
+  int recent_scroll = 0;
 
   // Export.
   bool export_active = false;
@@ -788,6 +795,7 @@ void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H);
 void load_embedded_files(Viewer& v);
 void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
+void scroll_to_selected_annotation(Viewer& v, int content_h);
 void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
                                                 const std::string& q);
@@ -868,25 +876,42 @@ void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
 void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
   const int row_h = kRowH;
-  int avail = std::max(0, H - panel_y);
+  // Draw filter box if filtering is active.
+  int fy = panel_y;
+  if (v.bookmark_filtering) {
+    lvg_canvas_fill_rect(c, 4, fy, kSidebarW - 8, lh + 6, LVG_COLOR_RGB(0x35, 0x3A, 0x40));
+    std::string fb = "Filter: " + v.bookmark_filter + "_";
+    lui_canvas_draw_text(c, 8, fy + 3, fb.c_str(), (int)fb.size(), v.font, kAccent);
+    fy += lh + 8;
+  }
+  int avail = std::max(0, H - fy);
   int total = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() + v.freetexts.size() + v.image_stamps.size());
   v.sidebar_scroll = clampi(v.sidebar_scroll, 0, std::max(0, total * row_h - avail));
   if (!v.font) return;
   if (total == 0) {
-    const char* msg = "No annotations yet";
-    lui_canvas_draw_text(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
+    const char* msg = v.bookmark_filtering ? "No matching annotations" : "No annotations yet";
+    lui_canvas_draw_text(c, 12, fy + 10, msg, (int)std::strlen(msg),
                          v.font, kTextDim);
     return;
   }
   int idx = 0;
   auto draw_row = [&](int idx, const char* label, int page, bool is_current,
                        lvg_color_t color) {
-    int ry = panel_y + idx * row_h - v.sidebar_scroll;
-    if (ry + row_h > panel_y && ry < H) {
+    // Apply text filter.
+    if (v.bookmark_filtering && !v.bookmark_filter.empty()) {
+      std::string f = v.bookmark_filter;
+      for (auto& c : f) c = (char)std::tolower((unsigned char)c);
+      std::string l = label;
+      for (auto& c : l) c = (char)std::tolower((unsigned char)c);
+      if (l.find(f) == std::string::npos) return;
+    }
+    int ry = fy + idx * row_h - v.sidebar_scroll;
+    if (ry + row_h > fy && ry < H) {
       if (v.anno_sel == idx)
         lvg_canvas_fill_rect(c, 0, ry, kSidebarW, row_h, kSidebarSel);
-      // Color swatch.
-      lvg_canvas_fill_rect(c, 8, ry + (row_h - 10) / 2, 10, 10, color);
+      if ((color >> 24) > 0) {  // alpha > 0
+        lvg_canvas_fill_rect(c, 8, ry + (row_h - 10) / 2, 10, 10, color);
+      }
       char buf[128];
       std::snprintf(buf, sizeof(buf), "%s  p.%d", label, page + 1);
       lvg_color_t col = is_current ? kTextColor : kSidebarText;
@@ -1581,6 +1606,17 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       rp = v.doc.render(v.page, fallback);
     }
 
+    // Scroll to selected annotation if selection changed.
+    if (v.anno_sel != v.anno_sel_last && v.rendered_full && !v.scroll_continuous) {
+      scroll_to_selected_annotation(v, content_h);
+      v.anno_sel_last = v.anno_sel;
+      // Schedule another render with the new scroll position.
+      if (v.rendered_epoch == v.render_epoch) {
+        v.rendered_epoch = -1;  // force re-render
+        v.rendered_full = false;
+        v.pending_full_epoch = -1;
+      }
+    }
     if (rp && rp->valid()) {
       // In continuous scroll mode, only render visible pages.
       if (v.scroll_continuous) {
@@ -2222,6 +2258,44 @@ void draw(Viewer& v, lvg_surface_t* surf) {
                            kHelp[i], (int)std::strlen(kHelp[i]), v.font,
                            i == 0 ? kAccent : kTextColor);
   }
+  // Recent files overlay.
+  if (v.recent_active && v.font && !v.recent_files.empty()) {
+    const int lh = lui_font_line_height(v.font);
+    const int item_h = lh + ui_px(8);
+    const int n = (int)v.recent_files.size();
+    const int pad = ui_px(12);
+    int max_w = 0;
+    for (const auto& f : v.recent_files) {
+      const char* slash = std::strrchr(f.c_str(), '/');
+      const char* name = slash ? slash + 1 : f.c_str();
+      int tw = lui_font_measure_text(v.font, name, (int)std::strlen(name));
+      if (tw > max_w) max_w = tw;
+    }
+    const int bw = std::max(ui_px(300), max_w + pad * 2 + ui_px(20));
+    const int bh = n * item_h + pad;
+    const int bx = (W - bw) / 2;
+    const int by = (H - bh) / 2;
+    lvg_canvas_fill_rect(&c, bx, by, bw, bh, LVG_COLOR_ARGB(0xF0, 0x20, 0x23, 0x28));
+    lvg_canvas_fill_rect(&c, bx, by, bw, ui_px(2), kAccent);
+    const char* hdr = "Recent files  (click to open, Esc to close)";
+    int hdr_w = lui_font_measure_text(v.font, hdr, (int)std::strlen(hdr));
+    lui_canvas_draw_text(&c, bx + (bw - hdr_w) / 2, by + ui_px(6), hdr,
+                         (int)std::strlen(hdr), v.font, kAccent);
+    for (int i = 0; i < n; ++i) {
+      const char* slash = std::strrchr(v.recent_files[i].c_str(), '/');
+      const char* name = slash ? slash + 1 : v.recent_files[i].c_str();
+      const int iy = by + ui_px(6) + lh + ui_px(4) + i * item_h;
+      bool hover = v.mouse_x >= bx + pad && v.mouse_x < bx + bw - pad &&
+                   v.mouse_y >= iy && v.mouse_y < iy + item_h;
+      if (hover) lvg_canvas_fill_rect(&c, bx + pad, iy, bw - pad * 2, item_h, kSidebarSel);
+      lui_canvas_draw_text(&c, bx + pad + ui_px(4), iy + ui_px(4), name,
+                           (int)std::strlen(name), v.font, kTextColor);
+    }
+    // Store clickable regions in the toolbar area? No - handle click in MOUSE_DOWN.
+    // For now, store the overlay rect for click handling.
+    v.page_prev_btn_x = bx; v.page_prev_btn_y = by; // reuse vars for overlay rect
+    v.page_prev_btn_w = bw; v.page_prev_btn_h = bh;
+  }
   }  // end !reading_mode
   if (!v.doc.loaded() && v.font && !v.show_help) {
     // Centered "Open file" button + drag-and-drop hint.
@@ -2310,6 +2384,65 @@ void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
   *sy = y0;
   *sw = std::max(1, x1 - x0);
   *sh = std::max(1, y1 - y0);
+}
+
+// Scroll the viewport to center on the selected annotation. Uses the anno_sel
+// field to find the target. Requires page placement to have been set by draw().
+void scroll_to_selected_annotation(Viewer& v, int content_h) {
+  if (v.anno_sel < 0) return;
+  int idx = 0, target = v.anno_sel;
+  double cx = 0, cy = 0;
+  bool found = false;
+  for (const auto& m : v.markups) {
+    if (idx == target && !m.quads.empty()) {
+      cx = (m.quads[0].x + m.quads[0].x + m.quads[0].width) / 2;
+      cy = (m.quads[0].y + m.quads[0].y + m.quads[0].height) / 2;
+      found = true; break;
+    } ++idx;
+  }
+  if (!found) {
+    for (const auto& n : v.notes) {
+      if (idx == target) { cx = n.x; cy = n.y; found = true; break; } ++idx;
+    }
+  }
+  if (!found) {
+    for (const auto& s : v.shapes) {
+      if (idx == target) { cx = (s.x1 + s.x2) / 2; cy = (s.y1 + s.y2) / 2; found = true; break; } ++idx;
+    }
+  }
+  if (!found) {
+    for (const auto& ik : v.ink_strokes) {
+      if (idx == target && !ik.points.empty()) {
+        cx = ik.points[0].first; cy = ik.points[0].second; found = true; break;
+      } ++idx;
+    }
+  }
+  if (!found) {
+    for (const auto& ft : v.freetexts) {
+      if (idx == target) { cx = ft.x + ft.w/2; cy = ft.y + ft.h/2; found = true; break; } ++idx;
+    }
+  }
+  if (!found) {
+    for (const auto& is : v.image_stamps) {
+      if (idx == target) { cx = is.x + is.w/2; cy = is.y + is.h/2; found = true; break; } ++idx;
+    }
+  }
+  if (found) {
+    double left = 0, bottom = 0, right = 612, top = 792;
+    v.doc.page_box(v.page, &left, &bottom, &right, &top);
+    float s = (v.page_scale > 0) ? v.page_scale : 1.0f;
+    // Convert the annotation center to page-image Y (y-up in PDF, y-down in image).
+    double img_y = (top - cy) * s;
+    double img_x = (cx - left) * s;
+    // Apply rotation.
+    if (v.rotation == 90) { std::swap(img_x, img_y); img_y = ((right-left) * s) - img_y; }
+    else if (v.rotation == 180) { img_x = ((right-left) * s) - img_x; img_y = ((top-bottom) * s) - img_y; }
+    else if (v.rotation == 270) { std::swap(img_x, img_y); img_x = ((top-bottom) * s) - img_x; }
+    v.scroll_x = (int)(img_x - 150);
+    v.scroll_y = (int)(img_y - content_h / 2);
+    if (v.scroll_x < 0) v.scroll_x = 0;
+    if (v.scroll_y < 0) v.scroll_y = 0;
+  }
 }
 
 // Find which annotation (markup/note/shape) is at a screen point on the current page.
@@ -3211,6 +3344,14 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   v.thumb_scroll = 0;
   v.sidebar_mode = v.doc.outline().empty() ? 1 : 0;  // Pages if no bookmarks
   schedule_page_render(v);
+  // Add to recent files list.
+  {
+    auto it = std::find(v.recent_files.begin(), v.recent_files.end(), std::string(path));
+    if (it != v.recent_files.end()) v.recent_files.erase(it);
+    v.recent_files.insert(v.recent_files.begin(), path);
+    if ((int)v.recent_files.size() > Viewer::kMaxRecent)
+      v.recent_files.resize(Viewer::kMaxRecent);
+  }
   if (win) lui_window_set_title(win, v.title.c_str());
   std::printf("pdfview: loaded %s (%d pages)\n", path, v.doc.page_count());
   return true;
@@ -4493,6 +4634,13 @@ int main(int argc, char** argv) {
             dirty = true;
             break;
           }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'r' || k == 'R')) {
+            // Ctrl+R: Show recent files overlay.
+            viewer.recent_active = !viewer.recent_active;
+            viewer.recent_scroll = 0;
+            dirty = true;
+            break;
+          }
           if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 't' || k == 'T')) {
             // Ctrl+T: Toggle text extraction panel.
             viewer.right_panel = (viewer.right_panel == 4) ? 0 : 4;
@@ -4589,6 +4737,11 @@ int main(int argc, char** argv) {
               dirty = true;
               break;
             }
+          }
+          if (k == LUI_KEY_ESCAPE && viewer.recent_active) {
+            viewer.recent_active = false;
+            dirty = true;
+            break;
           }
           if (k == kKeyDelete) {
             // Delete the selected annotation from the marks panel.
@@ -4830,6 +4983,11 @@ int main(int argc, char** argv) {
             if (viewer.show_sidebar && viewer.sidebar_mode == 0 && has_outline(viewer)) {
               viewer.bookmark_filtering = true;
               viewer.bookmark_filter.clear();
+            } else if (viewer.show_sidebar && viewer.sidebar_mode == 2) {
+              // In Marks tab, filter annotations.
+              viewer.bookmark_filtering = true;
+              viewer.bookmark_filter.clear();
+              viewer.toast = "Filter annotations  ·  type to filter  ·  Esc clear";
             } else {
               viewer.search_active = true;
               viewer.query.clear();
@@ -5518,6 +5676,28 @@ int main(int argc, char** argv) {
               }
             }
             break;
+          }
+          // Recent files overlay: click to open a file.
+          if (viewer.recent_active && !viewer.recent_files.empty() &&
+              mx >= viewer.page_prev_btn_x &&
+              mx < viewer.page_prev_btn_x + viewer.page_prev_btn_w &&
+              my >= viewer.page_prev_btn_y &&
+              my < viewer.page_prev_btn_y + viewer.page_prev_btn_h) {
+            const int lh = viewer.font ? lui_font_line_height(viewer.font) : 14;
+            const int item_h = lh + 8;
+            const int pad = 12;
+            // Recently stored in v.page_prev_btn vars.
+            int bx = viewer.page_prev_btn_x, by = viewer.page_prev_btn_y;
+            int bw = viewer.page_prev_btn_w;
+            int rel_y = my - (by + 6 + lh + 4);  // offset from list start
+            int idx = rel_y / item_h;
+            if (idx >= 0 && idx < (int)viewer.recent_files.size()) {
+              if (load_document(viewer, win, viewer.recent_files[idx].c_str())) {
+                viewer.recent_active = false;
+              }
+              dirty = true;
+              break;
+            }
           }
           // Empty state: click the "Open PDF…" button.
           if (!viewer.doc.loaded() && viewer.open_btn_w > 0 &&
