@@ -270,7 +270,7 @@ struct Viewer {
   std::string sel_text;
   std::vector<nanopdf::TextQuad> sel_quads;  // selected segment bboxes (page coords)
 
-  // Right-side panel: 0 = hidden, 1 = info, 2 = revisions, 3 = debug, 4 = text extraction.
+  // Right-side panel: 0 = hidden, 1 = info, 2 = revisions, 3 = debug, 4 = text extraction, 5 = search results, 6 = settings.
   int right_panel = 0;
   int info_scroll = 0;
 
@@ -756,6 +756,7 @@ void draw_tab(Viewer& v, lvg_canvas_t* c, int x, int w, int y, const char* label
 void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H);
 void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
+void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
                                                 const std::string& q);
 bool load_document(Viewer& v, lui_window_t* win, const char* path);
@@ -1249,6 +1250,33 @@ void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   }
 }
 
+void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
+  const int y0 = kToolbarH;
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
+  if (!v.font) return;
+  const char* hdr = "Settings";
+  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  int y = y0 + lh + 20;
+  auto line = [&](const char* label, const char* val) {
+    if (y + lh > y0 && y < H) {
+      lui_canvas_draw_text(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
+      lui_canvas_draw_text(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
+    }
+    y += lh + 4;
+  };
+  line("Backend:", "LightVG");
+  line("Continuous:", v.scroll_continuous ? "ON (9 toggle)" : "OFF");
+  line("Pages:", std::to_string(v.doc.page_count()).c_str());
+  line("Current:", std::to_string(v.page + 1).c_str());
+  int nannot = (int)(v.markups.size() + v.notes.size() + v.shapes.size() +
+                     v.ink_strokes.size() + v.freetexts.size() + v.image_stamps.size());
+  line("Annotations:", std::to_string(nannot).c_str());
+  line("Cache:", v.doc.page_count() > 0 ? "LRU (6 full, 80 thumb)" : "empty");
+  line("Zoom:", (std::to_string((int)(v.zoom * 100.0 / (96.0 / 72.0))) + "%").c_str());
+  line("Fit mode:", v.fit_width ? "Fit Width" : "Custom");
+  line("Rotation:", (std::to_string(v.rotation) + "\xc2\xb0").c_str());
+}
+
 void draw_right_panel(Viewer& v, lvg_canvas_t* c, int W, int H) {
   const int w = kRightW;
   const int x0 = W - w;
@@ -1262,10 +1290,12 @@ void draw_right_panel(Viewer& v, lvg_canvas_t* c, int W, int H) {
     draw_revisions_panel(v, c, x0, H);
   else if (v.right_panel == 3)
     draw_debug_panel(v, c, x0, H);
-  else if (v.right_panel == 4)
-    draw_text_panel(v, c, x0, H);
-  else if (v.right_panel == 5)
-    draw_search_panel(v, c, x0, H);
+   else if (v.right_panel == 4)
+     draw_text_panel(v, c, x0, H);
+   else if (v.right_panel == 5)
+     draw_search_panel(v, c, x0, H);
+   else if (v.right_panel == 6)
+     draw_settings_panel(v, c, x0, H);
   lvg_canvas_reset_clip(c);
   lvg_canvas_fill_rect(c, x0, y0, 1, std::max(0, H - y0), kToolbarLine);
 }
@@ -1401,19 +1431,25 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     }
 
     if (rp && rp->valid()) {
-      // In continuous scroll mode, prefetch all visible pages.
+      // In continuous scroll mode, only render visible pages.
       if (v.scroll_continuous) {
         int n = v.doc.page_count();
-        double pgap = 12;
-      for (int pi = 0; pi < n; ++pi) {
+        double gap = 12.0;
+        double scroll_top = v.scroll_y;
+        double scroll_bot = v.scroll_y + content_h;
+        for (int pi = 0; pi < n; ++pi) {
           double pw = 0, ph = 0;
           v.doc.page_size_points(pi, &pw, &ph);
           if (v.rotation == 90 || v.rotation == 270) std::swap(pw, ph);
-          float pzoom = fit_width_zoom(v, content_w);
-          if (!v.fit_width && pi == v.page) pzoom = v.zoom;
-          float render_scale = std::max(kMinZoom, pzoom);
-          v.doc.render(pi, render_scale);  // ensure cached
+          float pz = v.fit_width ? fit_width_zoom(v, content_w) : v.zoom;
+          float rs = std::max(kMinZoom, pz);
+          double page_h = ph * rs;
+          double page_top = pi * (gap + 0); // rough estimate; actual calc in render loop
+          (void)page_top;
+          // Only render if page is potentially visible.
+          // We'll let the render loop do precise culling.
         }
+        // Just render the visible pages during the main draw loop below.
         v.prefetched_epoch = v.render_epoch;
       } else {
         prefetch_adjacent_previews(v, preview_scale);
@@ -2009,7 +2045,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         "Shift+N/P  next/prev bookmark   Ctrl+arrows fine scroll",
         "<- -> j k  page      p NN Enter   go to page",
         "Home/End first/last  + - 0 1 f    zoom / fit",
-        "b sidebar  t pages   i info       r revisions  g debug",
+        "b sidebar  t pages   i info       r revisions  g debug  ` settings",
         "[ ] rotate           s screenshot  e export    . bookmark",
         "drag select  Ctrl+C copy  Ctrl+D delete page  Ctrl+F search results",
         "Ctrl+Shift+C copy all page text  Ctrl+Shift+Up/Down reorder pages",
@@ -4638,6 +4674,10 @@ int main(int argc, char** argv) {
               viewer.toast = "Enter image path, or Enter to browse:";
               dirty = true;
             }
+          } else if (ch == '`') {
+            viewer.right_panel = (viewer.right_panel == 6) ? 0 : 6;
+            viewer.info_scroll = 0;
+            dirty = true;
           } else if (ch == '?') {
             viewer.show_help = !viewer.show_help;
             dirty = true;
