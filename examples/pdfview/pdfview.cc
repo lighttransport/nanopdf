@@ -5136,19 +5136,39 @@ int main(int argc, char** argv) {
                   dirty = true;
                 }
               } else if (viewer.sidebar_mode == 3) {
-                // Files tab: click to extract.
+                // Files tab: click to extract embedded file.
                 int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
                 if (row >= 0 && row < (int)viewer.embedded_files.size()) {
-                  const auto& f = viewer.embedded_files[row];
-                  std::string out = f.name;
-                  size_t slash = out.find_last_of('/');
-                  if (slash != std::string::npos) out = out.substr(slash + 1);
-                  viewer.toast = std::string("Extracting: ") + out + "  (obj " +
-                                 std::to_string(f.obj_num) + ")";
-                  // For now, we just show the obj number. Full extraction would
-                  // need stream reading. printf the info for debugging.
-                  std::printf("pdfview: extract '%s' obj=%u size=%lld\n",
-                              f.name.c_str(), f.obj_num, (long long)f.size);
+                  const auto& fe = viewer.embedded_files[row];
+                  std::string out_name = fe.name;
+                  size_t slash = out_name.find_last_of('/');
+                  if (slash != std::string::npos) out_name = out_name.substr(slash + 1);
+                  // Resolve the stream object.
+                  const nanopdf::Pdf* pdf = viewer.doc.pdf();
+                  if (pdf && fe.obj_num > 0) {
+                    nanopdf::ResolvedObject ro = pdf->load_object(fe.obj_num, 0);
+                    if (ro.success && ro.value.type == nanopdf::Value::STREAM) {
+                      nanopdf::DecodedStream ds = nanopdf::decode_stream(*pdf, ro.value);
+                      if (ds.success && !ds.data.empty()) {
+                        std::string out_path = out_name;
+                        FILE* fout = std::fopen(out_path.c_str(), "wb");
+                        if (fout) {
+                          std::fwrite(ds.data.data(), 1, ds.data.size(), fout);
+                          std::fclose(fout);
+                          viewer.toast = std::string("Extracted: ") + out_path +
+                                         " (" + std::to_string(ds.data.size()) + " bytes)";
+                          std::printf("pdfview: extracted '%s' -> %s (%zu bytes)\n",
+                                      fe.name.c_str(), out_path.c_str(), ds.data.size());
+                        } else {
+                          viewer.toast = "Cannot write: " + out_path;
+                        }
+                      } else {
+                        viewer.toast = "Decode failed: " + ds.error;
+                      }
+                    } else {
+                      viewer.toast = "Cannot load stream object " + std::to_string(fe.obj_num);
+                    }
+                  }
                 }
                 dirty = true;
               } else if (viewer.sidebar_mode == 2) {
