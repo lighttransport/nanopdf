@@ -589,7 +589,20 @@ void update_status(Viewer& v) {
       if (std::fabs(v.zoom - fp) < 0.001f) zmode = " \xe2\x86\x95";  // ↕ for fit-page
     }
   }
-  std::snprintf(v.status, sizeof(v.status), "%s%s%s    %s%d / %d    %d%%%s    LightVG%s",
+  // Current annotation mode indicator.
+  const char* mode = "";
+  if (v.shape_placing) {
+    mode = v.shape_kind == Viewer::ShapeKind::Rectangle ? " [Rect]"
+         : v.shape_kind == Viewer::ShapeKind::Oval ? " [Oval]"
+         : v.shape_kind == Viewer::ShapeKind::Line ? " [Line]"
+         : v.shape_kind == Viewer::ShapeKind::Arrow ? " [Arrow]"
+         : " [Shape]";
+  } else if (v.ink_drawing) mode = " [Ink]";
+  else if (v.redact_mode) mode = " [Redact]";
+  else if (v.note_placing) mode = " [Note]";
+  else if (v.freetext_placing) mode = " [Text]";
+  else if (v.stamp_placing) mode = " [Stamp]";
+  std::snprintf(v.status, sizeof(v.status), "%s%s%s    %s%d / %d    %d%%%s    LightVG%s%s",
                 v.title.empty() ? "(no document)" : v.title.c_str(),
                 section.empty() ? "" : " > ",
                 section.empty() ? "" : section.c_str(),
@@ -597,7 +610,8 @@ void update_status(Viewer& v) {
                 v.doc.loaded() ? v.page + 1 : 0, v.doc.page_count(),
                 (int)std::lround(v.zoom * 100.0f / (96.0f / 72.0f)),
                 zmode,
-                nannot > 0 ? "  \xe2\x9c\x8f" : "");
+                nannot > 0 ? "  \xe2\x9c\x8f" : "",
+                mode);
 }
 
 // The sidebar is shown for any loaded document (thumbnails always apply); the
@@ -4390,6 +4404,60 @@ int main(int argc, char** argv) {
             dirty = true;
             break;
           }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT) && (k == 'D' || k == 'd')) {
+            // Ctrl+Shift+D: Duplicate selected annotation.
+            if (viewer.anno_sel >= 0) {
+              int tidx = 0, target = viewer.anno_sel;
+              for (const auto& m : viewer.markups) {
+                if (tidx == target) {
+                  Viewer::Markup cp = m;
+                  viewer.markups.push_back(cp);
+                  viewer.undo_stack.push_back({Viewer::AnnoMarkup, viewer.markups.size() - 1});
+                  viewer.redo_stack.clear();
+                  viewer.anno_sel = (int)(viewer.markups.size() - 1 + viewer.notes.size() +
+                     viewer.shapes.size() + viewer.ink_strokes.size() + viewer.freetexts.size() +
+                     viewer.image_stamps.size()) - 1;
+                  viewer.toast = "Annotation duplicated";
+                  dirty = true; break;
+                } ++tidx;
+              }
+              if (!dirty) {
+                for (const auto& n : viewer.notes) { if (tidx == target) break; ++tidx; }
+                if (!dirty) {
+                  for (const auto& s : viewer.shapes) {
+                    if (tidx == target) {
+                      Viewer::ShapeAnno cp = s;
+                      viewer.shapes.push_back(cp);
+                      viewer.undo_stack.push_back({Viewer::AnnoShape, viewer.shapes.size() - 1});
+                      viewer.redo_stack.clear();
+                      viewer.anno_sel = (int)(viewer.markups.size() + viewer.notes.size() +
+                         viewer.shapes.size() - 1 + viewer.ink_strokes.size() +
+                         viewer.freetexts.size() + viewer.image_stamps.size()) - 1;
+                      viewer.toast = "Annotation duplicated";
+                      dirty = true; break;
+                    } ++tidx;
+                  }
+                }
+                if (!dirty) {
+                  for (const auto& ik : viewer.ink_strokes) {
+                    if (tidx == target) {
+                      viewer.ink_strokes.push_back(ik);
+                      viewer.undo_stack.push_back({Viewer::AnnoInk, viewer.ink_strokes.size() - 1});
+                      viewer.redo_stack.clear();
+                      viewer.anno_sel = (int)(viewer.markups.size() + viewer.notes.size() +
+                         viewer.shapes.size() + viewer.ink_strokes.size() - 1 +
+                         viewer.freetexts.size() + viewer.image_stamps.size()) - 1;
+                      viewer.toast = "Annotation duplicated";
+                      dirty = true; break;
+                    } ++tidx;
+                  }
+                }
+              }
+            } else {
+              viewer.toast = "Select an annotation first (Tab or Marks tab)";
+            }
+            if (dirty) break;
+          }
           if ((event.data.key.mods & LUI_MOD_CTRL) && (event.data.key.mods & LUI_MOD_SHIFT) && (k == 'A' || k == 'A')) {
             // Ctrl+Shift+A: Clear all annotations.
             int n = (int)(viewer.markups.size() + viewer.notes.size() +
@@ -4666,6 +4734,32 @@ int main(int argc, char** argv) {
           } else if (k == LUI_KEY_DOWN) {
             viewer.scroll_y += scroll_step;
             dirty = true;
+          } else if (k == LUI_KEY_TAB) {
+            // Tab: cycle to next annotation on the current page.
+            // Build list of annotation indices on the current page.
+            std::vector<int> on_page;
+            int idx = 0;
+            for (const auto& m : viewer.markups) { if (m.page == viewer.page) on_page.push_back(idx); ++idx; }
+            for (const auto& n : viewer.notes) { if (n.page == viewer.page) on_page.push_back(idx); ++idx; }
+            for (const auto& s : viewer.shapes) { if (s.page == viewer.page) on_page.push_back(idx); ++idx; }
+            for (const auto& ik : viewer.ink_strokes) { if (ik.page == viewer.page) on_page.push_back(idx); ++idx; }
+            for (const auto& ft : viewer.freetexts) { if (ft.page == viewer.page) on_page.push_back(idx); ++idx; }
+            for (size_t i = 0; i < viewer.image_stamps.size(); ++i) { if (viewer.image_stamps[i].page == viewer.page) on_page.push_back(idx); ++idx; }
+            if (!on_page.empty()) {
+              int cur = -1;
+              for (size_t i = 0; i < on_page.size(); ++i) {
+                if (on_page[i] == viewer.anno_sel) { cur = (int)i; break; }
+              }
+              bool shift_tab = (event.data.key.mods & LUI_MOD_SHIFT);
+              int next = shift_tab ? (cur <= 0 ? (int)on_page.size() - 1 : cur - 1)
+                                   : (cur + 1) % (int)on_page.size();
+              viewer.anno_sel = on_page[next];
+              viewer.show_sidebar = true;
+              viewer.sidebar_mode = 2;  // Switch to Marks tab
+              viewer.toast = "Annotation " + std::to_string(viewer.anno_sel) +
+                             "  ·  Tab next  ·  Shift+Tab prev";
+              dirty = true;
+            }
           }
           break;
         }
