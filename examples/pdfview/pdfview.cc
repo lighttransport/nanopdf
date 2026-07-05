@@ -325,6 +325,9 @@ struct Viewer {
 
   bool show_help = false;  // keybinding help overlay
   bool reading_mode = false;  // hide chrome for distraction-free reading
+  bool presentation_mode = false;
+  uint64_t presentation_next_ms = 0;
+  int presentation_interval = 3;  // seconds per slide
 
   // View rotation in degrees clockwise (0/90/180/270), applied to all pages.
   int rotation = 0;
@@ -4019,6 +4022,20 @@ int main(int argc, char** argv) {
         viewer.pending_full_at_ms > 0 && viewer.pending_full_at_ms <= now) {
       dirty = true;
     }
+    // Presentation mode: auto-advance pages.
+    if (viewer.presentation_mode && !viewer.export_active &&
+        viewer.presentation_next_ms > 0 && viewer.presentation_next_ms <= now) {
+      int next = viewer.page + 1;
+      if (next < viewer.doc.page_count()) {
+        go_to_page(viewer, next);
+        viewer.presentation_next_ms = now + viewer.presentation_interval * 1000;
+      } else {
+        // Loop back to start.
+        go_to_page(viewer, 0);
+        viewer.presentation_next_ms = now + viewer.presentation_interval * 1000;
+      }
+      dirty = true;
+    }
     if (dirty) continue;
 
     lui_event_t event;
@@ -4369,6 +4386,19 @@ int main(int argc, char** argv) {
             dirty = true;
             break;
           }
+          if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'p' || k == 'P')) {
+            // Ctrl+P: Toggle presentation mode (auto-advance pages).
+            viewer.presentation_mode = !viewer.presentation_mode;
+            if (viewer.presentation_mode) {
+              viewer.reading_mode = true;
+              viewer.presentation_next_ms = now_ms() + viewer.presentation_interval * 1000;
+              viewer.toast = "Presentation  ·  +/- speed  ·  Esc stop";
+            } else {
+              viewer.reading_mode = false;
+            }
+            dirty = true;
+            break;
+          }
           if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'e' || k == 'E') &&
               !(event.data.key.mods & LUI_MOD_SHIFT)) {
             // Ctrl+E: Encrypt/save with password protection.
@@ -4650,14 +4680,26 @@ int main(int argc, char** argv) {
             }
             dirty = true;
           } else if (ch == '+' || ch == '=') {
-            viewer.fit_width = false;
-            viewer.zoom = clampf(viewer.zoom * kZoomStep, kMinZoom, kMaxZoom);
-            schedule_page_render(viewer);
+            if (viewer.presentation_mode) {
+              viewer.presentation_interval = std::max(1, viewer.presentation_interval - 1);
+              viewer.presentation_next_ms = now_ms() + viewer.presentation_interval * 1000;
+              viewer.toast = "Presentation speed: " + std::to_string(viewer.presentation_interval) + "s";
+            } else {
+              viewer.fit_width = false;
+              viewer.zoom = clampf(viewer.zoom * kZoomStep, kMinZoom, kMaxZoom);
+              schedule_page_render(viewer);
+            }
             dirty = true;
           } else if (ch == '-' || ch == '_') {
-            viewer.fit_width = false;
-            viewer.zoom = clampf(viewer.zoom / kZoomStep, kMinZoom, kMaxZoom);
-            schedule_page_render(viewer);
+            if (viewer.presentation_mode) {
+              viewer.presentation_interval = std::min(30, viewer.presentation_interval + 1);
+              viewer.presentation_next_ms = now_ms() + viewer.presentation_interval * 1000;
+              viewer.toast = "Presentation speed: " + std::to_string(viewer.presentation_interval) + "s";
+            } else {
+              viewer.fit_width = false;
+              viewer.zoom = clampf(viewer.zoom / kZoomStep, kMinZoom, kMaxZoom);
+              schedule_page_render(viewer);
+            }
             dirty = true;
           } else if (ch == '9') {
             // Toggle continuous scroll mode.
