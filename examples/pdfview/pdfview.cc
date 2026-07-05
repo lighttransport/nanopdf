@@ -168,6 +168,16 @@ struct Viewer {
   std::vector<std::string> all_match_texts;  // snippet text for each match (populated lazily)
   bool search_all_done = false;   // true once all-match search is complete (reset on query change)
 
+  // Embedded files / attachments.
+  struct EmbeddedFile {
+    std::string name;
+    std::string desc;
+    int64_t size = 0;
+    uint32_t obj_num = 0;
+  };
+  std::vector<EmbeddedFile> embedded_files;
+  bool embedded_files_loaded = false;
+
   // Text-markup annotations created this session (page + page-space quads).
   struct Markup {
     int page;
@@ -754,6 +764,8 @@ void draw_tab(Viewer& v, lvg_canvas_t* c, int x, int w, int y, const char* label
 }
 
 void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H);
+void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H);
+void load_embedded_files(Viewer& v);
 void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
@@ -768,18 +780,21 @@ void draw_sidebar(Viewer& v, lvg_canvas_t* c, int H) {
   lvg_canvas_set_clip(c, &clip);
   lvg_canvas_fill_rect(c, 0, y0, sb_w, h, kSidebarBg);
 
-  // Tab bar: Outline | Pages | Marks.
-  const int third = sb_w / 3;
-  draw_tab(v, c, 0, third, y0, "Outline", v.sidebar_mode == 0, true);
-  draw_tab(v, c, third, third, y0, "Pages", v.sidebar_mode == 1, true);
-  int nm = (int)(v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size());
+  // Tab bar: Outline | Pages | Marks | Files.
+  const int qw = sb_w / 4;
+  draw_tab(v, c, qw * 0, qw, y0, "Outline", v.sidebar_mode == 0, true);
+  draw_tab(v, c, qw * 1, qw, y0, "Pages", v.sidebar_mode == 1, true);
+  int nm = (int)(v.markups.size() + v.notes.size() + v.shapes.size() +
+                 v.ink_strokes.size() + v.freetexts.size() + v.image_stamps.size());
   char marks_label[32];
   if (nm > 0)
     std::snprintf(marks_label, sizeof(marks_label), "Marks(%d)", nm);
   else
     std::snprintf(marks_label, sizeof(marks_label), "Marks");
-  draw_tab(v, c, third * 2, sb_w - third * 2, y0, marks_label,
-           v.sidebar_mode == 2, nm > 0);
+  draw_tab(v, c, qw * 2, qw, y0, marks_label, v.sidebar_mode == 2, nm > 0);
+  int nf = (int)v.embedded_files.size();
+  draw_tab(v, c, qw * 3, sb_w - qw * 3, y0, "Files",
+           v.sidebar_mode == 3, nf > 0);
 
   const int panel_y = sidebar_panel_y();
   lvg_rect_t pclip = lvg_rect_make(0, panel_y, sb_w, std::max(0, H - panel_y));
@@ -788,12 +803,46 @@ void draw_sidebar(Viewer& v, lvg_canvas_t* c, int H) {
     draw_outline_panel(v, c, panel_y, H);
   else if (v.sidebar_mode == 1)
     draw_thumb_panel(v, c, panel_y, H);
-  else
+  else if (v.sidebar_mode == 2)
     draw_marks_panel(v, c, panel_y, H);
+  else
+    draw_files_panel(v, c, panel_y, H);
   lvg_canvas_reset_clip(c);
 
   lvg_canvas_fill_rect(c, 0, panel_y - 1, sb_w, 1, kToolbarLine);  // tab sep
   lvg_canvas_fill_rect(c, sb_w - 1, y0, 1, h, kToolbarLine);       // divider
+}
+
+void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
+  if (!v.embedded_files_loaded) load_embedded_files(v);
+  const int lh = v.font ? lui_font_line_height(v.font) : 14;
+  const int row_h = kRowH;
+  int nfiles = (int)v.embedded_files.size();
+  if (nfiles == 0) {
+    if (v.font) {
+      const char* msg = v.embedded_files_loaded ? "No embedded files" : "Loading...";
+      lui_canvas_draw_text(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
+                           v.font, kTextDim);
+    }
+    return;
+  }
+  int avail = std::max(0, H - panel_y);
+  v.sidebar_scroll = clampi(v.sidebar_scroll, 0, std::max(0, nfiles * row_h - avail));
+  for (int i = 0; i < nfiles; ++i) {
+    int ry = panel_y + i * row_h - v.sidebar_scroll;
+    if (ry + row_h <= panel_y || ry >= H) continue;
+    const auto& f = v.embedded_files[i];
+    if (v.font) {
+      char buf[192];
+      std::string sz;
+      if (f.size >= 1048576) sz = std::to_string(f.size / 1048576) + " MB";
+      else if (f.size >= 1024) sz = std::to_string(f.size / 1024) + " KB";
+      else sz = std::to_string(f.size) + " B";
+      std::snprintf(buf, sizeof(buf), "%s  (%s)", f.name.c_str(), sz.c_str());
+      lui_canvas_draw_text(c, 12, ry + (row_h - lh) / 2, buf,
+                           (int)std::strlen(buf), v.font, kSidebarText);
+    }
+  }
 }
 
 void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
@@ -2046,6 +2095,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         "<- -> j k  page      p NN Enter   go to page",
         "Home/End first/last  + - 0 1 f    zoom / fit",
         "b sidebar  t pages   i info       r revisions  g debug  ` settings",
+        "sidebar: Outline | Pages | Marks | Files tabs",
         "[ ] rotate           s screenshot  e export    . bookmark",
         "drag select  Ctrl+C copy  Ctrl+D delete page  Ctrl+F search results",
         "Ctrl+Shift+C copy all page text  Ctrl+Shift+Up/Down reorder pages",
@@ -2346,6 +2396,90 @@ bool reorder_pages(Viewer& v, lui_window_t* win, const std::vector<int>& new_ord
   std::fclose(f);
   // Load the reordered document.
   return load_document(v, win, tmp.c_str());
+}
+
+// Walk a name tree array (pairs of string, Value) looking for file specs.
+void collect_embedded_files(const nanopdf::Value& arr, std::vector<Viewer::EmbeddedFile>& files) {
+  if (arr.array.size() < 2) return;
+  for (size_t i = 0; i + 1 < arr.array.size(); i += 2) {
+    std::string fname;
+    if (!arr.array[i].str.empty()) fname = arr.array[i].str;
+    else if (!arr.array[i].name.empty()) fname = arr.array[i].name;
+    const auto& val = arr.array[i + 1];
+    if (val.type != nanopdf::Value::DICTIONARY) continue;
+    uint32_t obj_num = 0;
+    int64_t fsize = 0;
+    std::string desc;
+    for (const auto& kv : val.dict) {
+      std::string key = kv.first;
+      if (key.empty()) continue;
+      if (key[0] == '/') key = key.substr(1);
+      if (key == "EF") {
+        for (const auto& ef : kv.second.dict) {
+          std::string efkey = ef.first;
+          if (!efkey.empty() && efkey[0] == '/') efkey = efkey.substr(1);
+          if (efkey == "F" || efkey == "UF") {
+            if (ef.second.type == nanopdf::Value::REFERENCE) {
+              obj_num = ef.second.ref_object_number;
+            }
+          }
+          if (efkey == "Params") {
+            for (const auto& p : ef.second.dict) {
+              std::string pk = p.first;
+              if (!pk.empty() && pk[0] == '/') pk = pk.substr(1);
+              if (pk == "Size") fsize = (int64_t)p.second.number;
+            }
+          }
+        }
+      }
+      if (key == "Desc" && !kv.second.str.empty()) desc = kv.second.str;
+      if ((key == "UF" || key == "F") && fname.empty() && !kv.second.str.empty())
+        fname = kv.second.str;
+    }
+    if (!fname.empty()) {
+      Viewer::EmbeddedFile ef;
+      ef.name = fname;
+      ef.desc = desc;
+      ef.size = fsize;
+      ef.obj_num = obj_num;
+      files.push_back(ef);
+    }
+  }
+}
+
+// Recursively walk a name tree node (/Kids or /Names).
+void walk_name_tree(const nanopdf::Value& node, std::vector<Viewer::EmbeddedFile>& files) {
+  if (node.type != nanopdf::Value::DICTIONARY) return;
+  if (node.dict.empty()) return;
+  // Process /Names array.
+  auto nit = node.dict.find("Names");
+  if (nit == node.dict.end()) nit = node.dict.find("/Names");
+  if (nit != node.dict.end() && !nit->second.array.empty()) {
+    collect_embedded_files(nit->second, files);
+  }
+  // Process /Kids array (recursive).
+  auto kit = node.dict.find("Kids");
+  if (kit == node.dict.end()) kit = node.dict.find("/Kids");
+  if (kit != node.dict.end()) {
+    for (const auto& kid : kit->second.array) {
+      walk_name_tree(kid, files);
+    }
+  }
+}
+
+// Parse embedded files from the PDF catalog.
+void load_embedded_files(Viewer& v) {
+  v.embedded_files.clear();
+  v.embedded_files_loaded = true;
+  const nanopdf::Pdf* pdf = v.doc.pdf();
+  if (!pdf) return;
+  // Look for /EmbeddedFiles in the /Names dictionary of the catalog.
+  auto names_it = pdf->catalog.names.find("EmbeddedFiles");
+  if (names_it == pdf->catalog.names.end())
+    names_it = pdf->catalog.names.find("/EmbeddedFiles");
+  if (names_it == pdf->catalog.names.end()) return;
+  walk_name_tree(names_it->second, v.embedded_files);
+  std::printf("pdfview: found %zu embedded file(s)\n", v.embedded_files.size());
 }
 
 // Save flattened: render each page with annotations into a new PDF as images.
@@ -2967,6 +3101,8 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   v.bookmarks.assign(v.doc.page_count(), false);
   v.extract_text.clear();
   v.extract_dirty = true;
+  v.embedded_files_loaded = false;
+  v.embedded_files.clear();
   v.page = 0;
   v.scroll_x = 0;
   v.scroll_y = 0;
@@ -4969,7 +5105,8 @@ int main(int argc, char** argv) {
           const int panel_y = sidebar_panel_y();
           if (content_x > 0 && mx < content_x) {  // sidebar
             if (my >= kToolbarH && my < panel_y) {
-              int tab = (mx < kSidebarW / 3) ? 0 : (mx < kSidebarW * 2 / 3) ? 1 : 2;
+              int qt = kSidebarW / 4;
+              int tab = (mx < qt) ? 0 : (mx < qt * 2) ? 1 : (mx < qt * 3) ? 2 : 3;
               viewer.sidebar_mode = tab;
               dirty = true;
             } else if (my >= panel_y) {
@@ -4998,6 +5135,22 @@ int main(int argc, char** argv) {
                   go_to_page(viewer, row);
                   dirty = true;
                 }
+              } else if (viewer.sidebar_mode == 3) {
+                // Files tab: click to extract.
+                int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
+                if (row >= 0 && row < (int)viewer.embedded_files.size()) {
+                  const auto& f = viewer.embedded_files[row];
+                  std::string out = f.name;
+                  size_t slash = out.find_last_of('/');
+                  if (slash != std::string::npos) out = out.substr(slash + 1);
+                  viewer.toast = std::string("Extracting: ") + out + "  (obj " +
+                                 std::to_string(f.obj_num) + ")";
+                  // For now, we just show the obj number. Full extraction would
+                  // need stream reading. printf the info for debugging.
+                  std::printf("pdfview: extract '%s' obj=%u size=%lld\n",
+                              f.name.c_str(), f.obj_num, (long long)f.size);
+                }
+                dirty = true;
               } else if (viewer.sidebar_mode == 2) {
                 int total = (int)(viewer.markups.size() + viewer.notes.size() + viewer.shapes.size() + viewer.ink_strokes.size() + viewer.freetexts.size() + viewer.image_stamps.size());
                 int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
