@@ -267,6 +267,8 @@ const fitModeBtn = document.getElementById('fit-mode-btn');
 const rotateBtn = document.getElementById('rotate-btn');
 const canvasScroll = document.getElementById('canvas-scroll');
 const exportBtn = document.getElementById('export-btn');
+const dietBtn = document.getElementById('diet-btn');
+const dietMode = document.getElementById('diet-mode');
 const protectExport = document.getElementById('protect-export');
 const exportPasswordForm = document.getElementById('export-password-form');
 const exportPassword = document.getElementById('export-password');
@@ -2022,6 +2024,8 @@ function updateExportButton() {
   exportOwnerPassword.disabled = !passwordEnabled;
 
   exportBtn.disabled = !hasSelection;
+  if (dietBtn) dietBtn.disabled = !(docLoaded && Module && Module._nanopdf_diet_pdf);
+  if (dietMode) dietMode.disabled = dietBtn ? dietBtn.disabled : true;
   exportBtn.classList.toggle('has-selection', hasSelection);
   exportBtn.textContent = hasSelection
     ? `Export (${selectedPages.size})`
@@ -6324,6 +6328,31 @@ renderBtn.addEventListener('click', renderCurrentPage);
 backendToggleBtn.addEventListener('click', switchRenderBackend);
 extractBtn.addEventListener('click', extractText);
 exportBtn.addEventListener('click', exportSelectedPages);
+if (dietBtn) {
+  dietBtn.addEventListener('click', async () => {
+    if (!currentPdfBytes || !Module._nanopdf_diet_pdf) {
+      setStatus('Diet requires rebuilding the nanopdf WASM module', true);
+      return;
+    }
+    showLoading('Dieting PDF...');
+    await new Promise(r => setTimeout(r, 30));
+    try {
+      const mode = dietMode ? Number(dietMode.value) : 0;
+      if (Module._nanopdf_diet_pdf(mode, 150, 75) !== 1) {
+        throw new Error(wasmLastError() || 'PDF diet failed');
+      }
+      const outPtr = Module._nanopdf_export_get_buffer();
+      const outSize = Module._nanopdf_export_get_size();
+      const bytes = new Uint8Array(Module.HEAPU8.buffer, outPtr, outSize).slice();
+      downloadPdfBytes(bytes, 'dieted', []);
+      setOperationStatus(`Dieted PDF: ${(currentPdfBytes.length / 1048576).toFixed(1)} → ${(bytes.length / 1048576).toFixed(1)} MiB`, 'success');
+    } catch (err) {
+      setStatus('Diet error: ' + err.message, true);
+    } finally {
+      hideLoading();
+    }
+  });
+}
 protectExport.addEventListener('change', updateExportButton);
 exportPasswordForm.addEventListener('submit', (e) => {
   e.preventDefault();

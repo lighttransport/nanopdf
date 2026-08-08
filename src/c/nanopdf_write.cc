@@ -2309,6 +2309,92 @@ nanopdf_status copy_output_buffer(
 
 extern "C" {
 
+void nanopdf_default_diet_options(nanopdf_diet_options* options) {
+  if (!options) return;
+  options->mode = NANOPDF_DIET_STRUCTURAL;
+  options->max_image_dpi = 150;
+  options->jpeg_quality = 75;
+  options->optimize_images = 1;
+}
+
+nanopdf_status nanopdf_pdf_diet_memory(
+    nanopdf_context* context,
+    const void* data,
+    size_t size,
+    const nanopdf_diet_options* options,
+    void** out_data,
+    size_t* out_size) {
+  if (!context || !out_data || !out_size || !data || size == 0) {
+    return set_error(context, NANOPDF_STATUS_INVALID_ARGUMENT,
+                     "invalid PDF diet arguments");
+  }
+
+  nanopdf::Pdf pdf;
+  nanopdf_status parsed = parse_pdf_from_memory(
+      context, data, size, &pdf, "PDF data is empty", "failed to parse PDF");
+  if (parsed != NANOPDF_STATUS_OK) return parsed;
+
+  nanopdf_diet_options defaults;
+  nanopdf_default_diet_options(&defaults);
+  const nanopdf_diet_options& c_options = options ? *options : defaults;
+  nanopdf::PdfDietOptions cpp_options;
+  cpp_options.mode = c_options.mode == NANOPDF_DIET_VISUAL_FLATTEN
+                         ? nanopdf::PdfDietMode::VisualFlatten
+                         : nanopdf::PdfDietMode::Structural;
+  cpp_options.max_image_dpi = c_options.max_image_dpi ? c_options.max_image_dpi : 150;
+  cpp_options.jpeg_quality = c_options.jpeg_quality > 0 ? c_options.jpeg_quality : 75;
+  cpp_options.optimize_images = c_options.optimize_images != 0;
+
+  std::vector<uint8_t> rewritten;
+  nanopdf::WriteResult result =
+      nanopdf::diet_pdf(pdf, cpp_options, rewritten, nullptr);
+  if (!result.success) return set_write_error(context, result, NANOPDF_STATUS_UNSUPPORTED);
+  nanopdf_status copied = copy_output_buffer(context, rewritten, out_data, out_size);
+  if (copied != NANOPDF_STATUS_OK) return copied;
+  return clear_success(context);
+}
+
+nanopdf_status nanopdf_pdf_diet_file(
+    nanopdf_context* context,
+    const char* input_path,
+    const char* output_path,
+    const nanopdf_diet_options* options) {
+  if (!context || !input_path || !output_path) {
+    return set_error(context, NANOPDF_STATUS_INVALID_ARGUMENT,
+                     "invalid PDF diet file arguments");
+  }
+  std::ifstream input(input_path, std::ios::binary | std::ios::ate);
+  if (!input) return set_error(context, NANOPDF_STATUS_IO_ERROR,
+                               "failed to open PDF diet input");
+  std::streamsize length = input.tellg();
+  if (length <= 0) return set_error(context, NANOPDF_STATUS_IO_ERROR,
+                                    "PDF diet input is empty");
+  input.seekg(0, std::ios::beg);
+  std::vector<uint8_t> bytes(static_cast<size_t>(length));
+  if (!input.read(reinterpret_cast<char*>(bytes.data()), length)) {
+    return set_error(context, NANOPDF_STATUS_IO_ERROR,
+                     "failed to read PDF diet input");
+  }
+
+  void* rewritten = nullptr;
+  size_t rewritten_size = 0;
+  nanopdf_status status = nanopdf_pdf_diet_memory(
+      context, bytes.data(), bytes.size(), options, &rewritten, &rewritten_size);
+  if (status != NANOPDF_STATUS_OK) return status;
+  std::ofstream output(output_path, std::ios::binary);
+  if (!output) {
+    nanopdf_free(context, rewritten);
+    return set_error(context, NANOPDF_STATUS_IO_ERROR,
+                     "failed to open PDF diet output");
+  }
+  output.write(reinterpret_cast<const char*>(rewritten),
+               static_cast<std::streamsize>(rewritten_size));
+  nanopdf_free(context, rewritten);
+  if (!output) return set_error(context, NANOPDF_STATUS_IO_ERROR,
+                                "failed to write PDF diet output");
+  return clear_success(context);
+}
+
 nanopdf_status nanopdf_writer_create(
     nanopdf_context* context,
     nanopdf_writer** out_writer) {

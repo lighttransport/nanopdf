@@ -172,6 +172,8 @@ set(NANOPDF_SOURCES
   src/form-manipulation.cc
   src/document-structure.cc
   src/pdf-writer.cc
+  src/font-subsetter.cc
+  src/pdf-diet.cc
   src/pdf-content-scan.c
   src/third_party/stb_image_impl.cc
   src/third_party/stb_image_write_impl.cc

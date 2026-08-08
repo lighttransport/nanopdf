@@ -1983,6 +1983,31 @@ uint8_t* nanopdf_export_get_buffer() {
   return g_output_buffer.data();
 }
 
+// Diet the currently loaded document while preserving reachable structure.
+// Visual flattening remains available through nanopdf_export_pdf(), which is
+// the existing renderer-backed export path used by the viewer.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_diet_pdf(int mode, int max_image_dpi, int jpeg_quality) {
+  if (!g_pdf) {
+    g_last_error = "No PDF loaded";
+    return 0;
+  }
+  nanopdf::PdfDietOptions options;
+  options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
+                           : nanopdf::PdfDietMode::Structural;
+  options.max_image_dpi = max_image_dpi > 0 ? static_cast<uint32_t>(max_image_dpi) : 150;
+  options.jpeg_quality = jpeg_quality > 0 ? jpeg_quality : 75;
+  g_output_buffer.clear();
+  nanopdf::WriteResult result =
+      nanopdf::diet_pdf(*g_pdf, options, g_output_buffer, nullptr);
+  if (!result.success) {
+    g_last_error = result.error;
+    g_output_buffer.clear();
+    return 0;
+  }
+  return 1;
+}
+
 // Get export buffer size
 EMSCRIPTEN_KEEPALIVE
 size_t nanopdf_export_get_size() {

@@ -41,6 +41,9 @@ nanopdf_sources = files(
   'src/form-manipulation.cc',
   'src/document-structure.cc',
   'src/pdf-writer.cc',
+  'src/font-subsetter.cc',
+  'src/pdf-diet.cc',
+  'src/render-backend.cc',
   'src/font-provider.cc',
   # Embedded third-party (stb, miniz)
   'src/third_party/stb_image_impl.cc',
@@ -141,6 +144,7 @@ nanopdf_c_sources = files(
   'src/c/nanopdf_basic_document.c',
   'src/c/nanopdf_basic_layout.c',
   'src/c/nanopdf_c_api.c',
+  'src/c/nanopdf_write.cc',
   'src/third_party/miniz.c',
 )
 nanopdf_c_bridge_cpp_args = []
@@ -173,6 +177,7 @@ endif
 nanopdf_c_lib = static_library('nanopdf-c',
   nanopdf_c_sources,
   include_directories: nanopdf_c_inc,
+  link_with: nanopdf_lib,
   c_args: opt_cpp_image_bridge ? ['-DNANOPDF_C_USE_CPP_IMAGE_BRIDGE=1'] : [],
   cpp_args: opt_cpp_image_bridge ? ['-DNANOPDF_C_USE_CPP_IMAGE_BRIDGE=1'] + nanopdf_c_bridge_cpp_args : [],
   install: true,
@@ -189,6 +194,7 @@ install_headers(
   'src/c/nanopdf_parse.h',
   'src/c/nanopdf_text.h',
   'src/c/nanopdf_forms.h',
+  'src/c/nanopdf_write.h',
   subdir: 'nanopdf-c',
 )
 

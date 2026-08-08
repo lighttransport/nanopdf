@@ -8,6 +8,7 @@
 set(NANOPDF_INTEGRATION_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_parse_real_pdfs.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/test_text_extraction.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_pdf_diet.cc
 )
 
 add_executable(nanopdf_integration_suite
