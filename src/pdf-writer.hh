@@ -291,6 +291,43 @@ struct ImageData {
   std::vector<uint8_t> extract_rgb() const;
 };
 
+/// Compression-oriented PDF rewrite mode.
+enum class PdfDietMode {
+  Structural,
+  VisualFlatten,
+  /// Alias for callers that want to emphasize the rendered-PDF behavior.
+  Rendered = VisualFlatten,
+};
+
+/// Options for rewriting an existing PDF into a smaller representation.
+struct PdfDietOptions {
+  PdfDietMode mode = PdfDietMode::Structural;
+  uint32_t max_image_dpi = 150;
+  int jpeg_quality = 75;
+  bool optimize_images = true;
+};
+
+/// Statistics collected while dieting a PDF.
+struct PdfDietStats {
+  size_t input_bytes = 0;
+  size_t output_bytes = 0;
+  size_t source_objects = 0;
+  size_t output_objects = 0;
+  size_t rewritten_images = 0;
+  size_t subset_fonts = 0;
+  size_t preserved_images = 0;
+  size_t removed_objects = 0;
+};
+
+/// Rewrite an existing parsed PDF without modifying the source document.
+/// Structural mode preserves reachable PDF features and removes revisions and
+/// unreachable objects. VisualFlatten intentionally keeps only page geometry
+/// and rendered appearance.
+WriteResult diet_pdf(const Pdf& source_pdf,
+                     const PdfDietOptions& options,
+                     std::vector<uint8_t>& output,
+                     PdfDietStats* stats = nullptr);
+
 /// Soft mask configuration for explicit image masks
 struct SoftMaskConfig {
   std::vector<uint8_t> mask_data;  // Grayscale mask (0-255)

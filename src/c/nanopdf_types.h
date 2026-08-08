@@ -36,6 +36,19 @@ typedef enum nanopdf_status {
   NANOPDF_STATUS_NOT_FOUND = 9
 } nanopdf_status;
 
+typedef enum nanopdf_diet_mode {
+  NANOPDF_DIET_STRUCTURAL = 0,
+  NANOPDF_DIET_VISUAL_FLATTEN = 1,
+  NANOPDF_DIET_RENDERED = 1
+} nanopdf_diet_mode;
+
+typedef struct nanopdf_diet_options {
+  nanopdf_diet_mode mode;
+  uint32_t max_image_dpi;
+  int32_t jpeg_quality;
+  int optimize_images;
+} nanopdf_diet_options;
+
 typedef enum nanopdf_info_key {
   NANOPDF_INFO_TITLE = 0,
   NANOPDF_INFO_AUTHOR = 1,

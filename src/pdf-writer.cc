@@ -8,6 +8,7 @@
 #include "nanopdf.hh"
 
 #include "pdf-writer.hh"
+#include "font-subsetter.hh"
 
 #ifdef NANOPDF_USE_MINIZ
 #include "miniz.h"
@@ -7379,6 +7380,11 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
   // Write embedded font objects
   for (auto& ef : impl_->embedded_fonts) {
     const auto& metrics = ef.font_data.metrics;
+    const bool is_cff_font = ef.font_data.data.size() >= 4 &&
+                             ef.font_data.data[0] == 'O' &&
+                             ef.font_data.data[1] == 'T' &&
+                             ef.font_data.data[2] == 'T' &&
+                             ef.font_data.data[3] == 'O';
 
     // If subsetting mode but no chars marked, skip (font unused)
     // For full embedding, always include
@@ -7398,12 +7404,24 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
     // 1. Write FontFile2 stream (TrueType data)
     // ----------------------------------------
     std::vector<uint8_t> font_stream_data = ef.font_data.data;
+    if (ef.embedding == FontEmbedding::Subset && !is_cff_font) {
+      std::set<uint16_t> used_glyphs;
+      for (uint32_t cp : ef.used_chars) {
+        auto it = metrics.char_to_glyph.find(cp);
+        if (it != metrics.char_to_glyph.end()) used_glyphs.insert(it->second);
+      }
+      std::vector<uint8_t> subset;
+      if (subset_truetype_glyf(ef.font_data.data, used_glyphs, &subset)) {
+        font_stream_data = std::move(subset);
+      }
+    }
     std::vector<uint8_t> compressed_font =
         compress_data(font_stream_data.data(), font_stream_data.size());
 
     impl_->write_obj_start(ef.file_obj_id);
     impl_->output << "<<\n";
     impl_->output << "/Filter /FlateDecode\n";
+    if (is_cff_font) impl_->output << "/Subtype /OpenType\n";
     std::vector<uint8_t> encrypted_font_stream =
         impl_->prepare_stream_data(ef.file_obj_id, compressed_font);
     impl_->output << "/Length " << encrypted_font_stream.size() << "\n";
@@ -7468,7 +7486,8 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
     impl_->output << "/CapHeight " << static_cast<int>(metrics.cap_height * scale) << "\n";
     impl_->output << "/XHeight " << static_cast<int>(metrics.x_height * scale) << "\n";
     impl_->output << "/StemV " << static_cast<int>(metrics.stem_v * scale) << "\n";
-    impl_->output << "/FontFile2 " << ef.file_obj_id << " 0 R\n";
+    impl_->output << (is_cff_font ? "/FontFile3 " : "/FontFile2 ")
+                  << ef.file_obj_id << " 0 R\n";
     impl_->output << ">>\n";
     impl_->write_obj_end();
 
@@ -7503,7 +7522,8 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
     impl_->write_obj_start(ef.descendant_obj_id);
     impl_->output << "<<\n";
     impl_->output << "/Type /Font\n";
-    impl_->output << "/Subtype /CIDFontType2\n";
+    impl_->output << (is_cff_font ? "/Subtype /CIDFontType0\n"
+                                  : "/Subtype /CIDFontType2\n");
     impl_->output << "/BaseFont /" << base_font_name << "\n";
     impl_->output << "/CIDSystemInfo <<\n";
     impl_->output << "  /Registry (Adobe)\n";

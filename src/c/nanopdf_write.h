@@ -25,6 +25,22 @@ nanopdf_status nanopdf_writer_import_pages_from_memory(
     const int32_t* page_indices,
     size_t page_index_count,
     int32_t* out_imported_page_count);
+
+/// Rewrite a complete PDF into a compact representation. The returned buffer
+/// is owned by the context and must be released with nanopdf_free().
+nanopdf_status nanopdf_pdf_diet_memory(
+    nanopdf_context* context,
+    const void* data,
+    size_t size,
+    const nanopdf_diet_options* options,
+    void** out_data,
+    size_t* out_size);
+
+nanopdf_status nanopdf_pdf_diet_file(
+    nanopdf_context* context,
+    const char* input_path,
+    const char* output_path,
+    const nanopdf_diet_options* options);
 nanopdf_status nanopdf_writer_has_existing_pdf(
     nanopdf_writer* writer,
     int* out_has_existing_pdf);
