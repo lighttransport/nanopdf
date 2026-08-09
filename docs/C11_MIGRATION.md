@@ -117,6 +117,14 @@ page-label count and annotation totals all match the C++ core on `data/*.pdf`;
   from the pure-C build.
 - **Exit:** visual-regression (LightVG) parity within the existing ink-ratio thresholds.
 
+**Status: image decode started.** The stream filter set is complete:
+`FlateDecode`, `ASCII85`, `ASCIIHex`, `LZW`, `RunLength`, `CCITTFaxDecode`
+(Group 3/4, `npdf-ccitt`, byte-identical to the reference) and `DCTDecode`
+(`npdf-dct` via stb_image, byte-identical to the C API decoder). Image XObject
+extraction (`npdf-image`) resolves images recursively through Form XObjects,
+applies `/Decode` and converts DeviceGray/RGB/CMYK + Indexed to 8-bit RGB
+(verified pixel-exact on dcsdd DCT figures). JBIG2/JPX and rendering remain.
+
 ### Phase 5 — Writer & higher-level features
 - `pdf-writer` (creation + incremental updates), `PageBuilder`, forms (fill / FDF), the full
   annotation hierarchy, document structure / outlines, and signatures (on `ncrypto` CMS /
