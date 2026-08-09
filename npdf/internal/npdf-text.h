@@ -29,6 +29,22 @@ int npdf_page_extract_text(npdf_document *doc, const npdf_value *page_dict,
 int npdf_document_extract_page_text(npdf_document *doc, uint32_t index,
                                     char **out_text, size_t *out_len);
 
+/* --- text runs (position-aware, foundation for layout) --- */
+
+typedef struct {
+  char *text; /* UTF-8 (owned) */
+  double x;   /* text-space x of the run's start */
+  double y;   /* text-space baseline y */
+  double size;
+} npdf_text_run;
+
+void npdf_text_run_destroy(npdf_text_run *run);
+
+/* Extract position-aware text runs for a page (owned array; caller destroys
+ * each run and frees the array). Returns 1 on success. */
+int npdf_page_extract_text_runs(npdf_document *doc, const npdf_value *page_dict,
+                                npdf_text_run **out, uint32_t *count);
+
 #ifdef __cplusplus
 }
 #endif

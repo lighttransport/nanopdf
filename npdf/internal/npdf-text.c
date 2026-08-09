@@ -371,6 +371,13 @@ typedef struct {
   char *out;
   size_t out_len;
   size_t out_cap;
+  /* position-aware runs */
+  npdf_text_run *runs;
+  uint32_t run_count;
+  uint32_t run_cap;
+  double cur_x;
+  double cur_y;
+  int have_pos;
 } npdf_text_state;
 
 static int npdf_text_append(npdf_text_state *st, const char *s, size_t n) {
@@ -389,6 +396,7 @@ static int npdf_text_append(npdf_text_state *st, const char *s, size_t n) {
 }
 
 static int npdf_text_show(npdf_text_state *st, const uint8_t *str, size_t len) {
+  size_t start_len = st->out_len;
   size_t i = 0;
   while (i < len) {
     char buf[8];
@@ -420,6 +428,31 @@ static int npdf_text_show(npdf_text_state *st, const uint8_t *str, size_t len) {
       size_t n = codepoint_utf8(str[i], buf);
       npdf_text_append(st, buf, n);
       i += 1;
+    }
+  }
+  /* record a position-aware run if any text was produced */
+  if (st->out_len > start_len) {
+    if (st->run_count >= st->run_cap) {
+      uint32_t nc = st->run_cap ? st->run_cap * 2 : 32;
+      npdf_text_run *tmp = (npdf_text_run *)realloc(st->runs, (size_t)nc * sizeof(npdf_text_run));
+      if (tmp) {
+        st->runs = tmp;
+        st->run_cap = nc;
+      }
+    }
+    if (st->run_count < st->run_cap) {
+      npdf_text_run *run = &st->runs[st->run_count];
+      memset(run, 0, sizeof(*run));
+      size_t n = st->out_len - start_len;
+      run->text = (char *)malloc(n + 1);
+      if (run->text) {
+        memcpy(run->text, st->out + start_len, n);
+        run->text[n] = '\0';
+      }
+      run->x = st->cur_x;
+      run->y = st->cur_y;
+      run->size = st->font_size;
+      st->run_count++;
     }
   }
   return 1;
@@ -584,6 +617,7 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
       }
     } else if (oplen == 2 && memcmp(op, "BT", 2) == 0) {
       tlm[0] = 1; tlm[1] = 0; tlm[2] = 0; tlm[3] = 1; tlm[4] = 0; tlm[5] = 0;
+      st->cur_x = 0; st->cur_y = 0; st->have_pos = 1;
     } else if (oplen == 2 && memcmp(op, "ET", 2) == 0) {
       /* end of text: next BT resets; do not emit stray newlines */
     } else if (oplen == 2 && memcmp(op, "Tf", 2) == 0) {
@@ -600,6 +634,9 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
       if (pending_count >= 2) {
         tlm[4] += pending_num[pending_count - 2];
         tlm[5] += pending_num[pending_count - 1];
+        st->cur_x = tlm[4];
+        st->cur_y = tlm[5];
+        st->have_pos = 1;
         npdf_text_move(st, tlm[5]);
       }
     } else if (oplen == 2 && memcmp(op, "Tm", 2) == 0) {
@@ -610,14 +647,21 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
         tlm[3] = pending_num[pending_count - 3];
         tlm[4] = pending_num[pending_count - 2];
         tlm[5] = pending_num[pending_count - 1];
+        st->cur_x = tlm[4];
+        st->cur_y = tlm[5];
+        st->have_pos = 1;
         npdf_text_move(st, tlm[5]);
       }
     } else if (oplen == 2 && memcmp(op, "T*", 2) == 0) {
       tlm[5] -= 1.0 * (st->font_size > 0 ? st->font_size : 12);
+      st->cur_x = tlm[4];
+      st->cur_y = tlm[5];
       npdf_text_move(st, tlm[5]);
     } else if (oplen == 1 && op[0] == '"') {
       /* " aw ac string : line break + show */
       tlm[5] -= 1.0 * (st->font_size > 0 ? st->font_size : 12);
+      st->cur_x = tlm[4];
+      st->cur_y = tlm[5];
       npdf_text_move(st, tlm[5]);
     }
 
@@ -712,4 +756,83 @@ int npdf_document_extract_page_text(npdf_document *doc, uint32_t index,
   int ok = npdf_page_extract_text(doc, &page, out_text, out_len);
   npdf_value_destroy(&page);
   return ok;
+}
+
+void npdf_text_run_destroy(npdf_text_run *run) {
+  if (!run) {
+    return;
+  }
+  free(run->text);
+  memset(run, 0, sizeof(*run));
+}
+
+int npdf_page_extract_text_runs(npdf_document *doc, const npdf_value *page_dict,
+                                npdf_text_run **out, uint32_t *count) {
+  *out = NULL;
+  *count = 0;
+  if (!page_dict || page_dict->kind != NPDF_VALUE_DICT) {
+    return 0;
+  }
+  npdf_text_state st;
+  memset(&st, 0, sizeof(st));
+  npdf_text_font_init(&st.font);
+  st.font_size = 12;
+  st.doc = doc;
+  st.resources = npdf_value_dict_get_const(page_dict, "Resources");
+
+  const npdf_value *contents = npdf_value_dict_get_const(page_dict, "Contents");
+  if (contents && contents->kind == NPDF_VALUE_STREAM) {
+    npdf_decoded_stream dec = npdf_document_decode_stream(doc, contents, 0, 0);
+    if (dec.success && dec.size > 0) {
+      npdf_text_process(&st, dec.data, dec.size);
+    }
+    npdf_decoded_stream_destroy(&dec);
+  } else if (contents && contents->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object co = npdf_document_load_object(
+        doc, contents->as.ref.object_number, contents->as.ref.generation);
+    if (co.success && co.value.kind == NPDF_VALUE_STREAM) {
+      npdf_decoded_stream dec = npdf_document_decode_stream(
+          doc, &co.value, contents->as.ref.object_number,
+          contents->as.ref.generation);
+      if (dec.success && dec.size > 0) {
+        npdf_text_process(&st, dec.data, dec.size);
+      }
+      npdf_decoded_stream_destroy(&dec);
+    }
+    npdf_resolved_object_destroy(&co);
+  } else if (contents && contents->kind == NPDF_VALUE_ARRAY) {
+    size_t n = npdf_value_array_length(contents);
+    for (size_t i = 0; i < n; ++i) {
+      const npdf_value *item = npdf_value_array_get((npdf_value *)contents, i);
+      if (!item || item->kind != NPDF_VALUE_REFERENCE) continue;
+      npdf_resolved_object co = npdf_document_load_object(
+          doc, item->as.ref.object_number, item->as.ref.generation);
+      if (co.success && co.value.kind == NPDF_VALUE_STREAM) {
+        npdf_decoded_stream dec = npdf_document_decode_stream(
+            doc, &co.value, item->as.ref.object_number,
+            item->as.ref.generation);
+        if (dec.success && dec.size > 0) {
+          npdf_text_process(&st, dec.data, dec.size);
+        }
+        npdf_decoded_stream_destroy(&dec);
+      }
+      npdf_resolved_object_destroy(&co);
+    }
+  }
+
+  /* keep only runs that produced text */
+  uint32_t keep = 0;
+  for (uint32_t i = 0; i < st.run_count; ++i) {
+    if (st.runs[i].text && st.runs[i].text[0]) {
+      if (keep != i) st.runs[keep] = st.runs[i];
+      keep++;
+    } else {
+      npdf_text_run_destroy(&st.runs[i]);
+    }
+  }
+  free(st.out);
+  npdf_text_font_destroy(&st.font);
+  *out = st.runs;
+  *count = keep;
+  return 1;
 }
