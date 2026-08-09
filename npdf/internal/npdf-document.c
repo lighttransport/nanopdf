@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "npdf-ccitt.h"
+#include "npdf-dct.h"
 #include "npdf-filter.h"
 #include "npdf-imap.h"
 #include "npdf-parser.h"
@@ -1009,9 +1010,20 @@ static npdf_decoded_stream npdf_apply_single_filter(
     }
     result.error = "CCITTFaxDecode: decode failed";
     return result;
-  } else if (strcmp(filter_name, "DCTDecode") == 0 || strcmp(filter_name, "DCT") == 0 ||
-             strcmp(filter_name, "JPXDecode") == 0 || strcmp(filter_name, "Crypt") == 0) {
-    /* Pass-through codecs (image decode happens in the higher layer). */
+  } else if (strcmp(filter_name, "DCTDecode") == 0 || strcmp(filter_name, "DCT") == 0) {
+    /* Decode the JPEG to raw pixels. */
+    uint8_t *pixels = NULL;
+    size_t pixel_size = 0;
+    if (npdf_dct_decode(data, size, &pixels, &pixel_size, NULL, NULL, NULL)) {
+      result.data = pixels;
+      result.size = pixel_size;
+      result.success = 1;
+      return result;
+    }
+    result.error = "DCTDecode: failed to decode JPEG data";
+    return result;
+  } else if (strcmp(filter_name, "JPXDecode") == 0 || strcmp(filter_name, "Crypt") == 0) {
+    /* Pass-through codecs (JPX / identity crypt handled at the higher layer). */
     uint8_t *copy = npdf_copy_bytes(data, size);
     if (!copy) {
       result.error = "out of memory";
