@@ -1,0 +1,90 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-security.h — Pure C11 standard security handler (port of pdf-security.cc)
+ *
+ * Handles PDF encryption: /Encrypt dictionary parsing, file encryption key
+ * derivation (Algorithms 2, 2.A, 2.B), empty-password authentication, and
+ * stream decryption (RC4-40/128, AES-128-CBC, AES-256-CBC). Only stream
+ * decryption is applied (the C++ core never decrypts strings in the parse
+ * path).
+ */
+#ifndef NANOPDF_SECURITY_H_
+#define NANOPDF_SECURITY_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+  NPDF_ENC_NONE = 0,
+  NPDF_ENC_RC4_40,
+  NPDF_ENC_RC4_128,
+  NPDF_ENC_AES_128,
+  NPDF_ENC_AES_256
+} npdf_enc_algorithm;
+
+/* A named crypt filter (CF dict entry). */
+typedef struct {
+  char name[32];
+  char cfm[16]; /* None / V2 / AESV2 / AESV3 */
+  int length;   /* 0 = unspecified */
+} npdf_crypt_filter;
+
+#define NPDF_SECURITY_MAX_CF 8
+#define NPDF_SECURITY_MAX_ID 64
+
+typedef struct {
+  int version; /* V */
+  int revision; /* R */
+  int key_bits; /* Length in bits */
+  uint32_t permissions; /* P */
+  int encrypt_metadata;
+  uint8_t o[48];
+  size_t o_len;
+  uint8_t u[48];
+  size_t u_len;
+  uint8_t oe[32];
+  size_t oe_len;
+  uint8_t ue[32];
+  size_t ue_len;
+  uint8_t perms[16];
+  size_t perms_len;
+  char stm_f[32]; /* default stream crypt filter name */
+  char str_f[32]; /* default string crypt filter name */
+  npdf_crypt_filter cf[NPDF_SECURITY_MAX_CF];
+  size_t cf_count;
+} npdf_encrypt_dict;
+
+typedef struct {
+  int authenticated;
+  npdf_enc_algorithm algorithm;
+  uint8_t file_key[32];
+  size_t file_key_len;
+  uint8_t file_id[NPDF_SECURITY_MAX_ID];
+  size_t file_id_len;
+  npdf_encrypt_dict dict;
+} npdf_security;
+
+/* Parse /Encrypt and authenticate with the empty password. Returns 1 when the
+ * document is unencrypted or authentication succeeded. */
+int npdf_security_init(npdf_security *sec, void *document);
+
+/* Decrypt a stream's bytes for obj_num/gen with the given crypt filter name
+ * ("" uses the default StmF algorithm). Allocates *out (free() it). Returns 1
+ * on success, 0 on failure (caller should use the raw bytes). */
+int npdf_security_decrypt_stream(const npdf_security *sec, const uint8_t *data,
+                                 size_t size, uint32_t obj_num, uint16_t gen,
+                                 const char *crypt_filter_name, uint8_t **out,
+                                 size_t *out_size);
+
+/* Whether a given named crypt filter uses the Identity algorithm. */
+int npdf_security_filter_is_identity(const npdf_security *sec,
+                                     const char *name);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NANOPDF_SECURITY_H_ */

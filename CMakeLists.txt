@@ -944,7 +944,10 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-parser.c
     npdf/internal/npdf-filter.c
     npdf/internal/npdf-flate.c
+    npdf/internal/npdf-security.c
     npdf/internal/npdf-document.c
+    ncrypto/src/nc_aes.c
+    ncrypto/src/nc_hash.c
     src/third_party/miniz.c
   )
 
@@ -953,6 +956,7 @@ if(NOT NANOPDF_BUILD_WASM)
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/npdf
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/npdf
             ${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal
+            ${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
   set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
   set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
