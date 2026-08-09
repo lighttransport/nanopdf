@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "npdf-content.h"
+#include "stb_truetype.h"
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -330,6 +331,13 @@ typedef struct {
   double stroke_r, stroke_g, stroke_b;
   const npdf_value *resources;
   npdf_document *doc;
+  /* text font state */
+  stbtt_fontinfo font_info;
+  const uint8_t *font_data; /* owned */
+  size_t font_data_size;
+  int font_valid;
+  double font_size;
+  char font_name[64];
 } npdf_renderer;
 
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
@@ -589,6 +597,169 @@ static void npdf_render_draw_xobject(npdf_renderer *r, const char *name,
   npdf_value_destroy(&xo_dict);
 }
 
+/* ------------------------------------------------------------------ */
+/* text rendering (TrueType via stb_truetype)                          */
+/* ------------------------------------------------------------------ */
+
+static void npdf_render_text_clear_font(npdf_renderer *r) {
+  free((void *)r->font_data);
+  r->font_data = NULL;
+  r->font_data_size = 0;
+  r->font_valid = 0;
+  memset(&r->font_info, 0, sizeof(r->font_info));
+  r->font_name[0] = '\0';
+}
+
+static void npdf_render_resolve_font(npdf_renderer *r,
+                                     const npdf_value *resources,
+                                     const char *name) {
+  npdf_render_text_clear_font(r);
+  if (!name || !name[0] || !resources || resources->kind != NPDF_VALUE_DICT) {
+    return;
+  }
+  const npdf_value *font_dict_v = npdf_value_dict_get_const(resources, "Font");
+  if (!font_dict_v || font_dict_v->kind != NPDF_VALUE_DICT) return;
+  const npdf_value *font_ref = npdf_value_dict_get_const(font_dict_v, name);
+  if (!font_ref) return;
+  npdf_value font_obj;
+  npdf_value_init(&font_obj);
+  if (font_ref->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        r->doc, font_ref->as.ref.object_number, font_ref->as.ref.generation);
+    if (ro.success) npdf_value_move(&font_obj, &ro.value);
+    npdf_resolved_object_destroy(&ro);
+  } else {
+    npdf_value_copy(&font_obj, font_ref);
+  }
+  if (font_obj.kind != NPDF_VALUE_DICT) {
+    npdf_value_destroy(&font_obj);
+    return;
+  }
+  /* /FontFile2 lives in the /FontDescriptor. */
+  const npdf_value *desc = npdf_value_dict_get_const(&font_obj, "FontDescriptor");
+  const npdf_value *ff2 = NULL;
+  npdf_value desc_owned;
+  npdf_value_init(&desc_owned);
+  if (desc) {
+    if (desc->kind == NPDF_VALUE_DICT) {
+      ff2 = npdf_value_dict_get_const(desc, "FontFile2");
+    } else if (desc->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object ro = npdf_document_load_object(
+          r->doc, desc->as.ref.object_number, desc->as.ref.generation);
+      if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
+        npdf_value_move(&desc_owned, &ro.value);
+        ff2 = npdf_value_dict_get_const(&desc_owned, "FontFile2");
+      }
+      npdf_resolved_object_destroy(&ro);
+    }
+  }
+  if (!ff2) {
+    npdf_value_destroy(&desc_owned);
+    npdf_value_destroy(&font_obj);
+    return;
+  }
+  npdf_value fprog;
+  npdf_value_init(&fprog);
+  if (ff2->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        r->doc, ff2->as.ref.object_number, ff2->as.ref.generation);
+    if (ro.success) npdf_value_move(&fprog, &ro.value);
+    npdf_resolved_object_destroy(&ro);
+  } else {
+    npdf_value_copy(&fprog, ff2);
+  }
+  npdf_value_destroy(&desc_owned);
+  if (fprog.kind == NPDF_VALUE_STREAM) {
+    npdf_decoded_stream dec = npdf_document_decode_stream(r->doc, &fprog, 0, 0);
+    if (dec.success && dec.size > 4) {
+      uint8_t *copy = (uint8_t *)malloc(dec.size);
+      if (copy) {
+        memcpy(copy, dec.data, dec.size);
+        r->font_data = copy;
+        r->font_data_size = dec.size;
+        if (stbtt_InitFont(&r->font_info, copy, 0)) {
+          r->font_valid = 1;
+        } else {
+          free((void *)r->font_data);
+          r->font_data = NULL;
+        }
+      }
+    }
+    npdf_decoded_stream_destroy(&dec);
+  }
+  npdf_value_destroy(&fprog);
+  npdf_value_destroy(&font_obj);
+  if (r->font_valid) {
+    strncpy(r->font_name, name, sizeof(r->font_name) - 1);
+    r->font_name[sizeof(r->font_name) - 1] = '\0';
+  }
+}
+
+static void npdf_render_show_text(npdf_renderer *r, const uint8_t *str,
+                                  size_t len, double *pen_x, double *pen_y) {
+  if (!r->font_valid || len == 0) return;
+  stbtt_fontinfo *fi = &r->font_info;
+  int ascent = 0, descent = 0, linegap = 0;
+  stbtt_GetFontVMetrics(fi, &ascent, &descent, &linegap);
+  int upem = (int)(1.0f / stbtt_ScaleForMappingEmToPixels(fi, 1.0f));
+  if (upem <= 0) return;
+  double size = r->font_size;
+  if (size <= 0) size = 12;
+  double unit_scale = size / upem;
+  double ctm_scale = (fabs(r->gs.a) + fabs(r->gs.d)) * 0.5;
+  double px_scale = size * ctm_scale * r->view.scale;
+  if (px_scale <= 0) px_scale = size;
+
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char code = str[i];
+    int glyph = stbtt_FindGlyphIndex(fi, code);
+    if (glyph == 0) glyph = code;
+    int advance = 0, lsb = 0;
+    stbtt_GetGlyphHMetrics(fi, glyph, &advance, &lsb);
+
+    double ux = *pen_x, uy = *pen_y;
+    double tx = r->gs.a * ux + r->gs.c * uy + r->gs.e;
+    double ty = r->gs.b * ux + r->gs.d * uy + r->gs.f;
+    double dx, dy;
+    npdf_view_map(&r->view, tx, ty, &dx, &dy);
+
+    float s = (float)(px_scale / upem);
+    int gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
+    stbtt_GetGlyphBitmapBox(fi, glyph, s, s, &gx0, &gy0, &gx1, &gy1);
+    int bw = gx1 - gx0;
+    int bh = gy1 - gy0;
+    if (bw > 0 && bh > 0 && bw < 4096 && bh < 4096) {
+      uint8_t *buf = (uint8_t *)malloc((size_t)bw * bh);
+      if (buf) {
+        memset(buf, 0, (size_t)bw * bh);
+        stbtt_MakeGlyphBitmap(fi, buf, bw, bh, bw, s, s, glyph);
+        for (int py = 0; py < bh; ++py) {
+          int fby = (int)dy + gy0 + py;
+          if (fby < 0 || fby >= (int)r->fb.h) continue;
+          for (int px2 = 0; px2 < bw; ++px2) {
+            int fbx = (int)dx + gx0 + px2;
+            if (fbx < 0 || fbx >= (int)r->fb.w) continue;
+            uint8_t cov = buf[(size_t)py * bw + px2];
+            if (cov == 0) continue;
+            size_t dst = ((size_t)fby * r->fb.w + (size_t)fbx) * 3;
+            double a = cov / 255.0;
+            double inv = 1.0 - a;
+            r->fb.pixels[dst] =
+                (uint8_t)(a * r->gs.fill_r * 255 + inv * r->fb.pixels[dst]);
+            r->fb.pixels[dst + 1] =
+                (uint8_t)(a * r->gs.fill_g * 255 + inv * r->fb.pixels[dst + 1]);
+            r->fb.pixels[dst + 2] =
+                (uint8_t)(a * r->gs.fill_b * 255 + inv * r->fb.pixels[dst + 2]);
+          }
+        }
+        free(buf);
+      }
+    }
+
+    *pen_x += advance * unit_scale;
+  }
+}
+
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
                                size_t content_size,
                                const npdf_value *resources) {
@@ -598,6 +769,9 @@ static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
   double args[8];
   int arg_count = 0;
   char pending_xobj[64] = "";
+  double pen_x = 0, pen_y = 0;
+  int in_text = 0;
+  double tlm_x = 0, tlm_y = 0;
 
   for (;;) {
     npdf_content_token tok;
@@ -617,6 +791,47 @@ static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
       npdf_content_token_destroy(&tok);
       continue;
     }
+    if (tok.kind == NPDF_CTOK_STRING) {
+      uint8_t *str = tok.str;
+      size_t len = tok.str_len;
+      npdf_parser save = p;
+      npdf_content_token op;
+      memset(&op, 0, sizeof(op));
+      if (npdf_content_next(&p, &op) && op.kind == NPDF_CTOK_OPERATOR) {
+        if (in_text &&
+            ((op.op_len == 2 && memcmp(op.op, "Tj", 2) == 0) ||
+             (op.op_len == 1 && op.op[0] == '\'') ||
+             (op.op_len == 1 && op.op[0] == '"'))) {
+          npdf_render_show_text(r, str, len, &pen_x, &pen_y);
+        }
+      } else {
+        p = save;
+      }
+      npdf_content_token_destroy(&op);
+      npdf_content_token_destroy(&tok);
+      continue;
+    }
+    if (tok.kind == NPDF_CTOK_ARRAY) {
+      npdf_parser save = p;
+      npdf_content_token op;
+      memset(&op, 0, sizeof(op));
+      if (npdf_content_next(&p, &op) && op.kind == NPDF_CTOK_OPERATOR &&
+          op.op_len == 2 && memcmp(op.op, "TJ", 2) == 0 && in_text) {
+        for (size_t i = 0; i < tok.elem_count; ++i) {
+          if (tok.elem_kind[i] == NPDF_CTOK_STRING) {
+            npdf_render_show_text(r, tok.elem_str[i], tok.elem_str_len[i],
+                                  &pen_x, &pen_y);
+          } else if (tok.elem_kind[i] == NPDF_CTOK_NUMBER) {
+            pen_x -= tok.elem_num[i] / 1000.0 * r->font_size;
+          }
+        }
+      } else {
+        p = save;
+      }
+      npdf_content_token_destroy(&op);
+      npdf_content_token_destroy(&tok);
+      continue;
+    }
     if (tok.kind == NPDF_CTOK_OPERATOR) {
       const char *op = tok.op;
       size_t ol = tok.op_len;
@@ -624,6 +839,44 @@ static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
       if (ol == 2 && memcmp(op, "Do", 2) == 0) {
         if (pending_xobj[0]) {
           npdf_render_draw_xobject(r, pending_xobj, resources, 0);
+        }
+      } else if (ol == 2 && memcmp(op, "BT", 2) == 0) {
+        in_text = 1;
+        pen_x = 0; pen_y = 0;
+        tlm_x = 0; tlm_y = 0;
+      } else if (ol == 2 && memcmp(op, "ET", 2) == 0) {
+        in_text = 0;
+      } else if (ol == 2 && memcmp(op, "Tf", 2) == 0) {
+        if (arg_count >= 1) {
+          r->font_size = args[arg_count - 1];
+          npdf_render_resolve_font(r, resources, pending_xobj);
+        }
+      } else if ((ol == 2 && memcmp(op, "Td", 2) == 0) ||
+                 (ol == 2 && memcmp(op, "TD", 2) == 0)) {
+        if (arg_count >= 2) {
+          pen_x += args[arg_count - 2];
+          pen_y += args[arg_count - 1];
+          tlm_x = pen_x;
+          tlm_y = pen_y;
+        }
+      } else if (ol == 2 && memcmp(op, "Tm", 2) == 0) {
+        if (arg_count >= 6) {
+          pen_x = args[arg_count - 2];
+          pen_y = args[arg_count - 1];
+          tlm_x = pen_x;
+          tlm_y = pen_y;
+        }
+      } else if (ol == 1 && op[0] == '\'') {
+        if (in_text) {
+          pen_x = tlm_x;
+          pen_y = tlm_y - r->font_size;
+          tlm_y = pen_y;
+        }
+      } else if (ol == 1 && op[0] == '"') {
+        if (in_text) {
+          pen_x = tlm_x;
+          pen_y = tlm_y - r->font_size;
+          tlm_y = pen_y;
         }
       } else if (ol == 1) {
         switch (op[0]) {

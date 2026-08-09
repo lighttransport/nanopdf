@@ -25,6 +25,12 @@ void npdf_writer_destroy(npdf_writer *w);
 int npdf_writer_add_page(npdf_writer *w, double width, double height,
                          const uint8_t *content, size_t content_len);
 
+/* Register an embedded TrueType font program; pages may reference it as
+ * /F1, /F2, ... in their content. `name` is the /BaseFont name. Returns the
+ * font resource number (1-based) or 0 on failure. */
+int npdf_writer_add_font(npdf_writer *w, const char *name,
+                         const uint8_t *font_data, size_t font_size);
+
 /* Set the document title (Info /Title). */
 void npdf_writer_set_title(npdf_writer *w, const char *title);
 void npdf_writer_set_author(npdf_writer *w, const char *author);
