@@ -2158,7 +2158,7 @@ DecodedStream decode_ccittfax_libtiff(const uint8_t* data, size_t size,
   }
 
   // Read decoded data
-  int bytes_per_row = (width + 7) / 8;
+  size_t bytes_per_row = (static_cast<size_t>(width) + 7) / 8;
   size_t output_size = bytes_per_row * height;
   result.data.resize(output_size);
 

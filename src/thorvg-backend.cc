@@ -1145,12 +1145,12 @@ static void convert_icc_to_srgb(
     }
   }
 
-  dst_data.resize(width * height * 3);  // Output is always RGB
+  dst_data.resize(static_cast<size_t>(width) * height * 3);  // Output is always RGB
 
   if (num_components == 1) {
     // Grayscale - simple expansion
-    for (int i = 0; i < width * height; i++) {
-      uint8_t gray = (i < static_cast<int>(src_data.size())) ? src_data[i] : 0;
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      uint8_t gray = (i < src_data.size()) ? src_data[i] : 0;
       dst_data[i * 3] = gray;
       dst_data[i * 3 + 1] = gray;
       dst_data[i * 3 + 2] = gray;
@@ -1159,9 +1159,9 @@ static void convert_icc_to_srgb(
     // RGB profile
     if (profile_info.is_srgb) {
       // sRGB - direct copy
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           dst_data[i * 3] = src_data[src_idx];
           dst_data[i * 3 + 1] = src_data[src_idx + 1];
           dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -1170,9 +1170,9 @@ static void convert_icc_to_srgb(
     } else if (profile_info.is_adobe_rgb) {
       // Adobe RGB to sRGB approximate conversion
       // Adobe RGB has gamma 2.2 and wider gamut
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           // Simplified conversion: apply gamut compression
           float r = src_data[src_idx] / 255.0f;
           float g = src_data[src_idx + 1] / 255.0f;
@@ -1217,9 +1217,9 @@ static void convert_icc_to_srgb(
 
       if (full_profile.valid && full_profile.is_matrix_profile) {
         // Use TRC curves and colorant matrix for accurate conversion
-        for (int i = 0; i < width * height; i++) {
-          int src_idx = i * 3;
-          if (src_idx + 2 < static_cast<int>(src_data.size())) {
+        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+          size_t src_idx = i * 3;
+          if (src_idx + 2 < src_data.size()) {
             float components[3] = {
                 src_data[src_idx] / 255.0f,
                 src_data[src_idx + 1] / 255.0f,
@@ -1233,9 +1233,9 @@ static void convert_icc_to_srgb(
         }
       } else {
         // Fallback - direct copy assuming sRGB-like
-        for (int i = 0; i < width * height; i++) {
-          int src_idx = i * 3;
-          if (src_idx + 2 < static_cast<int>(src_data.size())) {
+        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+          size_t src_idx = i * 3;
+          if (src_idx + 2 < src_data.size()) {
             dst_data[i * 3] = src_data[src_idx];
             dst_data[i * 3 + 1] = src_data[src_idx + 1];
             dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -1245,9 +1245,9 @@ static void convert_icc_to_srgb(
     }
   } else if (num_components == 4) {
     // CMYK profile - convert to RGB
-    for (int i = 0; i < width * height; i++) {
-      int src_idx = i * 4;
-      if (src_idx + 3 < static_cast<int>(src_data.size())) {
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      size_t src_idx = i * 4;
+      if (src_idx + 3 < src_data.size()) {
         cmyk_to_rgb(src_data[src_idx] / 255.0f, src_data[src_idx + 1] / 255.0f,
                     src_data[src_idx + 2] / 255.0f, src_data[src_idx + 3] / 255.0f,
                     dst_data[i * 3], dst_data[i * 3 + 1], dst_data[i * 3 + 2]);
@@ -1287,7 +1287,7 @@ bool ThorVGBackend::initialize(uint32_t width, uint32_t height) {
   height_ = height;
 
   // Create buffer for rendering
-  buffer_.resize(width * height);
+  buffer_.resize(static_cast<size_t>(width) * height);
 
   // Create software canvas (v1.0+ API returns raw pointer)
   canvas_ = tvg::SwCanvas::gen();
@@ -3145,7 +3145,7 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
     argb_data.resize(static_cast<size_t>(img_width) * img_height);
     memcpy(argb_data.data(), image.data.data(), argb_data.size() * sizeof(uint32_t));
   } else {
-    argb_data.resize(img_width * img_height);
+    argb_data.resize(static_cast<size_t>(img_width) * img_height);
 
   // Determine number of components based on color space
   int num_components = 3;  // Default RGB
@@ -3164,7 +3164,7 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
 
   // Handle image mask (1-bit data)
   if (image.image_mask) {
-    int stride = (img_width + 7) / 8;  // Bytes per row
+    const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;  // Bytes per row
 
     // PDF spec: With default Decode [0 1], sample 0 = paint, sample 1 = masked.
     // With Decode [1 0], sample 1 = paint, sample 0 = masked.
@@ -3177,17 +3177,17 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
         (0xFFu << 24) | (static_cast<uint32_t>(fill_r) << 16) |
         (static_cast<uint32_t>(fill_g) << 8) | static_cast<uint32_t>(fill_b);
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int byte_idx = row * stride + col / 8;
-        int bit_idx = 7 - (col % 8);
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t byte_idx = row * stride + col / 8;
+        size_t bit_idx = 7 - (col % 8);
 
-        if (byte_idx < static_cast<int>(image.data.size())) {
+        if (byte_idx < image.data.size()) {
           bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
           // Default Decode [0 1]: bit=0 → paint, bit=1 → transparent
           // Decode [1 0]: bit=1 → paint, bit=0 → transparent
           bool should_paint = invert ? bit_set : !bit_set;
-          argb_data[row * img_width + col] = should_paint ? paint_color : 0x00000000;
+          argb_data[row * static_cast<size_t>(img_width) + col] = should_paint ? paint_color : 0x00000000;
         }
       }
     }
@@ -3208,19 +3208,23 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
     // If the lookup table couldn't be resolved, fall back to treating pixel bytes
     // as direct grayscale — visually degraded but avoids a solid block.
     if (lookup.empty()) {
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t gray = image.data[i];
         argb_data[i] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
       }
     } else {
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t idx = image.data[i];
-        int lookup_idx = idx * base_components;
+        size_t lookup_idx = static_cast<size_t>(idx) * base_components;
 
         uint8_t r = 0, g = 0, b = 0;
-        if (base_components == 1 && lookup_idx < static_cast<int>(lookup.size())) {
+        if (base_components == 1 && lookup_idx < lookup.size()) {
           r = g = b = lookup[lookup_idx];
-        } else if (base_components >= 3 && lookup_idx + 2 < static_cast<int>(lookup.size())) {
+        } else if (base_components >= 3 && lookup_idx + 2 < lookup.size()) {
           r = lookup[lookup_idx];
           g = lookup[lookup_idx + 1];
           b = lookup[lookup_idx + 2];
@@ -3234,14 +3238,14 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
     std::vector<uint8_t> rgb_data;
     convert_icc_to_srgb(image.data, rgb_data, img_width, img_height, image.color_space);
 
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 3;
-      if (src_idx + 2 < static_cast<int>(rgb_data.size())) {
-        uint8_t r = rgb_data[src_idx];
-        uint8_t g = rgb_data[src_idx + 1];
-        uint8_t b = rgb_data[src_idx + 2];
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  rgb_data.size() / 3);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 3;
+      uint8_t r = rgb_data[src_idx];
+      uint8_t g = rgb_data[src_idx + 1];
+      uint8_t b = rgb_data[src_idx + 2];
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
     }
   }
   // Handle Separation color space (single spot color)
@@ -3302,8 +3306,9 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
     }
 
     // Fast pixel loop: simple LUT lookup
-    int pixel_count = std::min(img_width * img_height, static_cast<int>(image.data.size()));
-    for (int i = 0; i < pixel_count; ++i) {
+    const size_t pixel_count =
+        std::min(static_cast<size_t>(img_width) * img_height, image.data.size());
+    for (size_t i = 0; i < pixel_count; ++i) {
       argb_data[i] = lut_data[image.data[i]];
     }
   }
@@ -3324,13 +3329,14 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
       }
     }
 
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * n_colorants;
+    const size_t count = static_cast<size_t>(img_width) * img_height;
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * static_cast<size_t>(n_colorants);
 
       // Collect tint values
       std::vector<double> inputs;
       for (int j = 0; j < n_colorants; j++) {
-        if (src_idx + j < static_cast<int>(image.data.size())) {
+        if (src_idx + j < image.data.size()) {
           inputs.push_back(image.data[src_idx + j] / 255.0);
         } else {
           inputs.push_back(0.0);
@@ -3375,23 +3381,25 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
     // Check if this is 1-bit per pixel (packed bits)
     if (image.bits_per_component == 1) {
       // Unpack 1-bit data: 8 pixels per byte
-      int stride = (img_width + 7) / 8;  // Bytes per row
-      for (int row = 0; row < img_height; row++) {
-        for (int col = 0; col < img_width; col++) {
-          int byte_idx = row * stride + col / 8;
-          int bit_idx = 7 - (col % 8);  // MSB first
+      const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;  // Bytes per row
+      for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+        for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+          size_t byte_idx = row * stride + col / 8;
+          size_t bit_idx = 7 - (col % 8);  // MSB first
 
-          if (byte_idx < static_cast<int>(image.data.size())) {
+          if (byte_idx < image.data.size()) {
             bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
             // CCITT decoder outputs: 1=white, 0=black (when BlackIs1=false, which is typical)
             uint8_t gray = bit_set ? 0xFF : 0x00;
-            argb_data[row * img_width + col] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
+            argb_data[row * static_cast<size_t>(img_width) + col] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
           }
         }
       }
     } else {
       // 8-bit grayscale
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t gray = image.data[i];
         argb_data[i] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
       }
@@ -3399,27 +3407,27 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
   }
   // Handle RGB
   else if (num_components == 3) {
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 3;
-      if (src_idx + 2 < static_cast<int>(image.data.size())) {
-        uint8_t r = image.data[src_idx];
-        uint8_t g = image.data[src_idx + 1];
-        uint8_t b = image.data[src_idx + 2];
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  image.data.size() / 3);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 3;
+      uint8_t r = image.data[src_idx];
+      uint8_t g = image.data[src_idx + 1];
+      uint8_t b = image.data[src_idx + 2];
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
     }
   }
   // Handle CMYK (convert to RGB)
   else if (num_components == 4) {
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 4;
-      if (src_idx + 3 < static_cast<int>(image.data.size())) {
-        uint8_t r, g, b_val;
-        cmyk_to_rgb(image.data[src_idx] / 255.0f, image.data[src_idx + 1] / 255.0f,
-                    image.data[src_idx + 2] / 255.0f, image.data[src_idx + 3] / 255.0f,
-                    r, g, b_val);
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b_val;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  image.data.size() / 4);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 4;
+      uint8_t r, g, b_val;
+      cmyk_to_rgb(image.data[src_idx] / 255.0f, image.data[src_idx + 1] / 255.0f,
+                  image.data[src_idx + 2] / 255.0f, image.data[src_idx + 3] / 255.0f,
+                  r, g, b_val);
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b_val;
     }
   }
 
@@ -3737,7 +3745,7 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
                                         int width, int height, float scale,
                                         float page_height,
                                         std::vector<uint32_t>& pixels) {
-  pixels.resize(width * height);
+  pixels.resize(static_cast<size_t>(width) * height);
 
   // Get domain bounds
   double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
@@ -6222,7 +6230,7 @@ bool ThorVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
   if (!glyph_cached) {
     // Reuse pre-allocated buffer to avoid per-glyph heap allocation.
     glyph_argb_buf_.resize(npixels);
-    for (int i = 0; i < gw * gh; i++) {
+    for (size_t i = 0; i < npixels; i++) {
       // Apply gamma correction (gamma=1.4) to tighten AA fringe:
       // pushes intermediate alpha values toward 0, reducing dark halo
       float normalized = entry->bitmap[i] / 255.0f;
@@ -6306,7 +6314,7 @@ ThorVGRenderResult ThorVGBackend::get_buffer() {
   result.height = height_;
 
   // Convert from ABGR8888 to RGBA8888
-  result.pixels.resize(width_ * height_ * 4);
+  result.pixels.resize(static_cast<size_t>(width_) * height_ * 4);
   for (size_t i = 0; i < buffer_.size(); ++i) {
     uint32_t pixel = buffer_[i];
     uint8_t a = (pixel >> 24) & 0xFF;
@@ -6361,11 +6369,12 @@ bool ThorVGBackend::save_to_file(const std::string& filename, const ThorVGRender
       break;
     }
     case ThorVGRenderOptions::Format::JPEG: {
-      std::vector<uint8_t> rgb_pixels(width * height * 3);
-      for (int i = 0; i < width * height; i++) {
-        rgb_pixels[i * 3 + 0] = result.pixels[i * 4 + 0];
-        rgb_pixels[i * 3 + 1] = result.pixels[i * 4 + 1];
-        rgb_pixels[i * 3 + 2] = result.pixels[i * 4 + 2];
+      const size_t pixel_count = static_cast<size_t>(width) * height;
+      std::vector<uint8_t> rgb_pixels(pixel_count * 3);
+      for (size_t i = 0, p = 0; i < pixel_count; ++i, p += 4) {
+        rgb_pixels[i * 3 + 0] = result.pixels[p + 0];
+        rgb_pixels[i * 3 + 1] = result.pixels[p + 1];
+        rgb_pixels[i * 3 + 2] = result.pixels[p + 2];
       }
       ret = stbi_write_jpg(filename.c_str(), width, height, 3,
                            rgb_pixels.data(), options.jpeg_quality);
@@ -8545,7 +8554,7 @@ bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_
         smask_cached_entry.height == mask_height) {
       state_.soft_mask_width = mask_width;
       state_.soft_mask_height = mask_height;
-      state_.soft_mask_data.resize(mask_width * mask_height);
+      state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height);
       memcpy(state_.soft_mask_data.data(), smask_cached_entry.data.data(),
              smask_cached_entry.data.size());
       smask_cached = true;
@@ -8576,7 +8585,7 @@ bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_
     // Fallback to opaque mask
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -8586,7 +8595,7 @@ bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_
     delete mask_canvas;
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -8596,7 +8605,7 @@ bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_
     delete mask_canvas;
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -8639,7 +8648,7 @@ bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_
   // Extract mask values from rendered buffer
   state_.soft_mask_width = mask_width;
   state_.soft_mask_height = mask_height;
-  state_.soft_mask_data.resize(mask_width * mask_height);
+  state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height);
 
   for (uint32_t y = 0; y < mask_height; ++y) {
     for (uint32_t x = 0; x < mask_width; ++x) {

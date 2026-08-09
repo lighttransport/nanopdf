@@ -1567,7 +1567,7 @@ bool CanvasExporter::expand_index_buffer(const std::vector<uint8_t>& data,
                                          int height,
                                          int bits,
                                          std::vector<uint8_t>& indices) const {
-  size_t bytes_per_row = static_cast<size_t>((width * bits + 7) / 8);
+  size_t bytes_per_row = (static_cast<size_t>(width) * bits + 7) / 8;
   size_t expected = bytes_per_row * height;
   if (data.size() < expected) {
     return false;
@@ -3635,8 +3635,9 @@ void CanvasExporter::handle_xobject_command(const std::vector<std::string>& oper
       int h = image.height;
       if (components == 1) {
         // Expand grayscale to RGB for PNG
-        std::vector<uint8_t> rgb(w * h * 3);
-        for (int i = 0; i < w * h; ++i) {
+        const size_t count = static_cast<size_t>(w) * h;
+        std::vector<uint8_t> rgb(count * 3);
+        for (size_t i = 0; i < count; ++i) {
           rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = pixels[i];
         }
         pixels = std::move(rgb);

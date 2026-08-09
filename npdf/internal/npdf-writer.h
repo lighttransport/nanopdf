@@ -40,6 +40,20 @@ int npdf_writer_write(npdf_writer *w, uint8_t **out_data, size_t *out_size);
 /* Write the PDF to a file. Returns 1 on success. */
 int npdf_writer_write_file(npdf_writer *w, const char *path);
 
+/* --- incremental updates --- */
+
+/* Load an existing PDF (bytes are copied) so subsequent writes can append an
+ * incremental update instead of rewriting the whole file. The writer must be
+ * otherwise empty (no pages added yet). Returns 1 on success. */
+int npdf_writer_load_existing(npdf_writer *w, const uint8_t *data,
+                              size_t size);
+
+/* Append a revision to the loaded PDF: the current set of added pages is
+ * appended (via a new xref section + trailer carrying /Prev and /ID) after
+ * the original bytes. Caller frees *out_data. Returns 1 on success. */
+int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
+                                  size_t *out_size);
+
 #ifdef __cplusplus
 }
 #endif

@@ -946,6 +946,7 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-filter.c
     npdf/internal/npdf-flate.c
     npdf/internal/npdf-ccitt.c
+    npdf/internal/npdf-cff.c
     npdf/internal/npdf-dct.c
     npdf/internal/npdf-image.c
     npdf/internal/npdf-render.c
@@ -1117,6 +1118,34 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_render_smoke
       COMMAND nanopdf_render_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
     set_tests_properties(nanopdf_render_smoke PROPERTIES LABELS "unit")
+
+    # Clip + blend-mode smoke test (pure C core only).
+    add_executable(nanopdf_render_clip_smoke tests/c/test_nanopdf_render_clip.c)
+    target_link_libraries(nanopdf_render_clip_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_render_clip_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_render_clip_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_render_clip_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_render_clip_smoke)
+    add_test(NAME nanopdf_render_clip_smoke
+      COMMAND nanopdf_render_clip_smoke)
+    set_tests_properties(nanopdf_render_clip_smoke PROPERTIES LABELS "unit")
+
+    # Type1/CFF text rendering smoke test (pure C core only).
+    add_executable(nanopdf_render_cff_smoke tests/c/test_nanopdf_render_cff.c)
+    target_link_libraries(nanopdf_render_cff_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_render_cff_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_render_cff_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_render_cff_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_render_cff_smoke)
+    add_test(NAME nanopdf_render_cff_smoke
+      COMMAND nanopdf_render_cff_smoke)
+    set_tests_properties(nanopdf_render_cff_smoke PROPERTIES LABELS "unit")
 
     # PDF writer round-trip test (pure C core only).
     add_executable(nanopdf_writer_roundtrip tests/c/test_nanopdf_writer.c)
