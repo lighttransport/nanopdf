@@ -117,6 +117,7 @@ typedef struct {
   uint32_t pages;
   double w;
   double h;
+  uint32_t outlines;
 } c11_result;
 
 static c11_result run_pure_c11(const uint8_t *data, size_t size) {
@@ -129,6 +130,7 @@ static c11_result run_pure_c11(const uint8_t *data, size_t size) {
   }
   r.ok = 1;
   r.has_encrypt = npdf_document_encrypt_object(doc) != 0;
+  r.outlines = npdf_document_outline_count(doc);
 
   uint32_t root_num = npdf_document_root_object(doc);
   npdf_resolved_object root = npdf_document_load_object(doc, root_num, 0);
@@ -156,8 +158,8 @@ typedef struct {
   uint32_t pages;
   double w;
   double h;
+  uint32_t outlines;
 } cpp_result;
-
 static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
   cpp_result r;
   memset(&r, 0, sizeof(r));
@@ -182,6 +184,7 @@ static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
   }
   r.ok = 1;
   r.pages = nanopdf_document_page_count(document);
+  r.outlines = nanopdf_document_bookmark_count(document);
   nanopdf_page_info info;
   if (nanopdf_document_get_page_info(document, 0, &info) == NANOPDF_STATUS_OK) {
     r.w = info.width;
@@ -239,6 +242,9 @@ int main(int argc, char **argv) {
         CHECK((c11.h - cpp.h) < 0.01 && (cpp.h - c11.h) < 0.01,
               "first page height mismatch (c11=%.3f cpp=%.3f)", c11.h, cpp.h);
       }
+      CHECK(c11.outlines == cpp.outlines,
+            "outline count mismatch (c11=%u cpp=%u)", c11.outlines,
+            cpp.outlines);
     }
   }
 
