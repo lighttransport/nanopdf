@@ -144,6 +144,11 @@ until test data exists.
   RFC 3161 / PKCS#12).
 - **Exit:** writer + signature round-trip tests pass; signatures verify against `pdfsig`.
 
+**Status: started.** `npdf-writer` creates simple multi-page PDFs (catalog, page tree,
+content streams, classic xref, trailer, /Info metadata). A round-trip test writes a page,
+re-opens it with the reader and renders it. Incremental updates, fonts, forms and
+signatures remain.
+
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.
 - Rename the C core to the canonical library; `npdf.h` becomes the single public header.
