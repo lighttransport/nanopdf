@@ -87,6 +87,29 @@ int npdf_document_get_page(npdf_document *doc, uint32_t index,
 /* Resolve /Info dictionary (owned). Returns 1 if present. */
 int npdf_document_get_info(npdf_document *doc, npdf_value *out_info);
 
+/* --- document outline (bookmarks) --- */
+
+/* One outline item (flattened, depth-first document order). `title` is owned
+ * (raw string bytes). `dest_page` is the 0-based page index or 0xFFFFFFFF. */
+typedef struct {
+  uint8_t *title;
+  size_t title_len;
+  uint32_t depth;
+  uint32_t dest_page;
+} npdf_outline_item;
+
+void npdf_outline_item_destroy(npdf_outline_item *item);
+
+/* 0-based page index for a page object number, or 0xFFFFFFFF if unknown. */
+uint32_t npdf_document_page_index_of_object(npdf_document *doc,
+                                            uint32_t object_number);
+
+/* Build the outline list (cached on the document). Returns the item count. */
+uint32_t npdf_document_outline_count(npdf_document *doc);
+/* Copy the outline item at `index` into `out` (caller destroys it). */
+int npdf_document_get_outline(npdf_document *doc, uint32_t index,
+                              npdf_outline_item *out);
+
 /* Resolve object obj_num/gen (may come from the offset table or an object
  * stream). On success the caller owns result->value. */
 npdf_resolved_object npdf_document_load_object(npdf_document *doc,
