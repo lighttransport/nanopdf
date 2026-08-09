@@ -119,6 +119,7 @@ typedef struct {
   double h;
   uint32_t outlines;
   uint32_t page_labels;
+  uint32_t annotations;
 } c11_result;
 
 static c11_result run_pure_c11(const uint8_t *data, size_t size) {
@@ -133,6 +134,17 @@ static c11_result run_pure_c11(const uint8_t *data, size_t size) {
   r.has_encrypt = npdf_document_encrypt_object(doc) != 0;
   r.outlines = npdf_document_outline_count(doc);
   r.page_labels = npdf_document_page_label_count(doc);
+  {
+    uint32_t pc = npdf_document_page_count(doc);
+    for (uint32_t i = 0; i < pc && i < 64; ++i) {
+      npdf_value pg;
+      npdf_value_init(&pg);
+      if (npdf_document_get_page(doc, i, &pg)) {
+        r.annotations += npdf_page_annotation_count(doc, &pg);
+      }
+      npdf_value_destroy(&pg);
+    }
+  }
 
   uint32_t root_num = npdf_document_root_object(doc);
   npdf_resolved_object root = npdf_document_load_object(doc, root_num, 0);
@@ -162,6 +174,7 @@ typedef struct {
   double h;
   uint32_t outlines;
   uint32_t page_labels;
+  uint32_t annotations;
 } cpp_result;
 static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
   cpp_result r;
@@ -189,6 +202,12 @@ static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
   r.pages = nanopdf_document_page_count(document);
   r.outlines = nanopdf_document_bookmark_count(document);
   r.page_labels = nanopdf_document_page_label_count(document);
+  {
+    uint32_t pc = nanopdf_document_page_count(document);
+    for (uint32_t i = 0; i < pc && i < 64; ++i) {
+      r.annotations += nanopdf_page_annotation_count(document, i);
+    }
+  }
   nanopdf_page_info info;
   if (nanopdf_document_get_page_info(document, 0, &info) == NANOPDF_STATUS_OK) {
     r.w = info.width;
@@ -252,6 +271,9 @@ int main(int argc, char **argv) {
       CHECK(c11.page_labels == cpp.page_labels,
             "page label count mismatch (c11=%u cpp=%u)", c11.page_labels,
             cpp.page_labels);
+      CHECK(c11.annotations == cpp.annotations,
+            "annotation count mismatch (c11=%u cpp=%u)", c11.annotations,
+            cpp.annotations);
     }
   }
 

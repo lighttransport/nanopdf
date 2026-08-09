@@ -143,6 +143,66 @@ uint32_t npdf_document_page_label_count(npdf_document *doc);
 int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
                                  npdf_page_label *out);
 
+/* --- page annotations --- */
+
+typedef enum {
+  NPDF_ANNOTATION_TEXT = 0,
+  NPDF_ANNOTATION_LINK,
+  NPDF_ANNOTATION_FREE_TEXT,
+  NPDF_ANNOTATION_LINE,
+  NPDF_ANNOTATION_SQUARE,
+  NPDF_ANNOTATION_CIRCLE,
+  NPDF_ANNOTATION_POLYGON,
+  NPDF_ANNOTATION_POLY_LINE,
+  NPDF_ANNOTATION_HIGHLIGHT,
+  NPDF_ANNOTATION_UNDERLINE,
+  NPDF_ANNOTATION_SQUIGGLY,
+  NPDF_ANNOTATION_STRIKE_OUT,
+  NPDF_ANNOTATION_STAMP,
+  NPDF_ANNOTATION_CARET,
+  NPDF_ANNOTATION_INK,
+  NPDF_ANNOTATION_POPUP,
+  NPDF_ANNOTATION_FILE_ATTACHMENT,
+  NPDF_ANNOTATION_SOUND,
+  NPDF_ANNOTATION_MOVIE,
+  NPDF_ANNOTATION_WIDGET,
+  NPDF_ANNOTATION_SCREEN,
+  NPDF_ANNOTATION_PRINTER_MARK,
+  NPDF_ANNOTATION_TRAP_NET,
+  NPDF_ANNOTATION_WATERMARK,
+  NPDF_ANNOTATION_3D,
+  NPDF_ANNOTATION_REDACT,
+  NPDF_ANNOTATION_UNKNOWN
+} npdf_annotation_type;
+
+typedef enum {
+  NPDF_ANNOTATION_ACTION_NONE = 0,
+  NPDF_ANNOTATION_ACTION_GOTO,
+  NPDF_ANNOTATION_ACTION_GOTO_REMOTE,
+  NPDF_ANNOTATION_ACTION_LAUNCH,
+  NPDF_ANNOTATION_ACTION_URI,
+  NPDF_ANNOTATION_ACTION_NAMED,
+  NPDF_ANNOTATION_ACTION_JAVASCRIPT
+} npdf_annotation_action_type;
+
+typedef struct {
+  npdf_annotation_type type;
+  double rect[4]; /* left, bottom, right, top */
+  char *contents; /* owned */
+  uint32_t flags;
+  npdf_annotation_action_type action_type;
+  char *uri; /* owned (URI actions) */
+} npdf_annotation;
+
+void npdf_annotation_destroy(npdf_annotation *a);
+
+/* Number of /Annots entries on the page (0 when none). */
+uint32_t npdf_page_annotation_count(npdf_document *doc,
+                                    const npdf_value *page_dict);
+/* Copy the annotation at `index` into `out` (caller destroys it). */
+int npdf_page_get_annotation(npdf_document *doc, const npdf_value *page_dict,
+                             uint32_t index, npdf_annotation *out);
+
 /* Build the outline list (cached on the document). Returns the item count. */
 uint32_t npdf_document_outline_count(npdf_document *doc);
 /* Copy the outline item at `index` into `out` (caller destroys it). */
