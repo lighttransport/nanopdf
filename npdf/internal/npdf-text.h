@@ -24,6 +24,11 @@ extern "C" {
 int npdf_page_extract_text(npdf_document *doc, const npdf_value *page_dict,
                            char **out_text, size_t *out_len);
 
+/* Convenience: extract the text of page `index` (0-based) of the document.
+ * Walks the page tree internally. Returns 1 on success. */
+int npdf_document_extract_page_text(npdf_document *doc, uint32_t index,
+                                    char **out_text, size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

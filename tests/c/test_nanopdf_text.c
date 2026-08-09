@@ -96,36 +96,6 @@ static double bigram_jaccard(const char *a, const char *b) {
 
 /* --- C11 side --- */
 
-static int find_page(npdf_document *doc, npdf_value *node, npdf_value *out,
-                     uint32_t want, uint32_t *cur, int depth) {
-  if (depth > 24) return 0;
-  const npdf_value *t = npdf_value_dict_get_const(node, "Type");
-  if (t && t->kind == NPDF_VALUE_NAME &&
-      strcmp(npdf_value_name(t), "Page") == 0) {
-    if (*cur == want) { npdf_value_copy(out, node); return 1; }
-    (*cur)++;
-    return 0;
-  }
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  if (!kids || kids->kind != NPDF_VALUE_ARRAY) return 0;
-  size_t n = npdf_value_array_length(kids);
-  for (size_t i = 0; i < n; ++i) {
-    const npdf_value *k = npdf_value_array_get((npdf_value *)kids, i);
-    if (!k || k->kind != NPDF_VALUE_REFERENCE) continue;
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, k->as.ref.object_number, k->as.ref.generation);
-    if (!ro.success) { npdf_resolved_object_destroy(&ro); continue; }
-    if (ro.value.kind == NPDF_VALUE_DICT) {
-      if (find_page(doc, &ro.value, out, want, cur, depth + 1)) {
-        npdf_resolved_object_destroy(&ro);
-        return 1;
-      }
-    }
-    npdf_resolved_object_destroy(&ro);
-  }
-  return 0;
-}
-
 static char *extract_c11(const uint8_t *data, size_t size, uint32_t page) {
   npdf_document *doc = NULL;
   if (!npdf_document_open(data, size, &doc)) return NULL;
@@ -133,27 +103,9 @@ static char *extract_c11(const uint8_t *data, size_t size, uint32_t page) {
     npdf_document_close(doc);
     return NULL;
   }
-  uint32_t root = npdf_document_root_object(doc);
-  npdf_resolved_object root_obj = npdf_document_load_object(doc, root, 0);
-  const npdf_value *pv = npdf_value_dict_get_const(&root_obj.value, "Pages");
-  npdf_value page_dict;
-  npdf_value_init(&page_dict);
-  if (pv && pv->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object pages =
-        npdf_document_load_object(doc, pv->as.ref.object_number, 0);
-    if (pages.success && pages.value.kind == NPDF_VALUE_DICT) {
-      uint32_t cur = 0;
-      find_page(doc, &pages.value, &page_dict, page, &cur, 0);
-    }
-    npdf_resolved_object_destroy(&pages);
-  }
   char *text = NULL;
   size_t len = 0;
-  if (page_dict.kind == NPDF_VALUE_DICT) {
-    npdf_page_extract_text(doc, &page_dict, &text, &len);
-  }
-  npdf_value_destroy(&page_dict);
-  npdf_resolved_object_destroy(&root_obj);
+  npdf_document_extract_page_text(doc, page, &text, &len);
   npdf_document_close(doc);
   return text;
 }

@@ -74,6 +74,19 @@ const npdf_value *npdf_document_trailer(const npdf_document *doc);
 npdf_error_kind npdf_document_last_error_kind(const npdf_document *doc);
 const char *npdf_document_last_error(const npdf_document *doc);
 
+/* --- page tree --- */
+
+/* Number of /Type /Page leaves in the catalog page tree. */
+uint32_t npdf_document_page_count(npdf_document *doc);
+/* Load the page tree root (/Pages dictionary) into `out` (owned). */
+int npdf_document_get_pages(npdf_document *doc, npdf_value *out_pages);
+/* Load the page dict for `index` into `out` (owned). Returns 1 on success. */
+int npdf_document_get_page(npdf_document *doc, uint32_t index,
+                           npdf_value *out_page);
+
+/* Resolve /Info dictionary (owned). Returns 1 if present. */
+int npdf_document_get_info(npdf_document *doc, npdf_value *out_info);
+
 /* Resolve object obj_num/gen (may come from the offset table or an object
  * stream). On success the caller owns result->value. */
 npdf_resolved_object npdf_document_load_object(npdf_document *doc,
