@@ -766,44 +766,44 @@ if(NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
   )
 endif()
 
-add_library(nanopdf-c STATIC ${NANOPDF_C_API_SOURCES})
-target_include_directories(nanopdf-c
+add_library(nanopdf-capi STATIC ${NANOPDF_C_API_SOURCES})
+target_include_directories(nanopdf-capi
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/c
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c
           ${CMAKE_CURRENT_SOURCE_DIR}/src)
-set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
-set_property(TARGET nanopdf-c PROPERTY CXX_STANDARD 17)
-set_property(TARGET nanopdf-c PROPERTY CXX_STANDARD_REQUIRED ON)
-target_link_libraries(nanopdf-c PUBLIC ${BUILD_TARGET})
+set_property(TARGET nanopdf-capi PROPERTY C_STANDARD 11)
+set_property(TARGET nanopdf-capi PROPERTY CXX_STANDARD 17)
+set_property(TARGET nanopdf-capi PROPERTY CXX_STANDARD_REQUIRED ON)
+target_link_libraries(nanopdf-capi PUBLIC ${BUILD_TARGET})
 if(NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
-  target_compile_definitions(nanopdf-c PRIVATE NANOPDF_C_USE_CPP_IMAGE_BRIDGE=1)
+  target_compile_definitions(nanopdf-capi PRIVATE NANOPDF_C_USE_CPP_IMAGE_BRIDGE=1)
   foreach(_nanopdf_cxx_option IN LISTS NANOPDF_CXX_OPTIONS)
-    target_compile_options(nanopdf-c PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_nanopdf_cxx_option}>")
+    target_compile_options(nanopdf-capi PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_nanopdf_cxx_option}>")
   endforeach()
   if(NOT MSVC)
-    target_compile_options(nanopdf-c PRIVATE
+    target_compile_options(nanopdf-capi PRIVATE
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>"
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>"
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-variable>")
   endif()
-  target_compile_definitions(nanopdf-c PRIVATE ${NANOPDF_CXX_DEFINES})
+  target_compile_definitions(nanopdf-capi PRIVATE ${NANOPDF_CXX_DEFINES})
 endif()
 if(NOT NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
   foreach(_nanopdf_cxx_option IN LISTS NANOPDF_CXX_OPTIONS)
-    target_compile_options(nanopdf-c PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_nanopdf_cxx_option}>")
+    target_compile_options(nanopdf-capi PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_nanopdf_cxx_option}>")
   endforeach()
   if(NOT MSVC)
-    target_compile_options(nanopdf-c PRIVATE
+    target_compile_options(nanopdf-capi PRIVATE
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>"
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>"
       "$<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-variable>")
   endif()
-  target_compile_definitions(nanopdf-c PRIVATE ${NANOPDF_CXX_DEFINES})
+  target_compile_definitions(nanopdf-capi PRIVATE ${NANOPDF_CXX_DEFINES})
 endif()
-add_sanitizers(nanopdf-c)
+add_sanitizers(nanopdf-capi)
 
-install(TARGETS nanopdf-c DESTINATION lib)
-install(FILES ${NANOPDF_C_API_HEADERS} DESTINATION include/nanopdf-c)
+install(TARGETS nanopdf-capi DESTINATION lib)
+install(FILES ${NANOPDF_C_API_HEADERS} DESTINATION include/nanopdf-capi)
 endif()
 
 # ============================================================
@@ -915,7 +915,7 @@ if(NANOPDF_BUILD_TESTS AND NOT NANOPDF_BUILD_WASM)
   endif()
 
   add_executable(nanopdf_c_api_smoke tests/c/test_nanopdf_c.c)
-  target_link_libraries(nanopdf_c_api_smoke PRIVATE nanopdf-c)
+  target_link_libraries(nanopdf_c_api_smoke PRIVATE nanopdf-capi)
   if(NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
     target_compile_definitions(nanopdf_c_api_smoke PRIVATE NANOPDF_C_USE_CPP_IMAGE_BRIDGE=1)
   endif()
@@ -927,6 +927,64 @@ if(NANOPDF_BUILD_TESTS AND NOT NANOPDF_BUILD_WASM)
   add_sanitizers(nanopdf_c_api_smoke)
   add_test(NAME nanopdf_c_api_smoke COMMAND nanopdf_c_api_smoke)
   set_tests_properties(nanopdf_c_api_smoke PROPERTIES LABELS "unit")
+endif()
+
+# ============================================================
+# nanopdf-c — pure C11 PDF core (Phase 2: object model + parser +
+# xref + document). No C++ core linkage. This is the target that will
+# become the canonical `npdf` library at cutover; the C++-backed C API
+# wrapper above was renamed to `nanopdf-capi`.
+# ============================================================
+if(NOT NANOPDF_BUILD_WASM)
+  set(NANOPDF_C11_SOURCES
+    npdf/internal/npdf-log.c
+    npdf/internal/npdf-stream.c
+    npdf/internal/npdf-imap.c
+    npdf/internal/npdf-object.c
+    npdf/internal/npdf-parser.c
+    npdf/internal/npdf-filter.c
+    npdf/internal/npdf-flate.c
+    npdf/internal/npdf-document.c
+    src/third_party/miniz.c
+  )
+
+  add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
+  target_include_directories(nanopdf-c
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/npdf
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/npdf
+            ${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
+  set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
+  set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
+  set_property(TARGET nanopdf-c PROPERTY POSITION_INDEPENDENT_CODE ON)
+  if(MSVC)
+    set_property(TARGET nanopdf-c PROPERTY C_STANDARD 17)
+  endif()
+  if(NOT MSVC)
+    target_compile_options(nanopdf-c PRIVATE
+      "$<$<COMPILE_LANGUAGE:C>:-Wall>"
+      "$<$<COMPILE_LANGUAGE:C>:-Wextra>")
+  endif()
+  add_sanitizers(nanopdf-c)
+
+  install(TARGETS nanopdf-c DESTINATION lib)
+  install(FILES npdf/npdf.h DESTINATION include/nanopdf)
+
+  # C11 core smoke test (pure C, links only the pure C core + miniz).
+  if(NANOPDF_BUILD_TESTS)
+    add_executable(nanopdf_c11_core_smoke tests/c/test_nanopdf_core.c)
+    target_link_libraries(nanopdf_c11_core_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_c11_core_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_c11_core_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_c11_core_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_c11_core_smoke)
+    add_test(NAME nanopdf_c11_core_smoke
+      COMMAND nanopdf_c11_core_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
+    set_tests_properties(nanopdf_c11_core_smoke PROPERTIES LABELS "unit")
+  endif()
 endif()
 
 # Custom target to generate visual reference images

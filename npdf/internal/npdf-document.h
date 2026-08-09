@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-document.h — Pure C11 PDF document container (parser + xref + resolution)
+ *
+ * The C11 replacement for the C++ `Pdf` class. Owns the parsed xref state and
+ * object caches but BORROWS the input byte buffer from the caller: the buffer
+ * must remain valid for the lifetime of the document.
+ *
+ * Threading: this first cut is single-threaded (no internal locks). The C++
+ * core's cache_mutex guards are dropped; concurrent use of one document is not
+ * supported yet.
+ */
+#ifndef NANOPDF_DOCUMENT_H_
+#define NANOPDF_DOCUMENT_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "npdf-object.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct npdf_document npdf_document;
+
+/* Error kinds mirroring the C++ ErrorKind enum (subset). */
+typedef enum {
+  NPDF_ERROR_NONE = 0,
+  NPDF_ERROR_MALFORMED,
+  NPDF_ERROR_UNSUPPORTED,
+  NPDF_ERROR_ENCRYPTED,
+  NPDF_ERROR_INTERNAL,
+  NPDF_ERROR_OOM
+} npdf_error_kind;
+
+/* Result of decoding a stream. `data` is owned (free() it). */
+typedef struct {
+  uint8_t *data;
+  size_t size;
+  int success;
+  const char *error; /* static string, only valid when success == 0 */
+} npdf_decoded_stream;
+
+/* Result of resolving an object. `value` is owned. */
+typedef struct {
+  int success;
+  npdf_value value;
+  const char *error; /* static string, only valid when success == 0 */
+} npdf_resolved_object;
+
+/**
+ * Open a PDF document from a memory buffer (borrowed). Returns 1 on success.
+ */
+int npdf_document_open(const uint8_t *data, size_t size, npdf_document **out);
+void npdf_document_close(npdf_document *doc);
+
+int npdf_document_version_major(const npdf_document *doc);
+int npdf_document_version_minor(const npdf_document *doc);
+int npdf_document_is_encrypted(const npdf_document *doc);
+/* Trailer /Size as an upper bound on object numbers. */
+size_t npdf_document_size(const npdf_document *doc);
+/* Number of xref entries (offsets + object-stream entries). */
+size_t npdf_document_xref_count(const npdf_document *doc);
+
+/* Root /Info catalog object numbers from the trailer (0 if absent). */
+uint32_t npdf_document_root_object(const npdf_document *doc);
+uint32_t npdf_document_info_object(const npdf_document *doc);
+uint32_t npdf_document_encrypt_object(const npdf_document *doc);
+
+/* Borrowed trailer dictionary (NULL if none). Valid for doc lifetime. */
+const npdf_value *npdf_document_trailer(const npdf_document *doc);
+
+/* Last error state. */
+npdf_error_kind npdf_document_last_error_kind(const npdf_document *doc);
+const char *npdf_document_last_error(const npdf_document *doc);
+
+/* Resolve object obj_num/gen (may come from the offset table or an object
+ * stream). On success the caller owns result->value. */
+npdf_resolved_object npdf_document_load_object(npdf_document *doc,
+                                               uint32_t obj_num, uint16_t gen);
+void npdf_resolved_object_destroy(npdf_resolved_object *result);
+
+/* Decode a STREAM value through its filter chain. Returns owned bytes. */
+npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
+                                                const npdf_value *stream_obj,
+                                                uint32_t obj_num,
+                                                uint16_t gen);
+void npdf_decoded_stream_destroy(npdf_decoded_stream *stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NANOPDF_DOCUMENT_H_ */
