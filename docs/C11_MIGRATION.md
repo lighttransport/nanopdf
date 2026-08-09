@@ -95,6 +95,19 @@ through ToUnicode CMaps / WinAnsi with TJ word spacing, line breaks and Form-XOb
 traversal. The `nanopdf_text_differential` test compares normalized (alphanumeric-only)
 text against the C++ core: utofu/optalix/dcsdd pages reach 0.97–1.0 similarity.
 
+## Document model (beyond parse)
+
+The pure-C11 core also implements the document-level structure used by the C API:
+
+- page tree (`npdf_document_page_count/get_page/get_pages`, destination → page index)
+- per-page text extraction (`npdf_document_extract_page_text`)
+- outlines / bookmarks (`npdf_document_outline_count/get_outline`)
+- named destinations, page labels, page annotations, `/Info` access
+
+The `nanopdf_differential` test asserts page count, first-page size, outline count,
+page-label count and annotation totals all match the C++ core on `data/*.pdf`;
+`scripts/check-c11-parity.sh` (target `c11-parity`) is the standing gate.
+
 ### Phase 4 — Images & rendering
 - Image XObjects, color-space transforms, decode arrays/masks.
 - Decoders: DCT (stb_image, C), CCITT, JBIG2 (currently C++ ported from PDFium — assess a C
