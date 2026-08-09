@@ -950,6 +950,7 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-image.c
     npdf/internal/npdf-render.c
     npdf/internal/npdf-security.c
+    npdf/internal/npdf-truetype.c
     npdf/internal/npdf-writer.c
     npdf/internal/npdf-text.c
     npdf/internal/npdf-document.c
@@ -977,6 +978,9 @@ if(NOT NANOPDF_BUILD_WASM)
       "$<$<COMPILE_LANGUAGE:C>:-Wextra>")
   endif()
   add_sanitizers(nanopdf-c)
+  if(UNIX)
+    target_link_libraries(nanopdf-c PUBLIC m)
+  endif()
 
   install(TARGETS nanopdf-c DESTINATION lib)
   install(FILES npdf/npdf.h DESTINATION include/nanopdf)
@@ -1126,6 +1130,21 @@ if(NOT NANOPDF_BUILD_WASM)
     add_sanitizers(nanopdf_writer_roundtrip)
     add_test(NAME nanopdf_writer_roundtrip COMMAND nanopdf_writer_roundtrip)
     set_tests_properties(nanopdf_writer_roundtrip PROPERTIES LABELS "unit")
+
+    # Text glyph rendering round-trip test (pure C core only).
+    add_executable(nanopdf_text_render tests/c/test_nanopdf_text_render.c)
+    target_link_libraries(nanopdf_text_render PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_text_render PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_text_render PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_text_render PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_text_render)
+    add_test(NAME nanopdf_text_render
+      COMMAND nanopdf_text_render
+        ${PROJECT_SOURCE_DIR}/fonts/tinos/Tinos-Regular.ttf)
+    set_tests_properties(nanopdf_text_render PROPERTIES LABELS "unit")
 
     # Parse-throughput benchmark (both cores; not a ctest).
     add_executable(nanopdf_bench_parse tests/c/bench_parse.c)
