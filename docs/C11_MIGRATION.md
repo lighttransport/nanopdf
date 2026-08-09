@@ -131,8 +131,11 @@ rasterizes vector graphics: m/l/c/h/re paths, f/f* fills (scanline, nonzero
 winding), S strokes, colors (rg/RG/g/G), cm transforms, q/Q state stack,
 image XObjects and Form-XObject recursion into an 8-bit RGB framebuffer.
 Renders checkerboard.pdf as a true checkerboard (50% dark) and dcsdd's DCT
-figures. `npdf-extract-text --render` writes pages to PPM. Text glyphs,
-clipping and blends remain.
+figures. **Text glyph rendering** resolves embedded TrueType fonts
+(/FontFile2 via stb_truetype) and rasterizes text operators (BT/ET, Tf,
+Td/TD/Tm, Tj/TJ) into the framebuffer — verified by a writer→render
+round-trip with the repo Tinos font. `npdf-extract-text --render` writes
+pages to PPM. Clipping, blends and Type1/CFF fonts remain.
 
 JBIG2/JPX: no JBIG2/JPX streams exist in the corpus and no encoder is
 available to generate test data, so a port would be unverifiable; deferred
