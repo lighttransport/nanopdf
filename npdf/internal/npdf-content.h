@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-content.h — Pure C11 PDF content stream tokenizer
+ *
+ * Tokenizes a decoded content stream into numbers, names, strings, arrays
+ * (of numbers and strings) and operators, following the PDF content stream
+ * syntax (ISO 32000-1 §7.8.2). Built on top of npdf_parser.
+ */
+#ifndef NANOPDF_CONTENT_H_
+#define NANOPDF_CONTENT_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "npdf-parser.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+  NPDF_CTOK_EOF = 0,
+  NPDF_CTOK_NUMBER, /* number: use `number` (or `integer` when is_integer) */
+  NPDF_CTOK_NAME,   /* decoded name, owned */
+  NPDF_CTOK_STRING, /* raw bytes, owned */
+  NPDF_CTOK_ARRAY,  /* array of numbers and strings, owned */
+  NPDF_CTOK_OPERATOR /* keyword (BT, Tj, ...) */
+} npdf_ctok_kind;
+
+typedef struct {
+  npdf_ctok_kind kind;
+  double number;
+  int is_integer;
+  int64_t integer;
+  char *name; /* NAME (owned) */
+  uint8_t *str; /* STRING raw bytes (owned) */
+  size_t str_len;
+  /* ARRAY elements: parallel arrays */
+  npdf_ctok_kind *elem_kind;
+  double *elem_num;
+  uint8_t **elem_str;
+  size_t *elem_str_len;
+  size_t elem_count;
+  size_t elem_cap;
+  const char *op; /* OPERATOR text, NUL-terminated view into the input */
+  size_t op_len;
+} npdf_content_token;
+
+void npdf_content_token_destroy(npdf_content_token *t);
+
+/* Read the next token from `p`. Returns 1 on success, 0 on error/EOF.
+ * On EOF the token kind is NPDF_CTOK_EOF. */
+int npdf_content_next(npdf_parser *p, npdf_content_token *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NANOPDF_CONTENT_H_ */

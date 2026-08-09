@@ -942,9 +942,11 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-imap.c
     npdf/internal/npdf-object.c
     npdf/internal/npdf-parser.c
+    npdf/internal/npdf-content.c
     npdf/internal/npdf-filter.c
     npdf/internal/npdf-flate.c
     npdf/internal/npdf-security.c
+    npdf/internal/npdf-text.c
     npdf/internal/npdf-document.c
     ncrypto/src/nc_aes.c
     ncrypto/src/nc_hash.c
@@ -1008,6 +1010,25 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_differential
       COMMAND nanopdf_differential ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
     set_tests_properties(nanopdf_differential PROPERTIES LABELS "unit")
+
+    # Differential text-extraction test: pure-C11 text vs. C++ core.
+    add_executable(nanopdf_text_differential tests/c/test_nanopdf_text.c)
+    target_link_libraries(nanopdf_text_differential PRIVATE nanopdf-c nanopdf-capi)
+    target_include_directories(nanopdf_text_differential PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/src/c
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_text_differential PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_text_differential PROPERTY LINKER_LANGUAGE CXX)
+    if(NOT MSVC)
+      target_link_options(nanopdf_text_differential PRIVATE
+        "-Wl,--allow-multiple-definition")
+    endif()
+    add_sanitizers(nanopdf_text_differential)
+    add_test(NAME nanopdf_text_differential
+      COMMAND nanopdf_text_differential ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf 0)
+    set_tests_properties(nanopdf_text_differential PROPERTIES LABELS "unit")
   endif()
 endif()
 
