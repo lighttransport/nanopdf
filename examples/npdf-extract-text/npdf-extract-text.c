@@ -3,14 +3,17 @@
  *
  * Usage: npdf-extract-text <file.pdf> [page ...]
  *        npdf-extract-text --outline <file.pdf>
+ *        npdf-extract-text --images <file.pdf> [page] [outdir]
  * With no page arguments all pages' text is printed (separated by a page
- * marker). --outline prints the document outline (bookmarks).
+ * marker). --outline prints the document outline (bookmarks). --images writes
+ * each page's image XObjects as PPM files (page_<p>_img<i>.ppm).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "npdf.h"
+#include "npdf-image.h"
 #include "npdf-text.h"
 
 static int read_file(const char *path, uint8_t **out, size_t *out_size) {
@@ -31,10 +34,15 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
 
 int main(int argc, char **argv) {
   int outline_mode = 0;
+  int images_mode = 0;
   const char *path = NULL;
   int page_arg = 2;
   if (argc >= 3 && strcmp(argv[1], "--outline") == 0) {
     outline_mode = 1;
+    path = argv[2];
+    page_arg = 3;
+  } else if (argc >= 3 && strcmp(argv[1], "--images") == 0) {
+    images_mode = 1;
     path = argv[2];
     page_arg = 3;
   } else if (argc >= 2) {
@@ -42,8 +50,8 @@ int main(int argc, char **argv) {
     page_arg = 2;
   }
   if (!path) {
-    fprintf(stderr, "usage: %s <file.pdf> [page ...] | --outline <file.pdf>\n",
-            argv[0]);
+    fprintf(stderr, "usage: %s <file.pdf> [page ...] | --outline <file.pdf> "
+                    "| --images <file.pdf> [page] [outdir]\n", argv[0]);
     return 2;
   }
 
@@ -68,6 +76,58 @@ int main(int argc, char **argv) {
     npdf_document_close(doc);
     free(data);
     return 1;
+  }
+
+  if (images_mode) {
+    const char *outdir = ".";
+    int page = -1; /* all pages */
+    if (argc > page_arg) page = atoi(argv[page_arg]) - 1;
+    if (argc > page_arg + 1) outdir = argv[page_arg + 1];
+    uint32_t page_count = npdf_document_page_count(doc);
+    if (page >= 0 && (uint32_t)page >= page_count) {
+      fprintf(stderr, "page out of range (1..%u)\n", page_count);
+      npdf_document_close(doc);
+      free(data);
+      return 1;
+    }
+    uint32_t total = 0;
+    uint32_t p0 = page >= 0 ? (uint32_t)page : 0;
+    uint32_t p1 = page >= 0 ? (uint32_t)page + 1 : page_count;
+    for (uint32_t p = p0; p < p1; ++p) {
+      npdf_value page_dict;
+      npdf_value_init(&page_dict);
+      if (!npdf_document_get_page(doc, p, &page_dict)) {
+        npdf_value_destroy(&page_dict);
+        continue;
+      }
+      npdf_image *imgs = NULL;
+      uint32_t n = 0;
+      if (npdf_page_collect_images(doc, &page_dict, &imgs, &n)) {
+        for (uint32_t i = 0; i < n; ++i) {
+          if (!imgs[i].pixels || imgs[i].pixel_size == 0) continue;
+          char fname[512];
+          snprintf(fname, sizeof(fname), "%s/page_%u_img%u.ppm", outdir, p + 1,
+                   i);
+          FILE *f = fopen(fname, "wb");
+          if (f) {
+            fprintf(f, "P6\n%u %u\n255\n", imgs[i].width, imgs[i].height);
+            fwrite(imgs[i].pixels, 1, imgs[i].pixel_size, f);
+            fclose(f);
+            printf("wrote %s\n", fname);
+            total++;
+          }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+          npdf_image_destroy(&imgs[i]);
+        }
+        free(imgs);
+      }
+      npdf_value_destroy(&page_dict);
+    }
+    printf("%u image(s) written\n", total);
+    npdf_document_close(doc);
+    free(data);
+    return 0;
   }
 
   if (outline_mode) {
