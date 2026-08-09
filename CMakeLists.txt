@@ -950,6 +950,7 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-image.c
     npdf/internal/npdf-render.c
     npdf/internal/npdf-security.c
+    npdf/internal/npdf-writer.c
     npdf/internal/npdf-text.c
     npdf/internal/npdf-document.c
     ncrypto/src/nc_aes.c
@@ -1112,6 +1113,19 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_render_smoke
       COMMAND nanopdf_render_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
     set_tests_properties(nanopdf_render_smoke PROPERTIES LABELS "unit")
+
+    # PDF writer round-trip test (pure C core only).
+    add_executable(nanopdf_writer_roundtrip tests/c/test_nanopdf_writer.c)
+    target_link_libraries(nanopdf_writer_roundtrip PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_writer_roundtrip PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_writer_roundtrip PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_writer_roundtrip PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_writer_roundtrip)
+    add_test(NAME nanopdf_writer_roundtrip COMMAND nanopdf_writer_roundtrip)
+    set_tests_properties(nanopdf_writer_roundtrip PROPERTIES LABELS "unit")
 
     # Parse-throughput benchmark (both cores; not a ctest).
     add_executable(nanopdf_bench_parse tests/c/bench_parse.c)

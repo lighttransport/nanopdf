@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-writer.h — Pure C11 minimal PDF writer (Phase 5)
+ *
+ * Creates simple single/multi-page PDFs from caller-provided content
+ * streams, producing a valid file (objects, classic xref, trailer) that the
+ * npdf reader and external tools can open.
+ */
+#ifndef NANOPDF_WRITER_H_
+#define NANOPDF_WRITER_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct npdf_writer npdf_writer;
+
+npdf_writer *npdf_writer_create(void);
+void npdf_writer_destroy(npdf_writer *w);
+
+/* Add a page. `content` is the raw (already-encoded) content stream bytes;
+ * it is copied. Returns 1 on success. */
+int npdf_writer_add_page(npdf_writer *w, double width, double height,
+                         const uint8_t *content, size_t content_len);
+
+/* Set the document title (Info /Title). */
+void npdf_writer_set_title(npdf_writer *w, const char *title);
+void npdf_writer_set_author(npdf_writer *w, const char *author);
+
+/* Write the PDF to a malloc'd buffer. Caller frees. Returns 1 on success. */
+int npdf_writer_write(npdf_writer *w, uint8_t **out_data, size_t *out_size);
+/* Write the PDF to a file. Returns 1 on success. */
+int npdf_writer_write_file(npdf_writer *w, const char *path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NANOPDF_WRITER_H_ */
