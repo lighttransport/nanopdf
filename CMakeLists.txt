@@ -15,7 +15,6 @@ option(NANOPDF_BUILD_WASM "Build for WebAssembly with Emscripten" OFF)
 option(NANOPDF_BUILD_MCP "Build the MCP server target for native builds" ON)
 option(NANOPDF_USE_LIGHTVG "Use lightui VG software rasterizer (default backend)" ON)
 option(NANOPDF_USE_THORVG "Use ThorVG for rendering backend" OFF)
-option(NANOPDF_USE_BLEND2D "Use Blend2D for rendering backend" OFF)
 option(NANOPDF_USE_LIBTIFF "Use libtiff for CCITT/Fax decoding" OFF)
 option(NANOPDF_USE_FPNGE "Use fpnge for fast PNG encoding when available (AVX2/SSE4.1/SSE2; SSE2->WASM SIMD)" ON)
 option(NANOPDF_WASM_SIMD "Enable WASM SIMD128 (lets the SSE2 fpnge path map onto wasm-simd)" OFF)
@@ -51,10 +50,10 @@ set(CMAKE_C_EXTENSIONS OFF)
 # static_cast<Type0Font*> guards instead of dynamic_cast<Type0Font*> on
 # known-derived pointers, so neither feature is required by library code.
 #
-# Third-party prebuilts (ThorVG, Blend2D) are consumed as already-compiled
+# Third-party prebuilts (ThorVG) are consumed as already-compiled
 # static libraries from dist/, so these flags do not affect them. If someone
-# builds ThorVG or Blend2D from source alongside nanopdf, both projects
-# support -DTVG_NO_EXCEPTIONS / -DBL_BUILD_NO_CXX_RUNTIME toggles which map
+# builds ThorVG from source alongside nanopdf, both projects
+# support -DTVG_NO_EXCEPTIONS toggle which maps
 # to the same intent; wire those up in the respective subproject.
 #
 # Leave the flags opt-out (defaults ON) because an unchecked std::stoi in
@@ -227,10 +226,6 @@ endif()
 
 if(NANOPDF_USE_THORVG)
   list(APPEND NANOPDF_SOURCES src/thorvg-backend.cc)
-endif()
-
-if(NANOPDF_USE_BLEND2D)
-  list(APPEND NANOPDF_SOURCES src/blend2d-backend.cc)
 endif()
 
 # Add WASM API for Emscripten builds
@@ -720,25 +715,6 @@ if (NANOPDF_USE_LIBTIFF)
   endif()
 endif ()
 
-# Blend2D support
-if (NANOPDF_USE_BLEND2D)
-  # Disable AsmJit as requested
-  set(BLEND2D_NO_JIT ON CACHE BOOL "Disable AsmJit for Blend2D" FORCE)
-  set(BLEND2D_STATIC ON CACHE BOOL "Build Blend2D as static library" FORCE)
-
-  # Add Blend2D subdirectory
-  add_subdirectory(${PROJECT_SOURCE_DIR}/third_party/blend2d EXCLUDE_FROM_ALL)
-
-  # Add Blend2D include directory (for <blend2d.h>)
-  target_include_directories(${BUILD_TARGET} PUBLIC ${PROJECT_SOURCE_DIR}/third_party/blend2d/blend2d)
-
-  # Link Blend2D to nanopdf
-  target_link_libraries(${BUILD_TARGET} PUBLIC blend2d::blend2d)
-  target_compile_definitions(${BUILD_TARGET} PUBLIC "NANOPDF_USE_BLEND2D")
-
-  message(STATUS "Blend2D support enabled (no JIT)")
-endif()
-
 # Only add sanitizers for non-WASM builds
 if(NOT NANOPDF_BUILD_WASM)
   add_sanitizers(${BUILD_TARGET})
@@ -898,9 +874,6 @@ if(NANOPDF_BUILD_TESTS AND NOT NANOPDF_BUILD_WASM)
       target_link_libraries(benchmark PRIVATE ${THORVG_LIBRARIES})
     endif()
   endif()
-  if(NANOPDF_USE_BLEND2D)
-    target_link_libraries(benchmark PRIVATE blend2d::blend2d)
-  endif()
 
   add_executable(ccitt_compare tools/ccitt_compare.cc)
   target_include_directories(ccitt_compare PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -941,15 +914,6 @@ if(NANOPDF_BUILD_TESTS AND NOT NANOPDF_BUILD_WASM)
     endif()
   endif()
 
-  # Visual regression test (Blend2D backend)
-  if(NANOPDF_USE_BLEND2D)
-    add_nanopdf_test(test_visual_blend2d src/test-visual-regression.cc)
-    target_compile_definitions(test_visual_blend2d PRIVATE
-      NANOPDF_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
-      TEST_VISUAL_BACKEND_BLEND2D)
-    target_link_libraries(test_visual_blend2d PRIVATE blend2d::blend2d)
-  endif()
-
   add_executable(nanopdf_c_api_smoke tests/c/test_nanopdf_c.c)
   target_link_libraries(nanopdf_c_api_smoke PRIVATE nanopdf-c)
   if(NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
@@ -983,14 +947,6 @@ if(NANOPDF_USE_THORVG AND THORVG_FOUND)
   )
   add_test(NAME test_visual_external_thorvg
     COMMAND test_visual_thorvg --suite ${PROJECT_SOURCE_DIR}/data/external
-    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  )
-endif()
-if(NANOPDF_USE_BLEND2D)
-  add_test(NAME test_visual_shapes_blend2d
-    COMMAND test_visual_blend2d
-      test_cmyk.pdf test_linestyles.pdf test_curves.pdf
-      test_winding.pdf test_transforms.pdf
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
   )
 endif()

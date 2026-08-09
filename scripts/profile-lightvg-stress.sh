@@ -33,7 +33,6 @@ cmake -S "${PROJECT_DIR}" -B "${BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DNANOPDF_USE_LIGHTVG=ON \
   -DNANOPDF_USE_THORVG=OFF \
-  -DNANOPDF_USE_BLEND2D=OFF \
   -DNANOPDF_BUILD_TESTS=OFF
 cmake --build "${BUILD_DIR}" -j"$(nproc)" --target nanopdf
 

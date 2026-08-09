@@ -92,7 +92,6 @@ in your browser (built from `examples/wasm/`).
 - SVG export (paths, text, gradients, patterns)
 - LightVG software rasterization backend (default)
 - ThorVG vector graphics backend (optional)
-- Blend2D rasterization backend (optional)
 - Render progress callbacks for dense pages (1% steps once the object threshold is reached)
 
 ### Example tools
@@ -123,7 +122,6 @@ cmake --build build
 | `NANOPDF_USE_STB_TRUETYPE` | `ON` | Include stb_truetype for TrueType font parsing |
 | `NANOPDF_USE_LIGHTVG` | `ON` | Build the default LightVG software raster backend |
 | `NANOPDF_USE_THORVG` | `OFF` | Build the ThorVG raster backend |
-| `NANOPDF_USE_BLEND2D` | `OFF` | Build the Blend2D raster backend |
 | `NANOPDF_BUILD_TESTS` | `ON` | Build test executables |
 | `NANOPDF_BUILD_VALIDATION_TESTS` | `ON` | Build PDF spec validation tests |
 | `NANOPDF_BUILD_WASM` | `OFF` | Target WebAssembly (requires Emscripten) |
@@ -238,7 +236,6 @@ nanopdf embeds or links the following third-party libraries:
 | JBIG2 decoder (from [PDFium](https://pdfium.googlesource.com/pdfium/)) | — | BSD-3-Clause | The PDFium Authors, Foxit Software Inc. |
 | CCITT Fax decoder (from [PDFium](https://pdfium.googlesource.com/pdfium/)) | — | BSD-3-Clause | The PDFium Authors, Foxit Software Inc. |
 | [ThorVG](https://github.com/thorvg/thorvg) (optional) | 1.0.1 | MIT | ThorVG Project |
-| [Blend2D](https://blend2d.com/) (optional) | — | Zlib | Blend2D Authors |
 | [libtiff](http://www.libtiff.org/) (optional, `NANOPDF_USE_LIBTIFF`) | — | libtiff (BSD-style) | Sam Leffler, Silicon Graphics Inc. |
 | [Adobe Glyph List](https://github.com/adobe-type-tools/agl-aglfn) (data, embedded) | — | BSD-3-Clause | Adobe Inc. |
 
