@@ -409,7 +409,47 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
   if (ch == '/') {
     return npdf_ctok_name(p, out);
   }
-  if (ch == '(' || ch == '<') {
+  if (ch == '<') {
+    /* "<<" dictionary or "<" hex string. */
+    uint8_t next;
+    if (npdf_parser_peek(p, &next) && next == '<') {
+      p->pos++;
+      /* consume the balanced dictionary (handling nested <<>> and strings). */
+      int depth = 1;
+      while (depth > 0) {
+        uint8_t c;
+        if (!npdf_parser_read(p, &c)) {
+          break;
+        }
+        if (c == '(') {
+          /* skip a literal string so ')' or '>>' inside it don't confuse us */
+          int paren = 1;
+          while (paren > 0) {
+            uint8_t s;
+            if (!npdf_parser_read(p, &s)) break;
+            if (s == '\\') {
+              if (!npdf_parser_read(p, &s)) break;
+            } else if (s == '(') {
+              paren++;
+            } else if (s == ')') {
+              paren--;
+            }
+          }
+        } else if (c == '<' && npdf_parser_peek(p, &next) && next == '<') {
+          p->pos++;
+          depth++;
+        } else if (c == '>' && npdf_parser_peek(p, &next) && next == '>') {
+          p->pos++;
+          depth--;
+        }
+      }
+      out->kind = NPDF_CTOK_DICT;
+      return 1;
+    }
+    npdf_parser_unread(p, 1);
+    return npdf_ctok_string(p, out);
+  }
+  if (ch == '(') {
     npdf_parser_unread(p, 1);
     return npdf_ctok_string(p, out);
   }
