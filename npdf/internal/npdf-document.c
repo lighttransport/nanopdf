@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-ccitt.h"
 #include "npdf-filter.h"
 #include "npdf-imap.h"
 #include "npdf-parser.h"
@@ -988,6 +989,26 @@ static npdf_decoded_stream npdf_apply_single_filter(
     step = npdf_decode_lzw(data, size, params);
   } else if (strcmp(filter_name, "RunLengthDecode") == 0 || strcmp(filter_name, "RL") == 0) {
     step = npdf_decode_runlength(data, size, params);
+  } else if (strcmp(filter_name, "CCITTFaxDecode") == 0 ||
+             strcmp(filter_name, "CCF") == 0) {
+    /* CCITT needs the image dimensions from the caller (DecodeParms). For
+     * CCITTFaxDecode the Width/Height come from the image XObject dict, which
+     * the filter layer does not see; without dimensions we cannot decode. */
+    uint8_t *out_data = NULL;
+    size_t out_len = 0;
+    int rows = params ? params->rows : 0;
+    int k = params ? params->k : 0;
+    if (rows > 0 &&
+        npdf_ccitt_decode(data, size, params->columns, rows, k,
+                          params->end_of_line, params->encoded_byte_align,
+                          params->black_is_1, &out_data, &out_len)) {
+      result.data = out_data;
+      result.size = out_len;
+      result.success = 1;
+      return result;
+    }
+    result.error = "CCITTFaxDecode: decode failed";
+    return result;
   } else if (strcmp(filter_name, "DCTDecode") == 0 || strcmp(filter_name, "DCT") == 0 ||
              strcmp(filter_name, "JPXDecode") == 0 || strcmp(filter_name, "Crypt") == 0) {
     /* Pass-through codecs (image decode happens in the higher layer). */
