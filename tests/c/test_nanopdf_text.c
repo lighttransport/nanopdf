@@ -43,15 +43,23 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
   return 1;
 }
 
-/* Keep only [a-z0-9], lowercased. Returns a malloc'd string. */
+/* Keep [a-z0-9] plus CJK ideographs (U+4E00..U+9FFF, 3-byte UTF-8 E4..E9),
+ * lowercased. Returns a malloc'd string. */
 static char *normalize(const char *in, size_t in_len) {
-  char *out = (char *)malloc(in_len + 1);
+  char *out = (char *)malloc(in_len * 2 + 1);
   size_t n = 0;
   for (size_t i = 0; i < in_len; ++i) {
     unsigned char c = (unsigned char)in[i];
     if (c >= 'A' && c <= 'Z') out[n++] = (char)(c + 32);
     else if (c >= 'a' && c <= 'z') out[n++] = (char)c;
     else if (c >= '0' && c <= '9') out[n++] = (char)c;
+    else if (c >= 0xE4 && c <= 0xE9 && i + 2 < in_len) {
+      /* 3-byte UTF-8 CJK (U+4E00..U+9FFF); keep the full sequence */
+      out[n++] = (char)c;
+      out[n++] = (char)in[i + 1];
+      out[n++] = (char)in[i + 2];
+      i += 2;
+    }
   }
   out[n] = '\0';
   return out;

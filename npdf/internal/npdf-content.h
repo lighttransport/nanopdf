@@ -23,6 +23,8 @@ typedef enum {
   NPDF_CTOK_NAME,   /* decoded name, owned */
   NPDF_CTOK_STRING, /* raw bytes, owned */
   NPDF_CTOK_ARRAY,  /* array of numbers and strings, owned */
+  NPDF_CTOK_DICT,   /* dictionary (marked-content properties); consumed, no
+                     * payload — the text state machine ignores its contents */
   NPDF_CTOK_OPERATOR /* keyword (BT, Tj, ...) */
 } npdf_ctok_kind;
 

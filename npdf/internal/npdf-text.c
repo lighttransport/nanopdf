@@ -529,6 +529,12 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
       continue;
     }
 
+    if (tok.kind == NPDF_CTOK_DICT) {
+      /* marked-content properties: ignore */
+      npdf_content_token_destroy(&tok);
+      continue;
+    }
+
     /* operator */
     const char *op = tok.op;
     size_t oplen = tok.op_len;
