@@ -2456,3 +2456,210 @@ int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
   }
   return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* page annotations                                                    */
+/* ------------------------------------------------------------------ */
+
+void npdf_annotation_destroy(npdf_annotation *a) {
+  if (!a) {
+    return;
+  }
+  free(a->contents);
+  free(a->uri);
+  memset(a, 0, sizeof(*a));
+}
+
+static npdf_annotation_type npdf_annotation_type_from_name(const char *name) {
+  if (strcmp(name, "Text") == 0) return NPDF_ANNOTATION_TEXT;
+  if (strcmp(name, "Link") == 0) return NPDF_ANNOTATION_LINK;
+  if (strcmp(name, "FreeText") == 0) return NPDF_ANNOTATION_FREE_TEXT;
+  if (strcmp(name, "Line") == 0) return NPDF_ANNOTATION_LINE;
+  if (strcmp(name, "Square") == 0) return NPDF_ANNOTATION_SQUARE;
+  if (strcmp(name, "Circle") == 0) return NPDF_ANNOTATION_CIRCLE;
+  if (strcmp(name, "Polygon") == 0) return NPDF_ANNOTATION_POLYGON;
+  if (strcmp(name, "PolyLine") == 0) return NPDF_ANNOTATION_POLY_LINE;
+  if (strcmp(name, "Highlight") == 0) return NPDF_ANNOTATION_HIGHLIGHT;
+  if (strcmp(name, "Underline") == 0) return NPDF_ANNOTATION_UNDERLINE;
+  if (strcmp(name, "Squiggly") == 0) return NPDF_ANNOTATION_SQUIGGLY;
+  if (strcmp(name, "StrikeOut") == 0) return NPDF_ANNOTATION_STRIKE_OUT;
+  if (strcmp(name, "Stamp") == 0) return NPDF_ANNOTATION_STAMP;
+  if (strcmp(name, "Caret") == 0) return NPDF_ANNOTATION_CARET;
+  if (strcmp(name, "Ink") == 0) return NPDF_ANNOTATION_INK;
+  if (strcmp(name, "Popup") == 0) return NPDF_ANNOTATION_POPUP;
+  if (strcmp(name, "FileAttachment") == 0) return NPDF_ANNOTATION_FILE_ATTACHMENT;
+  if (strcmp(name, "Sound") == 0) return NPDF_ANNOTATION_SOUND;
+  if (strcmp(name, "Movie") == 0) return NPDF_ANNOTATION_MOVIE;
+  if (strcmp(name, "Widget") == 0) return NPDF_ANNOTATION_WIDGET;
+  if (strcmp(name, "Screen") == 0) return NPDF_ANNOTATION_SCREEN;
+  if (strcmp(name, "PrinterMark") == 0) return NPDF_ANNOTATION_PRINTER_MARK;
+  if (strcmp(name, "TrapNet") == 0) return NPDF_ANNOTATION_TRAP_NET;
+  if (strcmp(name, "Watermark") == 0) return NPDF_ANNOTATION_WATERMARK;
+  if (strcmp(name, "3D") == 0) return NPDF_ANNOTATION_3D;
+  if (strcmp(name, "Redact") == 0) return NPDF_ANNOTATION_REDACT;
+  return NPDF_ANNOTATION_UNKNOWN;
+}
+
+static npdf_annotation_action_type npdf_annotation_action_from_dict(
+    npdf_document *doc, const npdf_value *dict, char **out_uri) {
+  *out_uri = NULL;
+  if (!dict || dict->kind != NPDF_VALUE_DICT) {
+    return NPDF_ANNOTATION_ACTION_NONE;
+  }
+  const npdf_value *s = npdf_value_dict_get_const(dict, "S");
+  if (!s || s->kind != NPDF_VALUE_NAME) {
+    return NPDF_ANNOTATION_ACTION_NONE;
+  }
+  const char *sn = npdf_value_name(s);
+  if (strcmp(sn, "GoTo") == 0) {
+    return NPDF_ANNOTATION_ACTION_GOTO;
+  }
+  if (strcmp(sn, "GoToR") == 0) {
+    return NPDF_ANNOTATION_ACTION_GOTO_REMOTE;
+  }
+  if (strcmp(sn, "Launch") == 0) {
+    return NPDF_ANNOTATION_ACTION_LAUNCH;
+  }
+  if (strcmp(sn, "URI") == 0) {
+    const npdf_value *uri = npdf_value_dict_get_const(dict, "URI");
+    if (uri && uri->kind == NPDF_VALUE_STRING) {
+      size_t len = npdf_value_string_size(uri);
+      *out_uri = (char *)malloc(len + 1);
+      if (*out_uri) {
+        memcpy(*out_uri, npdf_value_string_data(uri), len);
+        (*out_uri)[len] = '\0';
+      }
+    }
+    return NPDF_ANNOTATION_ACTION_URI;
+  }
+  if (strcmp(sn, "Named") == 0) {
+    return NPDF_ANNOTATION_ACTION_NAMED;
+  }
+  if (strcmp(sn, "JavaScript") == 0) {
+    return NPDF_ANNOTATION_ACTION_JAVASCRIPT;
+  }
+  (void)doc;
+  return NPDF_ANNOTATION_ACTION_NONE;
+}
+
+static void npdf_annotation_from_dict(npdf_document *doc, const npdf_value *dict,
+                                      npdf_annotation *out) {
+  memset(out, 0, sizeof(*out));
+  if (!dict || dict->kind != NPDF_VALUE_DICT) {
+    out->type = NPDF_ANNOTATION_UNKNOWN;
+    return;
+  }
+  const npdf_value *sub = npdf_value_dict_get_const(dict, "Subtype");
+  out->type = (sub && sub->kind == NPDF_VALUE_NAME)
+                  ? npdf_annotation_type_from_name(npdf_value_name(sub))
+                  : NPDF_ANNOTATION_UNKNOWN;
+
+  const npdf_value *rect = npdf_value_dict_get_const(dict, "Rect");
+  if (rect && rect->kind == NPDF_VALUE_ARRAY) {
+    size_t n = npdf_value_array_length(rect);
+    for (size_t i = 0; i < n && i < 4; ++i) {
+      const npdf_value *v = npdf_value_array_get((npdf_value *)rect, i);
+      if (v && v->kind == NPDF_VALUE_NUMBER) {
+        out->rect[i] = npdf_value_as_real(v);
+      }
+    }
+  }
+
+  const npdf_value *contents = npdf_value_dict_get_const(dict, "Contents");
+  if (contents && contents->kind == NPDF_VALUE_STRING) {
+    size_t len = npdf_value_string_size(contents);
+    out->contents = (char *)malloc(len + 1);
+    if (out->contents) {
+      memcpy(out->contents, npdf_value_string_data(contents), len);
+      out->contents[len] = '\0';
+    }
+  }
+
+  const npdf_value *flags = npdf_value_dict_get_const(dict, "F");
+  if (flags && flags->kind == NPDF_VALUE_NUMBER) {
+    out->flags = (uint32_t)npdf_value_as_integer(flags);
+  }
+
+  const npdf_value *action = npdf_value_dict_get_const(dict, "A");
+  out->action_type =
+      npdf_annotation_action_from_dict(doc, action, &out->uri);
+}
+
+/* Resolve a page's /Annots into `out` (owned). Returns 1 when an array was
+ * found (direct or via an indirect reference). */
+static int npdf_page_annots_array(npdf_document *doc,
+                                  const npdf_value *page_dict,
+                                  npdf_value *out) {
+  npdf_value_init(out);
+  if (!page_dict || page_dict->kind != NPDF_VALUE_DICT) {
+    return 0;
+  }
+  const npdf_value *annots = npdf_value_dict_get_const(page_dict, "Annots");
+  if (!annots) {
+    return 0;
+  }
+  if (annots->kind == NPDF_VALUE_ARRAY) {
+    npdf_value_copy(out, annots);
+    return 1;
+  }
+  if (annots->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        doc, annots->as.ref.object_number, annots->as.ref.generation);
+    int ok = 0;
+    if (ro.success && ro.value.kind == NPDF_VALUE_ARRAY) {
+      npdf_value_move(out, &ro.value);
+      ok = 1;
+    }
+    npdf_resolved_object_destroy(&ro);
+    return ok;
+  }
+  return 0;
+}
+
+uint32_t npdf_page_annotation_count(npdf_document *doc,
+                                    const npdf_value *page_dict) {
+  npdf_value annots;
+  if (!npdf_page_annots_array(doc, page_dict, &annots)) {
+    return 0;
+  }
+  uint32_t n = (uint32_t)npdf_value_array_length(&annots);
+  npdf_value_destroy(&annots);
+  return n;
+}
+
+int npdf_page_get_annotation(npdf_document *doc, const npdf_value *page_dict,
+                             uint32_t index, npdf_annotation *out) {
+  if (!out) {
+    return 0;
+  }
+  memset(out, 0, sizeof(*out));
+  npdf_value annots;
+  if (!npdf_page_annots_array(doc, page_dict, &annots)) {
+    return 0;
+  }
+  if (index >= npdf_value_array_length(&annots)) {
+    npdf_value_destroy(&annots);
+    return 0;
+  }
+  const npdf_value *item = npdf_value_array_get(&annots, index);
+  if (!item) {
+    return 0;
+  }
+  npdf_value ann;
+  npdf_value_init(&ann);
+  if (item->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        doc, item->as.ref.object_number, item->as.ref.generation);
+    if (!ro.success) {
+      npdf_resolved_object_destroy(&ro);
+      return 0;
+    }
+    npdf_value_move(&ann, &ro.value);
+  } else {
+    npdf_value_copy(&ann, item);
+  }
+  npdf_annotation_from_dict(doc, &ann, out);
+  npdf_value_destroy(&ann);
+  npdf_value_destroy(&annots);
+  return 1;
+}
