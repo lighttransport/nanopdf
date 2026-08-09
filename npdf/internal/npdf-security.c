@@ -1,0 +1,875 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-security — Pure C11 standard security handler (ported from pdf-security.cc)
+ *
+ * Implements the PDF Standard security handler: /Encrypt dictionary parsing,
+ * file encryption key derivation (Algorithms 2, 2.A, 2.B of ISO 32000),
+ * empty-password authentication, per-object key derivation and stream
+ * decryption (RC4-40/128, AES-128-CBC, AES-256-CBC).
+ *
+ * MD5 and RC4 are provided inline (the Phase-1 npdf-crypto scaffold is not
+ * wired into the core target yet); AES-CBC and SHA-2 come from ncrypto.
+ */
+#include "npdf-security.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "ncrypto/nc_aes.h"
+#include "ncrypto/nc_hash.h"
+
+#include "npdf-document.h"
+#include "npdf-object.h"
+
+/* ---------------------------------------------------------------- */
+/* MD5 (RFC 1321)                                                    */
+/* ---------------------------------------------------------------- */
+
+typedef struct {
+  uint32_t state[4];
+  uint64_t count;
+  uint8_t buffer[64];
+} npdf_sec_md5;
+
+static uint32_t npdf_md5_rotl(uint32_t x, int n) {
+  return ((x) << (n)) | ((x) >> (32 - (n)));
+}
+
+#define MD5_F(x, y, z) (((x) & (y)) | (~(x) & (z)))
+#define MD5_G(x, y, z) (((x) & (z)) | ((y) & ~(z)))
+#define MD5_H(x, y, z) ((x) ^ (y) ^ (z))
+#define MD5_I(x, y, z) ((y) ^ ((x) | ~(z)))
+
+#define MD5_STEP(fn, a, b, c, d, xk, s, ac) \
+  do { \
+    (a) += fn((b), (c), (d)) + (xk) + (uint32_t)(ac); \
+    (a) = npdf_md5_rotl((a), (s)); \
+    (a) += (b); \
+  } while (0)
+
+static void npdf_md5_transform(uint32_t state[4], const uint8_t block[64]) {
+  uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+  uint32_t x[16];
+  for (int i = 0; i < 16; i++) {
+    x[i] = (uint32_t)block[i * 4] | ((uint32_t)block[i * 4 + 1] << 8) |
+           ((uint32_t)block[i * 4 + 2] << 16) |
+           ((uint32_t)block[i * 4 + 3] << 24);
+  }
+
+  /* Round 1 */
+  MD5_STEP(MD5_F, a, b, c, d, x[0], 7, 0xd76aa478);
+  MD5_STEP(MD5_F, d, a, b, c, x[1], 12, 0xe8c7b756);
+  MD5_STEP(MD5_F, c, d, a, b, x[2], 17, 0x242070db);
+  MD5_STEP(MD5_F, b, c, d, a, x[3], 22, 0xc1bdceee);
+  MD5_STEP(MD5_F, a, b, c, d, x[4], 7, 0xf57c0faf);
+  MD5_STEP(MD5_F, d, a, b, c, x[5], 12, 0x4787c62a);
+  MD5_STEP(MD5_F, c, d, a, b, x[6], 17, 0xa8304613);
+  MD5_STEP(MD5_F, b, c, d, a, x[7], 22, 0xfd469501);
+  MD5_STEP(MD5_F, a, b, c, d, x[8], 7, 0x698098d8);
+  MD5_STEP(MD5_F, d, a, b, c, x[9], 12, 0x8b44f7af);
+  MD5_STEP(MD5_F, c, d, a, b, x[10], 17, 0xffff5bb1);
+  MD5_STEP(MD5_F, b, c, d, a, x[11], 22, 0x895cd7be);
+  MD5_STEP(MD5_F, a, b, c, d, x[12], 7, 0x6b901122);
+  MD5_STEP(MD5_F, d, a, b, c, x[13], 12, 0xfd987193);
+  MD5_STEP(MD5_F, c, d, a, b, x[14], 17, 0xa679438e);
+  MD5_STEP(MD5_F, b, c, d, a, x[15], 22, 0x49b40821);
+
+  /* Round 2 */
+  MD5_STEP(MD5_G, a, b, c, d, x[1], 5, 0xf61e2562);
+  MD5_STEP(MD5_G, d, a, b, c, x[6], 9, 0xc040b340);
+  MD5_STEP(MD5_G, c, d, a, b, x[11], 14, 0x265e5a51);
+  MD5_STEP(MD5_G, b, c, d, a, x[0], 20, 0xe9b6c7aa);
+  MD5_STEP(MD5_G, a, b, c, d, x[5], 5, 0xd62f105d);
+  MD5_STEP(MD5_G, d, a, b, c, x[10], 9, 0x02441453);
+  MD5_STEP(MD5_G, c, d, a, b, x[15], 14, 0xd8a1e681);
+  MD5_STEP(MD5_G, b, c, d, a, x[4], 20, 0xe7d3fbc8);
+  MD5_STEP(MD5_G, a, b, c, d, x[9], 5, 0x21e1cde6);
+  MD5_STEP(MD5_G, d, a, b, c, x[14], 9, 0xc33707d6);
+  MD5_STEP(MD5_G, c, d, a, b, x[3], 14, 0xf4d50d87);
+  MD5_STEP(MD5_G, b, c, d, a, x[8], 20, 0x455a14ed);
+  MD5_STEP(MD5_G, a, b, c, d, x[13], 5, 0xa9e3e905);
+  MD5_STEP(MD5_G, d, a, b, c, x[2], 9, 0xfcefa3f8);
+  MD5_STEP(MD5_G, c, d, a, b, x[7], 14, 0x676f02d9);
+  MD5_STEP(MD5_G, b, c, d, a, x[12], 20, 0x8d2a4c8a);
+
+  /* Round 3 */
+  MD5_STEP(MD5_H, a, b, c, d, x[5], 4, 0xfffa3942);
+  MD5_STEP(MD5_H, d, a, b, c, x[8], 11, 0x8771f681);
+  MD5_STEP(MD5_H, c, d, a, b, x[11], 16, 0x6d9d6122);
+  MD5_STEP(MD5_H, b, c, d, a, x[14], 23, 0xfde5380c);
+  MD5_STEP(MD5_H, a, b, c, d, x[1], 4, 0xa4beea44);
+  MD5_STEP(MD5_H, d, a, b, c, x[4], 11, 0x4bdecfa9);
+  MD5_STEP(MD5_H, c, d, a, b, x[7], 16, 0xf6bb4b60);
+  MD5_STEP(MD5_H, b, c, d, a, x[10], 23, 0xbebfbc70);
+  MD5_STEP(MD5_H, a, b, c, d, x[13], 4, 0x289b7ec6);
+  MD5_STEP(MD5_H, d, a, b, c, x[0], 11, 0xeaa127fa);
+  MD5_STEP(MD5_H, c, d, a, b, x[3], 16, 0xd4ef3085);
+  MD5_STEP(MD5_H, b, c, d, a, x[6], 23, 0x04881d05);
+  MD5_STEP(MD5_H, a, b, c, d, x[9], 4, 0xd9d4d039);
+  MD5_STEP(MD5_H, d, a, b, c, x[12], 11, 0xe6db99e5);
+  MD5_STEP(MD5_H, c, d, a, b, x[15], 16, 0x1fa27cf8);
+  MD5_STEP(MD5_H, b, c, d, a, x[2], 23, 0xc4ac5665);
+
+  /* Round 4 */
+  MD5_STEP(MD5_I, a, b, c, d, x[0], 6, 0xf4292244);
+  MD5_STEP(MD5_I, d, a, b, c, x[7], 10, 0x432aff97);
+  MD5_STEP(MD5_I, c, d, a, b, x[14], 15, 0xab9423a7);
+  MD5_STEP(MD5_I, b, c, d, a, x[5], 21, 0xfc93a039);
+  MD5_STEP(MD5_I, a, b, c, d, x[12], 6, 0x655b59c3);
+  MD5_STEP(MD5_I, d, a, b, c, x[3], 10, 0x8f0ccc92);
+  MD5_STEP(MD5_I, c, d, a, b, x[10], 15, 0xffeff47d);
+  MD5_STEP(MD5_I, b, c, d, a, x[1], 21, 0x85845dd1);
+  MD5_STEP(MD5_I, a, b, c, d, x[8], 6, 0x6fa87e4f);
+  MD5_STEP(MD5_I, d, a, b, c, x[15], 10, 0xfe2ce6e0);
+  MD5_STEP(MD5_I, c, d, a, b, x[6], 15, 0xa3014314);
+  MD5_STEP(MD5_I, b, c, d, a, x[13], 21, 0x4e0811a1);
+  MD5_STEP(MD5_I, a, b, c, d, x[4], 6, 0xf7537e82);
+  MD5_STEP(MD5_I, d, a, b, c, x[11], 10, 0xbd3af235);
+  MD5_STEP(MD5_I, c, d, a, b, x[2], 15, 0x2ad7d2bb);
+  MD5_STEP(MD5_I, b, c, d, a, x[9], 21, 0xeb86d391);
+
+#undef MD5_F
+#undef MD5_G
+#undef MD5_H
+#undef MD5_I
+#undef MD5_STEP
+
+  state[0] += a;
+  state[1] += b;
+  state[2] += c;
+  state[3] += d;
+}
+
+static void npdf_md5_init(npdf_sec_md5 *ctx) {
+  ctx->state[0] = 0x67452301;
+  ctx->state[1] = 0xefcdab89;
+  ctx->state[2] = 0x98badcfe;
+  ctx->state[3] = 0x10325476;
+  ctx->count = 0;
+  memset(ctx->buffer, 0, sizeof(ctx->buffer));
+}
+
+static void npdf_md5_update(npdf_sec_md5 *ctx, const uint8_t *data, size_t len) {
+  size_t rem = ctx->count & 63;
+  size_t to_fill = 64 - rem;
+  if (to_fill <= len) {
+    memcpy(ctx->buffer + rem, data, to_fill);
+    npdf_md5_transform(ctx->state, ctx->buffer);
+    ctx->count += to_fill;
+    data += to_fill;
+    len -= to_fill;
+    rem = 0;
+  }
+  while (len >= 64) {
+    npdf_md5_transform(ctx->state, data);
+    ctx->count += 64;
+    data += 64;
+    len -= 64;
+  }
+  if (len > 0) {
+    memcpy(ctx->buffer + rem, data, len);
+    ctx->count += len;
+  }
+}
+
+static void npdf_md5_final(npdf_sec_md5 *ctx, uint8_t out[16]) {
+  size_t rem = ctx->count & 63;
+  ctx->buffer[rem] = 0x80;
+  rem++;
+  uint64_t bits = ctx->count * 8;
+  if (rem <= 56) {
+    memset(ctx->buffer + rem, 0, 56 - rem);
+  } else {
+    memset(ctx->buffer + rem, 0, 64 - rem);
+    npdf_md5_transform(ctx->state, ctx->buffer);
+    memset(ctx->buffer, 0, 56);
+  }
+  memcpy(ctx->buffer + 56, &bits, 8);
+  npdf_md5_transform(ctx->state, ctx->buffer);
+  for (int i = 0; i < 4; i++) {
+    uint32_t s = ctx->state[i];
+    out[i * 4] = (uint8_t)(s);
+    out[i * 4 + 1] = (uint8_t)(s >> 8);
+    out[i * 4 + 2] = (uint8_t)(s >> 16);
+    out[i * 4 + 3] = (uint8_t)(s >> 24);
+  }
+}
+
+static void npdf_md5_hash(const uint8_t *data, size_t len, uint8_t out[16]) {
+  npdf_sec_md5 ctx;
+  npdf_md5_init(&ctx);
+  npdf_md5_update(&ctx, data, len);
+  npdf_md5_final(&ctx, out);
+}
+
+/* ---------------------------------------------------------------- */
+/* RC4                                                                 */
+/* ---------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t s[256];
+  uint8_t i, j;
+} npdf_sec_rc4;
+
+static void npdf_rc4_init(npdf_sec_rc4 *ctx, const uint8_t *key, size_t keylen) {
+  if (keylen == 0) {
+    keylen = 1;
+  }
+  for (int i = 0; i < 256; i++) ctx->s[i] = (uint8_t)i;
+  int j = 0;
+  for (int i = 0; i < 256; i++) {
+    j = (j + ctx->s[i] + key[i % keylen]) & 255;
+    uint8_t tmp = ctx->s[i];
+    ctx->s[i] = ctx->s[j];
+    ctx->s[j] = tmp;
+  }
+  ctx->i = 0;
+  ctx->j = 0;
+}
+
+static void npdf_rc4_crypt(npdf_sec_rc4 *ctx, uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    ctx->i = (uint8_t)(ctx->i + 1);
+    ctx->j = (uint8_t)(ctx->j + ctx->s[ctx->i]);
+    uint8_t tmp = ctx->s[ctx->i];
+    ctx->s[ctx->i] = ctx->s[ctx->j];
+    ctx->s[ctx->j] = tmp;
+    int t = (ctx->s[ctx->i] + ctx->s[ctx->j]) & 255;
+    data[i] ^= ctx->s[t];
+  }
+}
+
+/* ---------------------------------------------------------------- */
+/* Standard security handler                                         */
+/* ---------------------------------------------------------------- */
+
+static const uint8_t PDF_PADDING[32] = {
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+    0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+    0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
+
+/* Pad a password to 32 bytes with PDF_PADDING. */
+static void pad_password(const char *password, uint8_t out[32]) {
+  size_t len = 0;
+  if (password) {
+    len = strlen(password);
+    if (len > 32) len = 32;
+    memcpy(out, password, len);
+  }
+  if (len < 32) {
+    memcpy(out + len, PDF_PADDING, 32 - len);
+  }
+}
+
+/* Algorithm 6/7: compute the user key for a given password. */
+static void compute_user_key(const char *password, const uint8_t *owner_key,
+                             uint32_t permissions, const uint8_t *file_id,
+                             size_t file_id_len, int key_bits, int revision,
+                             uint8_t out_user_key[32]) {
+  uint8_t padded[32];
+  pad_password(password, padded);
+
+  /* hash_data = padded password + owner key + P (LE) [+ file id + 0xFFFFFFFF
+   * for R>=4]. */
+  uint8_t hash_data[32 + 48 + 4 + 64 + 4];
+  size_t hlen = 0;
+  memcpy(hash_data + hlen, padded, 32);
+  hlen += 32;
+  memcpy(hash_data + hlen, owner_key, 32);
+  hlen += 32;
+  hash_data[hlen++] = (uint8_t)(permissions & 0xFF);
+  hash_data[hlen++] = (uint8_t)((permissions >> 8) & 0xFF);
+  hash_data[hlen++] = (uint8_t)((permissions >> 16) & 0xFF);
+  hash_data[hlen++] = (uint8_t)((permissions >> 24) & 0xFF);
+  if (file_id_len > 0 && file_id_len <= 64) {
+    memcpy(hash_data + hlen, file_id, file_id_len);
+    hlen += file_id_len;
+  }
+  if (revision >= 4) {
+    uint32_t metadata_val = 0xFFFFFFFF;
+    hash_data[hlen++] = (uint8_t)(metadata_val & 0xFF);
+    hash_data[hlen++] = (uint8_t)((metadata_val >> 8) & 0xFF);
+    hash_data[hlen++] = (uint8_t)((metadata_val >> 16) & 0xFF);
+    hash_data[hlen++] = (uint8_t)((metadata_val >> 24) & 0xFF);
+  }
+
+  uint8_t digest[16];
+  npdf_md5_hash(hash_data, hlen, digest);
+
+  int key_len_bytes = key_bits / 8;
+  if (key_len_bytes > 16) key_len_bytes = 16;
+  if (revision >= 3) {
+    for (int i = 0; i < 50; i++) {
+      npdf_md5_hash(digest, (size_t)key_len_bytes, digest);
+    }
+  }
+
+  if (revision == 2) {
+    memcpy(out_user_key, PDF_PADDING, 32);
+    npdf_sec_rc4 rc4;
+    npdf_rc4_init(&rc4, digest, (size_t)key_len_bytes);
+    npdf_rc4_crypt(&rc4, out_user_key, 32);
+  } else {
+    uint8_t hash_input[32 + 64];
+    memcpy(hash_input, PDF_PADDING, 32);
+    size_t h2len = 32;
+    if (file_id_len > 0 && file_id_len <= 64) {
+      memcpy(hash_input + h2len, file_id, file_id_len);
+      h2len += file_id_len;
+    }
+    uint8_t hash[16];
+    npdf_md5_hash(hash_input, h2len, hash);
+
+    memset(out_user_key, 0, 32);
+    memcpy(out_user_key, hash, 16);
+    npdf_sec_rc4 rc4;
+    npdf_rc4_init(&rc4, digest, (size_t)key_len_bytes);
+    npdf_rc4_crypt(&rc4, out_user_key, 16);
+    for (int i = 1; i <= 19; i++) {
+      uint8_t iter_key[16];
+      for (int j = 0; j < key_len_bytes; j++) {
+        iter_key[j] = (uint8_t)(digest[j] ^ i);
+      }
+      npdf_rc4_init(&rc4, iter_key, (size_t)key_len_bytes);
+      npdf_rc4_crypt(&rc4, out_user_key, 16);
+    }
+  }
+}
+
+static int verify_user_password(const npdf_security *sec, const char *password) {
+  uint8_t computed[32];
+  compute_user_key(password, sec->dict.o, sec->dict.permissions, sec->file_id,
+                   sec->file_id_len, sec->dict.key_bits, sec->dict.revision,
+                   computed);
+  if (sec->dict.u_len < 16) {
+    return 0;
+  }
+  if (sec->dict.revision == 2) {
+    return sec->dict.u_len >= 32 && memcmp(computed, sec->dict.u, 32) == 0;
+  }
+  return memcmp(computed, sec->dict.u, 16) == 0;
+}
+
+/* Algorithm 2: file encryption key from the user password. */
+static void compute_encryption_key(npdf_security *sec, const char *password) {
+  uint8_t padded[32];
+  pad_password(password, padded);
+
+  uint8_t hash_data[32 + 48 + 4 + 64 + 4];
+  size_t hlen = 0;
+  memcpy(hash_data + hlen, padded, 32);
+  hlen += 32;
+  size_t o_len = sec->dict.o_len > 32 ? 32 : sec->dict.o_len;
+  memcpy(hash_data + hlen, sec->dict.o, o_len);
+  hlen += o_len;
+  hash_data[hlen++] = (uint8_t)(sec->dict.permissions & 0xFF);
+  hash_data[hlen++] = (uint8_t)((sec->dict.permissions >> 8) & 0xFF);
+  hash_data[hlen++] = (uint8_t)((sec->dict.permissions >> 16) & 0xFF);
+  hash_data[hlen++] = (uint8_t)((sec->dict.permissions >> 24) & 0xFF);
+  if (sec->file_id_len > 0 && sec->file_id_len <= 64) {
+    memcpy(hash_data + hlen, sec->file_id, sec->file_id_len);
+    hlen += sec->file_id_len;
+  }
+  if (sec->dict.revision >= 4 && !sec->dict.encrypt_metadata) {
+    hash_data[hlen++] = 0xFF;
+    hash_data[hlen++] = 0xFF;
+    hash_data[hlen++] = 0xFF;
+    hash_data[hlen++] = 0xFF;
+  }
+
+  uint8_t digest[16];
+  npdf_md5_hash(hash_data, hlen, digest);
+
+  int key_len_bytes = sec->dict.key_bits / 8;
+  if (key_len_bytes > 16) key_len_bytes = 16;
+  if (key_len_bytes <= 0) key_len_bytes = 5; /* V=1 default 40-bit */
+  if (sec->dict.revision >= 3) {
+    for (int i = 0; i < 50; i++) {
+      npdf_md5_hash(digest, (size_t)key_len_bytes, digest);
+    }
+  }
+
+  memcpy(sec->file_key, digest, (size_t)key_len_bytes);
+  sec->file_key_len = (size_t)key_len_bytes;
+}
+
+/* Algorithm 2.B (ISO 32000-2, R=6): hash used for validation + key
+ * derivation. */
+static void compute_hash_r6(const char *password, const uint8_t *salt,
+                            size_t salt_len, const uint8_t *u_data,
+                            size_t u_data_len, uint8_t out[32]) {
+  size_t pwd_len = password ? strlen(password) : 0;
+  if (pwd_len > 127) pwd_len = 127;
+
+  size_t input_len = pwd_len + salt_len + u_data_len;
+  uint8_t *input = (uint8_t *)malloc(input_len > 0 ? input_len : 1);
+  uint8_t K[64];
+  size_t K_len = 32;
+  if (!input) {
+    return;
+  }
+  size_t pos = 0;
+  memcpy(input + pos, password, pwd_len);
+  pos += pwd_len;
+  if (salt && salt_len > 0) {
+    memcpy(input + pos, salt, salt_len);
+    pos += salt_len;
+  }
+  if (u_data && u_data_len > 0) {
+    memcpy(input + pos, u_data, u_data_len);
+    pos += u_data_len;
+  }
+  nc_sha256(input, pos, K);
+
+  int round = 0;
+  for (;;) {
+    size_t k1_single_len = pwd_len + K_len + u_data_len;
+    uint8_t *k1 = (uint8_t *)malloc(k1_single_len * 64);
+    if (!k1) {
+      free(input);
+      return;
+    }
+    for (int i = 0; i < 64; i++) {
+      size_t base = (size_t)i * k1_single_len;
+      memcpy(k1 + base, password, pwd_len);
+      memcpy(k1 + base + pwd_len, K, K_len);
+      if (u_data && u_data_len > 0) {
+        memcpy(k1 + base + pwd_len + K_len, u_data, u_data_len);
+      }
+    }
+    /* E = AES-128-CBC-encrypt(key=K[0:16], iv=K[16:32], data=K1) */
+    uint8_t *E = (uint8_t *)malloc(k1_single_len * 64);
+    if (!E) {
+      free(k1);
+      free(input);
+      return;
+    }
+    nc_aes_cbc_encrypt(K, 16, K + 16, k1, k1_single_len * 64, E);
+
+    unsigned int sum = 0;
+    for (int i = 0; i < 16; i++) {
+      sum += E[i];
+    }
+    int mod = (int)(sum % 3);
+
+    if (mod == 0) {
+      nc_sha256(E, k1_single_len * 64, K);
+      K_len = 32;
+    } else if (mod == 1) {
+      nc_sha384(E, k1_single_len * 64, K);
+      K_len = 48;
+    } else {
+      nc_sha512(E, k1_single_len * 64, K);
+      K_len = 64;
+    }
+
+    uint8_t e_back = E[k1_single_len * 64 - 1];
+    free(E);
+    free(k1);
+
+    round++;
+    if (round >= 64 && (unsigned)e_back <= (unsigned)(round - 32)) {
+      break;
+    }
+  }
+
+  memcpy(out, K, 32);
+  free(input);
+}
+
+/* Algorithm 2.A (R=6): derive the file key from OE/UE. */
+static int compute_encryption_key_r6(npdf_security *sec, const char *password,
+                                     int is_owner_password) {
+  size_t pwd_len = password ? strlen(password) : 0;
+  if (pwd_len > 127) pwd_len = 127;
+  uint8_t key_hash[32];
+
+  if (is_owner_password) {
+    if (sec->dict.o_len < 48 || sec->dict.oe_len < 32) {
+      return 0;
+    }
+    /* key = hash(password, O[40:48], U[0:48]) */
+    size_t salt_len = 8;
+    size_t u_len = 48;
+    size_t input_len = pwd_len + salt_len + u_len;
+    uint8_t *input = (uint8_t *)malloc(input_len);
+    if (!input) return 0;
+    memcpy(input, password, pwd_len);
+    memcpy(input + pwd_len, sec->dict.o + 40, salt_len);
+    memcpy(input + pwd_len + salt_len, sec->dict.u, u_len);
+    nc_sha256(input, input_len, key_hash);
+    free(input);
+    uint8_t zero_iv[16] = {0};
+    return nc_aes_cbc_decrypt(key_hash, 32, zero_iv, sec->dict.oe, 32,
+                              sec->file_key) == 0;
+  } else {
+    if (sec->dict.u_len < 48 || sec->dict.ue_len < 32) {
+      return 0;
+    }
+    size_t salt_len = 8;
+    size_t input_len = pwd_len + salt_len;
+    uint8_t *input = (uint8_t *)malloc(input_len);
+    if (!input) return 0;
+    memcpy(input, password, pwd_len);
+    memcpy(input + pwd_len, sec->dict.u + 40, salt_len);
+    nc_sha256(input, input_len, key_hash);
+    free(input);
+    uint8_t zero_iv[16] = {0};
+    int rc = nc_aes_cbc_decrypt(key_hash, 32, zero_iv, sec->dict.ue, 32,
+                                sec->file_key);
+    if (rc == 0) {
+      sec->file_key_len = 32;
+      return 1;
+    }
+    return 0;
+  }
+}
+
+/* ---------------------------------------------------------------- */
+/* /Encrypt dictionary parsing                                        */
+/* ---------------------------------------------------------------- */
+
+static void copy_string_field(const npdf_value *dict, const char *key,
+                              uint8_t *out, size_t out_cap, size_t *out_len) {
+  *out_len = 0;
+  const npdf_value *v = npdf_value_dict_get_const(dict, key);
+  if (v && v->kind == NPDF_VALUE_STRING) {
+    size_t n = npdf_value_string_size(v);
+    if (n > out_cap) n = out_cap;
+    memcpy(out, npdf_value_string_data(v), n);
+    *out_len = n;
+  }
+}
+
+static void parse_encrypt_dict(npdf_security *sec, const npdf_value *encrypt_dict) {
+  npdf_encrypt_dict *d = &sec->dict;
+  memset(d, 0, sizeof(*d));
+  d->encrypt_metadata = 1;
+  d->key_bits = 40;
+  d->stm_f[0] = '\0';
+  d->str_f[0] = '\0';
+
+  const npdf_value *v;
+  v = npdf_value_dict_get_const(encrypt_dict, "V");
+  if (v && v->kind == NPDF_VALUE_NUMBER) d->version = (int)npdf_value_as_integer(v);
+  v = npdf_value_dict_get_const(encrypt_dict, "R");
+  if (v && v->kind == NPDF_VALUE_NUMBER) d->revision = (int)npdf_value_as_integer(v);
+  v = npdf_value_dict_get_const(encrypt_dict, "Length");
+  if (v && v->kind == NPDF_VALUE_NUMBER) d->key_bits = (int)npdf_value_as_integer(v);
+  v = npdf_value_dict_get_const(encrypt_dict, "P");
+  if (v && v->kind == NPDF_VALUE_NUMBER) d->permissions = (uint32_t)(int32_t)npdf_value_as_integer(v);
+  v = npdf_value_dict_get_const(encrypt_dict, "EncryptMetadata");
+  if (v && v->kind == NPDF_VALUE_BOOL) d->encrypt_metadata = v->as.boolean;
+
+  copy_string_field(encrypt_dict, "O", d->o, sizeof(d->o), &d->o_len);
+  copy_string_field(encrypt_dict, "U", d->u, sizeof(d->u), &d->u_len);
+  copy_string_field(encrypt_dict, "OE", d->oe, sizeof(d->oe), &d->oe_len);
+  copy_string_field(encrypt_dict, "UE", d->ue, sizeof(d->ue), &d->ue_len);
+  copy_string_field(encrypt_dict, "Perms", d->perms, sizeof(d->perms), &d->perms_len);
+
+  if (d->version >= 4) {
+    const npdf_value *stmf = npdf_value_dict_get_const(encrypt_dict, "StmF");
+    if (stmf && stmf->kind == NPDF_VALUE_NAME) {
+      strncpy(d->stm_f, npdf_value_name(stmf), sizeof(d->stm_f) - 1);
+    }
+    const npdf_value *strf = npdf_value_dict_get_const(encrypt_dict, "StrF");
+    if (strf && strf->kind == NPDF_VALUE_NAME) {
+      strncpy(d->str_f, npdf_value_name(strf), sizeof(d->str_f) - 1);
+    }
+    const npdf_value *cf = npdf_value_dict_get_const(encrypt_dict, "CF");
+    if (cf && cf->kind == NPDF_VALUE_DICT) {
+      const npdf_dict_entry *entries = npdf_value_dict_entries(cf);
+      size_t count = npdf_value_dict_length(cf);
+      for (size_t i = 0; i < count && sec->dict.cf_count < NPDF_SECURITY_MAX_CF;
+           ++i) {
+        const npdf_value *entry = &entries[i].value;
+        if (entry->kind != NPDF_VALUE_DICT) continue;
+        npdf_crypt_filter *cf_out = &sec->dict.cf[sec->dict.cf_count];
+        strncpy(cf_out->name, entries[i].key, sizeof(cf_out->name) - 1);
+        const npdf_value *cfm = npdf_value_dict_get_const(entry, "CFM");
+        if (cfm && cfm->kind == NPDF_VALUE_NAME) {
+          strncpy(cf_out->cfm, npdf_value_name(cfm), sizeof(cf_out->cfm) - 1);
+        }
+        const npdf_value *len = npdf_value_dict_get_const(entry, "Length");
+        if (len && len->kind == NPDF_VALUE_NUMBER) {
+          cf_out->length = (int)npdf_value_as_integer(len);
+        }
+        sec->dict.cf_count++;
+      }
+    }
+  }
+}
+
+static npdf_enc_algorithm algorithm_for_v(const npdf_encrypt_dict *d) {
+  if (d->version == 1) {
+    return d->key_bits <= 40 ? NPDF_ENC_RC4_40 : NPDF_ENC_RC4_128;
+  }
+  if (d->version == 2) return NPDF_ENC_RC4_128;
+  if (d->version == 4) return NPDF_ENC_AES_128;
+  if (d->version == 5) return NPDF_ENC_AES_256;
+  return NPDF_ENC_NONE;
+}
+
+int npdf_security_init(npdf_security *sec, void *document) {
+  memset(sec, 0, sizeof(*sec));
+  sec->authenticated = 1; /* no encryption */
+  sec->algorithm = NPDF_ENC_NONE;
+
+  npdf_document *doc = (npdf_document *)document;
+  if (npdf_document_encrypt_object(doc) == 0) {
+    return 1;
+  }
+
+  /* File ID = trailer /ID[0]. */
+  const npdf_value *trailer = npdf_document_trailer(doc);
+  if (trailer) {
+    const npdf_value *id = npdf_value_dict_get_const(trailer, "ID");
+    if (id && id->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(id) > 0) {
+      const npdf_value *id0 = npdf_value_array_get((npdf_value *)id, 0);
+      if (id0 && id0->kind == NPDF_VALUE_STRING) {
+        size_t n = npdf_value_string_size(id0);
+        if (n > NPDF_SECURITY_MAX_ID) n = NPDF_SECURITY_MAX_ID;
+        memcpy(sec->file_id, npdf_value_string_data(id0), n);
+        sec->file_id_len = n;
+      }
+    }
+  }
+
+  npdf_resolved_object enc_obj = npdf_document_load_object(
+      doc, npdf_document_encrypt_object(doc), 0);
+  if (!enc_obj.success || enc_obj.value.kind != NPDF_VALUE_DICT) {
+    npdf_resolved_object_destroy(&enc_obj);
+    sec->authenticated = 0;
+    return 0;
+  }
+
+  parse_encrypt_dict(sec, &enc_obj.value);
+  npdf_resolved_object_destroy(&enc_obj);
+
+  sec->algorithm = algorithm_for_v(&sec->dict);
+  if (sec->algorithm == NPDF_ENC_NONE || sec->dict.version == 0) {
+    sec->authenticated = 0;
+    return 0;
+  }
+
+  if (sec->dict.revision >= 6) {
+    /* Algorithm 2.B user password validation. */
+    size_t pwd_len = 0;
+    uint8_t hash[32];
+    if (sec->dict.u_len >= 48) {
+      compute_hash_r6("", sec->dict.u + 32, 8, NULL, 0, hash);
+      pwd_len = 32;
+      if (memcmp(hash, sec->dict.u, 32) == 0) {
+        sec->authenticated = compute_encryption_key_r6(sec, "", 0) == 1;
+        return sec->authenticated;
+      }
+    }
+    /* Fall back to owner password derivation. */
+    if (sec->dict.o_len >= 48) {
+      compute_hash_r6("", sec->dict.o + 40, 8, sec->dict.u, 48, hash);
+      pwd_len = 32;
+      if (memcmp(hash, sec->dict.o, 32) == 0) {
+        sec->authenticated = compute_encryption_key_r6(sec, "", 1) == 1;
+        return sec->authenticated;
+      }
+    }
+    (void)pwd_len;
+    sec->authenticated = 0;
+    return 0;
+  }
+
+  if (verify_user_password(sec, "")) {
+    compute_encryption_key(sec, "");
+    sec->authenticated = 1;
+    return 1;
+  }
+
+  /* Fallback for AES: some PDFs have non-standard U; compute the key and
+   * assume authentication, matching the C++ core. Decryption fails naturally
+   * if the key is wrong. */
+  if (sec->algorithm == NPDF_ENC_AES_128 || sec->algorithm == NPDF_ENC_AES_256) {
+    compute_encryption_key(sec, "");
+    if (sec->file_key_len > 0) {
+      sec->authenticated = 1;
+      return 1;
+    }
+  }
+
+  sec->authenticated = 0;
+  return 0;
+}
+
+static const npdf_crypt_filter *find_filter(const npdf_security *sec,
+                                            const char *name) {
+  if (!name || !name[0]) {
+    return NULL;
+  }
+  for (size_t i = 0; i < sec->dict.cf_count; ++i) {
+    if (strcmp(sec->dict.cf[i].name, name) == 0) {
+      return &sec->dict.cf[i];
+    }
+  }
+  return NULL;
+}
+
+int npdf_security_filter_is_identity(const npdf_security *sec,
+                                     const char *name) {
+  const npdf_crypt_filter *cf = find_filter(sec, name);
+  if (cf && strcmp(cf->cfm, "None") == 0) {
+    return 1;
+  }
+  /* "Identity" filter name means no encryption. */
+  if (name && strcmp(name, "Identity") == 0) {
+    return 1;
+  }
+  return 0;
+}
+
+/* Per-object key (Algorithm 3 / 3.1). */
+static int compute_object_key(const npdf_security *sec, uint32_t obj_num,
+                              uint16_t gen_num, uint8_t out[32],
+                              size_t *out_len) {
+  if (sec->algorithm == NPDF_ENC_AES_256) {
+    memcpy(out, sec->file_key, 32);
+    *out_len = 32;
+    return 1;
+  }
+  uint8_t hash_data[32 + 3 + 2 + 4];
+  size_t hlen = 0;
+  memcpy(hash_data + hlen, sec->file_key, sec->file_key_len);
+  hlen += sec->file_key_len;
+  hash_data[hlen++] = (uint8_t)(obj_num & 0xFF);
+  hash_data[hlen++] = (uint8_t)((obj_num >> 8) & 0xFF);
+  hash_data[hlen++] = (uint8_t)((obj_num >> 16) & 0xFF);
+  hash_data[hlen++] = (uint8_t)(gen_num & 0xFF);
+  hash_data[hlen++] = (uint8_t)((gen_num >> 8) & 0xFF);
+  if (sec->algorithm == NPDF_ENC_AES_128) {
+    hash_data[hlen++] = 's';
+    hash_data[hlen++] = 'A';
+    hash_data[hlen++] = 'l';
+    hash_data[hlen++] = 'T';
+  }
+  uint8_t digest[16];
+  npdf_md5_hash(hash_data, hlen, digest);
+  int key_len = (int)(sec->file_key_len + 5);
+  if (key_len > 16) key_len = 16;
+  memcpy(out, digest, (size_t)key_len);
+  *out_len = (size_t)key_len;
+  return 1;
+}
+
+static int pkcs7_unpad_length(const uint8_t *data, size_t len) {
+  if (len == 0 || len % 16 != 0) {
+    return (int)len;
+  }
+  uint8_t pad = data[len - 1];
+  if (pad == 0 || pad > 16) {
+    return (int)len;
+  }
+  for (size_t i = len - pad; i < len; ++i) {
+    if (data[i] != pad) {
+      return (int)len;
+    }
+  }
+  return (int)(len - pad);
+}
+
+int npdf_security_decrypt_stream(const npdf_security *sec, const uint8_t *data,
+                                 size_t size, uint32_t obj_num, uint16_t gen,
+                                 const char *crypt_filter_name, uint8_t **out,
+                                 size_t *out_size) {
+  *out = NULL;
+  *out_size = 0;
+
+  uint8_t *result = (uint8_t *)malloc(size > 0 ? size : 1);
+  if (!result) {
+    return 0;
+  }
+  if (size > 0) {
+    memcpy(result, data, size);
+  }
+
+  if (!sec->authenticated || sec->file_key_len == 0) {
+    *out = result;
+    *out_size = size;
+    return 1;
+  }
+
+  /* Determine the effective algorithm. */
+  npdf_enc_algorithm effective = sec->algorithm;
+  const npdf_crypt_filter *cf = find_filter(sec, crypt_filter_name);
+  if (cf) {
+    if (strcmp(cf->cfm, "None") == 0) {
+      *out = result;
+      *out_size = size;
+      return 1;
+    }
+    if (strcmp(cf->cfm, "V2") == 0) {
+      effective = NPDF_ENC_RC4_128;
+    } else if (strcmp(cf->cfm, "AESV2") == 0) {
+      effective = NPDF_ENC_AES_128;
+    } else if (strcmp(cf->cfm, "AESV3") == 0) {
+      effective = NPDF_ENC_AES_256;
+    }
+  }
+
+  if (effective == NPDF_ENC_NONE) {
+    *out = result;
+    *out_size = size;
+    return 1;
+  }
+
+  uint8_t obj_key[32];
+  size_t obj_key_len = 0;
+  if (effective == NPDF_ENC_AES_256) {
+    memcpy(obj_key, sec->file_key, 32);
+    obj_key_len = 32;
+  } else {
+    compute_object_key(sec, obj_num, gen, obj_key, &obj_key_len);
+  }
+
+  if (effective == NPDF_ENC_RC4_40 || effective == NPDF_ENC_RC4_128) {
+    npdf_sec_rc4 rc4;
+    npdf_rc4_init(&rc4, obj_key, obj_key_len);
+    npdf_rc4_crypt(&rc4, result, size);
+    *out = result;
+    *out_size = size;
+    return 1;
+  }
+
+  if (effective == NPDF_ENC_AES_128 || effective == NPDF_ENC_AES_256) {
+    if (size < 32) {
+      *out = result;
+      *out_size = size;
+      return 1; /* too short for IV+block; return as-is */
+    }
+    size_t encrypted_len = size - 16;
+    if (encrypted_len % 16 != 0) {
+      *out = result;
+      *out_size = size;
+      return 1; /* malformed; return as-is */
+    }
+    const uint8_t *iv = result;
+    uint8_t *decrypted = (uint8_t *)malloc(encrypted_len);
+    if (!decrypted) {
+      free(result);
+      return 0;
+    }
+    int rc = nc_aes_cbc_decrypt(obj_key, obj_key_len, iv, result + 16,
+                                encrypted_len, decrypted);
+    if (rc != 0) {
+      free(decrypted);
+      free(result);
+      return 0;
+    }
+    int unpadded = pkcs7_unpad_length(decrypted, encrypted_len);
+    *out = decrypted;
+    *out_size = (size_t)unpadded;
+    free(result);
+    return 1;
+  }
+
+  *out = result;
+  *out_size = size;
+  return 1;
+}

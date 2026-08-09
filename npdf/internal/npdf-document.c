@@ -14,6 +14,7 @@
 #include "npdf-filter.h"
 #include "npdf-imap.h"
 #include "npdf-parser.h"
+#include "npdf-security.h"
 
 #define NPDF_MAX_CACHED_OBJECT_STREAM_BYTES (256 * 1024)
 #define NPDF_OBJECT_STREAM_CACHE_CAPACITY 4
@@ -38,6 +39,8 @@ struct npdf_document {
   uint32_t info;
   uint32_t encrypt;
   uint32_t prev;
+
+  npdf_security security; /* encryption state (standard security handler) */
 
   /* object cache */
   npdf_imap object_cache; /* (obj<<32|gen) -> cache index */
@@ -995,9 +998,6 @@ static npdf_decoded_stream npdf_apply_single_filter(
 npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
                                                 const npdf_value *stream_obj,
                                                 uint32_t obj_num, uint16_t gen) {
-  (void)doc;
-  (void)obj_num;
-  (void)gen;
   npdf_decoded_stream result;
   memset(&result, 0, sizeof(result));
 
@@ -1009,10 +1009,72 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
   const npdf_value *dict = npdf_value_stream_dict((npdf_value *)stream_obj);
   const uint8_t *current_data = npdf_value_stream_data(stream_obj);
   size_t current_size = npdf_value_stream_size(stream_obj);
+  uint8_t *decrypted = NULL; /* owned when decryption happened */
+
+  /* Detect a Crypt filter and its /Name parameter (used both for decryption
+   * and for the filter chain). */
+  int has_crypt_filter = 0;
+  const char *crypt_filter_name = "Identity";
+  {
+    const npdf_value *flt_v = npdf_value_dict_get_const(dict, "Filter");
+    if (flt_v && flt_v->kind == NPDF_VALUE_NAME) {
+      if (strcmp(npdf_value_name(flt_v), "Crypt") == 0) {
+        has_crypt_filter = 1;
+      }
+    } else if (flt_v && flt_v->kind == NPDF_VALUE_ARRAY) {
+      size_t arr_len = npdf_value_array_length(flt_v);
+      for (size_t i = 0; i < arr_len; ++i) {
+        const npdf_value *item = npdf_value_array_get((npdf_value *)flt_v, i);
+        if (item && item->kind == NPDF_VALUE_NAME &&
+            strcmp(npdf_value_name(item), "Crypt") == 0) {
+          has_crypt_filter = 1;
+          const npdf_value *dp_v = npdf_value_dict_get_const(dict, "DecodeParms");
+          const npdf_value *dp_val = NULL;
+          if (dp_v && dp_v->kind == NPDF_VALUE_DICT) {
+            dp_val = dp_v;
+          } else if (dp_v && dp_v->kind == NPDF_VALUE_ARRAY &&
+                     i < npdf_value_array_length(dp_v)) {
+            dp_val = npdf_value_array_get((npdf_value *)dp_v, i);
+          }
+          if (dp_val && dp_val->kind == NPDF_VALUE_DICT) {
+            const npdf_value *name_v =
+                npdf_value_dict_get_const(dp_val, "Name");
+            if (name_v && name_v->kind == NPDF_VALUE_NAME) {
+              crypt_filter_name = npdf_value_name(name_v);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Decrypt the stream bytes before decompression (skip xref streams and
+   * Identity crypt filters). */
+  if (doc->security.authenticated && doc->security.file_key_len > 0) {
+    const npdf_value *type_v = npdf_value_dict_get_const(dict, "Type");
+    int is_xref = type_v && type_v->kind == NPDF_VALUE_NAME &&
+                  strcmp(npdf_value_name(type_v), "XRef") == 0;
+    int identity =
+        has_crypt_filter && npdf_security_filter_is_identity(&doc->security,
+                                                             crypt_filter_name);
+    if (!is_xref && !identity) {
+      const char *effective_filter = has_crypt_filter ? crypt_filter_name : "";
+      uint8_t *dec = NULL;
+      size_t dec_len = 0;
+      if (npdf_security_decrypt_stream(&doc->security, current_data,
+                                       current_size, obj_num, gen,
+                                       effective_filter, &dec, &dec_len)) {
+        decrypted = dec;
+        current_data = dec;
+        current_size = dec_len;
+      }
+    }
+  }
 
   const npdf_value *filter_v = npdf_value_dict_get_const(dict, "Filter");
   if (!filter_v) {
     result.data = npdf_copy_bytes(current_data, current_size);
+    free(decrypted);
     if (!result.data) {
       result.error = "out of memory";
       return result;
@@ -1036,12 +1098,14 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
         return result;
       }
       if (filter_count >= 16) {
+        free(decrypted);
         result.error = "decode_stream: too many filters";
         return result;
       }
       filter_names[filter_count++] = npdf_value_name(item);
     }
   } else {
+    free(decrypted);
     result.error = "decode_stream: Filter must be a name or array";
     return result;
   }
@@ -1074,6 +1138,7 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
         def.end_of_block = 1;
         params_list[params_count++] = def;
       } else {
+        free(decrypted);
         result.error = "decode_stream: DecodeParms array contains invalid element";
         return result;
       }
@@ -1101,6 +1166,7 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
         npdf_apply_single_filter(filter_names[i], cur, cur_size, &params_list[i]);
     if (!step.success) {
       free(owned);
+      free(decrypted);
       result.error = step.error;
       return result;
     }
@@ -1110,6 +1176,7 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
     cur_size = step.size;
   }
 
+  free(decrypted);
   result.data = owned;
   result.size = cur_size;
   result.success = 1;
@@ -1567,6 +1634,8 @@ int npdf_document_open(const uint8_t *data, size_t size, npdf_document **out) {
   }
   doc->xref_built = 1;
 
+  npdf_security_init(&doc->security, doc);
+
   *out = doc;
   return 1;
 }
@@ -1603,7 +1672,12 @@ int npdf_document_version_minor(const npdf_document *doc) {
 }
 
 int npdf_document_is_encrypted(const npdf_document *doc) {
-  return doc->encrypt != 0;
+  /* A document is "encrypted" from the consumer's viewpoint when it requires
+   * decryption that we cannot perform (no authenticated security handler). */
+  if (doc->encrypt == 0) {
+    return 0;
+  }
+  return !(doc->security.authenticated && doc->security.file_key_len > 0);
 }
 
 size_t npdf_document_size(const npdf_document *doc) { return doc->size; }
