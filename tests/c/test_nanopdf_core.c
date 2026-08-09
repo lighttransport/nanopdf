@@ -180,6 +180,20 @@ int main(int argc, char **argv) {
     CHECK(ok);
     CHECK(text != NULL);
     free(text);
+
+    npdf_text_run *runs = NULL;
+    uint32_t run_count = 0;
+    npdf_value page2;
+    npdf_value_init(&page2);
+    CHECK(npdf_document_get_page(doc, 0, &page2));
+    ok = npdf_page_extract_text_runs(doc, &page2, &runs, &run_count);
+    CHECK(ok);
+    CHECK(run_count == 0 || runs != NULL);
+    for (uint32_t i = 0; i < run_count; ++i) {
+      npdf_text_run_destroy(&runs[i]);
+    }
+    free(runs);
+    npdf_value_destroy(&page2);
   }
 
   if (npdf_document_is_encrypted(doc)) {
