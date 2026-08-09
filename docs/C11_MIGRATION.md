@@ -92,8 +92,9 @@ documents the C core parses structurally. ASan/UBSan clean.
 
 **Status: started.** `npdf-content.c` tokenizes content streams; `npdf-text.c` extracts text
 through ToUnicode CMaps / WinAnsi with TJ word spacing, line breaks and Form-XObject (`Do`)
-traversal. The `nanopdf_text_differential` test compares normalized (alphanumeric-only)
-text against the C++ core: utofu/optalix/dcsdd pages reach 0.97–1.0 similarity.
+traversal, plus position-aware text runs (`npdf_page_extract_text_runs`). The
+`nanopdf_text_differential` test compares normalized (alphanumeric-only) text against the
+C++ core: utofu/optalix/dcsdd pages reach 0.97–1.0 similarity.
 
 ## Document model (beyond parse)
 
