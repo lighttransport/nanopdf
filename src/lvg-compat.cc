@@ -1575,7 +1575,8 @@ Result Picture::load(const uint32_t* data, uint32_t w, uint32_t h, ColorSpace cs
 
   // Convert source to lvg_canvas's expected ARGB-packed
   // (0xAARRGGBB straight) layout.
-  for (uint32_t i = 0; i < w * h; ++i) {
+  const size_t count = static_cast<size_t>(w) * h;
+  for (size_t i = 0; i < count; ++i) {
     uint32_t p = data[i];
     uint8_t a, r, g, b;
     switch (cs) {

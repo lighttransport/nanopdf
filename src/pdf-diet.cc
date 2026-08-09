@@ -980,6 +980,12 @@ static WriteResult diet_structural(const Pdf& source,
   return result;
 }
 
+static bool diet_is_image_xobject(const Dictionary& dict) {
+  auto type = dict.find("Subtype");
+  return type != dict.end() && type->second.type == Value::NAME &&
+         type->second.name == "Image";
+}
+
 static float diet_page_dpi(const Pdf& source, const Page& page,
                            uint32_t requested_dpi) {
   double width = 0.0;
@@ -996,19 +1002,48 @@ static float diet_page_dpi(const Pdf& source, const Page& page,
   // Do not upscale a raster page that is already below the requested output
   // resolution. This is common for scanned PDFs whose page image is placed at
   // approximately 72 DPI.
-  auto images = parse_xobject_resources(source, page.resources);
-  for (const auto& entry : images) {
-    const ImageXObject& image = entry.second;
-    if (image.width <= 0 || image.height <= 0) continue;
-    const double coverage = std::min(
-        image.width / std::max(1.0, width),
-        image.height / std::max(1.0, height));
-    if (coverage >= 0.75) {
-      const double current_dpi =
-          std::min(image.width / std::max(1.0, width / 72.0),
-                   image.height / std::max(1.0, height / 72.0));
-      if (current_dpi > 0.0 && current_dpi < requested_dpi) {
-        return static_cast<float>(std::max(36.0, current_dpi));
+  // Read image dimensions directly from the XObject stream dictionaries without
+  // decoding pixel data -- render_page will decode the images in parallel later,
+  // so decoding them here would be pure waste on image-heavy pages.
+  auto xobject_it = page.resources.find("XObject");
+  if (xobject_it != page.resources.end() &&
+      xobject_it->second.type == Value::DICTIONARY) {
+    for (const auto& entry : xobject_it->second.dict) {
+      // Resolve reference if needed (mirrors parse_xobject_resources, which
+      // accepts both references and directly-embedded stream values).
+      const Value& xobj_value = entry.second;
+      ResolvedObject resolved;
+      const Dictionary* stream_dict = nullptr;
+      if (xobj_value.type == Value::REFERENCE) {
+        resolved = resolve_reference(
+            source, xobj_value.ref_object_number,
+            xobj_value.ref_generation_number);
+        if (resolved.success && resolved.value.type == Value::STREAM &&
+            diet_is_image_xobject(resolved.value.stream.dict)) {
+          stream_dict = &resolved.value.stream.dict;
+        }
+      } else if (xobj_value.type == Value::STREAM &&
+                 diet_is_image_xobject(xobj_value.stream.dict)) {
+        stream_dict = &xobj_value.stream.dict;
+      }
+      if (!stream_dict) continue;
+      auto wi = stream_dict->find("Width");
+      auto hi = stream_dict->find("Height");
+      if (wi == stream_dict->end() || hi == stream_dict->end() ||
+          wi->second.type != Value::NUMBER ||
+          hi->second.type != Value::NUMBER) continue;
+      const double image_width = wi->second.number;
+      const double image_height = hi->second.number;
+      const double coverage = std::min(
+          image_width / std::max(1.0, width),
+          image_height / std::max(1.0, height));
+      if (coverage >= 0.75) {
+        const double current_dpi =
+            std::min(image_width / std::max(1.0, width / 72.0),
+                     image_height / std::max(1.0, height / 72.0));
+        if (current_dpi > 0.0 && current_dpi < requested_dpi) {
+          return static_cast<float>(std::max(36.0, current_dpi));
+        }
       }
     }
   }

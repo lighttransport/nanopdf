@@ -1606,12 +1606,12 @@ static void convert_icc_to_srgb(
     }
   }
 
-  dst_data.resize(width * height * 3);  // Output is always RGB
+  dst_data.resize(static_cast<size_t>(width) * height * 3);  // Output is always RGB
 
   if (num_components == 1) {
     // Grayscale - simple expansion
-    for (int i = 0; i < width * height; i++) {
-      uint8_t gray = (i < static_cast<int>(src_data.size())) ? src_data[i] : 0;
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      uint8_t gray = (i < src_data.size()) ? src_data[i] : 0;
       dst_data[i * 3] = gray;
       dst_data[i * 3 + 1] = gray;
       dst_data[i * 3 + 2] = gray;
@@ -1620,9 +1620,9 @@ static void convert_icc_to_srgb(
     // RGB profile
     if (profile_info.is_srgb) {
       // sRGB - direct copy
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           dst_data[i * 3] = src_data[src_idx];
           dst_data[i * 3 + 1] = src_data[src_idx + 1];
           dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -1631,9 +1631,9 @@ static void convert_icc_to_srgb(
     } else if (profile_info.is_adobe_rgb) {
       // Adobe RGB to sRGB approximate conversion
       // Adobe RGB has gamma 2.2 and wider gamut
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           // Simplified conversion: apply gamut compression
           float r = src_data[src_idx] / 255.0f;
           float g = src_data[src_idx + 1] / 255.0f;
@@ -1678,9 +1678,9 @@ static void convert_icc_to_srgb(
 
       if (full_profile.valid && full_profile.is_matrix_profile) {
         // Use TRC curves and colorant matrix for accurate conversion
-        for (int i = 0; i < width * height; i++) {
-          int src_idx = i * 3;
-          if (src_idx + 2 < static_cast<int>(src_data.size())) {
+        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+          size_t src_idx = i * 3;
+          if (src_idx + 2 < src_data.size()) {
             float components[3] = {
                 src_data[src_idx] / 255.0f,
                 src_data[src_idx + 1] / 255.0f,
@@ -1694,9 +1694,9 @@ static void convert_icc_to_srgb(
         }
       } else {
         // Fallback - direct copy assuming sRGB-like
-        for (int i = 0; i < width * height; i++) {
-          int src_idx = i * 3;
-          if (src_idx + 2 < static_cast<int>(src_data.size())) {
+        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+          size_t src_idx = i * 3;
+          if (src_idx + 2 < src_data.size()) {
             dst_data[i * 3] = src_data[src_idx];
             dst_data[i * 3 + 1] = src_data[src_idx + 1];
             dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -1706,9 +1706,9 @@ static void convert_icc_to_srgb(
     }
   } else if (num_components == 4) {
     // CMYK profile - convert to RGB
-    for (int i = 0; i < width * height; i++) {
-      int src_idx = i * 4;
-      if (src_idx + 3 < static_cast<int>(src_data.size())) {
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      size_t src_idx = i * 4;
+      if (src_idx + 3 < src_data.size()) {
         cmyk_to_rgb(src_data[src_idx] / 255.0f, src_data[src_idx + 1] / 255.0f,
                     src_data[src_idx + 2] / 255.0f, src_data[src_idx + 3] / 255.0f,
                     dst_data[i * 3], dst_data[i * 3 + 1], dst_data[i * 3 + 2]);
@@ -1749,7 +1749,7 @@ bool LightVGBackend::initialize(uint32_t width, uint32_t height) {
   height_ = height;
 
   // Create buffer for rendering
-  buffer_.resize(width * height);
+  buffer_.resize(static_cast<size_t>(width) * height);
 
   // Create software canvas (v1.0+ API returns raw pointer)
   if (!canvas_) {
@@ -4238,7 +4238,7 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
 
   // Handle image mask (1-bit data)
   if (image.image_mask) {
-    int stride = (img_width + 7) / 8;  // Bytes per row
+    const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;  // Bytes per row
 
     // PDF spec: With default Decode [0 1], sample 0 = paint, sample 1 = masked.
     // With Decode [1 0], sample 1 = paint, sample 0 = masked.
@@ -4251,17 +4251,17 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
         (0xFFu << 24) | (static_cast<uint32_t>(fill_r) << 16) |
         (static_cast<uint32_t>(fill_g) << 8) | static_cast<uint32_t>(fill_b);
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int byte_idx = row * stride + col / 8;
-        int bit_idx = 7 - (col % 8);
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t byte_idx = row * stride + col / 8;
+        size_t bit_idx = 7 - (col % 8);
 
-        if (byte_idx < static_cast<int>(image.data.size())) {
+        if (byte_idx < image.data.size()) {
           bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
           // Default Decode [0 1]: bit=0 → paint, bit=1 → transparent
           // Decode [1 0]: bit=1 → paint, bit=0 → transparent
           bool should_paint = invert ? bit_set : !bit_set;
-          argb_data[row * img_width + col] = should_paint ? paint_color : 0x00000000;
+          argb_data[row * static_cast<size_t>(img_width) + col] = should_paint ? paint_color : 0x00000000;
         }
       }
     }
@@ -4282,19 +4282,23 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
     // If the lookup table couldn't be resolved, fall back to treating pixel bytes
     // as direct grayscale — visually degraded but avoids a solid block.
     if (lookup.empty()) {
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t gray = image.data[i];
         argb_data[i] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
       }
     } else {
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t idx = image.data[i];
-        int lookup_idx = idx * base_components;
+        size_t lookup_idx = static_cast<size_t>(idx) * base_components;
 
         uint8_t r = 0, g = 0, b = 0;
-        if (base_components == 1 && lookup_idx < static_cast<int>(lookup.size())) {
+        if (base_components == 1 && lookup_idx < lookup.size()) {
           r = g = b = lookup[lookup_idx];
-        } else if (base_components >= 3 && lookup_idx + 2 < static_cast<int>(lookup.size())) {
+        } else if (base_components >= 3 && lookup_idx + 2 < lookup.size()) {
           r = lookup[lookup_idx];
           g = lookup[lookup_idx + 1];
           b = lookup[lookup_idx + 2];
@@ -4308,14 +4312,14 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
     std::vector<uint8_t> rgb_data;
     convert_icc_to_srgb(image.data, rgb_data, img_width, img_height, image.color_space);
 
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 3;
-      if (src_idx + 2 < static_cast<int>(rgb_data.size())) {
-        uint8_t r = rgb_data[src_idx];
-        uint8_t g = rgb_data[src_idx + 1];
-        uint8_t b = rgb_data[src_idx + 2];
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  rgb_data.size() / 3);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 3;
+      uint8_t r = rgb_data[src_idx];
+      uint8_t g = rgb_data[src_idx + 1];
+      uint8_t b = rgb_data[src_idx + 2];
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
     }
   }
   // Handle Separation color space (single spot color)
@@ -4374,8 +4378,9 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
       lut_data = tint_lut_cache_[lut_key].lut.data();
     }
 
-    int pixel_count = std::min(img_width * img_height, static_cast<int>(image.data.size()));
-    for (int i = 0; i < pixel_count; ++i) {
+    const size_t pixel_count =
+        std::min(static_cast<size_t>(img_width) * img_height, image.data.size());
+    for (size_t i = 0; i < pixel_count; ++i) {
       argb_data[i] = lut_data[image.data[i]];
     }
   }
@@ -4396,13 +4401,14 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
       }
     }
 
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * n_colorants;
+    const size_t count = static_cast<size_t>(img_width) * img_height;
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * static_cast<size_t>(n_colorants);
 
       // Collect tint values
       std::vector<double> inputs;
       for (int j = 0; j < n_colorants; j++) {
-        if (src_idx + j < static_cast<int>(image.data.size())) {
+        if (src_idx + j < image.data.size()) {
           inputs.push_back(image.data[src_idx + j] / 255.0);
         } else {
           inputs.push_back(0.0);
@@ -4447,23 +4453,26 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
     // Check if this is 1-bit per pixel (packed bits)
     if (image.bits_per_component == 1) {
       // Unpack 1-bit data: 8 pixels per byte
-      int stride = (img_width + 7) / 8;  // Bytes per row
-      for (int row = 0; row < img_height; row++) {
-        for (int col = 0; col < img_width; col++) {
-          int byte_idx = row * stride + col / 8;
-          int bit_idx = 7 - (col % 8);  // MSB first
+      const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;  // Bytes per row
+      for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+        for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+          size_t byte_idx = row * stride + col / 8;
+          size_t bit_idx = 7 - (col % 8);  // MSB first
 
-          if (byte_idx < static_cast<int>(image.data.size())) {
+          if (byte_idx < image.data.size()) {
             bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
             // CCITT decoder outputs: 1=white, 0=black (when BlackIs1=false, which is typical)
             uint8_t gray = bit_set ? 0xFF : 0x00;
-            argb_data[row * img_width + col] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
+            argb_data[row * static_cast<size_t>(img_width) + col] =
+                (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
           }
         }
       }
     } else {
       // 8-bit grayscale
-      for (int i = 0; i < img_width * img_height && i < static_cast<int>(image.data.size()); i++) {
+      const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+      for (size_t i = 0; i < count; i++) {
         uint8_t gray = image.data[i];
         argb_data[i] = (0xFF << 24) | (gray << 16) | (gray << 8) | gray;
       }
@@ -4471,27 +4480,27 @@ bool LightVGBackend::draw_image(const ImageXObject& image, float x, float y, flo
   }
   // Handle RGB
   else if (num_components == 3) {
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 3;
-      if (src_idx + 2 < static_cast<int>(image.data.size())) {
-        uint8_t r = image.data[src_idx];
-        uint8_t g = image.data[src_idx + 1];
-        uint8_t b = image.data[src_idx + 2];
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  image.data.size() / 3);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 3;
+      uint8_t r = image.data[src_idx];
+      uint8_t g = image.data[src_idx + 1];
+      uint8_t b = image.data[src_idx + 2];
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b;
     }
   }
   // Handle CMYK (convert to RGB)
   else if (num_components == 4) {
-    for (int i = 0; i < img_width * img_height; i++) {
-      int src_idx = i * 4;
-      if (src_idx + 3 < static_cast<int>(image.data.size())) {
-        uint8_t r, g, b_val;
-        cmyk_to_rgb(image.data[src_idx] / 255.0f, image.data[src_idx + 1] / 255.0f,
-                    image.data[src_idx + 2] / 255.0f, image.data[src_idx + 3] / 255.0f,
-                    r, g, b_val);
-        argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b_val;
-      }
+    const size_t count = std::min(static_cast<size_t>(img_width) * img_height,
+                                  image.data.size() / 4);
+    for (size_t i = 0; i < count; i++) {
+      size_t src_idx = i * 4;
+      uint8_t r, g, b_val;
+      cmyk_to_rgb(image.data[src_idx] / 255.0f, image.data[src_idx + 1] / 255.0f,
+                  image.data[src_idx + 2] / 255.0f, image.data[src_idx + 3] / 255.0f,
+                  r, g, b_val);
+      argb_data[i] = (0xFF << 24) | (r << 16) | (g << 8) | b_val;
     }
   }
   }
@@ -4906,23 +4915,23 @@ bool LightVGBackend::prepare_image_pixels(
       out.argb.resize(static_cast<size_t>(img_width) * img_height);
       if (num_components == 1) {
         if (image.bits_per_component == 1) {
-          int stride = (img_width + 7) / 8;
-          for (int row = 0; row < img_height; row++) {
-            for (int col = 0; col < img_width; col++) {
-              int byte_idx = row * stride + col / 8;
-              int bit_idx = 7 - (col % 8);
-              if (byte_idx < static_cast<int>(image.data.size())) {
+          const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;
+          for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+            for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+              size_t byte_idx = row * stride + col / 8;
+              size_t bit_idx = 7 - (col % 8);
+              if (byte_idx < image.data.size()) {
                 bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
                 uint8_t gray = bit_set ? 0xff : 0x00;
-                out.argb[static_cast<size_t>(row) * img_width + col] =
+                out.argb[row * static_cast<size_t>(img_width) + col] =
                     (0xffu << 24) | (gray << 16) | (gray << 8) | gray;
               }
             }
           }
         } else {
-          int n = std::min(img_width * img_height,
-                           static_cast<int>(image.data.size()));
-          for (int i = 0; i < n; i++) {
+          const size_t n = std::min(static_cast<size_t>(img_width) * img_height,
+                                    image.data.size());
+          for (size_t i = 0; i < n; i++) {
             uint8_t gray = image.data[i];
             out.argb[i] = (0xffu << 24) | (gray << 16) | (gray << 8) | gray;
           }
@@ -4932,8 +4941,9 @@ bool LightVGBackend::prepare_image_pixels(
                                     static_cast<size_t>(img_height) * 3) {
           return false;
         }
-        for (int i = 0; i < img_width * img_height; i++) {
-          const uint8_t* p = image.data.data() + static_cast<size_t>(i) * 3;
+        const size_t count = static_cast<size_t>(img_width) * img_height;
+        for (size_t i = 0; i < count; i++) {
+          const uint8_t* p = image.data.data() + i * 3;
           out.argb[i] =
               (0xffu << 24) | (static_cast<uint32_t>(p[0]) << 16) |
               (static_cast<uint32_t>(p[1]) << 8) | p[2];
@@ -4943,8 +4953,9 @@ bool LightVGBackend::prepare_image_pixels(
                                     static_cast<size_t>(img_height) * 4) {
           return false;
         }
-        for (int i = 0; i < img_width * img_height; i++) {
-          const uint8_t* p = image.data.data() + static_cast<size_t>(i) * 4;
+        const size_t count = static_cast<size_t>(img_width) * img_height;
+        for (size_t i = 0; i < count; i++) {
+          const uint8_t* p = image.data.data() + i * 4;
           uint8_t r, g, b;
           cmyk_to_rgb(p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f,
                       p[3] / 255.0f, r, g, b);
@@ -5549,7 +5560,7 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
                                         int width, int height, float scale,
                                         float page_height,
                                         std::vector<uint32_t>& pixels) {
-  pixels.resize(width * height);
+  pixels.resize(static_cast<size_t>(width) * height);
 
   // Get domain bounds
   double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
@@ -8150,7 +8161,7 @@ bool LightVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
   glyph_argb_buf_.resize(npixels);
   if (entry->is_lcd) {
     // LCD subpixel: per-channel alpha (3 bytes/pixel, gamma-corrected)
-    for (int i = 0; i < gw * gh; i++) {
+    for (size_t i = 0; i < npixels; i++) {
       const uint8_t* pc = &entry->bitmap[i * 3];
       uint8_t alpha_r = static_cast<uint8_t>(
           (pc[0] / 255.0f) * a + 0.5f);
@@ -8160,7 +8171,7 @@ bool LightVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
           (pc[2] / 255.0f) * a + 0.5f);
       uint8_t max_a = std::max({alpha_r, alpha_g, alpha_b});
       // Pre-multiplied ARGB: alpha = max per-channel, RGB modulated
-      glyph_argb_buf_[static_cast<size_t>(i)] =
+      glyph_argb_buf_[i] =
           (static_cast<uint32_t>(max_a) << 24) |
           (static_cast<uint32_t>(r) * alpha_r / 255 << 16) |
           (static_cast<uint32_t>(g) * alpha_g / 255 << 8) |
@@ -8171,9 +8182,9 @@ bool LightVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
     // comes from a 256-entry LUT (glyph_gamma_lut()), bit-identical to the
     // previous std::pow(byte/255, 1.4f) but without the per-pixel transcendental.
     const std::array<float, 256>& gamma = glyph_gamma_lut();
-    for (int i = 0; i < gw * gh; i++) {
+    for (size_t i = 0; i < npixels; i++) {
       uint8_t alpha = static_cast<uint8_t>(gamma[entry->bitmap[i]] * a + 0.5f);
-      glyph_argb_buf_[static_cast<size_t>(i)] =
+      glyph_argb_buf_[i] =
           (static_cast<uint32_t>(alpha) << 24) |
           (static_cast<uint32_t>(r) << 16) |
           (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
@@ -8251,7 +8262,7 @@ LightVGRenderResult LightVGBackend::get_buffer() {
   result.height = height_;
 
   // Convert from ABGR8888 to RGBA8888
-  result.pixels.resize(width_ * height_ * 4);
+  result.pixels.resize(static_cast<size_t>(width_) * height_ * 4);
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   std::memcpy(result.pixels.data(), buffer_.data(), result.pixels.size());
@@ -8433,10 +8444,10 @@ static bool save_rgba_pixels_to_file(const std::string& filename,
     }
     case RenderOptions::Format::JPEG: {
       std::vector<uint8_t> rgb_pixels(static_cast<size_t>(width) * height * 3);
-      for (int i = 0; i < width * height; i++) {
-        rgb_pixels[i * 3 + 0] = pixels[i * 4 + 0];
-        rgb_pixels[i * 3 + 1] = pixels[i * 4 + 1];
-        rgb_pixels[i * 3 + 2] = pixels[i * 4 + 2];
+      for (size_t i = 0, p = 0; i < rgb_pixels.size(); i += 3, p += 4) {
+        rgb_pixels[i] = pixels[p];
+        rgb_pixels[i + 1] = pixels[p + 1];
+        rgb_pixels[i + 2] = pixels[p + 2];
       }
       ret = stbi_write_jpg(filename.c_str(), width, height, 3,
                            rgb_pixels.data(), options.jpeg_quality);
@@ -10729,7 +10740,7 @@ bool LightVGBackend::render_soft_mask_group(const Value& group_xobject, int mask
     // Fallback to opaque mask
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -10739,7 +10750,7 @@ bool LightVGBackend::render_soft_mask_group(const Value& group_xobject, int mask
     delete mask_canvas;
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -10749,7 +10760,7 @@ bool LightVGBackend::render_soft_mask_group(const Value& group_xobject, int mask
     delete mask_canvas;
     state_.soft_mask_width = mask_width;
     state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(mask_width * mask_height, 255);
+    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
     return true;
   }
 
@@ -10815,7 +10826,7 @@ bool LightVGBackend::render_soft_mask_group(const Value& group_xobject, int mask
   // Extract mask values from rendered buffer
   state_.soft_mask_width = mask_width;
   state_.soft_mask_height = mask_height;
-  state_.soft_mask_data.resize(mask_width * mask_height);
+  state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height);
 
   for (uint32_t y = 0; y < mask_height; ++y) {
     for (uint32_t x = 0; x < mask_width; ++x) {

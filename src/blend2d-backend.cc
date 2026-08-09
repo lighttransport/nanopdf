@@ -872,12 +872,12 @@ static void convert_icc_to_srgb(
     }
   }
 
-  dst_data.resize(width * height * 3);  // Output is always RGB
+  dst_data.resize(static_cast<size_t>(width) * height * 3);  // Output is always RGB
 
   if (num_components == 1) {
     // Grayscale - simple expansion
-    for (int i = 0; i < width * height; i++) {
-      uint8_t gray = (i < static_cast<int>(src_data.size())) ? src_data[i] : 0;
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      uint8_t gray = (i < src_data.size()) ? src_data[i] : 0;
       dst_data[i * 3] = gray;
       dst_data[i * 3 + 1] = gray;
       dst_data[i * 3 + 2] = gray;
@@ -886,9 +886,9 @@ static void convert_icc_to_srgb(
     // RGB profile
     if (profile_info.is_srgb) {
       // sRGB - direct copy
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           dst_data[i * 3] = src_data[src_idx];
           dst_data[i * 3 + 1] = src_data[src_idx + 1];
           dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -897,9 +897,9 @@ static void convert_icc_to_srgb(
     } else if (profile_info.is_adobe_rgb) {
       // Adobe RGB to sRGB approximate conversion
       // Adobe RGB has gamma 2.2 and wider gamut
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           // Simplified conversion: apply gamut compression
           float r = src_data[src_idx] / 255.0f;
           float g = src_data[src_idx + 1] / 255.0f;
@@ -923,9 +923,9 @@ static void convert_icc_to_srgb(
       }
     } else {
       // Unknown RGB profile - assume sRGB-like, direct copy
-      for (int i = 0; i < width * height; i++) {
-        int src_idx = i * 3;
-        if (src_idx + 2 < static_cast<int>(src_data.size())) {
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+        size_t src_idx = i * 3;
+        if (src_idx + 2 < src_data.size()) {
           dst_data[i * 3] = src_data[src_idx];
           dst_data[i * 3 + 1] = src_data[src_idx + 1];
           dst_data[i * 3 + 2] = src_data[src_idx + 2];
@@ -934,9 +934,9 @@ static void convert_icc_to_srgb(
     }
   } else if (num_components == 4) {
     // CMYK profile - convert to RGB
-    for (int i = 0; i < width * height; i++) {
-      int src_idx = i * 4;
-      if (src_idx + 3 < static_cast<int>(src_data.size())) {
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
+      size_t src_idx = i * 4;
+      if (src_idx + 3 < src_data.size()) {
         float c = src_data[src_idx] / 255.0f;
         float m = src_data[src_idx + 1] / 255.0f;
         float y = src_data[src_idx + 2] / 255.0f;
@@ -1079,7 +1079,7 @@ Blend2DRenderResult Blend2DBackend::get_buffer() {
   result.height = height_;
 
   // Convert from PRGB32 to RGBA8888
-  result.pixels.resize(width_ * height_ * 4);
+  result.pixels.resize(static_cast<size_t>(width_) * height_ * 4);
   const uint8_t* src = static_cast<const uint8_t*>(data.pixel_data);
 
   for (uint32_t y = 0; y < height_; y++) {
@@ -1150,11 +1150,12 @@ bool Blend2DBackend::save_to_file(const std::string& filename, const RenderOptio
     }
     case RenderOptions::Format::JPEG: {
       // JPEG doesn't support alpha, convert RGBA to RGB
-      std::vector<uint8_t> rgb_pixels(width * height * 3);
-      for (int i = 0; i < width * height; i++) {
-        rgb_pixels[i * 3 + 0] = result.pixels[i * 4 + 0];
-        rgb_pixels[i * 3 + 1] = result.pixels[i * 4 + 1];
-        rgb_pixels[i * 3 + 2] = result.pixels[i * 4 + 2];
+      const size_t pixel_count = static_cast<size_t>(width) * height;
+      std::vector<uint8_t> rgb_pixels(pixel_count * 3);
+      for (size_t i = 0, p = 0; i < pixel_count; ++i, p += 4) {
+        rgb_pixels[i * 3 + 0] = result.pixels[p + 0];
+        rgb_pixels[i * 3 + 1] = result.pixels[p + 1];
+        rgb_pixels[i * 3 + 2] = result.pixels[p + 2];
       }
       ret = stbi_write_jpg(filename.c_str(), width, height, 3,
                            rgb_pixels.data(), options.jpeg_quality);
@@ -1438,6 +1439,20 @@ static bool is_cjk_font(const BaseFont* font) {
     }
   }
   return false;
+}
+
+static bool load_font_file(const std::string& path, std::vector<uint8_t>& data) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) return false;
+
+  std::streamsize size = file.tellg();
+  file.seekg(0, std::ios::beg);
+
+  data.resize(size);
+  if (!file.read(reinterpret_cast<char*>(data.data()), size)) {
+    return false;
+  }
+  return true;
 }
 
 bool Blend2DBackend::load_fallback_font(const std::string& font_name) {
@@ -2430,12 +2445,12 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       }
     }
   } else {
-    argb_data.resize(img_width * img_height);
+    argb_data.resize(static_cast<size_t>(img_width) * img_height);
     const uint8_t* src = image.data.data();
 
   // Handle image mask (1-bit stencil data)
   if (image.image_mask) {
-    int stride = (img_width + 7) / 8;  // Bytes per row
+    const size_t stride = (static_cast<size_t>(img_width) + 7) / 8;  // Bytes per row
 
     // PDF spec: With default Decode [0 1], sample 0 = paint, sample 1 = masked.
     // With Decode [1 0], sample 1 = paint, sample 0 = masked.
@@ -2444,13 +2459,13 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       invert = true;
     }
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int byte_idx = row * stride + col / 8;
-        int bit_idx = 7 - (col % 8);
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t byte_idx = row * stride + col / 8;
+        size_t bit_idx = 7 - (col % 8);
         size_t dst_idx = row * img_data.stride + col * 4;
 
-        if (byte_idx < static_cast<int>(image.data.size())) {
+        if (byte_idx < image.data.size()) {
           bool bit_set = (image.data[byte_idx] >> bit_idx) & 1;
           bool should_paint = invert ? bit_set : !bit_set;
           if (should_paint) {
@@ -2474,9 +2489,9 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
     std::vector<uint8_t> rgb_data;
     convert_icc_to_srgb(image.data, rgb_data, img_width, img_height, image.color_space);
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        size_t src_idx = (row * img_width + col) * 3;
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t src_idx = (row * static_cast<size_t>(img_width) + col) * 3;
         size_t dst_idx = row * img_data.stride + col * 4;
 
         uint8_t r_val = 0, g_val = 0, b_val = 0;
@@ -2507,21 +2522,21 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       }
     }
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int pixel = row * img_width + col;
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t pixel = row * static_cast<size_t>(img_width) + col;
         size_t dst_idx = row * img_data.stride + col * 4;
-        uint8_t idx = (pixel < static_cast<int>(image.data.size())) ? image.data[pixel] : 0;
-        int lookup_idx = idx * base_components;
+        uint8_t idx = (pixel < image.data.size()) ? image.data[pixel] : 0;
+        size_t lookup_idx = static_cast<size_t>(idx) * base_components;
 
         uint8_t r = 0, g = 0, b = 0;
-        if (base_components == 1 && lookup_idx < static_cast<int>(lookup.size())) {
+        if (base_components == 1 && lookup_idx < lookup.size()) {
           r = g = b = lookup[lookup_idx];
-        } else if (base_components == 3 && lookup_idx + 2 < static_cast<int>(lookup.size())) {
+        } else if (base_components == 3 && lookup_idx + 2 < lookup.size()) {
           r = lookup[lookup_idx];
           g = lookup[lookup_idx + 1];
           b = lookup[lookup_idx + 2];
-        } else if (base_components == 4 && lookup_idx + 3 < static_cast<int>(lookup.size())) {
+        } else if (base_components == 4 && lookup_idx + 3 < lookup.size()) {
           float c = lookup[lookup_idx] / 255.0f;
           float m = lookup[lookup_idx + 1] / 255.0f;
           float y_val = lookup[lookup_idx + 2] / 255.0f;
@@ -2599,11 +2614,11 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
     }
 
     // Fast pixel loop: LUT lookup
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int pixel = row * img_width + col;
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t pixel = row * static_cast<size_t>(img_width) + col;
         size_t dst_idx = row * img_data.stride + col * 4;
-        uint8_t tint_byte = (pixel < static_cast<int>(image.data.size())) ? image.data[pixel] : 0;
+        uint8_t tint_byte = (pixel < image.data.size()) ? image.data[pixel] : 0;
         uint32_t argb = lut_data[tint_byte];
         // PRGB32 is BGRA
         dst[dst_idx + 0] = static_cast<uint8_t>(argb >> 8);
@@ -2631,16 +2646,16 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       }
     }
 
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
-        int pixel = row * img_width + col;
-        int src_idx = pixel * n_colorants;
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+        size_t pixel = row * static_cast<size_t>(img_width) + col;
+        size_t src_idx = pixel * static_cast<size_t>(n_colorants);
         size_t dst_idx = row * img_data.stride + col * 4;
 
         // Collect tint values
         std::vector<double> inputs;
         for (int j = 0; j < n_colorants; j++) {
-          if (src_idx + j < static_cast<int>(image.data.size())) {
+          if (src_idx + j < image.data.size()) {
             inputs.push_back(image.data[src_idx + j] / 255.0);
           } else {
             inputs.push_back(0.0);
@@ -2703,8 +2718,8 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       printf("DEBUG: Image data size mismatch: got %zu, expected %zu\n", src_size, expected_size);
 #endif
       // Fill with gray placeholder
-      for (int row = 0; row < img_height; row++) {
-        for (int col = 0; col < img_width; col++) {
+      for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+        for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
           size_t dst_idx = row * img_data.stride + col * 4;
           dst[dst_idx + 0] = 200;  // B
           dst[dst_idx + 1] = 200;  // G
@@ -2713,9 +2728,9 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
         }
       }
     } else {
-      for (int row = 0; row < img_height; row++) {
-        for (int col = 0; col < img_width; col++) {
-          size_t src_idx = (row * img_width + col) * components;
+      for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+        for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
+          size_t src_idx = (row * static_cast<size_t>(img_width) + col) * components;
           size_t dst_idx = row * img_data.stride + col * 4;
 
           uint8_t r_val, g_val, b_val, a_val = 255;
@@ -2749,10 +2764,10 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
     }
 
     // Populate argb_data from BGRA for render cache.
-    for (int row = 0; row < img_height; row++) {
-      for (int col = 0; col < img_width; col++) {
+    for (size_t row = 0; row < static_cast<size_t>(img_height); row++) {
+      for (size_t col = 0; col < static_cast<size_t>(img_width); col++) {
         size_t dst_idx = row * img_data.stride + col * 4;
-        size_t src_idx = static_cast<size_t>(row) * img_width + col;
+        size_t src_idx = row * static_cast<size_t>(img_width) + col;
         uint8_t b = dst[dst_idx + 0];
         uint8_t g = dst[dst_idx + 1];
         uint8_t r = dst[dst_idx + 2];
@@ -2763,6 +2778,7 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
       }
     }
   }  // else (non-cached ARGB path)
+  }
 
   // Save ARGB for render cache if needed.
   last_image_argb_ = std::move(argb_data);
@@ -2770,9 +2786,11 @@ bool Blend2DBackend::draw_image(const ImageXObject& image, float x, float y, flo
   // Draw image scaled to fit
   ctx_.save();
   ctx_.translate(x, y);
-  ctx_.scale(w / img_width, h / img_height);
-  ctx_.set_pattern_quality(BL_PATTERN_QUALITY_BILINEAR);
-  ctx_.blit_image(BLPointI(0, 0), img);
+  if (w != 0.0f && h != 0.0f) {
+    ctx_.scale(w / img_width, h / img_height);
+    ctx_.set_pattern_quality(BL_PATTERN_QUALITY_BILINEAR);
+    ctx_.blit_image(BLPointI(0, 0), img);
+  }
   ctx_.restore();
 
   return true;
@@ -3406,7 +3424,7 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
                                         int width, int height, float scale,
                                         float page_height,
                                         std::vector<uint32_t>& pixels) {
-  pixels.resize(width * height);
+  pixels.resize(static_cast<size_t>(width) * height);
 
   // Get domain bounds
   double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
@@ -3505,6 +3523,8 @@ bool Blend2DBackend::draw_shading(const std::string& shading_name) {
   if (shading_it == shading_resources.end()) {
     return false;
   }
+
+  const Value& shading_value = shading_it->second;
 
   // Resolve shading reference
   Dictionary shading_dict;
@@ -4985,6 +5005,7 @@ bool Blend2DBackend::parse_pdf_content(const std::vector<uint8_t>& content_data)
       else if (token == "Do") {
         if (operands.size() >= 1 && current_pdf_ && current_page_) {
           bool rendered_xobject = false;
+          size_t rendered_img_weight = 0;
           std::string xobj_name = operands[0];
           if (!xobj_name.empty() && xobj_name[0] == '/') {
             xobj_name = xobj_name.substr(1);
@@ -5067,6 +5088,18 @@ bool Blend2DBackend::parse_pdf_content(const std::vector<uint8_t>& content_data)
                         last_image_argb_.clear();
                       }
                     }
+                    // Image: advance by pixel-area weight (pre-counted in scan_do_extra_weight).
+                    auto w_it = xobj_value.stream.dict.find("Width");
+                    auto h_it = xobj_value.stream.dict.find("Height");
+                    int img_w = 0, img_h = 0;
+                    if (w_it != xobj_value.stream.dict.end() &&
+                        w_it->second.type == Value::NUMBER)
+                      img_w = static_cast<int>(w_it->second.number);
+                    if (h_it != xobj_value.stream.dict.end() &&
+                        h_it->second.type == Value::NUMBER)
+                      img_h = static_cast<int>(h_it->second.number);
+                    rendered_img_weight = std::max<size_t>(1,
+                        (static_cast<size_t>(img_w) * img_h) / 10000);
                     rendered_xobject = true;
                   } else if (subtype_it->second.name == "Form") {
                     // Form XObject - decode and parse its content stream
@@ -5170,19 +5203,8 @@ bool Blend2DBackend::parse_pdf_content(const std::vector<uint8_t>& content_data)
           if (rendered_xobject) {
             // Image: advance by pixel-area weight (pre-counted in scan_do_extra_weight).
             // Form: sub-operators advance progress naturally, no extra advance here.
-            if (subtype_it->second.name == "Image") {
-              int w = 0, h = 0;
-              auto w_it = xobj_value.stream.dict.find("Width");
-              auto h_it = xobj_value.stream.dict.find("Height");
-              if (w_it != xobj_value.stream.dict.end() &&
-                  w_it->second.type == Value::NUMBER)
-                w = static_cast<int>(w_it->second.number);
-              if (h_it != xobj_value.stream.dict.end() &&
-                  h_it->second.type == Value::NUMBER)
-                h = static_cast<int>(h_it->second.number);
-              size_t img_weight = std::max<size_t>(1,
-                  (static_cast<size_t>(w) * h) / 10000);
-              advance_progress(img_weight);
+            if (rendered_img_weight > 0) {
+              advance_progress(rendered_img_weight);
             }
             // Form: no advance_progress() — sub-operators advance naturally.
           }
@@ -5787,7 +5809,7 @@ bool Blend2DBackend::apply_pattern_fill(BLPath& path, const std::string& pattern
       RenderCacheEntry entry;
       entry.width = img_width;
       entry.height = img_height;
-      entry.data.resize(img_width * img_height * 4);
+      entry.data.resize(static_cast<size_t>(img_width) * img_height * 4);
       memcpy(entry.data.data(), cache_data.pixel_data, entry.data.size());
       RenderCache::instance().store(tile_cache_key, std::move(entry));
     }

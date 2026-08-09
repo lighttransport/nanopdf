@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-document.h"
 #include "stb_truetype.h"
 
 typedef struct {
@@ -31,6 +32,24 @@ struct npdf_writer {
   size_t font_cap;
   char *title;
   char *author;
+  /* incremental-update state (set by load_existing) */
+  uint8_t *existing_pdf; /* copy of the original document */
+  size_t existing_size;
+  int has_existing;
+  size_t prev_xref_offset; /* original startxref */
+  uint32_t existing_root_obj;
+  uint16_t existing_root_gen;
+  uint32_t existing_pages_obj;
+  uint16_t existing_pages_gen;
+  uint32_t *existing_kids; /* object numbers of existing leaf pages */
+  uint16_t *existing_kids_gen;
+  size_t existing_kids_count;
+  size_t existing_kids_cap;
+  uint32_t next_obj_id; /* first free object number (= original /Size) */
+  uint8_t doc_id1[16];
+  uint8_t doc_id2[16];
+  size_t doc_id1_len;
+  size_t doc_id2_len;
 };
 
 npdf_writer *npdf_writer_create(void) {
@@ -53,6 +72,9 @@ void npdf_writer_destroy(npdf_writer *w) {
   free(w->font_sizes);
   free(w->title);
   free(w->author);
+  free(w->existing_pdf);
+  free(w->existing_kids);
+  free(w->existing_kids_gen);
   free(w);
 }
 
@@ -340,4 +362,381 @@ int npdf_writer_write_file(npdf_writer *w, const char *path) {
   fclose(f);
   free(data);
   return n == size;
+}
+
+/* ------------------------------------------------------------------ */
+/* incremental updates                                                 */
+/* ------------------------------------------------------------------ */
+
+static int w_find_startxref(const uint8_t *data, size_t size,
+                            size_t *out_offset) {
+  /* Search backwards from the end for "startxref". */
+  const char *pat = "startxref";
+  size_t plen = 9;
+  if (size < plen) return 0;
+  size_t i = size;
+  while (i > plen) {
+    i--;
+    if (data[i] == (uint8_t)'f' && i >= plen &&
+        memcmp(data + i - plen + 1, pat, plen) == 0) {
+      /* parse the number after "startxref" */
+      size_t p = i + 1;
+      while (p < size && (data[p] == ' ' || data[p] == '\n' || data[p] == '\r' ||
+                          data[p] == '\t')) {
+        p++;
+      }
+      size_t val = 0;
+      while (p < size && data[p] >= '0' && data[p] <= '9') {
+        val = val * 10 + (data[p] - '0');
+        p++;
+      }
+      if (val > 0 && val < size) {
+        *out_offset = val;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Read the trailer dictionary after the classic xref at `xref_offset`.
+ * Returns an owned dictionary value, or 0 on failure. Caller must destroy. */
+static int w_parse_trailer(npdf_document *doc, npdf_value *out) {
+  /* npdf_document keeps the parsed trailer; reuse it. */
+  const npdf_value *tr = npdf_document_trailer(doc);
+  if (!tr || tr->kind != NPDF_VALUE_DICT) return 0;
+  return npdf_value_copy(out, tr);
+}
+
+/* Resolve an indirect reference to a DICT and copy it out. Returns 1. */
+static int w_load_dict(npdf_document *doc, const npdf_value *ref,
+                       npdf_value *out) {
+  if (!ref || ref->kind != NPDF_VALUE_REFERENCE) return 0;
+  npdf_resolved_object ro = npdf_document_load_object(
+      doc, ref->as.ref.object_number, ref->as.ref.generation);
+  if (!ro.success || ro.value.kind != NPDF_VALUE_DICT) {
+    npdf_resolved_object_destroy(&ro);
+    return 0;
+  }
+  int ok = npdf_value_copy(out, &ro.value);
+  npdf_resolved_object_destroy(&ro);
+  return ok;
+}
+
+static int w_ref_to_u32(const npdf_value *v, uint32_t *obj, uint16_t *gen) {
+  if (!v || v->kind != NPDF_VALUE_REFERENCE) return 0;
+  *obj = v->as.ref.object_number;
+  *gen = v->as.ref.generation;
+  return 1;
+}
+
+/* Parse a hex-encoded /ID string ("<...>") into raw bytes. */
+static size_t w_parse_hex(const char *s, uint8_t *out, size_t out_cap) {
+  if (!s) return 0;
+  size_t n = 0;
+  const char *p = s;
+  while (*p && *p != '>') {
+    int hi = 0, lo = 0;
+    if (*p >= '0' && *p <= '9') hi = *p - '0';
+    else if (*p >= 'a' && *p <= 'f') hi = *p - 'a' + 10;
+    else if (*p >= 'A' && *p <= 'F') hi = *p - 'A' + 10;
+    else { p++; continue; }
+    p++;
+    if (*p >= '0' && *p <= '9') lo = *p - '0';
+    else if (*p >= 'a' && *p <= 'f') lo = *p - 'a' + 10;
+    else if (*p >= 'A' && *p <= 'F') lo = *p - 'A' + 10;
+    else { p++; continue; }
+    p++;
+    if (n < out_cap) out[n++] = (uint8_t)((hi << 4) | lo);
+  }
+  return n;
+}
+
+int npdf_writer_load_existing(npdf_writer *w, const uint8_t *data,
+                              size_t size) {
+  if (!w || !data || size < 20 || w->has_existing || w->page_count > 0) {
+    return 0;
+  }
+  if (memcmp(data, "%PDF-", 5) != 0) return 0;
+  size_t xref_off = 0;
+  if (!w_find_startxref(data, size, &xref_off)) return 0;
+
+  npdf_document *doc = NULL;
+  if (!npdf_document_open(data, size, &doc)) return 0;
+
+  npdf_value trailer;
+  npdf_value_init(&trailer);
+  if (!w_parse_trailer(doc, &trailer)) {
+    npdf_value_destroy(&trailer);
+    npdf_document_close(doc);
+    return 0;
+  }
+
+  /* /Size: first free object number */
+  const npdf_value *sz = npdf_value_dict_get_const(&trailer, "Size");
+  if (!sz || sz->kind != NPDF_VALUE_NUMBER) {
+    npdf_value_destroy(&trailer);
+    npdf_document_close(doc);
+    return 0;
+  }
+  w->next_obj_id = (uint32_t)npdf_value_as_integer(sz);
+
+  /* /Root */
+  const npdf_value *root = npdf_value_dict_get_const(&trailer, "Root");
+  if (!w_ref_to_u32(root, &w->existing_root_obj, &w->existing_root_gen)) {
+    npdf_value_destroy(&trailer);
+    npdf_document_close(doc);
+    return 0;
+  }
+
+  /* /ID (first element) becomes doc_id1 */
+  const npdf_value *id_v = npdf_value_dict_get_const(&trailer, "ID");
+  if (id_v && id_v->kind == NPDF_VALUE_ARRAY && id_v->as.array.count >= 1) {
+    const npdf_value *id0 = npdf_value_array_get((npdf_value *)id_v, 0);
+    if (id0->kind == NPDF_VALUE_STRING) {
+      const uint8_t *sd = npdf_value_string_data(id0);
+      size_t sl = npdf_value_string_size(id0);
+      if (sl > 2 && sd[0] == '<' && sd[sl - 1] == '>') {
+        w->doc_id1_len = w_parse_hex((const char *)sd + 1, w->doc_id1,
+                                     sizeof(w->doc_id1));
+      } else {
+        size_t n = sl < sizeof(w->doc_id1) ? sl : sizeof(w->doc_id1);
+        memcpy(w->doc_id1, sd, n);
+        w->doc_id1_len = n;
+      }
+    }
+  }
+
+  /* Resolve the catalog to find /Pages, then collect existing leaf pages. */
+  npdf_value catalog;
+  npdf_value_init(&catalog);
+  int ok = w_load_dict(doc, root, &catalog);
+  if (ok) {
+    const npdf_value *pages_ref =
+        npdf_value_dict_get_const(&catalog, "Pages");
+    if (!w_ref_to_u32(pages_ref, &w->existing_pages_obj,
+                      &w->existing_pages_gen)) {
+      ok = 0;
+    }
+    npdf_value_destroy(&catalog);
+  }
+
+  /* Walk the page tree collecting leaf page object references. */
+  if (ok) {
+    npdf_value pages_node;
+    npdf_value pages_ref;
+    npdf_value_init(&pages_node);
+    npdf_value_init(&pages_ref);
+    npdf_value_set_reference(&pages_ref, w->existing_pages_obj,
+                             w->existing_pages_gen);
+    if (w_load_dict(doc, &pages_ref, &pages_node)) {
+      /* iterate kids; collect direct refs (flat page trees, which this
+       * writer produces). */
+      const npdf_value *kids = npdf_value_dict_get_const(&pages_node, "Kids");
+      if (kids && kids->kind == NPDF_VALUE_ARRAY) {
+        for (size_t i = 0; i < kids->as.array.count; ++i) {
+          const npdf_value *k = npdf_value_array_get((npdf_value *)kids, i);
+          uint32_t o = 0;
+          uint16_t g = 0;
+          if (w_ref_to_u32(k, &o, &g)) {
+            if (w->existing_kids_count >= w->existing_kids_cap) {
+              size_t nc = w->existing_kids_cap ? w->existing_kids_cap * 2 : 8;
+              uint32_t *no = (uint32_t *)realloc(
+                  w->existing_kids, nc * sizeof(uint32_t));
+              uint16_t *ng = (uint16_t *)realloc(
+                  w->existing_kids_gen, nc * sizeof(uint16_t));
+              if (!no || !ng) {
+                free(no);
+                free(ng);
+                break;
+              }
+              w->existing_kids = no;
+              w->existing_kids_gen = ng;
+              w->existing_kids_cap = nc;
+            }
+            w->existing_kids[w->existing_kids_count] = o;
+            w->existing_kids_gen[w->existing_kids_count] = g;
+            w->existing_kids_count++;
+          }
+        }
+      }
+    }
+    npdf_value_destroy(&pages_node);
+    npdf_value_destroy(&pages_ref);
+  }
+  npdf_value_destroy(&trailer);
+  npdf_document_close(doc);
+  if (!ok) return 0;
+
+  /* Copy the original document for the incremental base. */
+  w->existing_pdf = (uint8_t *)malloc(size);
+  if (!w->existing_pdf) return 0;
+  memcpy(w->existing_pdf, data, size);
+  w->existing_size = size;
+  w->prev_xref_offset = xref_off;
+  w->has_existing = 1;
+
+  /* Fresh doc_id2 for this revision. */
+  srand((unsigned)size ^ 0x9e3779b9);
+  for (size_t i = 0; i < 16; ++i) w->doc_id2[i] = (uint8_t)(rand() & 0xff);
+  w->doc_id2_len = 16;
+  return 1;
+}
+
+static void w_write_hex_id(npdf_writer *w, const uint8_t *id, size_t len) {
+  static const char *hex = "0123456789ABCDEF";
+  w_bytes(w, "<", 1);
+  for (size_t i = 0; i < len; ++i) {
+    char b[2] = {hex[id[i] >> 4], hex[id[i] & 0xf]};
+    w_bytes(w, b, 2);
+  }
+  w_bytes(w, ">", 1);
+}
+
+int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
+                                  size_t *out_size) {
+  *out_data = NULL;
+  *out_size = 0;
+  if (!w || !w->has_existing || w->page_count == 0) return 0;
+
+  size_t P = w->page_count;
+  size_t F = w->font_count;
+  /* new objects per page: page dict + content stream */
+  size_t new_page_objs = 2 * P;
+  size_t new_font_objs = F * 3; /* font dict + descriptor + FontFile2 */
+  size_t new_total = new_page_objs + new_font_objs;
+  if (new_total == 0) return 0;
+
+  uint32_t *new_objs = (uint32_t *)malloc(new_total * sizeof(uint32_t));
+  size_t *offsets = (size_t *)malloc(new_total * sizeof(size_t));
+  if (!new_objs || !offsets) {
+    free(new_objs);
+    free(offsets);
+    return 0;
+  }
+  for (size_t i = 0; i < new_total; ++i) new_objs[i] = w->next_obj_id + (uint32_t)i;
+
+  /* Write the incremental payload into the temp buffer. */
+  w->size = 0;
+  size_t base = w->existing_size;
+  size_t obj_idx = 0;
+
+  /* font objects */
+  for (size_t i = 0; i < F; ++i) {
+    uint32_t font_obj = new_objs[obj_idx];
+    uint32_t desc_obj = new_objs[obj_idx + 1];
+    uint32_t ff_obj = new_objs[obj_idx + 2];
+    const char *name = w->font_names[i];
+
+    offsets[obj_idx] = base + w->size;
+    w_printf(w, "%u 0 obj\n<< /Type /Font /Subtype /TrueType /BaseFont /%s "
+                "/FirstChar 32 /LastChar 255 /Widths [", font_obj, name);
+    int widths[224];
+    w_widths_for_font(w->font_data[i], w->font_sizes[i], widths);
+    for (int c = 0; c < 224; ++c) w_printf(w, "%d ", widths[c]);
+    w_printf(w, "] /Encoding /WinAnsiEncoding /FontDescriptor %u 0 R >>\n"
+                "endobj\n", desc_obj);
+
+    offsets[obj_idx + 1] = base + w->size;
+    w_printf(w, "%u 0 obj\n<< /Type /FontDescriptor /FontName /%s /Flags 32 "
+                "/FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 "
+                "/Descent -200 /CapHeight 700 /StemV 80 /FontFile2 %u 0 R >>\n"
+                "endobj\n", desc_obj, name, ff_obj);
+
+    offsets[obj_idx + 2] = base + w->size;
+    w_printf(w, "%u 0 obj\n<< /Length %zu /Length1 %zu >>\nstream\n", ff_obj,
+             w->font_sizes[i], w->font_sizes[i]);
+    w_bytes(w, w->font_data[i], w->font_sizes[i]);
+    w_bytes(w, "\nendstream\nendobj\n", 18);
+    obj_idx += 3;
+  }
+
+  /* page objects + content streams */
+  uint32_t *page_objs = (uint32_t *)malloc(P * sizeof(uint32_t));
+  if (!page_objs) {
+    free(new_objs);
+    free(offsets);
+    return 0;
+  }
+  for (size_t i = 0; i < P; ++i) {
+    uint32_t page_obj = new_objs[obj_idx];
+    uint32_t content_obj = new_objs[obj_idx + 1];
+    page_objs[i] = page_obj;
+    const npdf_writer_page *p = &w->pages[i];
+
+    offsets[obj_idx] = base + w->size;
+    w_printf(w, "%u 0 obj\n<< /Type /Page /Parent %u 0 R "
+                "/MediaBox [0 0 %g %g] /Contents %u 0 R", page_obj,
+             w->existing_pages_obj, p->width, p->height, content_obj);
+    if (F > 0) {
+      w_bytes(w, " /Resources << /Font <<", 23);
+      for (size_t f = 0; f < F; ++f) {
+        w_printf(w, " /F%zu %u 0 R", f + 1, new_objs[f * 3]);
+      }
+      w_bytes(w, " >> >>", 6);
+    }
+    w_bytes(w, " >>\nendobj\n", 12);
+
+    offsets[obj_idx + 1] = base + w->size;
+    w_printf(w, "%u 0 obj\n<< /Length %zu >>\nstream\n", content_obj,
+             p->content_len);
+    if (p->content_len > 0) w_bytes(w, p->content, p->content_len);
+    w_bytes(w, "\nendstream\nendobj\n", 18);
+    obj_idx += 2;
+  }
+
+  /* Re-emit the Pages node with combined kids (existing + new). */
+  size_t body_start = 0;
+  size_t pages_offset = base + w->size;
+  size_t total_kids = w->existing_kids_count + P;
+  w_printf(w, "%u 0 obj\n<< /Type /Pages /Kids [", w->existing_pages_obj);
+  for (size_t i = 0; i < w->existing_kids_count; ++i) {
+    w_printf(w, "%u %u R ", w->existing_kids[i], w->existing_kids_gen[i]);
+  }
+  for (size_t i = 0; i < P; ++i) {
+    w_printf(w, "%u 0 R ", page_objs[i]);
+  }
+  w_printf(w, "] /Count %zu >>\nendobj\n", total_kids);
+
+  /* Build the update body: xref subsections for the redefined Pages object
+   * and for the brand-new objects, then a trailer carrying /Prev + /ID. */
+  size_t xref_offset = base + w->size;
+  w_printf(w, "xref\n%u 1\n", w->existing_pages_obj);
+  w_printf(w, "%010zu 00000 n \n", pages_offset);
+  w_printf(w, "%u %zu\n", w->next_obj_id, new_total);
+  for (size_t i = 0; i < new_total; ++i) {
+    w_printf(w, "%010zu 00000 n \n", offsets[i]);
+  }
+  uint32_t new_size = w->next_obj_id + (uint32_t)new_total;
+  w_printf(w, "trailer\n<< /Size %u /Root %u %u R", new_size,
+           w->existing_root_obj, w->existing_root_gen);
+  if (w->doc_id1_len > 0 || w->doc_id2_len > 0) {
+    w_bytes(w, " /ID [", 6);
+    w_write_hex_id(w, w->doc_id1, w->doc_id1_len ? w->doc_id1_len : 16);
+    w_bytes(w, " ", 1);
+    w_write_hex_id(w, w->doc_id2, w->doc_id2_len ? w->doc_id2_len : 16);
+    w_bytes(w, "]", 1);
+  }
+  w_printf(w, " /Prev %zu >>\n", w->prev_xref_offset);
+  w_printf(w, "startxref\n%zu\n%%%%EOF\n", xref_offset);
+
+  /* Assemble: original + update. */
+  size_t update_len = w->size - body_start;
+  size_t total = w->existing_size + update_len;
+  uint8_t *out = (uint8_t *)malloc(total);
+  if (!out) {
+    free(new_objs);
+    free(offsets);
+    free(page_objs);
+    return 0;
+  }
+  memcpy(out, w->existing_pdf, w->existing_size);
+  memcpy(out + w->existing_size, w->data + body_start, update_len);
+
+  free(new_objs);
+  free(offsets);
+  free(page_objs);
+  *out_data = out;
+  *out_size = total;
+  return 1;
 }

@@ -1347,7 +1347,9 @@ ImageData ImageData::FromMemory(const uint8_t* data, size_t size) {
   img.width = w;
   img.height = h;
   img.channels = channels;
-  img.raw_data.assign(decoded, decoded + w * h * channels);
+  const size_t raw_count =
+      static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(channels);
+  img.raw_data.assign(decoded, decoded + raw_count);
   stbi_image_free(decoded);
 
   return img;
@@ -1358,8 +1360,9 @@ std::vector<uint8_t> ImageData::extract_alpha() const {
   if (channels != 4 || raw_data.empty()) {
     return alpha;
   }
-  alpha.reserve(static_cast<size_t>(width) * height);
-  for (int i = 0; i < width * height; ++i) {
+  const size_t count = static_cast<size_t>(width) * height;
+  alpha.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
     alpha.push_back(raw_data[i * 4 + 3]);
   }
   return alpha;
@@ -1370,11 +1373,12 @@ std::vector<uint8_t> ImageData::extract_rgb() const {
   if (channels != 4 || raw_data.empty()) {
     return rgb;
   }
-  rgb.reserve(static_cast<size_t>(width) * height * 3);
-  for (int i = 0; i < width * height; ++i) {
-    rgb.push_back(raw_data[i * 4]);
-    rgb.push_back(raw_data[i * 4 + 1]);
-    rgb.push_back(raw_data[i * 4 + 2]);
+  const size_t count = static_cast<size_t>(width) * height;
+  rgb.reserve(count * 3);
+  for (size_t i = 0, p = 0; i < count; ++i, p += 4) {
+    rgb.push_back(raw_data[p]);
+    rgb.push_back(raw_data[p + 1]);
+    rgb.push_back(raw_data[p + 2]);
   }
   return rgb;
 }
@@ -3806,11 +3810,13 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
       } else {
         std::vector<uint8_t> rgb_data;
         if (img.channels == 4) {
-          rgb_data.reserve(img.width * img.height * 3);
-          for (int i = 0; i < img.width * img.height; ++i) {
-            rgb_data.push_back(img.raw_data[i * 4]);
-            rgb_data.push_back(img.raw_data[i * 4 + 1]);
-            rgb_data.push_back(img.raw_data[i * 4 + 2]);
+          const size_t pixel_count =
+              static_cast<size_t>(img.width) * img.height;
+          rgb_data.reserve(pixel_count * 3);
+          for (size_t i = 0, p = 0; i < pixel_count; ++i, p += 4) {
+            rgb_data.push_back(img.raw_data[p]);
+            rgb_data.push_back(img.raw_data[p + 1]);
+            rgb_data.push_back(img.raw_data[p + 2]);
           }
           color_space = "/DeviceRGB";
         } else if (img.channels == 3) {
@@ -7308,11 +7314,13 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
             rgb_data = img.extract_rgb();
           } else {
             // RGBA -> RGB (discard alpha)
-            rgb_data.reserve(img.width * img.height * 3);
-            for (int i = 0; i < img.width * img.height; ++i) {
-              rgb_data.push_back(img.raw_data[i * 4]);
-              rgb_data.push_back(img.raw_data[i * 4 + 1]);
-              rgb_data.push_back(img.raw_data[i * 4 + 2]);
+            const size_t pixel_count =
+                static_cast<size_t>(img.width) * img.height;
+            rgb_data.reserve(pixel_count * 3);
+            for (size_t i = 0, p = 0; i < pixel_count; ++i, p += 4) {
+              rgb_data.push_back(img.raw_data[p]);
+              rgb_data.push_back(img.raw_data[p + 1]);
+              rgb_data.push_back(img.raw_data[p + 2]);
             }
           }
           color_space = "/DeviceRGB";

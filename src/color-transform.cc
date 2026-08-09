@@ -1254,7 +1254,7 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
     return result;
   }
 
-  int num_pixels = width * height;
+  const size_t num_pixels = static_cast<size_t>(width) * height;
   result.data.resize(num_pixels * 3);  // RGB output (3 bytes per pixel)
 
   // Determine source components based on color space
@@ -1299,7 +1299,7 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
   }
 
   // Transform pixel by pixel
-  for (int i = 0; i < num_pixels; ++i) {
+  for (size_t i = 0; i < num_pixels; ++i) {
     RGB rgb;
 
     // Extract source components
