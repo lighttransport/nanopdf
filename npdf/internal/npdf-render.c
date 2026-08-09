@@ -328,10 +328,13 @@ typedef struct {
   npdf_path path;
   double fill_r, fill_g, fill_b;
   double stroke_r, stroke_g, stroke_b;
+  const npdf_value *resources;
+  npdf_document *doc;
 } npdf_renderer;
 
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
-                               size_t content_size);
+                               size_t content_size,
+                               const npdf_value *resources);
 
 static void npdf_path_to_gstate_colors(npdf_renderer *r) {
   r->fill_r = clamp01(r->gs.fill_r);
@@ -371,6 +374,26 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
   memset(&r, 0, sizeof(r));
   npdf_gstate_default(&r.gs);
   npdf_path_init(&r.path);
+  r.doc = doc;
+  /* page resources (resolve a reference if needed) */
+  npdf_value res_owned;
+  int res_owned_used = 0;
+  npdf_value_init(&res_owned);
+  {
+    const npdf_value *res = npdf_value_dict_get_const(page_dict, "Resources");
+    if (res && res->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object ro = npdf_document_load_object(
+          doc, res->as.ref.object_number, res->as.ref.generation);
+      if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
+        npdf_value_move(&res_owned, &ro.value);
+        r.resources = &res_owned;
+        res_owned_used = 1;
+      }
+      npdf_resolved_object_destroy(&ro);
+    } else if (res && res->kind == NPDF_VALUE_DICT) {
+      r.resources = res;
+    }
+  }
 
   r.view.x0 = mb[0];
   r.view.y0 = mb[1];
@@ -390,7 +413,7 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
     if (contents->kind == NPDF_VALUE_STREAM) {
       npdf_decoded_stream dec = npdf_document_decode_stream(doc, contents, 0, 0);
       if (dec.success && dec.size > 0) {
-        npdf_render_process(&r, dec.data, dec.size);
+        npdf_render_process(&r, dec.data, dec.size, r.resources);
       }
       npdf_decoded_stream_destroy(&dec);
     } else if (contents->kind == NPDF_VALUE_REFERENCE) {
@@ -401,7 +424,7 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
             doc, &co.value, contents->as.ref.object_number,
             contents->as.ref.generation);
         if (dec.success && dec.size > 0) {
-          npdf_render_process(&r, dec.data, dec.size);
+          npdf_render_process(&r, dec.data, dec.size, r.resources);
         }
         npdf_decoded_stream_destroy(&dec);
       }
@@ -418,7 +441,7 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
               doc, &co.value, item->as.ref.object_number,
               item->as.ref.generation);
           if (dec.success && dec.size > 0) {
-            npdf_render_process(&r, dec.data, dec.size);
+            npdf_render_process(&r, dec.data, dec.size, r.resources);
           }
           npdf_decoded_stream_destroy(&dec);
         }
@@ -432,17 +455,149 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
   *out_height = r.fb.h;
   *out_size = (size_t)r.fb.w * r.fb.h * 3;
   npdf_path_clear(&r.path);
+  if (res_owned_used) npdf_value_destroy(&res_owned);
   return 1;
 }
 
 /* interpret one content stream */
+/* Draw an image XObject into the framebuffer at the CTM-mapped unit square. */
+static void npdf_render_draw_image(npdf_renderer *r, const npdf_value *xo) {
+  const npdf_value *dict = npdf_value_stream_dict((npdf_value *)xo);
+  const npdf_value *w_v = npdf_value_dict_get_const(dict, "Width");
+  const npdf_value *h_v = npdf_value_dict_get_const(dict, "Height");
+  const npdf_value *bpc_v = npdf_value_dict_get_const(dict, "BitsPerComponent");
+  if (!w_v || !h_v || w_v->kind != NPDF_VALUE_NUMBER ||
+      h_v->kind != NPDF_VALUE_NUMBER) {
+    return;
+  }
+  uint32_t iw = (uint32_t)npdf_value_as_integer(w_v);
+  uint32_t ih = (uint32_t)npdf_value_as_integer(h_v);
+  int bpc = bpc_v && bpc_v->kind == NPDF_VALUE_NUMBER
+                ? (int)npdf_value_as_integer(bpc_v)
+                : 8;
+  if (iw == 0 || ih == 0 || iw * ih > 50000000UL) return;
+  const npdf_value *cs = npdf_value_dict_get_const(dict, "ColorSpace");
+  const char *csn = NULL;
+  if (cs && cs->kind == NPDF_VALUE_NAME) csn = npdf_value_name(cs);
+  int channels = 3;
+  if (csn && (strcmp(csn, "DeviceGray") == 0 || strcmp(csn, "G") == 0)) {
+    channels = 1;
+  } else if (csn && (strcmp(csn, "DeviceCMYK") == 0 || strcmp(csn, "CMYK") == 0)) {
+    channels = 4;
+  }
+  if (bpc != 8) return; /* only 8-bit images for now */
+  npdf_decoded_stream dec = npdf_document_decode_stream(r->doc, xo, 0, 0);
+  if (!dec.success || dec.size < (size_t)iw * ih * channels) {
+    npdf_decoded_stream_destroy(&dec);
+    return;
+  }
+  const uint8_t *px = dec.data;
+  for (uint32_t iy = 0; iy < ih; ++iy) {
+    for (uint32_t ix = 0; ix < iw; ++ix) {
+      /* user-space position of this pixel: unit square, rows top-down */
+      double ux = (double)ix / iw;
+      double uy = 1.0 - (double)iy / ih;
+      double tx = r->gs.a * ux + r->gs.c * uy + r->gs.e;
+      double ty = r->gs.b * ux + r->gs.d * uy + r->gs.f;
+      double dx, dy;
+      npdf_view_map(&r->view, tx, ty, &dx, &dy);
+      int px_ = (int)dx;
+      int py_ = (int)dy;
+      if (px_ < 0 || py_ < 0 || px_ >= (int)r->fb.w || py_ >= (int)r->fb.h) {
+        continue;
+      }
+      size_t src = ((size_t)iy * iw + ix) * channels;
+      uint8_t rv, gv, bv;
+      if (channels == 1) {
+        rv = gv = bv = px[src];
+      } else if (channels == 4) {
+        double k = px[src + 3] / 255.0;
+        rv = (uint8_t)(255.0 * (1.0 - px[src] / 255.0) * (1.0 - k) + 0.5);
+        gv = (uint8_t)(255.0 * (1.0 - px[src + 1] / 255.0) * (1.0 - k) + 0.5);
+        bv = (uint8_t)(255.0 * (1.0 - px[src + 2] / 255.0) * (1.0 - k) + 0.5);
+      } else {
+        rv = px[src];
+        gv = px[src + 1];
+        bv = px[src + 2];
+      }
+      size_t dst = ((size_t)py_ * r->fb.w + (size_t)px_) * 3;
+      r->fb.pixels[dst] = rv;
+      r->fb.pixels[dst + 1] = gv;
+      r->fb.pixels[dst + 2] = bv;
+    }
+  }
+  npdf_decoded_stream_destroy(&dec);
+}
+
+static void npdf_render_draw_xobject(npdf_renderer *r, const char *name,
+                                     const npdf_value *resources, int depth) {
+  if (depth > 8 || !name || !name[0] || !resources ||
+      resources->kind != NPDF_VALUE_DICT) {
+    return;
+  }
+  const npdf_value *xo = npdf_value_dict_get_const(resources, "XObject");
+  if (!xo) return;
+  npdf_value xo_dict;
+  npdf_value_init(&xo_dict);
+  if (xo->kind == NPDF_VALUE_DICT) {
+    npdf_value_copy(&xo_dict, xo);
+  } else if (xo->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        r->doc, xo->as.ref.object_number, xo->as.ref.generation);
+    if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
+      npdf_value_move(&xo_dict, &ro.value);
+    }
+    npdf_resolved_object_destroy(&ro);
+  } else {
+    npdf_value_destroy(&xo_dict);
+    return;
+  }
+  const npdf_value *entry = npdf_value_dict_get_const(&xo_dict, name);
+  if (!entry) {
+    npdf_value_destroy(&xo_dict);
+    return;
+  }
+  npdf_value xobj;
+  npdf_value_init(&xobj);
+  if (entry->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro = npdf_document_load_object(
+        r->doc, entry->as.ref.object_number, entry->as.ref.generation);
+    if (ro.success) npdf_value_move(&xobj, &ro.value);
+    npdf_resolved_object_destroy(&ro);
+  } else {
+    npdf_value_copy(&xobj, entry);
+  }
+  if (xobj.kind == NPDF_VALUE_STREAM) {
+    const npdf_value *dict = npdf_value_stream_dict(&xobj);
+    const npdf_value *sub = npdf_value_dict_get_const(dict, "Subtype");
+    if (sub && sub->kind == NPDF_VALUE_NAME &&
+        strcmp(npdf_value_name(sub), "Image") == 0) {
+      npdf_render_draw_image(r, &xobj);
+    } else {
+      /* Form: recurse with the form's (possibly inherited) resources */
+      const npdf_value *form_res = npdf_value_dict_get_const(dict, "Resources");
+      const npdf_value *active_res = resources;
+      if (form_res && form_res->kind == NPDF_VALUE_DICT) active_res = form_res;
+      npdf_decoded_stream dec = npdf_document_decode_stream(r->doc, &xobj, 0, 0);
+      if (dec.success && dec.size > 0) {
+        npdf_render_process(r, dec.data, dec.size, active_res);
+      }
+      npdf_decoded_stream_destroy(&dec);
+    }
+  }
+  npdf_value_destroy(&xobj);
+  npdf_value_destroy(&xo_dict);
+}
+
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
-                               size_t content_size) {
+                               size_t content_size,
+                               const npdf_value *resources) {
   npdf_parser p;
   npdf_parser_init(&p, content, content_size);
 
   double args[8];
   int arg_count = 0;
+  char pending_xobj[64] = "";
 
   for (;;) {
     npdf_content_token tok;
@@ -456,11 +611,21 @@ static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
       npdf_content_token_destroy(&tok);
       continue;
     }
+    if (tok.kind == NPDF_CTOK_NAME && tok.name) {
+      strncpy(pending_xobj, tok.name, sizeof(pending_xobj) - 1);
+      pending_xobj[sizeof(pending_xobj) - 1] = '\0';
+      npdf_content_token_destroy(&tok);
+      continue;
+    }
     if (tok.kind == NPDF_CTOK_OPERATOR) {
       const char *op = tok.op;
       size_t ol = tok.op_len;
 
-      if (ol == 1) {
+      if (ol == 2 && memcmp(op, "Do", 2) == 0) {
+        if (pending_xobj[0]) {
+          npdf_render_draw_xobject(r, pending_xobj, resources, 0);
+        }
+      } else if (ol == 1) {
         switch (op[0]) {
           case 'q':
             if (r->depth < MAX_GSTATE) {
