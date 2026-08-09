@@ -78,7 +78,7 @@ class NanoPDF {
 
   /**
    * Check if rendering is available
-   * @returns {boolean} True if a rendering backend (ThorVG or Blend2D) is available
+   * @returns {boolean} True if a rendering backend (LightVG or ThorVG) is available
    */
   hasRendering() {
     return this._module._nanopdf_has_rendering() === 1;

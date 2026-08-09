@@ -2,7 +2,7 @@
 // Copyright 2024 - Present, Light Transport Entertainment Inc.
 //
 // PDF Function Evaluator (Types 0, 2, 3, 4)
-// Shared between canvas-exporter, thorvg-backend, blend2d-backend.
+// Shared between canvas-exporter and thorvg-backend.
 
 #pragma once
 
