@@ -1029,6 +1029,22 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_text_differential
       COMMAND nanopdf_text_differential ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf 0)
     set_tests_properties(nanopdf_text_differential PROPERTIES LABELS "unit")
+
+    # Parse-throughput benchmark (both cores; not a ctest).
+    add_executable(nanopdf_bench_parse tests/c/bench_parse.c)
+    target_link_libraries(nanopdf_bench_parse PRIVATE nanopdf-c nanopdf-capi)
+    target_include_directories(nanopdf_bench_parse PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/src/c
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_bench_parse PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_bench_parse PROPERTY LINKER_LANGUAGE CXX)
+    if(NOT MSVC)
+      target_link_options(nanopdf_bench_parse PRIVATE
+        "-Wl,--allow-multiple-definition")
+    endif()
+    add_sanitizers(nanopdf_bench_parse)
   endif()
 endif()
 
