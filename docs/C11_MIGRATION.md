@@ -124,6 +124,17 @@ text against the C++ core: utofu/optalix/dcsdd pages reach 0.97–1.0 similarity
 | `nanopdf-capi` | C++-backed C API wrapper (renamed from `nanopdf-c`) | unchanged, green |
 | `nanopdf-c` | **pure-C11 core** (`npdf/` + `ncrypto` AES/SHA + miniz) | new; compiles ~4.7× faster and in ~1/7 the RAM of the C++ parse+security TUs |
 
+## Benchmark (parse throughput)
+
+`nanopdf_bench_parse` times document open + page count over `data/*.pdf` with
+both cores:
+
+- **7.6× aggregate speedup** (592 MB/s vs 78 MB/s across 16 files); optalix
+  (534 pages) parses 13× faster.
+- Compile: the pure-C11 core builds in ~5s / 76 MB RAM vs ~25s / 538 MB for
+  the C++ parse+security translation units alone.
+- Size: `libnanopdf-c.a` ≈ 281 KB vs the full C++ core `libnanopdf.a` ≈ 6.2 MB.
+
 ## Testing strategy during migration
 
 - **nanotest is C++** (`tests/nanotest.hh`). Options: (a) keep a thin C++ test harness that
