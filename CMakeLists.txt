@@ -947,6 +947,7 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-flate.c
     npdf/internal/npdf-ccitt.c
     npdf/internal/npdf-dct.c
+    npdf/internal/npdf-image.c
     npdf/internal/npdf-security.c
     npdf/internal/npdf-text.c
     npdf/internal/npdf-document.c
@@ -1082,6 +1083,20 @@ if(NOT NANOPDF_BUILD_WASM)
         ${PROJECT_SOURCE_DIR}/tests/c/data/jpeg_gray.jpg
         ${PROJECT_SOURCE_DIR}/tests/c/data/jpeg_small.jpg)
     set_tests_properties(nanopdf_dct_differential PROPERTIES LABELS "unit")
+
+    # Image XObject extraction smoke test (pure C core only).
+    add_executable(nanopdf_image_smoke tests/c/test_nanopdf_image.c)
+    target_link_libraries(nanopdf_image_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_image_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_image_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_image_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_image_smoke)
+    add_test(NAME nanopdf_image_smoke
+      COMMAND nanopdf_image_smoke ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf)
+    set_tests_properties(nanopdf_image_smoke PROPERTIES LABELS "unit")
 
     # Parse-throughput benchmark (both cores; not a ctest).
     add_executable(nanopdf_bench_parse tests/c/bench_parse.c)
