@@ -104,6 +104,45 @@ void npdf_outline_item_destroy(npdf_outline_item *item);
 uint32_t npdf_document_page_index_of_object(npdf_document *doc,
                                             uint32_t object_number);
 
+/* --- named destinations --- */
+
+/* One named destination: `name` is owned, `page_index` is 0-based or
+ * 0xFFFFFFFF. */
+typedef struct {
+  char *name;
+  uint32_t page_index;
+} npdf_named_destination;
+
+void npdf_named_destination_destroy(npdf_named_destination *d);
+
+uint32_t npdf_document_named_destination_count(npdf_document *doc);
+int npdf_document_get_named_destination(npdf_document *doc, uint32_t index,
+                                        npdf_named_destination *out);
+
+/* --- page labels --- */
+
+typedef enum {
+  NPDF_PAGE_LABEL_NONE = 0,
+  NPDF_PAGE_LABEL_DECIMAL,
+  NPDF_PAGE_LABEL_UPPERCASE_ROMAN,
+  NPDF_PAGE_LABEL_LOWERCASE_ROMAN,
+  NPDF_PAGE_LABEL_UPPERCASE_LETTERS,
+  NPDF_PAGE_LABEL_LOWERCASE_LETTERS
+} npdf_page_label_style;
+
+typedef struct {
+  npdf_page_label_style style;
+  char *prefix; /* owned */
+  uint32_t start_value;
+  uint32_t page_index; /* first page this label applies to */
+} npdf_page_label;
+
+void npdf_page_label_destroy(npdf_page_label *label);
+
+uint32_t npdf_document_page_label_count(npdf_document *doc);
+int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
+                                 npdf_page_label *out);
+
 /* Build the outline list (cached on the document). Returns the item count. */
 uint32_t npdf_document_outline_count(npdf_document *doc);
 /* Copy the outline item at `index` into `out` (caller destroys it). */
