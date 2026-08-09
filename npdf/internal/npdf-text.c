@@ -367,6 +367,7 @@ typedef struct {
   double font_size;
   double last_y;
   int have_y;
+  int depth;
   char *out;
   size_t out_len;
   size_t out_cap;
@@ -447,6 +448,7 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
   double pending_num[8];
   int pending_count = 0;
   char pending_font[64] = "";
+  char pending_xobj[64] = "";
   for (;;) {
     npdf_content_token tok;
     if (!npdf_content_next(&p, &tok)) {
@@ -469,6 +471,8 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
       if (tok.name) {
         strncpy(pending_font, tok.name, sizeof(pending_font) - 1);
         pending_font[sizeof(pending_font) - 1] = '\0';
+        strncpy(pending_xobj, tok.name, sizeof(pending_xobj) - 1);
+        pending_xobj[sizeof(pending_xobj) - 1] = '\0';
       }
       npdf_content_token_destroy(&tok);
       continue;
@@ -528,7 +532,51 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
     /* operator */
     const char *op = tok.op;
     size_t oplen = tok.op_len;
-    if (oplen == 2 && memcmp(op, "BT", 2) == 0) {
+    if (oplen == 2 && memcmp(op, "Do", 2) == 0) {
+      /* Draw a Form XObject: recurse into its content stream. */
+      if (pending_xobj[0] && st->resources && st->depth < 8) {
+        const npdf_value *xo_v = npdf_value_dict_get_const(st->resources, "XObject");
+        const npdf_value *form_ref = NULL;
+        if (xo_v && xo_v->kind == NPDF_VALUE_DICT) {
+          form_ref = npdf_value_dict_get_const(xo_v, pending_xobj);
+        }
+        if (form_ref) {
+          npdf_value form_obj;
+          npdf_value_init(&form_obj);
+          if (form_ref->kind == NPDF_VALUE_REFERENCE) {
+            npdf_resolved_object ro = npdf_document_load_object(
+                st->doc, form_ref->as.ref.object_number,
+                form_ref->as.ref.generation);
+            if (ro.success) npdf_value_move(&form_obj, &ro.value);
+            npdf_resolved_object_destroy(&ro);
+          } else {
+            npdf_value_copy(&form_obj, form_ref);
+          }
+          if (form_obj.kind == NPDF_VALUE_STREAM) {
+            npdf_value *fd = npdf_value_stream_dict(&form_obj);
+            const npdf_value *subtype = npdf_value_dict_get_const(fd, "Subtype");
+            if (!subtype || (subtype->kind == NPDF_VALUE_NAME &&
+                             strcmp(npdf_value_name(subtype), "Form") == 0)) {
+              npdf_decoded_stream dec = npdf_document_decode_stream(
+                  st->doc, &form_obj, 0, 0);
+              if (dec.success && dec.size > 0) {
+                const npdf_value *saved_resources = st->resources;
+                const npdf_value *form_res = npdf_value_dict_get_const(fd, "Resources");
+                if (form_res && form_res->kind == NPDF_VALUE_DICT) {
+                  st->resources = form_res;
+                }
+                st->depth++;
+                npdf_text_process(st, dec.data, dec.size);
+                st->depth--;
+                st->resources = saved_resources;
+              }
+              npdf_decoded_stream_destroy(&dec);
+            }
+          }
+          npdf_value_destroy(&form_obj);
+        }
+      }
+    } else if (oplen == 2 && memcmp(op, "BT", 2) == 0) {
       tlm[0] = 1; tlm[1] = 0; tlm[2] = 0; tlm[3] = 1; tlm[4] = 0; tlm[5] = 0;
     } else if (oplen == 2 && memcmp(op, "ET", 2) == 0) {
       /* end of text: next BT resets; do not emit stray newlines */
