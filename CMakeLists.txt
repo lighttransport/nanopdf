@@ -946,6 +946,7 @@ if(NOT NANOPDF_BUILD_WASM)
     npdf/internal/npdf-filter.c
     npdf/internal/npdf-flate.c
     npdf/internal/npdf-ccitt.c
+    npdf/internal/npdf-dct.c
     npdf/internal/npdf-security.c
     npdf/internal/npdf-text.c
     npdf/internal/npdf-document.c
@@ -1059,6 +1060,28 @@ if(NOT NANOPDF_BUILD_WASM)
     add_sanitizers(nanopdf_ccitt_differential)
     add_test(NAME nanopdf_ccitt_differential COMMAND nanopdf_ccitt_differential)
     set_tests_properties(nanopdf_ccitt_differential PROPERTIES LABELS "unit")
+
+    # DCT differential: pure-C11 decoder vs. the C API decoder.
+    add_executable(nanopdf_dct_differential tests/c/test_nanopdf_dct.c)
+    target_link_libraries(nanopdf_dct_differential PRIVATE nanopdf-c nanopdf-capi)
+    target_include_directories(nanopdf_dct_differential PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/src/c
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_dct_differential PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_dct_differential PROPERTY LINKER_LANGUAGE CXX)
+    if(NOT MSVC)
+      target_link_options(nanopdf_dct_differential PRIVATE
+        "-Wl,--allow-multiple-definition")
+    endif()
+    add_sanitizers(nanopdf_dct_differential)
+    add_test(NAME nanopdf_dct_differential
+      COMMAND nanopdf_dct_differential
+        ${PROJECT_SOURCE_DIR}/tests/c/data/jpeg_color.jpg
+        ${PROJECT_SOURCE_DIR}/tests/c/data/jpeg_gray.jpg
+        ${PROJECT_SOURCE_DIR}/tests/c/data/jpeg_small.jpg)
+    set_tests_properties(nanopdf_dct_differential PROPERTIES LABELS "unit")
 
     # Parse-throughput benchmark (both cores; not a ctest).
     add_executable(nanopdf_bench_parse tests/c/bench_parse.c)
