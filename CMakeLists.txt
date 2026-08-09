@@ -1110,6 +1110,12 @@ add_custom_target(ci
   COMMENT "Configure, build, and test Release + Debug via scripts/run-ci.cmake"
 )
 
+# Differential gate for the pure-C11 core (parse + text parity vs C++ core).
+add_custom_target(c11-parity
+  COMMAND ${PROJECT_SOURCE_DIR}/scripts/check-c11-parity.sh ${CMAKE_BINARY_DIR}
+  COMMENT "Run pure-C11 vs C++ core differential gate over the corpus"
+)
+
 ## [VisualStudio]
 #if(MSVC)
 #
