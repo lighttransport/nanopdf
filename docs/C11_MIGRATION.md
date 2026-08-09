@@ -124,7 +124,19 @@ page-label count and annotation totals all match the C++ core on `data/*.pdf`;
 (`npdf-dct` via stb_image, byte-identical to the C API decoder). Image XObject
 extraction (`npdf-image`) resolves images recursively through Form XObjects,
 applies `/Decode` and converts DeviceGray/RGB/CMYK + Indexed to 8-bit RGB
-(verified pixel-exact on dcsdd DCT figures). JBIG2/JPX and rendering remain.
+(verified pixel-exact on dcsdd DCT figures).
+
+**Rendering: started.** `npdf-render` interprets content streams and
+rasterizes vector graphics: m/l/c/h/re paths, f/f* fills (scanline, nonzero
+winding), S strokes, colors (rg/RG/g/G), cm transforms, q/Q state stack,
+image XObjects and Form-XObject recursion into an 8-bit RGB framebuffer.
+Renders checkerboard.pdf as a true checkerboard (50% dark) and dcsdd's DCT
+figures. `npdf-extract-text --render` writes pages to PPM. Text glyphs,
+clipping and blends remain.
+
+JBIG2/JPX: no JBIG2/JPX streams exist in the corpus and no encoder is
+available to generate test data, so a port would be unverifiable; deferred
+until test data exists.
 
 ### Phase 5 — Writer & higher-level features
 - `pdf-writer` (creation + incremental updates), `PageBuilder`, forms (fill / FDF), the full
