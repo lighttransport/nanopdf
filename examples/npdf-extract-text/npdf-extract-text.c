@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0
- * npdf-extract-text.c — extract text from a PDF with the pure-C11 core.
+ * npdf-extract-text.c — inspect a PDF with the pure-C11 core.
  *
  * Usage: npdf-extract-text <file.pdf> [page ...]
- * With no page arguments all pages are printed (separated by a page marker).
+ *        npdf-extract-text --outline <file.pdf>
+ * With no page arguments all pages' text is printed (separated by a page
+ * marker). --outline prints the document outline (bookmarks).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,11 +30,22 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    fprintf(stderr, "usage: %s <file.pdf> [page ...]\n", argv[0]);
+  int outline_mode = 0;
+  const char *path = NULL;
+  int page_arg = 2;
+  if (argc >= 3 && strcmp(argv[1], "--outline") == 0) {
+    outline_mode = 1;
+    path = argv[2];
+    page_arg = 3;
+  } else if (argc >= 2) {
+    path = argv[1];
+    page_arg = 2;
+  }
+  if (!path) {
+    fprintf(stderr, "usage: %s <file.pdf> [page ...] | --outline <file.pdf>\n",
+            argv[0]);
     return 2;
   }
-  const char *path = argv[1];
 
   uint8_t *data = NULL;
   size_t size = 0;
@@ -57,12 +70,35 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (outline_mode) {
+    uint32_t n = npdf_document_outline_count(doc);
+    printf("%s: %u bookmarks\n", path, n);
+    for (uint32_t i = 0; i < n; ++i) {
+      npdf_outline_item item;
+      if (!npdf_document_get_outline(doc, i, &item)) {
+        continue;
+      }
+      for (uint32_t d = 0; d < item.depth; ++d) {
+        printf("  ");
+      }
+      printf("%s", item.title ? (char *)item.title : "");
+      if (item.dest_page != 0xFFFFFFFF) {
+        printf("  [page %u]", item.dest_page + 1);
+      }
+      printf("\n");
+      npdf_outline_item_destroy(&item);
+    }
+    npdf_document_close(doc);
+    free(data);
+    return 0;
+  }
+
   uint32_t page_count = npdf_document_page_count(doc);
 
   int rc = 0;
-  if (argc > 2) {
+  if (argc > page_arg) {
     /* explicit page numbers (1-based) */
-    for (int i = 2; i < argc; ++i) {
+    for (int i = page_arg; i < argc; ++i) {
       int p = atoi(argv[i]);
       if (p < 1 || (uint32_t)p > page_count) {
         fprintf(stderr, "page %d out of range (1..%u)\n", p, page_count);
