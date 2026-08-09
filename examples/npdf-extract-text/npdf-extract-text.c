@@ -4,6 +4,7 @@
  * Usage: npdf-extract-text <file.pdf> [page ...]
  *        npdf-extract-text --outline <file.pdf>
  *        npdf-extract-text --images <file.pdf> [page] [outdir]
+ *        npdf-extract-text --render <file.pdf> [page] [scale] [outfile.ppm]
  * With no page arguments all pages' text is printed (separated by a page
  * marker). --outline prints the document outline (bookmarks). --images writes
  * each page's image XObjects as PPM files (page_<p>_img<i>.ppm).
@@ -14,6 +15,7 @@
 
 #include "npdf.h"
 #include "npdf-image.h"
+#include "npdf-render.h"
 #include "npdf-text.h"
 
 static int read_file(const char *path, uint8_t **out, size_t *out_size) {
@@ -35,6 +37,7 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
 int main(int argc, char **argv) {
   int outline_mode = 0;
   int images_mode = 0;
+  int render_mode = 0;
   const char *path = NULL;
   int page_arg = 2;
   if (argc >= 3 && strcmp(argv[1], "--outline") == 0) {
@@ -45,13 +48,19 @@ int main(int argc, char **argv) {
     images_mode = 1;
     path = argv[2];
     page_arg = 3;
+  } else if (argc >= 3 && strcmp(argv[1], "--render") == 0) {
+    render_mode = 1;
+    path = argv[2];
+    page_arg = 3;
   } else if (argc >= 2) {
     path = argv[1];
     page_arg = 2;
   }
   if (!path) {
     fprintf(stderr, "usage: %s <file.pdf> [page ...] | --outline <file.pdf> "
-                    "| --images <file.pdf> [page] [outdir]\n", argv[0]);
+                    "| --images <file.pdf> [page] [outdir] "
+                    "| --render <file.pdf> [page] [scale] [out.ppm]\n",
+            argv[0]);
     return 2;
   }
 
@@ -125,6 +134,53 @@ int main(int argc, char **argv) {
       npdf_value_destroy(&page_dict);
     }
     printf("%u image(s) written\n", total);
+    npdf_document_close(doc);
+    free(data);
+    return 0;
+  }
+
+  if (render_mode) {
+    int page = 0;
+    double scale = 1.0;
+    const char *outfile = "render.ppm";
+    if (argc > page_arg) page = atoi(argv[page_arg]) - 1;
+    if (argc > page_arg + 1) scale = atof(argv[page_arg + 1]);
+    if (argc > page_arg + 2) outfile = argv[page_arg + 2];
+    if (scale <= 0) scale = 1.0;
+    uint32_t page_count = npdf_document_page_count(doc);
+    if (page < 0 || (uint32_t)page >= page_count) {
+      fprintf(stderr, "page out of range (1..%u)\n", page_count);
+      npdf_document_close(doc);
+      free(data);
+      return 1;
+    }
+    npdf_value page_dict;
+    npdf_value_init(&page_dict);
+    if (!npdf_document_get_page(doc, (uint32_t)page, &page_dict)) {
+      fprintf(stderr, "cannot load page %d\n", page + 1);
+      npdf_value_destroy(&page_dict);
+      npdf_document_close(doc);
+      free(data);
+      return 1;
+    }
+    uint8_t *px = NULL;
+    uint32_t w = 0, h = 0;
+    size_t px_size = 0;
+    if (npdf_page_render(doc, &page_dict, scale, &px, &w, &h, &px_size)) {
+      FILE *f = fopen(outfile, "wb");
+      if (f) {
+        fprintf(f, "P6\n%u %u\n255\n", w, h);
+        fwrite(px, 1, px_size, f);
+        fclose(f);
+        printf("wrote %s (%ux%u)\n", outfile, w, h);
+      } else {
+        fprintf(stderr, "cannot write %s\n", outfile);
+      }
+      free(px);
+    } else {
+      fprintf(stderr, "render failed\n");
+    }
+    npdf_value_destroy(&page_dict);
     npdf_document_close(doc);
     free(data);
     return 0;
