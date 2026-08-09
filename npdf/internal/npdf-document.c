@@ -1713,3 +1713,134 @@ npdf_error_kind npdf_document_last_error_kind(const npdf_document *doc) {
 const char *npdf_document_last_error(const npdf_document *doc) {
   return doc->last_error[0] ? doc->last_error : NULL;
 }
+
+/* ------------------------------------------------------------------ */
+/* page tree                                                           */
+/* ------------------------------------------------------------------ */
+
+static int npdf_pages_walk(npdf_document *doc, npdf_value *node,
+                           uint32_t want, uint32_t *cur, npdf_value *out,
+                           uint32_t *count, int depth) {
+  if (depth > 32) {
+    return 0;
+  }
+  const npdf_value *type_v = npdf_value_dict_get_const(node, "Type");
+  if (type_v && type_v->kind == NPDF_VALUE_NAME &&
+      strcmp(npdf_value_name(type_v), "Page") == 0) {
+    if (count) {
+      (*count)++;
+    }
+    if (out && *cur == want) {
+      npdf_value_copy(out, node);
+      return 1;
+    }
+    (*cur)++;
+    return 0;
+  }
+  const npdf_value *kids_v = npdf_value_dict_get_const(node, "Kids");
+  if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) {
+    return 0;
+  }
+  size_t n = npdf_value_array_length(kids_v);
+  for (size_t i = 0; i < n; ++i) {
+    const npdf_value *kid = npdf_value_array_get((npdf_value *)kids_v, i);
+    if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
+      continue;
+    }
+    npdf_resolved_object ro = npdf_document_load_object(
+        doc, kid->as.ref.object_number, kid->as.ref.generation);
+    if (!ro.success) {
+      npdf_resolved_object_destroy(&ro);
+      continue;
+    }
+    if (ro.value.kind == NPDF_VALUE_DICT) {
+      if (npdf_pages_walk(doc, &ro.value, want, cur, out, count, depth + 1)) {
+        npdf_resolved_object_destroy(&ro);
+        return 1;
+      }
+    }
+    npdf_resolved_object_destroy(&ro);
+  }
+  return 0;
+}
+
+int npdf_document_get_pages(npdf_document *doc, npdf_value *out_pages) {
+  if (!doc || !out_pages) {
+    return 0;
+  }
+  npdf_value_init(out_pages);
+  uint32_t root_num = npdf_document_root_object(doc);
+  if (root_num == 0) {
+    return 0;
+  }
+  npdf_resolved_object root = npdf_document_load_object(doc, root_num, 0);
+  if (!root.success || root.value.kind != NPDF_VALUE_DICT) {
+    npdf_resolved_object_destroy(&root);
+    return 0;
+  }
+  const npdf_value *pv = npdf_value_dict_get_const(&root.value, "Pages");
+  if (!pv || pv->kind != NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object_destroy(&root);
+    return 0;
+  }
+  npdf_resolved_object pages = npdf_document_load_object(
+      doc, pv->as.ref.object_number, pv->as.ref.generation);
+  int ok = 0;
+  if (pages.success && pages.value.kind == NPDF_VALUE_DICT) {
+    npdf_value_move(out_pages, &pages.value);
+    ok = 1;
+  }
+  npdf_resolved_object_destroy(&pages);
+  npdf_resolved_object_destroy(&root);
+  return ok;
+}
+
+uint32_t npdf_document_page_count(npdf_document *doc) {
+  npdf_value pages;
+  if (!npdf_document_get_pages(doc, &pages)) {
+    return 0;
+  }
+  uint32_t count = 0;
+  uint32_t cur = 0;
+  npdf_pages_walk(doc, &pages, 0, &cur, NULL, &count, 0);
+  npdf_value_destroy(&pages);
+  return count;
+}
+
+int npdf_document_get_page(npdf_document *doc, uint32_t index,
+                           npdf_value *out_page) {
+  if (!doc || !out_page) {
+    return 0;
+  }
+  npdf_value_init(out_page);
+  npdf_value pages;
+  if (!npdf_document_get_pages(doc, &pages)) {
+    return 0;
+  }
+  uint32_t cur = 0;
+  int ok = npdf_pages_walk(doc, &pages, index, &cur, out_page, NULL, 0);
+  npdf_value_destroy(&pages);
+  if (!ok) {
+    npdf_value_destroy(out_page);
+    npdf_value_init(out_page);
+  }
+  return ok;
+}
+
+int npdf_document_get_info(npdf_document *doc, npdf_value *out_info) {
+  if (!doc || !out_info) {
+    return 0;
+  }
+  npdf_value_init(out_info);
+  uint32_t info_num = npdf_document_info_object(doc);
+  if (info_num == 0) {
+    return 0;
+  }
+  npdf_resolved_object info = npdf_document_load_object(doc, info_num, 0);
+  if (!info.success || info.value.kind != NPDF_VALUE_DICT) {
+    npdf_resolved_object_destroy(&info);
+    return 0;
+  }
+  npdf_value_move(out_info, &info.value);
+  return 1;
+}

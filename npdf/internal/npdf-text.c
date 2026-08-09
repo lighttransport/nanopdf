@@ -698,3 +698,18 @@ int npdf_page_extract_text(npdf_document *doc, const npdf_value *page_dict,
   *out_len = st.out_len;
   return 1;
 }
+
+int npdf_document_extract_page_text(npdf_document *doc, uint32_t index,
+                                    char **out_text, size_t *out_len) {
+  *out_text = NULL;
+  *out_len = 0;
+  npdf_value page;
+  npdf_value_init(&page);
+  if (!npdf_document_get_page(doc, index, &page)) {
+    npdf_value_destroy(&page);
+    return 0;
+  }
+  int ok = npdf_page_extract_text(doc, &page, out_text, out_len);
+  npdf_value_destroy(&page);
+  return ok;
+}

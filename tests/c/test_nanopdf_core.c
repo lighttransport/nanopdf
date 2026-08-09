@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "npdf.h"
+#include "npdf-text.h"
 
 static int tests_run = 0;
 static int tests_failed = 0;
@@ -158,6 +159,28 @@ int main(int argc, char **argv) {
   uint32_t root_num = npdf_document_root_object(doc);
   CHECK(root_num != 0);
   printf("root object: %u\n", root_num);
+
+  /* Document-level page-tree API. */
+  uint32_t doc_pages = npdf_document_page_count(doc);
+  CHECK(doc_pages >= 1);
+  printf("document page count: %u\n", doc_pages);
+  {
+    npdf_value page;
+    npdf_value_init(&page);
+    CHECK(npdf_document_get_page(doc, 0, &page));
+    if (page.kind == NPDF_VALUE_DICT) {
+      const npdf_value *media_v = npdf_value_dict_get_const(&page, "MediaBox");
+      CHECK(media_v != NULL);
+    }
+    npdf_value_destroy(&page);
+
+    char *text = NULL;
+    size_t text_len = 0;
+    int ok = npdf_document_extract_page_text(doc, 0, &text, &text_len);
+    CHECK(ok);
+    CHECK(text != NULL);
+    free(text);
+  }
 
   if (npdf_document_is_encrypted(doc)) {
     /* Encrypted PDFs require the security handler + decryption, which is a
