@@ -976,6 +976,17 @@ if(NOT NANOPDF_BUILD_WASM)
   install(TARGETS nanopdf-c DESTINATION lib)
   install(FILES npdf/npdf.h DESTINATION include/nanopdf)
 
+  # Pure-C11 text extraction CLI (links only the pure C core).
+  add_executable(npdf-extract-text examples/npdf-extract-text/npdf-extract-text.c)
+  target_link_libraries(npdf-extract-text PRIVATE nanopdf-c)
+  target_include_directories(npdf-extract-text PRIVATE
+    ${PROJECT_SOURCE_DIR}/npdf
+    ${PROJECT_SOURCE_DIR}/npdf/internal)
+  set_property(TARGET npdf-extract-text PROPERTY C_STANDARD 11)
+  set_property(TARGET npdf-extract-text PROPERTY C_STANDARD_REQUIRED ON)
+  add_sanitizers(npdf-extract-text)
+  install(TARGETS npdf-extract-text DESTINATION bin)
+
   # C11 core smoke test (pure C, links only the pure C core + miniz).
   if(NANOPDF_BUILD_TESTS)
     add_executable(nanopdf_c11_core_smoke tests/c/test_nanopdf_core.c)
