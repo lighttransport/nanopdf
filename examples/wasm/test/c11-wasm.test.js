@@ -38,7 +38,7 @@ test('pure C11 WASM parses mixed writing modes and extracts text', async () => {
 test('pure C11 WASM software renderer returns RGBA pixels', async () => {
   const Module = await createC11Module();
   assert.equal(Module._nanopdf_init(), 1);
-  const bytes = loadBytes('../../../data/checkerboard.pdf');
+  const bytes = loadBytes('../../../tests/fixtures/visual/test_winding.pdf');
   const ptr = copyToWasm(Module, bytes);
   try {
     assert.ok(Module._nanopdf_load_pdf(ptr, bytes.length) > 0);
