@@ -54,6 +54,49 @@ TextQuad make_quad(double x, double y, double width, double height) {
   return q;
 }
 
+TextQuad make_transformed_quad(double origin_x, double origin_y,
+                               double local_x, double local_y,
+                               double width, double height,
+                               const double* matrix) {
+  TextQuad q;
+  const double xs[4] = {local_x, local_x + width,
+                        local_x + width, local_x};
+  const double ys[4] = {local_y, local_y,
+                        local_y + height, local_y + height};
+  double* qx[4] = {&q.x1, &q.x2, &q.x3, &q.x4};
+  double* qy[4] = {&q.y1, &q.y2, &q.y3, &q.y4};
+  double min_x = std::numeric_limits<double>::infinity();
+  double min_y = std::numeric_limits<double>::infinity();
+  double max_x = -std::numeric_limits<double>::infinity();
+  double max_y = -std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < 4; ++i) {
+    *qx[i] = origin_x + xs[i] * matrix[0] + ys[i] * matrix[2];
+    *qy[i] = origin_y + xs[i] * matrix[1] + ys[i] * matrix[3];
+    min_x = std::min(min_x, *qx[i]);
+    min_y = std::min(min_y, *qy[i]);
+    max_x = std::max(max_x, *qx[i]);
+    max_y = std::max(max_y, *qy[i]);
+  }
+  q.x = min_x;
+  q.y = min_y;
+  q.width = std::max(0.0, max_x - min_x);
+  q.height = std::max(0.0, max_y - min_y);
+  return q;
+}
+
+bool point_in_quad(const TextQuad& q, double x, double y) {
+  const double xs[4] = {q.x1, q.x2, q.x3, q.x4};
+  const double ys[4] = {q.y1, q.y2, q.y3, q.y4};
+  bool inside = false;
+  for (size_t i = 0, j = 3; i < 4; j = i++) {
+    const bool crosses = ((ys[i] > y) != (ys[j] > y)) &&
+        (x < (xs[j] - xs[i]) * (y - ys[i]) /
+                     ((ys[j] - ys[i]) == 0.0 ? 1.0 : (ys[j] - ys[i])) + xs[i]);
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
 TextQuad merge_quads(const TextQuad& a, const TextQuad& b) {
   if (a.width <= 0.0 && a.height <= 0.0) return b;
   if (b.width <= 0.0 && b.height <= 0.0) return a;
@@ -771,6 +814,25 @@ TextSelectionResult TextPage::select_text_in_rect(double x1, double y1, double x
   return selection;
 }
 
+const TextChar* TextPage::hit_test(double x, double y) const {
+  const TextChar* closest = nullptr;
+  double closest_distance = std::numeric_limits<double>::infinity();
+  for (const auto& ch : chars) {
+    if (point_in_quad(ch.quad, x, y)) return &ch;
+    const double dx = std::max({ch.quad.x - x, 0.0,
+                                x - (ch.quad.x + ch.quad.width)});
+    const double dy = std::max({ch.quad.y - y, 0.0,
+                                y - (ch.quad.y + ch.quad.height)});
+    const double d = std::sqrt(dx * dx + dy * dy);
+    const double tolerance = std::max(4.0, ch.font_size * 0.5);
+    if (d <= tolerance && d < closest_distance) {
+      closest = &ch;
+      closest_distance = d;
+    }
+  }
+  return closest;
+}
+
 // Main API implementation
 std::unique_ptr<TextPage> extract_text_layout_with_collector(
     const std::vector<TextChar>& input_chars,
@@ -1094,22 +1156,30 @@ private:
         const double glyph_w = text_state_.font_size;
         const double glyph_h = std::max(text_state_.font_size,
                                         std::abs(w1_y) * text_state_.font_size * 0.001);
-        const double origin_x = text_state_.text_matrix[4] + v_x * text_state_.font_size * 0.001;
-        const double origin_y = text_state_.text_matrix[5] + v_y * text_state_.font_size * 0.001;
-        ch.x = origin_x - glyph_w * 0.5;
-        ch.y = origin_y - glyph_h;
-        ch.width = glyph_w;
-        ch.height = glyph_h;
-        ch.quad = make_quad(ch.x, ch.y, ch.width, ch.height);
+        const double local_x = v_x * text_state_.font_size * 0.001 - glyph_w * 0.5;
+        const double local_y = v_y * text_state_.font_size * 0.001 - glyph_h;
+        ch.quad = make_transformed_quad(text_state_.text_matrix[4],
+                                        text_state_.text_matrix[5],
+                                        local_x, local_y, glyph_w, glyph_h,
+                                        text_state_.text_matrix);
+        ch.x = ch.quad.x;
+        ch.y = ch.quad.y;
+        ch.width = ch.quad.width;
+        ch.height = ch.quad.height;
       } else {
-        ch.x = text_state_.text_matrix[4];
-        ch.y = text_state_.text_matrix[5];
-        ch.width = char_width * text_state_.font_size * 0.001;  // PDF units
-        ch.height = text_state_.font_size;
+        const double glyph_width = char_width * text_state_.font_size * 0.001;
 
         // Apply horizontal scaling
-        ch.width *= text_state_.horizontal_scaling / 100.0;
-        ch.quad = make_quad(ch.x, ch.y, ch.width, ch.height);
+        const double scaled_width = glyph_width * text_state_.horizontal_scaling / 100.0;
+        ch.quad = make_transformed_quad(text_state_.text_matrix[4],
+                                        text_state_.text_matrix[5],
+                                        0.0, 0.0, scaled_width,
+                                        text_state_.font_size,
+                                        text_state_.text_matrix);
+        ch.x = ch.quad.x;
+        ch.y = ch.quad.y;
+        ch.width = ch.quad.width;
+        ch.height = ch.quad.height;
       }
 
       chars_.push_back(ch);

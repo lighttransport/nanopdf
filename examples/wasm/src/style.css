@@ -742,22 +742,27 @@ body {
 .text-highlight,
 .selection-highlight,
 .drag-selection-box {
+  pointer-events: none;
+}
+.text-overlay-shapes {
   position: absolute;
+  inset: 0;
+  overflow: visible;
   pointer-events: none;
 }
 .text-highlight {
-  background: rgba(255, 214, 64, 0.42);
-  border-radius: 2px;
+  fill: rgba(255, 214, 64, 0.42);
 }
 .text-highlight.current {
-  background: rgba(0, 123, 255, 0.30);
-  outline: 2px solid rgba(0, 86, 179, 0.75);
+  fill: rgba(0, 123, 255, 0.30);
+  stroke: rgba(0, 86, 179, 0.75);
+  stroke-width: 2px;
 }
 .selection-highlight {
-  background: rgba(0, 123, 255, 0.26);
-  border-radius: 2px;
+  fill: rgba(0, 123, 255, 0.26);
 }
 .drag-selection-box {
+  position: absolute;
   border: 1px solid rgba(0, 86, 179, 0.9);
   background: rgba(0, 123, 255, 0.10);
 }

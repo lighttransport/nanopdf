@@ -118,6 +118,10 @@ struct TextPage {
   TextSelectionResult select_text_range(size_t start, size_t length) const;
   TextSelectionResult select_text_in_rect(double x1, double y1, double x2, double y2) const;
 
+  // Return the closest character at a page-space point. The hit must be
+  // inside the glyph quad or within a small font-relative tolerance.
+  const TextChar* hit_test(double x, double y) const;
+
   // Character access
   int count_chars() const { return static_cast<int>(chars.size()); }
   const TextChar& get_char(int index) const { return chars[index]; }

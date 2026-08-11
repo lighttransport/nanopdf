@@ -17,6 +17,7 @@ import {
   getMdpPermissionLabel,
   highlightContext,
   outlineBranchMatches,
+  pdfQuadToScreenPoints,
   readWasmString,
   renderPageIntoCanvas,
   renderPageIntoImageData,
@@ -419,4 +420,28 @@ test('clamp keeps numbers inside the [lo, hi] window', () => {
   assert.equal(clamp(-Infinity, 0, 10), 0);
   assert.equal(clamp('5', 0, 10), 5);   // numeric coercion
   assert.equal(clamp(undefined, 0, 10), 0);
+});
+
+test('pdfQuadToScreenPoints preserves transformed vertical-text geometry', () => {
+  const points = pdfQuadToScreenPoints({
+    points: [
+      { x: 10, y: 20 }, { x: 12, y: 30 },
+      { x: 8, y: 31 }, { x: 6, y: 21 },
+    ],
+  }, 100, 2);
+  assert.deepEqual(points, [
+    { x: 20, y: 160 }, { x: 24, y: 140 },
+    { x: 16, y: 138 }, { x: 12, y: 158 },
+  ]);
+});
+
+test('pdfQuadToScreenPoints falls back to an axis-aligned rectangle', () => {
+  assert.deepEqual(
+    pdfQuadToScreenPoints({ x: 2, y: 3, width: 4, height: 5 }, 20, 1),
+    [
+      { x: 2, y: 17 }, { x: 6, y: 17 },
+      { x: 6, y: 12 }, { x: 2, y: 12 },
+    ],
+  );
+  assert.deepEqual(pdfQuadToScreenPoints(null, 20, 1), []);
 });

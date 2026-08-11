@@ -311,6 +311,25 @@ class NanoPDF {
   }
 
   /**
+   * Select text between two page-space points in reading order. This is the
+   * preferred interaction for vertical and rotated text because it does not
+   * reduce the gesture to an axis-aligned rectangle.
+   */
+  selectTextPoints(pageIndex, startX, startY, endX, endY) {
+    const fn = this._module._nanopdf_select_text_points;
+    if (!fn) {
+      return this.selectTextRect(pageIndex, startX, startY, endX, endY);
+    }
+    const ptr = fn(pageIndex, startX, startY, endX, endY);
+    const jsonStr = this._module.UTF8ToString(ptr);
+    try {
+      return JSON.parse(jsonStr);
+    } catch (e) {
+      return { error: 'Failed to parse point selection JSON' };
+    }
+  }
+
+  /**
    * Select text by rectangle in PDF page coordinates.
    */
   selectTextRect(pageIndex, x1, y1, x2, y2) {
