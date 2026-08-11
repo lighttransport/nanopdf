@@ -64,6 +64,40 @@ export function resolvePdfDeepLink(search, hash) {
   return params.get('pdf') || hashParams.get('pdf') || hashParams.get('url') || '';
 }
 
+export function normalizePdfUrl(value, baseUrl) {
+  const input = String(value ?? '').trim();
+  if (!input) throw new Error('Enter a PDF URL');
+  let parsed;
+  try {
+    parsed = new URL(input, baseUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only HTTP and HTTPS URLs are supported');
+  }
+  return parsed.href;
+}
+
+export function fileNameFromPdfUrl(value, baseUrl) {
+  try {
+    const path = new URL(value, baseUrl).pathname;
+    const last = decodeURIComponent(path.split('/').pop() || '');
+    if (last) return last.toLowerCase().endsWith('.pdf') ? last : `${last}.pdf`;
+  } catch { /* use the fallback below */ }
+  return 'document.pdf';
+}
+
+export function looksLikePdf(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data || 0);
+  const limit = Math.min(bytes.length - 4, 1024);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44
+        && bytes[i + 3] === 0x46 && bytes[i + 4] === 0x2d) return true;
+  }
+  return false;
+}
+
 export function shouldRenderPageStatus(now, holdUntil) {
   const current = Number.isFinite(now) ? now : 0;
   const hold = Number.isFinite(holdUntil) ? holdUntil : 0;

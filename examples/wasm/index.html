@@ -14,8 +14,22 @@
 
   <!-- Drag-drop overlay -->
   <div class="drop-overlay" id="drop-overlay">
-    <div class="drop-overlay-text">Drop PDF file here</div>
+    <div class="drop-overlay-text">Drop PDF file or link here</div>
   </div>
+
+  <dialog id="open-url-dialog" class="url-dialog" aria-labelledby="open-url-title">
+    <form id="open-url-form">
+      <h2 id="open-url-title">Open PDF from URL</h2>
+      <label for="open-url-input">PDF URL</label>
+      <input id="open-url-input" name="url" type="text" inputmode="url"
+             placeholder="https://example.com/document.pdf" autocomplete="url" required />
+      <p>The PDF server must allow cross-origin requests. Relative URLs are also supported.</p>
+      <div class="url-dialog-actions">
+        <button type="button" id="open-url-cancel">Cancel</button>
+        <button type="submit" class="primary">Open</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Toolbar -->
   <div class="toolbar">
@@ -148,7 +162,7 @@
         <div class="empty-state" id="empty-state">
           <div class="icon">PDF</div>
           <div>No PDF loaded</div>
-          <div class="hint">Click "Open PDF" or drag and drop a file</div>
+          <div class="hint">Open a local PDF, enter a URL, or drag and drop a file/link</div>
         </div>
         <div class="canvas-wrapper" id="canvas-wrapper">
           <canvas id="pdf-canvas"></canvas>

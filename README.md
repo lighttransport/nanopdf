@@ -8,6 +8,10 @@ the bundled miniz library).
 **🌐 Live demo (WebAssembly viewer):** https://lighttransport.github.io/nanopdf/ — runs entirely
 in your browser (built from `examples/wasm/`).
 
+The viewer can open local files or fetch an HTTP(S) PDF with **Open URL**. A PDF
+can also be linked directly with `?pdf=https%3A%2F%2Fexample.com%2Ffile.pdf`;
+cross-origin servers must send an appropriate `Access-Control-Allow-Origin` header.
+
 ## Features
 
 ### Core Parsing

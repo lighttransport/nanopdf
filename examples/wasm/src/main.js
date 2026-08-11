@@ -14,9 +14,12 @@ import {
   formatFileSize,
   formatPdfDate,
   formatRecoveryAge,
+  fileNameFromPdfUrl,
   getWasmAccelerationInfo,
   getMdpPermissionLabel,
   highlightContext,
+  looksLikePdf,
+  normalizePdfUrl,
   outlineBranchMatches,
   pdfQuadToScreenPoints,
   readWasmString,
@@ -227,6 +230,10 @@ const dropOverlay = document.getElementById('drop-overlay');
 const pdfInput = document.getElementById('pdf-input');
 const openPdfBtn = document.getElementById('open-pdf-btn');
 const openUrlBtn = document.getElementById('open-url-btn');
+const openUrlDialog = document.getElementById('open-url-dialog');
+const openUrlForm = document.getElementById('open-url-form');
+const openUrlInput = document.getElementById('open-url-input');
+const openUrlCancel = document.getElementById('open-url-cancel');
 const combineBtn = document.getElementById('combine-btn');
 const combineInput = document.getElementById('combine-input');
 const extractPagesBtn = document.getElementById('extract-pages-btn');
@@ -4726,24 +4733,26 @@ function copyCurrentSelection(e) {
 
 // ---- PDF Loading ----
 
-// Derive a reasonable file name from a URL's path (falls back to document.pdf).
-function fileNameFromUrl(url) {
-  try {
-    const path = new URL(url, window.location.href).pathname;
-    const last = decodeURIComponent(path.split('/').pop() || '');
-    if (last) return last.toLowerCase().endsWith('.pdf') ? last : last + '.pdf';
-  } catch (e) { /* ignore */ }
-  return 'document.pdf';
-}
-
 // Fetch a PDF from a URL and load it. Reports network/CORS/HTTP errors clearly.
+let urlFetchController = null;
 async function loadPdfFromUrl(url) {
   if (!Module || !url) return;
-  url = url.trim();
-  if (!url) return;
+  try {
+    url = normalizePdfUrl(url, window.location.href);
+  } catch (err) {
+    setStatus(err.message, true);
+    return;
+  }
+  if (urlFetchController) urlFetchController.abort();
+  urlFetchController = new AbortController();
+  const controller = urlFetchController;
   showLoading('Fetching PDF...');
   try {
-    const res = await fetch(url, { redirect: 'follow' });
+    const res = await fetch(url, {
+      redirect: 'follow',
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
@@ -4751,8 +4760,12 @@ async function loadPdfFromUrl(url) {
     if (!arrayBuffer || arrayBuffer.byteLength === 0) {
       throw new Error('Empty response');
     }
-    await loadPDF(arrayBuffer, fileNameFromUrl(url));
+    if (!looksLikePdf(arrayBuffer)) {
+      throw new Error('The response is not a PDF document');
+    }
+    await loadPDF(arrayBuffer, fileNameFromPdfUrl(res.url || url, window.location.href));
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     hideLoading();
     const msg = (err && err.message) || String(err);
     // fetch() rejects with a generic "Failed to fetch" on CORS / network errors.
@@ -4761,13 +4774,15 @@ async function loadPdfFromUrl(url) {
       : '';
     setStatus('Could not load URL: ' + msg + hint, true);
     console.error('loadPdfFromUrl failed:', err);
+  } finally {
+    if (urlFetchController === controller) urlFetchController = null;
   }
 }
 
-function promptOpenUrl() {
+function openUrlPrompt() {
   if (!Module) return;
-  const url = window.prompt('Enter the URL of a PDF to open:', '');
-  if (url) loadPdfFromUrl(url);
+  openUrlDialog.showModal();
+  requestAnimationFrame(() => openUrlInput.focus());
 }
 
 async function loadDeferredDocumentMetadata(docVersion, name) {
@@ -5967,7 +5982,14 @@ function onResize() {
 
 // File input
 openPdfBtn.addEventListener('click', () => pdfInput.click());
-openUrlBtn.addEventListener('click', promptOpenUrl);
+openUrlBtn.addEventListener('click', openUrlPrompt);
+openUrlCancel.addEventListener('click', () => openUrlDialog.close());
+openUrlForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const url = openUrlInput.value;
+  openUrlDialog.close();
+  loadPdfFromUrl(url);
+});
 combineBtn.addEventListener('click', () => combineInput.click());
 combineInput.addEventListener('change', async (e) => {
   const files = [...e.target.files];
@@ -6020,6 +6042,11 @@ document.addEventListener('drop', async (e) => {
   } else if (files.length > 0 && files[0].name.toLowerCase().endsWith('.pdf')) {
     const arrayBuffer = await files[0].arrayBuffer();
     loadPDF(arrayBuffer, files[0].name);
+  } else if (files.length === 0) {
+    const uriList = e.dataTransfer.getData('text/uri-list');
+    const droppedUrl = uriList.split(/\r?\n/).find((line) => line && !line.startsWith('#'))
+      || e.dataTransfer.getData('text/plain').trim();
+    if (droppedUrl) loadPdfFromUrl(droppedUrl);
   }
 });
 
