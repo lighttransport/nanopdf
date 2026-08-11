@@ -13,9 +13,12 @@ import {
   formatFileSize,
   formatPdfDate,
   formatRecoveryAge,
+  fileNameFromPdfUrl,
   getWasmAccelerationInfo,
   getMdpPermissionLabel,
   highlightContext,
+  looksLikePdf,
+  normalizePdfUrl,
   outlineBranchMatches,
   pdfQuadToScreenPoints,
   readWasmString,
@@ -152,6 +155,25 @@ test('resolvePdfDeepLink handles empty inputs and conflict between search and ha
   assert.equal(resolvePdfDeepLink('?pdf=/a.pdf', '#pdf=/b.pdf'), '/a.pdf');
   // Only hash set
   assert.equal(resolvePdfDeepLink('', '#pdf=/c.pdf'), '/c.pdf');
+});
+
+test('normalizePdfUrl accepts web and relative URLs but rejects unsafe schemes', () => {
+  assert.equal(normalizePdfUrl(' /docs/a.pdf ', 'https://viewer.test/app/'), 'https://viewer.test/docs/a.pdf');
+  assert.equal(normalizePdfUrl('https://cdn.test/a.pdf', 'https://viewer.test/'), 'https://cdn.test/a.pdf');
+  assert.throws(() => normalizePdfUrl('javascript:alert(1)', 'https://viewer.test/'), /HTTP and HTTPS/);
+  assert.throws(() => normalizePdfUrl('', 'https://viewer.test/'), /Enter a PDF URL/);
+});
+
+test('fileNameFromPdfUrl derives a decoded PDF filename', () => {
+  assert.equal(fileNameFromPdfUrl('https://example.test/My%20File.pdf?download=1'), 'My File.pdf');
+  assert.equal(fileNameFromPdfUrl('/report', 'https://example.test/viewer/'), 'report.pdf');
+  assert.equal(fileNameFromPdfUrl('not a url'), 'document.pdf');
+});
+
+test('looksLikePdf recognizes a PDF header near the start and rejects HTML', () => {
+  assert.equal(looksLikePdf(new TextEncoder().encode('%PDF-1.7\n')), true);
+  assert.equal(looksLikePdf(new TextEncoder().encode('\n\n%PDF-2.0\n')), true);
+  assert.equal(looksLikePdf(new TextEncoder().encode('<!doctype html>')), false);
 });
 
 test('shouldRenderPageStatus respects operation status hold window', () => {

@@ -1232,6 +1232,31 @@ body {
   color: #666;
 }
 
+.url-dialog {
+  width: min(520px, calc(100vw - 32px));
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+}
+.url-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.url-dialog form { padding: 20px; }
+.url-dialog h2 { margin: 0 0 16px; font-size: 20px; }
+.url-dialog label { display: block; margin-bottom: 6px; font-weight: 600; }
+.url-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid #bbb;
+  border-radius: 4px;
+  font: inherit;
+}
+.url-dialog input:focus { border-color: #007bff; outline: 2px solid rgba(0, 123, 255, 0.2); }
+.url-dialog p { margin: 10px 0 18px; color: #666; font-size: 13px; }
+.url-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.url-dialog-actions button { padding: 7px 16px; }
+.url-dialog-actions .primary { background: #007bff; border-color: #0062cc; color: #fff; }
+
 /* Drag-drop overlay */
 .drop-overlay {
   position: fixed;
