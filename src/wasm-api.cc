@@ -999,6 +999,40 @@ const char* nanopdf_select_text_range(int page_index, int start, int length) {
 }
 
 EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_select_text_points(int page_index, double start_x,
+                                       double start_y, double end_x,
+                                       double end_y) {
+  if (!g_pdf || page_index < 0 ||
+      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+    g_text_buffer = "{\"error\":\"Invalid point selection\"}";
+    return g_text_buffer.c_str();
+  }
+
+  const auto& page = g_pdf->catalog.pages[page_index];
+  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  if (!text_page) {
+    g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
+    return g_text_buffer.c_str();
+  }
+
+  const nanopdf::TextChar* first = text_page->hit_test(start_x, start_y);
+  const nanopdf::TextChar* last = text_page->hit_test(end_x, end_y);
+  if (!first || !last) {
+    g_text_buffer = "{\"error\":\"No text at selection endpoint\"}";
+    return g_text_buffer.c_str();
+  }
+
+  size_t start = std::min(first->char_index, last->char_index);
+  const nanopdf::TextChar* end_char =
+      first->char_index > last->char_index ? first : last;
+  size_t end = end_char->char_index + unicode_to_utf8(end_char->unicode).size();
+  auto selection = text_page->select_text_range(start, end - start);
+  selection.page_number = static_cast<uint32_t>(page_index);
+  g_text_buffer = selection_to_json(selection);
+  return g_text_buffer.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_select_text_rect(int page_index, double x1, double y1,
                                     double x2, double y2) {
   if (!g_pdf || page_index < 0 ||

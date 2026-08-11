@@ -18,6 +18,7 @@ import {
   getMdpPermissionLabel,
   highlightContext,
   outlineBranchMatches,
+  pdfQuadToScreenPoints,
   readWasmString,
   renderPageIntoCanvas,
   renderPageIntoImageData,
@@ -2878,16 +2879,23 @@ function overlayPointToPdf(clientX, clientY) {
   };
 }
 
-function appendOverlayRect(rect, className) {
-  if (!rect || rect.width <= 0 || rect.height <= 0) return;
-  const screen = pdfRectToScreen(rect);
-  const el = document.createElement('div');
-  el.className = className;
-  el.style.left = `${screen.x}px`;
-  el.style.top = `${screen.y}px`;
-  el.style.width = `${Math.max(1, screen.width)}px`;
-  el.style.height = `${Math.max(1, screen.height)}px`;
-  textOverlay.appendChild(el);
+function appendOverlayQuad(quad, className) {
+  const pageHeight = Module._nanopdf_get_page_height(currentPage);
+  const points = pdfQuadToScreenPoints(quad, pageHeight, getPageScale());
+  if (points.length !== 4) return;
+  let svg = textOverlay.querySelector('.text-overlay-shapes');
+  if (!svg) {
+    svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.classList.add('text-overlay-shapes');
+    svg.setAttribute('width', String(pageDisplayWidth));
+    svg.setAttribute('height', String(pageDisplayHeight));
+    svg.setAttribute('viewBox', `0 0 ${pageDisplayWidth} ${pageDisplayHeight}`);
+    textOverlay.appendChild(svg);
+  }
+  const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+  polygon.setAttribute('class', className);
+  polygon.setAttribute('points', points.map((p) => `${p.x},${p.y}`).join(' '));
+  svg.appendChild(polygon);
 }
 
 function resizeTextOverlay() {
@@ -2911,13 +2919,13 @@ function renderTextOverlay() {
       ? result.quads
       : [{ x: result.x, y: result.y, width: result.width, height: result.height }];
     for (const quad of quads) {
-      appendOverlayRect(quad, `text-highlight${isCurrent ? ' current' : ''}`);
+      appendOverlayQuad(quad, `text-highlight${isCurrent ? ' current' : ''}`);
     }
   }
 
   if (currentSelection && currentSelection.page === currentPage) {
     for (const segment of currentSelection.segments || []) {
-      appendOverlayRect(segment.quad, 'selection-highlight');
+      appendOverlayQuad(segment.quad, 'selection-highlight');
     }
   }
 
@@ -4604,20 +4612,20 @@ function finishTextSelection(e) {
   isSelectingText = false;
   selectionDragBox = null;
 
-  const x1 = Math.min(selectionStartPoint.pdfX, endPoint.pdfX);
-  const x2 = Math.max(selectionStartPoint.pdfX, endPoint.pdfX);
-  const y1 = Math.min(selectionStartPoint.pdfY, endPoint.pdfY);
-  const y2 = Math.max(selectionStartPoint.pdfY, endPoint.pdfY);
+  const startPoint = selectionStartPoint;
+  const x1 = Math.min(startPoint.pdfX, endPoint.pdfX);
+  const x2 = Math.max(startPoint.pdfX, endPoint.pdfX);
+  const y1 = Math.min(startPoint.pdfY, endPoint.pdfY);
+  const y2 = Math.max(startPoint.pdfY, endPoint.pdfY);
   selectionStartPoint = null;
 
-  if (Math.abs(x2 - x1) < 1 || Math.abs(y2 - y1) < 1) {
-    currentSelection = null;
-    renderTextOverlay();
-    return;
-  }
-
-  if (Module._nanopdf_select_text_rect) {
-    const ptr = Module._nanopdf_select_text_rect(currentPage, x1, y1, x2, y2);
+  const pointSelect = Module._nanopdf_select_text_points;
+  const rectSelect = Module._nanopdf_select_text_rect;
+  if (pointSelect || rectSelect) {
+    const ptr = pointSelect
+      ? pointSelect(currentPage, startPoint.pdfX, startPoint.pdfY,
+                    endPoint.pdfX, endPoint.pdfY)
+      : rectSelect(currentPage, x1, y1, x2, y2);
     const resultStr = Module.UTF8ToString(ptr);
     try {
       const selection = JSON.parse(resultStr);

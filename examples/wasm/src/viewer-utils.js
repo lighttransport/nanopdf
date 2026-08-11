@@ -299,3 +299,27 @@ export function clamp(value, lo, hi) {
   if (n > hi) return hi;
   return n;
 }
+
+// Convert a PDF text quad (bottom-left origin) to SVG screen coordinates.
+// Older WASM builds may only provide an axis-aligned rectangle, so retain a
+// rectangle fallback while preferring the four transformed glyph points.
+export function pdfQuadToScreenPoints(quad, pageHeight, scale) {
+  if (!quad || !Number.isFinite(pageHeight) || !Number.isFinite(scale) || scale <= 0) {
+    return [];
+  }
+  const source = Array.isArray(quad.points) && quad.points.length === 4
+    ? quad.points
+    : [
+        { x: quad.x, y: quad.y },
+        { x: quad.x + quad.width, y: quad.y },
+        { x: quad.x + quad.width, y: quad.y + quad.height },
+        { x: quad.x, y: quad.y + quad.height },
+      ];
+  if (source.some((p) => !p || !Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+    return [];
+  }
+  return source.map((p) => ({
+    x: p.x * scale,
+    y: (pageHeight - p.y) * scale,
+  }));
+}

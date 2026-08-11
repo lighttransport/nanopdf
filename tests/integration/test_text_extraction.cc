@@ -488,6 +488,30 @@ TEST_CASE("synthetic PDF supports search and selection geometry") {
   if (!vertical_rect.segments.empty()) {
     CHECK(vertical_rect.segments[0].writing_mode == TextWritingMode::Vertical);
   }
+
+  const TextChar* first_vertical = nullptr;
+  const TextChar* last_vertical = nullptr;
+  for (const auto& ch : text_page->chars) {
+    if (ch.writing_mode != TextWritingMode::Vertical) continue;
+    if (!first_vertical || ch.char_index < first_vertical->char_index) {
+      first_vertical = &ch;
+    }
+    if (!last_vertical || ch.char_index > last_vertical->char_index) {
+      last_vertical = &ch;
+    }
+  }
+  REQUIRE(first_vertical != nullptr);
+  REQUIRE(last_vertical != nullptr);
+  const TextChar* first_hit = text_page->hit_test(
+      first_vertical->quad.x + first_vertical->quad.width * 0.5,
+      first_vertical->quad.y + first_vertical->quad.height * 0.5);
+  const TextChar* last_hit = text_page->hit_test(
+      last_vertical->quad.x + last_vertical->quad.width * 0.5,
+      last_vertical->quad.y + last_vertical->quad.height * 0.5);
+  REQUIRE(first_hit != nullptr);
+  REQUIRE(last_hit != nullptr);
+  CHECK(first_hit->char_index == first_vertical->char_index);
+  CHECK(last_hit->char_index == last_vertical->char_index);
 }
 
 }  // TEST_SUITE("TextExtraction")
