@@ -129,6 +129,22 @@ cmake --build build
 | `NANOPDF_EMBED_CJK_FONTS` | `OFF` | Embed CJK fonts (~61 MB) |
 | `SANITIZE_ADDRESS` | `OFF` | Enable AddressSanitizer |
 
+### Pure C11 WebAssembly
+
+The `nanopdf-c-wasm` target builds a standalone ES module from C sources only.
+It currently exposes memory loading, page count/size, text extraction, and the
+software RGBA renderer:
+
+```bash
+emcmake cmake -S . -B build_wasm \
+  -DNANOPDF_BUILD_WASM=ON -DNANOPDF_BUILD_TESTS=OFF
+cmake --build build_wasm --target nanopdf-c-wasm
+```
+
+The resulting `nanopdf-c.js` and `nanopdf-c.wasm` are copied to
+`examples/wasm/src/`. The existing `nanopdf` WASM target remains the full
+C++ compatibility module for authoring and signing features.
+
 ## Tests
 
 ### Unit, integration, and validation tests

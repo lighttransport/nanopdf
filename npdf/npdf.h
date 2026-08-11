@@ -15,6 +15,8 @@
 
 #include "internal/npdf-object.h"
 #include "internal/npdf-document.h"
+#include "internal/npdf-render.h"
+#include "internal/npdf-text.h"
 
 #ifdef __cplusplus
 extern "C" {

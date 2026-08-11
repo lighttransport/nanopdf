@@ -8,6 +8,7 @@
 
 #include <emscripten.h>
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -17,6 +18,7 @@
 #include <memory>
 
 #include "nanopdf.hh"
+#include "npdf.h"
 #include "pdf-writer.hh"
 #include "pdf-attachments.hh"
 #include "render-backend.hh"
@@ -56,6 +58,7 @@
 // Global state for PDF reading
 // ============================================================
 static nanopdf::Pdf* g_pdf = nullptr;
+static npdf_document* g_c11_pdf = nullptr;
 static std::vector<uint8_t> g_pdf_data;
 static std::string g_last_error;
 // Set true when the most recent render was cancelled by its time budget rather
@@ -218,6 +221,10 @@ const char* nanopdf_fpnge_active_isa() {
 
 EMSCRIPTEN_KEEPALIVE
 void nanopdf_shutdown() {
+  if (g_c11_pdf) {
+    npdf_document_close(g_c11_pdf);
+    g_c11_pdf = nullptr;
+  }
   if (g_pdf) {
     delete g_pdf;
     g_pdf = nullptr;
@@ -260,6 +267,10 @@ int nanopdf_load_pdf(const uint8_t* data, size_t size) {
     return 0;
   }
 
+  if (g_c11_pdf) {
+    npdf_document_close(g_c11_pdf);
+    g_c11_pdf = nullptr;
+  }
   if (g_pdf) {
     delete g_pdf;
     g_pdf = nullptr;
@@ -284,7 +295,18 @@ int nanopdf_load_pdf(const uint8_t* data, size_t size) {
     return 0;
   }
 
+  // Keep the C11 reader alongside the legacy document during migration. The
+  // source buffer remains owned by g_pdf_data for the lifetime of both views.
+  // Basic text extraction below already prefers this reader; unsupported
+  // documents retain the established C++ fallback while parity work proceeds.
+  npdf_document_open(g_pdf_data.data(), g_pdf_data.size(), &g_c11_pdf);
+
   return static_cast<int>(g_pdf->catalog.pages.size());
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_c11_reader_active() {
+  return g_c11_pdf ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -638,6 +660,19 @@ const char* nanopdf_extract_text(int page_index) {
       page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
     g_text_buffer = "";
     return g_text_buffer.c_str();
+  }
+
+  if (g_c11_pdf) {
+    char* text = nullptr;
+    size_t text_size = 0;
+    if (npdf_document_extract_page_text(
+            g_c11_pdf, static_cast<uint32_t>(page_index), &text,
+            &text_size)) {
+      g_text_buffer.assign(text ? text : "", text_size);
+      std::free(text);
+      return g_text_buffer.c_str();
+    }
+    std::free(text);
   }
 
   const auto& page = g_pdf->catalog.pages[page_index];

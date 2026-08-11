@@ -68,15 +68,16 @@ echo ""
 echo -e "${GREEN}Build directory: ${BUILD_DIR}${NC}"
 echo -e "${GREEN}To build the project, run:${NC}"
 echo "  cd $BUILD_DIR"
-echo "  emmake make -j$(nproc)"
+echo "  cmake --build . --target nanopdf-c-wasm -j$(nproc)  # pure C11 module"
+echo "  cmake --build . --target nanopdf -j$(nproc)         # full compatibility module"
 echo ""
 echo -e "${YELLOW}For JavaScript/Web usage:${NC}"
-echo "  The output will be in .wasm and .js format"
-echo "  Include the generated .js file in your HTML/Node.js application"
+echo "  Pure C11: nanopdf-c.js + nanopdf-c.wasm"
+echo "  Full API: nanopdf.js + nanopdf.wasm"
 echo ""
 echo -e "${YELLOW}Example HTML usage:${NC}"
 echo '  <script type="module">'
-echo '    import Module from "./nanopdf.js";'
+echo '    import Module from "./nanopdf-c.js";'
 echo '    const module = await Module();'
 echo '    // Use module functions here'
 echo '  </script>'

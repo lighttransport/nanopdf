@@ -272,7 +272,32 @@ typedef struct {
   int has_to_unicode;
   npdf_cmap cmap;
   int use_winansi;
+  int is_vertical;
 } npdf_text_font;
+
+static int npdf_cmap_data_is_vertical(const uint8_t *data, size_t size) {
+  static const char key[] = "/WMode";
+  size_t i;
+  if (!data || size < sizeof(key)) return 0;
+  for (i = 0; i + sizeof(key) - 1 < size; ++i) {
+    size_t p;
+    if (memcmp(data + i, key, sizeof(key) - 1) != 0) continue;
+    p = i + sizeof(key) - 1;
+    while (p < size && (data[p] == ' ' || data[p] == '\t' ||
+                        data[p] == '\r' || data[p] == '\n')) {
+      ++p;
+    }
+    if (p < size && data[p] == '1') return 1;
+  }
+  return 0;
+}
+
+static int npdf_cmap_name_is_vertical(const char *name) {
+  size_t len;
+  if (!name) return 0;
+  len = strlen(name);
+  return len >= 2 && name[len - 2] == '-' && name[len - 1] == 'V';
+}
 
 static void npdf_text_font_init(npdf_text_font *f) {
   memset(f, 0, sizeof(*f));
@@ -336,19 +361,32 @@ static int npdf_resolve_font(npdf_document *doc, const npdf_value *resources,
     npdf_resolved_object_destroy(&tu);
   }
 
-  if (!out->has_to_unicode) {
-    out->use_winansi = 1;
+  out->use_winansi = !out->has_to_unicode;
+  {
     const npdf_value *encoding = npdf_value_dict_get_const(&font_obj, "Encoding");
     if (encoding && encoding->kind == NPDF_VALUE_NAME) {
       const char *ename = npdf_value_name(encoding);
-      if (strcmp(ename, "WinAnsiEncoding") == 0) {
-        out->use_winansi = 1;
-      } else if (strcmp(ename, "Identity-H") == 0 ||
-                 strcmp(ename, "Identity-V") == 0) {
+      out->is_vertical = npdf_cmap_name_is_vertical(ename);
+      if (strcmp(ename, "Identity-H") == 0 ||
+          strcmp(ename, "Identity-V") == 0) {
         out->use_winansi = 0;
-      } else {
-        out->use_winansi = 1;
+      } else if (!out->has_to_unicode) {
+        out->use_winansi = strcmp(ename, "WinAnsiEncoding") == 0;
       }
+    } else if (encoding && encoding->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object enc = npdf_document_load_object(
+          doc, encoding->as.ref.object_number, encoding->as.ref.generation);
+      if (enc.success && enc.value.kind == NPDF_VALUE_STREAM) {
+        npdf_decoded_stream dec = npdf_document_decode_stream(
+            doc, &enc.value, encoding->as.ref.object_number,
+            encoding->as.ref.generation);
+        if (dec.success) {
+          out->is_vertical = npdf_cmap_data_is_vertical(dec.data, dec.size);
+          out->use_winansi = 0;
+        }
+        npdf_decoded_stream_destroy(&dec);
+      }
+      npdf_resolved_object_destroy(&enc);
     }
   }
 
@@ -452,6 +490,9 @@ static int npdf_text_show(npdf_text_state *st, const uint8_t *str, size_t len) {
       run->x = st->cur_x;
       run->y = st->cur_y;
       run->size = st->font_size;
+      run->writing_mode = st->font.is_vertical
+          ? NPDF_TEXT_WRITING_VERTICAL
+          : NPDF_TEXT_WRITING_HORIZONTAL;
       st->run_count++;
     }
   }

@@ -63,6 +63,7 @@ data/external/
 # Exception: the WASM viewer ships a committed prebuilt module so GitHub Pages
 # can build without an Emscripten toolchain.
 !examples/wasm/src/nanopdf.wasm
+!examples/wasm/src/nanopdf-c.wasm
 *.js.map
 # Generated font embedding headers
 embedded-fonts.hh
