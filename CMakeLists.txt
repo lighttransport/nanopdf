@@ -935,8 +935,7 @@ endif()
 # become the canonical `npdf` library at cutover; the C++-backed C API
 # wrapper above was renamed to `nanopdf-capi`.
 # ============================================================
-if(NOT NANOPDF_BUILD_WASM)
-  set(NANOPDF_C11_SOURCES
+set(NANOPDF_C11_SOURCES
     npdf/internal/npdf-log.c
     npdf/internal/npdf-stream.c
     npdf/internal/npdf-imap.c
@@ -958,31 +957,34 @@ if(NOT NANOPDF_BUILD_WASM)
     ncrypto/src/nc_aes.c
     ncrypto/src/nc_hash.c
     src/third_party/miniz.c
-  )
+)
 
-  add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
-  target_include_directories(nanopdf-c
+add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
+target_include_directories(nanopdf-c
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/npdf
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/npdf
             ${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal
             ${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
-  set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
-  set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
-  set_property(TARGET nanopdf-c PROPERTY POSITION_INDEPENDENT_CODE ON)
-  if(MSVC)
-    set_property(TARGET nanopdf-c PROPERTY C_STANDARD 17)
-  endif()
-  if(NOT MSVC)
-    target_compile_options(nanopdf-c PRIVATE
-      "$<$<COMPILE_LANGUAGE:C>:-Wall>"
-      "$<$<COMPILE_LANGUAGE:C>:-Wextra>")
-  endif()
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
+set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
+set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
+set_property(TARGET nanopdf-c PROPERTY POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  set_property(TARGET nanopdf-c PROPERTY C_STANDARD 17)
+endif()
+if(NOT MSVC)
+  target_compile_options(nanopdf-c PRIVATE
+    "$<$<COMPILE_LANGUAGE:C>:-Wall>"
+    "$<$<COMPILE_LANGUAGE:C>:-Wextra>")
+endif()
+if(NOT NANOPDF_BUILD_WASM)
   add_sanitizers(nanopdf-c)
-  if(UNIX)
-    target_link_libraries(nanopdf-c PUBLIC m)
-  endif()
+endif()
+if(UNIX)
+  target_link_libraries(nanopdf-c PUBLIC m)
+endif()
 
+if(NOT NANOPDF_BUILD_WASM)
   install(TARGETS nanopdf-c DESTINATION lib)
   install(FILES npdf/npdf.h DESTINATION include/nanopdf)
 
@@ -1011,6 +1013,20 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_c11_core_smoke
       COMMAND nanopdf_c11_core_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
     set_tests_properties(nanopdf_c11_core_smoke PROPERTIES LABELS "unit")
+
+    add_executable(nanopdf_c11_vertical_text
+      tests/c/test_nanopdf_vertical_text.c)
+    target_link_libraries(nanopdf_c11_vertical_text PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_c11_vertical_text PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal)
+    set_property(TARGET nanopdf_c11_vertical_text PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_c11_vertical_text PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_c11_vertical_text)
+    add_test(NAME nanopdf_c11_vertical_text
+      COMMAND nanopdf_c11_vertical_text
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/synthetic_text_search_selection.pdf)
+    set_tests_properties(nanopdf_c11_vertical_text PROPERTIES LABELS "unit")
 
     # Differential test: pure-C11 core vs. C++ core (nanopdf-capi wrapper).
     # Both static libs embed miniz.c with identical definitions; merge them.
@@ -1217,6 +1233,32 @@ endif()
 
 # For WASM builds, create a JavaScript module
 if(NANOPDF_BUILD_WASM)
+  target_link_libraries(${BUILD_TARGET} PRIVATE nanopdf-c)
+
+  # Standalone pure-C11 reader/render module. This target contains no C++
+  # sources and can be tested independently while the full demo continues to
+  # carry the legacy authoring/signing module.
+  add_executable(nanopdf-c-wasm npdf/wasm/npdf-wasm-api.c)
+  target_link_libraries(nanopdf-c-wasm PRIVATE nanopdf-c)
+  target_include_directories(nanopdf-c-wasm PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/npdf)
+  set_property(TARGET nanopdf-c-wasm PROPERTY C_STANDARD 11)
+  set_property(TARGET nanopdf-c-wasm PROPERTY C_STANDARD_REQUIRED ON)
+  set_target_properties(nanopdf-c-wasm PROPERTIES
+    OUTPUT_NAME "nanopdf-c"
+    SUFFIX ".js"
+    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s ALLOW_MEMORY_GROWTH=1 --no-entry"
+  )
+  add_custom_command(TARGET nanopdf-c-wasm POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy
+      $<TARGET_FILE_DIR:nanopdf-c-wasm>/nanopdf-c.js
+      ${PROJECT_SOURCE_DIR}/examples/wasm/src/nanopdf-c.js
+    COMMAND ${CMAKE_COMMAND} -E copy
+      $<TARGET_FILE_DIR:nanopdf-c-wasm>/nanopdf-c.wasm
+      ${PROJECT_SOURCE_DIR}/examples/wasm/src/nanopdf-c.wasm
+    COMMENT "Copying pure C11 WASM artifacts to examples/wasm/src/"
+  )
+
   # Set output as JavaScript module with --no-entry (no main function)
   set_target_properties(${BUILD_TARGET} PROPERTIES
     SUFFIX ".js"

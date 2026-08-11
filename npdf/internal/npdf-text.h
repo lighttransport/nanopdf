@@ -5,8 +5,8 @@
  * operators (BT/ET, Tf, Td/TD/Tm, Tj/TJ/'/"), the ToUnicode CMap path, the
  * WinAnsi / Standard encodings with /Differences, and an identity fallback.
  */
-#ifndef NANOPDF_TEXT_H_
-#define NANOPDF_TEXT_H_
+#ifndef NPDF_INTERNAL_TEXT_H_
+#define NPDF_INTERNAL_TEXT_H_
 
 #include <stddef.h>
 #include <stdint.h>
@@ -31,11 +31,17 @@ int npdf_document_extract_page_text(npdf_document *doc, uint32_t index,
 
 /* --- text runs (position-aware, foundation for layout) --- */
 
+typedef enum {
+  NPDF_TEXT_WRITING_HORIZONTAL = 0,
+  NPDF_TEXT_WRITING_VERTICAL = 1
+} npdf_text_writing_mode;
+
 typedef struct {
   char *text; /* UTF-8 (owned) */
   double x;   /* text-space x of the run's start */
   double y;   /* text-space baseline y */
   double size;
+  npdf_text_writing_mode writing_mode;
 } npdf_text_run;
 
 void npdf_text_run_destroy(npdf_text_run *run);
@@ -49,4 +55,4 @@ int npdf_page_extract_text_runs(npdf_document *doc, const npdf_value *page_dict,
 }
 #endif
 
-#endif /* NANOPDF_TEXT_H_ */
+#endif /* NPDF_INTERNAL_TEXT_H_ */
