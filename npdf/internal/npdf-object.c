@@ -6,29 +6,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void npdf_dict_clear(npdf_dict *d) {
-  if (d->entries) {
-    for (size_t i = 0; i < d->count; ++i) {
-      free(d->entries[i].key);
-      npdf_value_destroy(&d->entries[i].value);
-    }
-    free(d->entries);
-    d->entries = NULL;
-  }
-  d->count = 0;
-  d->capacity = 0;
-}
+#include "npdf-safemath.h"
 
 static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
-  if (d->count + extra <= d->capacity) {
+  size_t need;
+  if (!npdf_size_add(d->count, extra, &need)) {
+    return 0;
+  }
+  if (need <= d->capacity) {
     return 1;
   }
   size_t new_cap = d->capacity ? d->capacity : 8;
-  while (new_cap < d->count + extra) {
-    new_cap *= 2;
+  while (new_cap < need) {
+    size_t doubled;
+    if (!npdf_size_mul(new_cap, 2, &doubled)) {
+      return 0;
+    }
+    new_cap = doubled;
   }
-  npdf_dict_entry *tmp =
-      (npdf_dict_entry *)realloc(d->entries, new_cap * sizeof(npdf_dict_entry));
+  size_t bytes;
+  if (!npdf_size_mul(new_cap, sizeof(npdf_dict_entry), &bytes)) {
+    return 0;
+  }
+  npdf_dict_entry *tmp = (npdf_dict_entry *)realloc(d->entries, bytes);
   if (!tmp) {
     return 0;
   }
@@ -37,7 +37,12 @@ static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
   return 1;
 }
 
-static void npdf_value_destroy_payload(npdf_value *v) {
+/* Nesting cap for value copy/destroy recursion. The parser already limits
+ * parsed nesting to NPDF_MAX_PARSE_DEPTH; this is defense-in-depth so
+ * programmatically-built values cannot overflow the C stack. */
+#define NPDF_MAX_VALUE_DEPTH 256
+
+static void npdf_value_destroy_impl(npdf_value *v, int depth) {
   switch (v->kind) {
     case NPDF_VALUE_STRING:
       free(v->as.str.data);
@@ -50,8 +55,10 @@ static void npdf_value_destroy_payload(npdf_value *v) {
       break;
     case NPDF_VALUE_ARRAY:
       if (v->as.array.items) {
-        for (size_t i = 0; i < v->as.array.count; ++i) {
-          npdf_value_destroy(&v->as.array.items[i]);
+        if (depth < NPDF_MAX_VALUE_DEPTH) {
+          for (size_t i = 0; i < v->as.array.count; ++i) {
+            npdf_value_destroy_impl(&v->as.array.items[i], depth + 1);
+          }
         }
         free(v->as.array.items);
         v->as.array.items = NULL;
@@ -60,11 +67,24 @@ static void npdf_value_destroy_payload(npdf_value *v) {
       v->as.array.capacity = 0;
       break;
     case NPDF_VALUE_DICT:
-      npdf_dict_clear(&v->as.dict);
+      if (v->as.dict.entries) {
+        if (depth < NPDF_MAX_VALUE_DEPTH) {
+          for (size_t i = 0; i < v->as.dict.count; ++i) {
+            free(v->as.dict.entries[i].key);
+            npdf_value_destroy_impl(&v->as.dict.entries[i].value, depth + 1);
+          }
+        }
+        free(v->as.dict.entries);
+        v->as.dict.entries = NULL;
+      }
+      v->as.dict.count = 0;
+      v->as.dict.capacity = 0;
       break;
     case NPDF_VALUE_STREAM:
-      npdf_value_destroy(v->as.stream.dict);
-      free(v->as.stream.dict);
+      if (v->as.stream.dict) {
+        npdf_value_destroy_impl(v->as.stream.dict, depth + 1);
+        free(v->as.stream.dict);
+      }
       v->as.stream.dict = NULL;
       free(v->as.stream.data);
       v->as.stream.data = NULL;
@@ -84,10 +104,17 @@ void npdf_value_destroy(npdf_value *v) {
   if (!v) {
     return;
   }
-  npdf_value_destroy_payload(v);
+  npdf_value_destroy_impl(v, 0);
   memset(v, 0, sizeof(*v));
   v->kind = NPDF_VALUE_UNDEFINED;
 }
+
+/* Clear any owned payload without resetting the caller's stack frame. */
+static void npdf_value_destroy_payload(npdf_value *v) {
+  npdf_value_destroy_impl(v, 0);
+}
+
+static int npdf_value_copy_impl(npdf_value *dst, const npdf_value *src, int depth);
 
 void npdf_value_move(npdf_value *dst, npdf_value *src) {
   *dst = *src;
@@ -95,7 +122,8 @@ void npdf_value_move(npdf_value *dst, npdf_value *src) {
   src->kind = NPDF_VALUE_UNDEFINED;
 }
 
-static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src) {
+static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src,
+                                    int depth) {
   switch (src->kind) {
     case NPDF_VALUE_STRING:
       if (!npdf_value_set_string(dst, src->as.str.data, src->as.str.size)) {
@@ -114,15 +142,19 @@ static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src) {
     case NPDF_VALUE_ARRAY: {
       npdf_value_set_array(dst);
       if (src->as.array.count > 0) {
-        dst->as.array.items = (npdf_value *)calloc(src->as.array.count,
-                                                   sizeof(npdf_value));
+        size_t bytes;
+        if (!npdf_size_mul(src->as.array.count, sizeof(npdf_value), &bytes)) {
+          return 0;
+        }
+        dst->as.array.items = (npdf_value *)calloc(1, bytes);
         if (!dst->as.array.items) {
           return 0;
         }
         dst->as.array.capacity = src->as.array.count;
         for (size_t i = 0; i < src->as.array.count; ++i) {
           npdf_value_init(&dst->as.array.items[i]);
-          if (!npdf_value_copy(&dst->as.array.items[i], &src->as.array.items[i])) {
+          if (!npdf_value_copy_impl(&dst->as.array.items[i], &src->as.array.items[i],
+                                    depth + 1)) {
             return 0;
           }
         }
@@ -144,7 +176,7 @@ static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src) {
         }
         strcpy(de->key, e->key);
         npdf_value_init(&de->value);
-        if (!npdf_value_copy(&de->value, &e->value)) {
+        if (!npdf_value_copy_impl(&de->value, &e->value, depth + 1)) {
           return 0;
         }
         dst->as.dict.count++;
@@ -159,7 +191,7 @@ static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src) {
           return 0;
         }
         npdf_value_init(dict_copy);
-        if (!npdf_value_copy(dict_copy, src->as.stream.dict)) {
+        if (!npdf_value_copy_impl(dict_copy, src->as.stream.dict, depth + 1)) {
           npdf_value_destroy(dict_copy);
           free(dict_copy);
           return 0;
@@ -189,7 +221,11 @@ static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src) {
   return 1;
 }
 
-int npdf_value_copy(npdf_value *dst, const npdf_value *src) {
+static int npdf_value_copy_impl(npdf_value *dst, const npdf_value *src,
+                                  int depth) {
+  if (depth >= NPDF_MAX_VALUE_DEPTH) {
+    return 0;
+  }
   npdf_value_init(dst);
   dst->kind = src->kind;
   dst->is_integer = src->is_integer;
@@ -209,7 +245,11 @@ int npdf_value_copy(npdf_value *dst, const npdf_value *src) {
     default:
       break;
   }
-  return npdf_value_copy_payload(dst, src);
+  return npdf_value_copy_payload(dst, src, depth);
+}
+
+int npdf_value_copy(npdf_value *dst, const npdf_value *src) {
+  return npdf_value_copy_impl(dst, src, 0);
 }
 
 void npdf_value_set_null(npdf_value *v) {
@@ -241,7 +281,11 @@ void npdf_value_set_real(npdf_value *v, double d) {
 
 void npdf_value_set_number(npdf_value *v, double d, int is_integer) {
   if (is_integer) {
-    npdf_value_set_integer(v, (int64_t)d);
+    int64_t iv;
+    if (!npdf_double_to_int64(d, &iv)) {
+      iv = (d < 0.0) ? INT64_MIN : INT64_MAX;
+    }
+    npdf_value_set_integer(v, iv);
   } else {
     npdf_value_set_real(v, d);
   }
@@ -309,6 +353,10 @@ void npdf_value_set_stream(npdf_value *v, npdf_value *dict, uint8_t *data,
       npdf_value_init(d);
       npdf_value_move(d, dict);
       v->as.stream.dict = d;
+    } else {
+      /* Ownership of *dict is being transferred; consume it so the caller's
+       * dict_val never leaks on OOM. */
+      npdf_value_destroy(dict);
     }
   }
   v->as.stream.data = data;
@@ -330,8 +378,12 @@ int npdf_value_array_push(npdf_value *v, npdf_value *item) {
   }
   if (v->as.array.count >= v->as.array.capacity) {
     size_t new_cap = v->as.array.capacity ? v->as.array.capacity * 2 : 8;
-    npdf_value *tmp =
-        (npdf_value *)realloc(v->as.array.items, new_cap * sizeof(npdf_value));
+    size_t bytes;
+    if (new_cap < v->as.array.capacity || /* capacity doubling overflow */
+        !npdf_size_mul(new_cap, sizeof(npdf_value), &bytes)) {
+      return 0;
+    }
+    npdf_value *tmp = (npdf_value *)realloc(v->as.array.items, bytes);
     if (!tmp) {
       return 0;
     }
@@ -428,13 +480,19 @@ const npdf_dict_entry *npdf_value_dict_entries(const npdf_value *v) {
 }
 
 int64_t npdf_value_as_integer(const npdf_value *v) {
+  int64_t out = 0;
   if (v->kind != NPDF_VALUE_NUMBER) {
     return 0;
   }
   if (v->is_integer) {
     return v->as.integer;
   }
-  return (int64_t)v->as.real;
+  /* Out-of-range or NaN/Inf real values must not invoke UB float->int
+   * conversion (traps in WASM). Saturate to INT64_MIN/MAX instead. */
+  if (!npdf_double_to_int64(v->as.real, &out)) {
+    return (v->as.real < 0.0) ? INT64_MIN : INT64_MAX;
+  }
+  return out;
 }
 
 double npdf_value_as_real(const npdf_value *v) {

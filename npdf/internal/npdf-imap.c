@@ -18,6 +18,10 @@ static uint64_t npdf_imap_hash(uint64_t key) {
 
 static int npdf_imap_grow(npdf_imap *m) {
   size_t new_capacity = m->capacity ? m->capacity * 2 : 16;
+  if (new_capacity < m->capacity) {
+    /* capacity doubling wrapped; map cannot grow further */
+    return 0;
+  }
   npdf_imap_entry *new_entries =
       (npdf_imap_entry *)calloc(new_capacity, sizeof(npdf_imap_entry));
   if (!new_entries) {

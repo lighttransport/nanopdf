@@ -19,6 +19,7 @@
 
 #include "npdf-document.h"
 #include "npdf-object.h"
+#include "npdf-safemath.h"
 
 /* ---------------------------------------------------------------- */
 /* MD5 (RFC 1321)                                                    */
@@ -401,7 +402,11 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
   size_t pwd_len = password ? strlen(password) : 0;
   if (pwd_len > 127) pwd_len = 127;
 
-  size_t input_len = pwd_len + salt_len + u_data_len;
+  size_t input_len;
+  if (!npdf_size_add(pwd_len, salt_len, &input_len) ||
+      !npdf_size_add(input_len, u_data_len, &input_len)) {
+    return;
+  }
   uint8_t *input = (uint8_t *)malloc(input_len > 0 ? input_len : 1);
   uint8_t K[64];
   size_t K_len = 32;
@@ -423,8 +428,18 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
 
   int round = 0;
   for (;;) {
-    size_t k1_single_len = pwd_len + K_len + u_data_len;
-    uint8_t *k1 = (uint8_t *)malloc(k1_single_len * 64);
+    size_t k1_single_len;
+    if (!npdf_size_add(pwd_len, K_len, &k1_single_len) ||
+        !npdf_size_add(k1_single_len, u_data_len, &k1_single_len)) {
+      free(input);
+      return;
+    }
+    size_t k1_bytes;
+    if (!npdf_size_mul(k1_single_len, 64, &k1_bytes)) {
+      free(input);
+      return;
+    }
+    uint8_t *k1 = (uint8_t *)malloc(k1_bytes);
     if (!k1) {
       free(input);
       return;
@@ -438,13 +453,13 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
       }
     }
     /* E = AES-128-CBC-encrypt(key=K[0:16], iv=K[16:32], data=K1) */
-    uint8_t *E = (uint8_t *)malloc(k1_single_len * 64);
+    uint8_t *E = (uint8_t *)malloc(k1_bytes);
     if (!E) {
       free(k1);
       free(input);
       return;
     }
-    nc_aes_cbc_encrypt(K, 16, K + 16, k1, k1_single_len * 64, E);
+    nc_aes_cbc_encrypt(K, 16, K + 16, k1, k1_bytes, E);
 
     unsigned int sum = 0;
     for (int i = 0; i < 16; i++) {
@@ -453,17 +468,17 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
     int mod = (int)(sum % 3);
 
     if (mod == 0) {
-      nc_sha256(E, k1_single_len * 64, K);
+      nc_sha256(E, k1_bytes, K);
       K_len = 32;
     } else if (mod == 1) {
-      nc_sha384(E, k1_single_len * 64, K);
+      nc_sha384(E, k1_bytes, K);
       K_len = 48;
     } else {
-      nc_sha512(E, k1_single_len * 64, K);
+      nc_sha512(E, k1_bytes, K);
       K_len = 64;
     }
 
-    uint8_t e_back = E[k1_single_len * 64 - 1];
+    uint8_t e_back = E[k1_bytes - 1];
     free(E);
     free(k1);
 

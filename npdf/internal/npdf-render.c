@@ -14,7 +14,13 @@
 
 #include "npdf-content.h"
 #include "npdf-cff.h"
+#include "npdf-safemath.h"
 #include "stb_truetype.h"
+
+/* Framebuffer dimension caps: bounds the pixel count and (with checked size
+ * math) prevents 32-bit size_t wraparound on wasm32. 100 MP RGB = 300 MB. */
+#define NPDF_FB_MAX_PIXELS 100000000UL
+#define NPDF_FB_MAX_DIM 65536u
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -37,16 +43,21 @@ typedef struct {
 
 static int npdf_fb_alloc(npdf_fb *fb, uint32_t w, uint32_t h) {
   memset(fb, 0, sizeof(*fb));
-  if (w == 0 || h == 0 || (size_t)w * h > 100000000UL) {
+  size_t pixels;
+  size_t bytes;
+  if (w == 0 || h == 0 || w > NPDF_FB_MAX_DIM || h > NPDF_FB_MAX_DIM ||
+      !npdf_size_mul((size_t)w, (size_t)h, &pixels) ||
+      pixels > NPDF_FB_MAX_PIXELS ||
+      !npdf_size_mul3((size_t)w, (size_t)h, 3, &bytes)) {
     return 0;
   }
-  fb->pixels = (uint8_t *)malloc((size_t)w * h * 3);
+  fb->pixels = (uint8_t *)malloc(bytes);
   if (!fb->pixels) {
     return 0;
   }
   fb->w = w;
   fb->h = h;
-  memset(fb->pixels, 255, (size_t)w * h * 3); /* white background */
+  memset(fb->pixels, 255, bytes); /* white background */
   return 1;
 }
 
@@ -460,7 +471,7 @@ typedef struct {
 
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
                                size_t content_size,
-                               const npdf_value *resources);
+                               const npdf_value *resources, int depth);
 static void npdf_render_text_clear_font(npdf_renderer *r);
 
 static void npdf_path_to_gstate_colors(npdf_renderer *r) {
@@ -527,27 +538,40 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
   r.view.x1 = mb[2];
   r.view.y1 = mb[3];
   r.view.scale = scale;
-  r.view.fw = (uint32_t)ceil((mb[2] - mb[0]) * scale);
-  r.view.fh = (uint32_t)ceil((mb[3] - mb[1]) * scale);
+  /* Clamp the pixel dimensions; NaN / huge / negative media boxes must not
+   * produce out-of-range float->uint32 conversions or wrapped sizes. */
+  if (!npdf_double_to_uint32(ceil((mb[2] - mb[0]) * scale), &r.view.fw) ||
+      !npdf_double_to_uint32(ceil((mb[3] - mb[1]) * scale), &r.view.fh) ||
+      r.view.fw == 0 || r.view.fh == 0 ||
+      r.view.fw > NPDF_FB_MAX_DIM || r.view.fh > NPDF_FB_MAX_DIM) {
+    npdf_path_clear(&r.path);
+    return 0;
+  }
 
   if (!npdf_fb_alloc(&r.fb, r.view.fw, r.view.fh)) {
     npdf_path_clear(&r.path);
     return 0;
   }
-  r.clip_mask = (uint8_t *)malloc((size_t)r.fb.w * r.fb.h);
+  size_t clip_bytes;
+  if (!npdf_size_mul((size_t)r.fb.w, (size_t)r.fb.h, &clip_bytes)) {
+    free(r.fb.pixels);
+    npdf_path_clear(&r.path);
+    return 0;
+  }
+  r.clip_mask = (uint8_t *)malloc(clip_bytes);
   if (!r.clip_mask) {
     free(r.fb.pixels);
     npdf_path_clear(&r.path);
     return 0;
   }
-  memset(r.clip_mask, 1, (size_t)r.fb.w * r.fb.h);
+  memset(r.clip_mask, 1, clip_bytes);
 
   const npdf_value *contents = npdf_value_dict_get_const(page_dict, "Contents");
   if (contents) {
     if (contents->kind == NPDF_VALUE_STREAM) {
       npdf_decoded_stream dec = npdf_document_decode_stream(doc, contents, 0, 0);
       if (dec.success && dec.size > 0) {
-        npdf_render_process(&r, dec.data, dec.size, r.resources);
+        npdf_render_process(&r, dec.data, dec.size, r.resources, 0);
       }
       npdf_decoded_stream_destroy(&dec);
     } else if (contents->kind == NPDF_VALUE_REFERENCE) {
@@ -558,7 +582,7 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
             doc, &co.value, contents->as.ref.object_number,
             contents->as.ref.generation);
         if (dec.success && dec.size > 0) {
-          npdf_render_process(&r, dec.data, dec.size, r.resources);
+          npdf_render_process(&r, dec.data, dec.size, r.resources, 0);
         }
         npdf_decoded_stream_destroy(&dec);
       }
@@ -575,7 +599,7 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
               doc, &co.value, item->as.ref.object_number,
               item->as.ref.generation);
           if (dec.success && dec.size > 0) {
-            npdf_render_process(&r, dec.data, dec.size, r.resources);
+            npdf_render_process(&r, dec.data, dec.size, r.resources, 0);
           }
           npdf_decoded_stream_destroy(&dec);
         }
@@ -587,7 +611,11 @@ int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
   *out = r.fb.pixels;
   *out_width = r.fb.w;
   *out_height = r.fb.h;
-  *out_size = (size_t)r.fb.w * r.fb.h * 3;
+  size_t out_bytes;
+  if (!npdf_size_mul3((size_t)r.fb.w, (size_t)r.fb.h, 3, &out_bytes)) {
+    out_bytes = 0;
+  }
+  *out_size = out_bytes;
   npdf_path_clear(&r.path);
   npdf_render_text_clear_font(&r);
   free(r.clip_mask);
@@ -606,12 +634,19 @@ static void npdf_render_draw_image(npdf_renderer *r, const npdf_value *xo) {
       h_v->kind != NPDF_VALUE_NUMBER) {
     return;
   }
-  uint32_t iw = (uint32_t)npdf_value_as_integer(w_v);
-  uint32_t ih = (uint32_t)npdf_value_as_integer(h_v);
-  int bpc = bpc_v && bpc_v->kind == NPDF_VALUE_NUMBER
-                ? (int)npdf_value_as_integer(bpc_v)
-                : 8;
-  if (iw == 0 || ih == 0 || iw * ih > 50000000UL) return;
+  int64_t iw64, ih64;
+  if (!npdf_double_to_int64(npdf_value_as_real(w_v), &iw64) ||
+      !npdf_double_to_int64(npdf_value_as_real(h_v), &ih64) ||
+      iw64 <= 0 || ih64 <= 0 || iw64 > (int64_t)UINT32_MAX ||
+      ih64 > (int64_t)UINT32_MAX) {
+    return;
+  }
+  uint32_t iw = (uint32_t)iw64;
+  uint32_t ih = (uint32_t)ih64;
+  int64_t bpc = bpc_v && bpc_v->kind == NPDF_VALUE_NUMBER
+                    ? npdf_value_as_integer(bpc_v)
+                    : 8;
+  if (iw == 0 || ih == 0 || (int64_t)iw * ih > 50000000) return;
   const npdf_value *cs = npdf_value_dict_get_const(dict, "ColorSpace");
   const char *csn = NULL;
   if (cs && cs->kind == NPDF_VALUE_NAME) csn = npdf_value_name(cs);
@@ -622,8 +657,12 @@ static void npdf_render_draw_image(npdf_renderer *r, const npdf_value *xo) {
     channels = 4;
   }
   if (bpc != 8) return; /* only 8-bit images for now */
+  size_t need = 0;
+  if (!npdf_size_mul3((size_t)iw, (size_t)ih, (size_t)channels, &need)) {
+    return;
+  }
   npdf_decoded_stream dec = npdf_document_decode_stream(r->doc, xo, 0, 0);
-  if (!dec.success || dec.size < (size_t)iw * ih * channels) {
+  if (!dec.success || dec.size < need) {
     npdf_decoded_stream_destroy(&dec);
     return;
   }
@@ -724,7 +763,7 @@ static void npdf_render_draw_xobject(npdf_renderer *r, const char *name,
       if (form_res && form_res->kind == NPDF_VALUE_DICT) active_res = form_res;
       npdf_decoded_stream dec = npdf_document_decode_stream(r->doc, &xobj, 0, 0);
       if (dec.success && dec.size > 0) {
-        npdf_render_process(r, dec.data, dec.size, active_res);
+        npdf_render_process(r, dec.data, dec.size, active_res, depth + 1);
       }
       npdf_decoded_stream_destroy(&dec);
     }
@@ -961,7 +1000,7 @@ static void npdf_render_show_text(npdf_renderer *r, const uint8_t *str,
 
 static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
                                size_t content_size,
-                               const npdf_value *resources) {
+                               const npdf_value *resources, int depth) {
   npdf_parser p;
   npdf_parser_init(&p, content, content_size);
 
@@ -1037,7 +1076,7 @@ static int npdf_render_process(npdf_renderer *r, const uint8_t *content,
 
       if (ol == 2 && memcmp(op, "Do", 2) == 0) {
         if (pending_xobj[0]) {
-          npdf_render_draw_xobject(r, pending_xobj, resources, 0);
+          npdf_render_draw_xobject(r, pending_xobj, resources, depth + 1);
         }
       } else if (ol == 2 && memcmp(op, "BT", 2) == 0) {
         in_text = 1;

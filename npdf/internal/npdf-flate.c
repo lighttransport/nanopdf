@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-safemath.h"
 #include "miniz.h"
 
 #define NPDF_FLATE_MAX_DECODED_SIZE (256 * 1024 * 1024)
@@ -23,7 +24,13 @@ int npdf_flate_inflate(const uint8_t *data, size_t size, uint8_t **out,
   }
 
   /* One-shot mz_uncompress with a growing destination buffer. */
-  size_t capacity = size < 4096 ? 4096 : size * 2;
+  size_t capacity;
+  if (!npdf_size_mul(size, 2, &capacity)) {
+    return 0;
+  }
+  if (capacity < 4096) {
+    capacity = 4096;
+  }
   if (capacity > NPDF_FLATE_MAX_DECODED_SIZE) {
     capacity = NPDF_FLATE_MAX_DECODED_SIZE;
   }

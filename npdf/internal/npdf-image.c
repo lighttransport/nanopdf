@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "npdf-content.h"
+#include "npdf-safemath.h"
 
 typedef enum {
   CS_DEVICE_GRAY = 1,
@@ -157,11 +158,13 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
     }
   }
 
-  size_t samples = (size_t)width * (size_t)height;
-  if (samples == 0 || samples > 100000000UL) {
+  size_t samples;
+  size_t out_size;
+  if (!npdf_size_mul((size_t)width, (size_t)height, &samples) ||
+      samples == 0 || samples > 100000000UL ||
+      !npdf_size_mul3(samples, 3, 1, &out_size)) {
     return 0;
   }
-  size_t out_size = samples * 3;
   uint8_t *rgb = (uint8_t *)malloc(out_size);
   if (!rgb) {
     return 0;
@@ -222,8 +225,26 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
       uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
       rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = val;
     }
+  } else if (bits == 16) {
+    /* 16-bit big-endian single-component samples. */
+    if (raw_size < samples * 2) {
+      free(rgb);
+      return 0;
+    }
+    for (size_t i = 0; i < samples; ++i) {
+      int sample = (raw[i * 2] << 8) | raw[i * 2 + 1];
+      double v = sample / 65535.0;
+      double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
+      uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
+      rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = val;
+    }
   } else {
-    /* 2/4/16 bits: packed single-component samples */
+    /* 2/4 bits: packed single-component samples */
+    if (bits != 2 && bits != 4) {
+      /* Unsupported bit depth; fail closed instead of decoding garbage. */
+      free(rgb);
+      return 0;
+    }
     int samples_per_byte = 8 / bits;
     for (size_t i = 0; i < samples; ++i) {
       size_t byte = i / samples_per_byte;

@@ -21,7 +21,11 @@ typedef struct {
   const uint8_t *data;
   size_t size;
   size_t pos;
+  /* Recursion depth guard for nested arrays/dictionaries (DoS defense). */
+  unsigned depth;
 } npdf_parser;
+
+#define NPDF_MAX_PARSE_DEPTH 64
 
 void npdf_parser_init(npdf_parser *p, const uint8_t *data, size_t size);
 

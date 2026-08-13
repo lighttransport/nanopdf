@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-safemath.h"
+
+static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out);
+
 static int npdf_is_whitespace_char(uint8_t c) {
   return c == ' ' || c == '\r' || c == '\n' || c == '\t' || c == '\f' ||
          c == '\0';
@@ -28,6 +32,7 @@ void npdf_parser_init(npdf_parser *p, const uint8_t *data, size_t size) {
   p->data = data;
   p->size = size;
   p->pos = 0;
+  p->depth = 0;
 }
 
 int npdf_parser_read(npdf_parser *p, uint8_t *ch) {
@@ -432,7 +437,13 @@ int npdf_parse_number(npdf_parser *p, npdf_value *out) {
 
   double value = strtod(token, NULL);
   if (is_integer) {
-    npdf_value_set_integer(out, (int64_t)value);
+    int64_t iv;
+    if (!npdf_double_to_int64(value, &iv)) {
+      /* Out-of-range integer token: saturate instead of invoking UB
+       * float->int conversion (traps in WASM). */
+      iv = (value < 0.0) ? INT64_MIN : INT64_MAX;
+    }
+    npdf_value_set_integer(out, iv);
   } else {
     npdf_value_set_real(out, value);
   }
@@ -636,19 +647,21 @@ int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
 
   size_t length = 0;
   if (length_val->kind == NPDF_VALUE_NUMBER) {
-    double l = npdf_value_as_real(length_val);
-    if (l < 0) {
+    if (!npdf_double_to_size_t(npdf_value_as_real(length_val), &length)) {
+      /* Negative, NaN, Inf, or beyond size_t: reject. */
       return 0;
     }
-    length = (size_t)l;
   } else if (length_val->kind == NPDF_VALUE_REFERENCE) {
-    /* Indirect Length: scan forward for "endstream" to find the real size. */
+    /* Indirect Length: scan forward for "endstream" to find the real size.
+     * Bound the scan so a pathological number of indirect-length streams
+     * cannot cause quadratic CPU work. */
     size_t stream_start = p->pos;
     size_t remaining = p->size - stream_start;
     const char *endstream_kw = "endstream";
     const size_t endstream_len = 9;
+    const size_t max_scan = (remaining < (64u << 20)) ? remaining : (64u << 20);
 
-    for (size_t i = 0; i + endstream_len <= remaining; ++i) {
+    for (size_t i = 0; i + endstream_len <= max_scan; ++i) {
       if (memcmp(p->data + stream_start + i, endstream_kw, endstream_len) == 0) {
         if (i > 0) {
           uint8_t before = p->data[stream_start + i - 1];
@@ -704,7 +717,17 @@ int npdf_parse_object(npdf_parser *p, npdf_value *out) {
   if (!out) {
     return 0;
   }
+  if (p->depth >= NPDF_MAX_PARSE_DEPTH) {
+    /* Deeply nested attacker input must fail instead of exhausting the stack. */
+    return 0;
+  }
+  p->depth++;
+  int rc = npdf_parse_object_impl(p, out);
+  p->depth--;
+  return rc;
+}
 
+static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out) {
   if (!npdf_parser_skip_whitespace(p)) {
     return 0;
   }

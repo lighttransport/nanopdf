@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-safemath.h"
+
 struct npdf_stream {
   const uint8_t *data;
   size_t length;
@@ -73,8 +75,12 @@ int npdf_stream_seek_cur(npdf_stream *s, int64_t offset) {
 }
 
 size_t npdf_stream_read(npdf_stream *s, uint8_t *dst, size_t len) {
+  size_t end;
+  if (!npdf_size_add(s->pos, len, &end)) {
+    end = SIZE_MAX;
+  }
   size_t actual = len;
-  if (s->pos + actual > s->length) {
+  if (end > s->length) {
     actual = s->length - s->pos;
   }
   if (actual > 0 && dst) {
@@ -85,14 +91,14 @@ size_t npdf_stream_read(npdf_stream *s, uint8_t *dst, size_t len) {
 }
 
 int npdf_stream_read1(npdf_stream *s, uint8_t *ret) {
-  if (s->pos + 1 > s->length) return 0;
+  if (s->pos >= s->length) return 0;
   *ret = s->data[s->pos];
   s->pos += 1;
   return 1;
 }
 
 int npdf_stream_read2(npdf_stream *s, uint16_t *ret) {
-  if (s->pos + 2 > s->length) return 0;
+  if (s->length < 2 || s->pos > s->length - 2) return 0;
   uint16_t val;
   memcpy(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap2(&val);
@@ -102,7 +108,7 @@ int npdf_stream_read2(npdf_stream *s, uint16_t *ret) {
 }
 
 int npdf_stream_read4(npdf_stream *s, uint32_t *ret) {
-  if (s->pos + 4 > s->length) return 0;
+  if (s->length < 4 || s->pos > s->length - 4) return 0;
   uint32_t val;
   memcpy(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap4(&val);
@@ -112,7 +118,7 @@ int npdf_stream_read4(npdf_stream *s, uint32_t *ret) {
 }
 
 int npdf_stream_read8(npdf_stream *s, uint64_t *ret) {
-  if (s->pos + 8 > s->length) return 0;
+  if (s->length < 8 || s->pos > s->length - 8) return 0;
   uint64_t val;
   memcpy(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap8(&val);
