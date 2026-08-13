@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "npdf-flate.h"
+#include "npdf-safemath.h"
 
 #define K_MAX_DECODED_SIZE (256 * 1024 * 1024)
 
@@ -44,7 +45,11 @@ npdf_decode_result npdf_decode_ascii85(const uint8_t *data, size_t size,
                                        const npdf_decode_params *params) {
   (void)params;
   uint8_t *output = NULL;
-  size_t cap = size * 4 / 5;
+  size_t cap;
+  if (!npdf_size_mul(size, 4, &cap)) {
+    return make_result(NULL, 0, 0, "out of memory");
+  }
+  cap = cap / 5;
   if (cap < 16) cap = 16;
   output = (uint8_t *)malloc(cap);
   if (!output) {
@@ -201,7 +206,10 @@ npdf_decode_result npdf_decode_runlength(const uint8_t *data, size_t size,
                                          const npdf_decode_params *params) {
   (void)params;
   uint8_t *output = NULL;
-  size_t cap = size * 2;
+  size_t cap;
+  if (!npdf_size_mul(size, 2, &cap)) {
+    return make_result(NULL, 0, 0, "out of memory");
+  }
   if (cap < 16) cap = 16;
   output = (uint8_t *)malloc(cap);
   if (!output) {
@@ -223,6 +231,10 @@ npdf_decode_result npdf_decode_runlength(const uint8_t *data, size_t size,
         return make_result(NULL, 0, 0, "RunLengthDecode: Unexpected end of data");
       }
       while (out_pos + count > cap) {
+        if (cap >= K_MAX_DECODED_SIZE) {
+          free(output);
+          return make_result(NULL, 0, 0, "RunLengthDecode: output exceeds size limit");
+        }
         cap = cap * 2;
         uint8_t *tmp = (uint8_t *)realloc(output, cap);
         if (!tmp) { free(output); return make_result(NULL, 0, 0, "out of memory"); }
@@ -239,6 +251,10 @@ npdf_decode_result npdf_decode_runlength(const uint8_t *data, size_t size,
       uint8_t byte = data[pos++];
       size_t count = 257 - length;
       while (out_pos + count > cap) {
+        if (cap >= K_MAX_DECODED_SIZE) {
+          free(output);
+          return make_result(NULL, 0, 0, "RunLengthDecode: output exceeds size limit");
+        }
         cap = cap * 2;
         uint8_t *tmp = (uint8_t *)realloc(output, cap);
         if (!tmp) { free(output); return make_result(NULL, 0, 0, "out of memory"); }

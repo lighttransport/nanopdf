@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "npdf-content.h"
+#include "npdf-safemath.h"
 
 /* ------------------------------------------------------------------ */
 /* WinAnsi (Code Page 1252) high bytes -> UTF-8                        */
@@ -105,8 +106,11 @@ static int npdf_cmap_add(npdf_cmap *cm, uint32_t code, int code_len,
                          uint32_t dst) {
   if (cm->count >= cm->cap) {
     size_t nc = cm->cap ? cm->cap * 2 : 64;
-    npdf_cmap_entry *ne =
-        (npdf_cmap_entry *)realloc(cm->entries, nc * sizeof(npdf_cmap_entry));
+    size_t bytes;
+    if (nc < cm->cap || !npdf_size_mul(nc, sizeof(npdf_cmap_entry), &bytes)) {
+      return 0;
+    }
+    npdf_cmap_entry *ne = (npdf_cmap_entry *)realloc(cm->entries, bytes);
     if (!ne) return 0;
     cm->entries = ne;
     cm->cap = nc;
@@ -219,12 +223,22 @@ static int npdf_cmap_parse(npdf_cmap *cm, const uint8_t *data, size_t size) {
       } else if (in_bfrange) {
         /* <lo> <hi> <dst> or <lo> <hi> [<d1> <d2> ...] */
         if (p >= end) break;
+        /* Guard against 32-bit wrap (hi == UINT32_MAX), huge ranges, and
+         * malformed lo > hi (which would make (hi - lo + 1) wrap huge). */
+        size_t range;
+        if (v2 < v1 ||
+            !npdf_size_add((size_t)v2 - (size_t)v1, 1, &range) ||
+            range > 0x10000) {
+          continue;
+        }
         if (*p == '[') {
           p++;
-          uint32_t *dsts = (uint32_t *)malloc((size_t)(v2 - v1 + 1) * sizeof(uint32_t));
+          size_t bytes;
+          if (!npdf_size_mul(range, sizeof(uint32_t), &bytes)) continue;
+          uint32_t *dsts = (uint32_t *)malloc(bytes);
           if (!dsts) return 0;
           size_t ndst = 0;
-          size_t dst_cap = (size_t)(v2 - v1 + 1);
+          size_t dst_cap = range;
           while (p < end && *p != ']') {
             while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
             if (p >= end) break;
@@ -241,8 +255,8 @@ static int npdf_cmap_parse(npdf_cmap *cm, const uint8_t *data, size_t size) {
           }
           while (p < end && *p != ']') p++;
           if (p < end) p++;
-          for (uint32_t c = v1; c <= v2 && (size_t)(c - v1) < ndst; ++c) {
-            npdf_cmap_add(cm, c, (int)blen, dsts[c - v1]);
+          for (uint64_t c = v1; c <= (uint64_t)v2 && (c - v1) < ndst; ++c) {
+            npdf_cmap_add(cm, (uint32_t)c, (int)blen, dsts[c - v1]);
           }
           free(dsts);
         } else if (*p == '<') {
@@ -254,8 +268,8 @@ static int npdf_cmap_parse(npdf_cmap *cm, const uint8_t *data, size_t size) {
           p++;
           if (dhex < 4) continue;
           uint32_t base = npdf_hex_to_uint(ds, 4);
-          for (uint32_t c = v1; c <= v2; ++c) {
-            npdf_cmap_add(cm, c, (int)blen, base + (c - v1));
+          for (uint64_t c = v1; c <= (uint64_t)v2; ++c) {
+            npdf_cmap_add(cm, (uint32_t)c, (int)blen, base + (uint32_t)(c - v1));
           }
         }
       }
@@ -419,9 +433,19 @@ typedef struct {
 } npdf_text_state;
 
 static int npdf_text_append(npdf_text_state *st, const char *s, size_t n) {
-  if (st->out_len + n + 1 > st->out_cap) {
-    size_t nc = st->out_cap ? st->out_cap * 2 : 256;
-    while (nc < st->out_len + n + 1) nc *= 2;
+  size_t need;
+  if (!npdf_size_add(st->out_len, n, &need) || !npdf_size_add(need, 1, &need)) {
+    return 0;
+  }
+  if (need > st->out_cap) {
+    size_t nc = st->out_cap ? st->out_cap : 256;
+    while (nc < need) {
+      size_t d;
+      if (!npdf_size_mul(nc, 2, &d)) {
+        return 0;
+      }
+      nc = d;
+    }
     char *tmp = (char *)realloc(st->out, nc);
     if (!tmp) return 0;
     st->out = tmp;
@@ -471,8 +495,13 @@ static int npdf_text_show(npdf_text_state *st, const uint8_t *str, size_t len) {
   /* record a position-aware run if any text was produced */
   if (st->out_len > start_len) {
     if (st->run_count >= st->run_cap) {
-      uint32_t nc = st->run_cap ? st->run_cap * 2 : 32;
-      npdf_text_run *tmp = (npdf_text_run *)realloc(st->runs, (size_t)nc * sizeof(npdf_text_run));
+      size_t nc = st->run_cap ? st->run_cap * 2 : 32;
+      size_t bytes;
+      if (nc < st->run_cap || nc > UINT32_MAX ||
+          !npdf_size_mul(nc, sizeof(npdf_text_run), &bytes)) {
+        return 0;
+      }
+      npdf_text_run *tmp = (npdf_text_run *)realloc(st->runs, bytes);
       if (tmp) {
         st->runs = tmp;
         st->run_cap = nc;

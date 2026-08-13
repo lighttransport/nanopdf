@@ -20,6 +20,7 @@
 
 #include "npdf-cff-data.h"
 #include "npdf-glyphnames.h"
+#include "npdf-safemath.h"
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
@@ -505,9 +506,11 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
   if (uni_count == 0) return npdf_cff_wrap_opentype(cff_data, cff_size, out_size);
 
   /* Sort by code point; drop duplicate code points (keep first GID). */
-  npdf_uni_gid *sorted = (npdf_uni_gid *)malloc(uni_count * sizeof(*sorted));
+  size_t sorted_bytes;
+  if (!npdf_size_mul(uni_count, sizeof(npdf_uni_gid), &sorted_bytes)) return NULL;
+  npdf_uni_gid *sorted = (npdf_uni_gid *)malloc(sorted_bytes);
   if (!sorted) return NULL;
-  memcpy(sorted, uni_to_gid, uni_count * sizeof(*sorted));
+  memcpy(sorted, uni_to_gid, sorted_bytes);
   /* insertion sort (uni_count is small; glyph tables are modest) */
   for (size_t i = 1; i < uni_count; ++i) {
     npdf_uni_gid k = sorted[i];
@@ -526,7 +529,12 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
 
   /* Merge into contiguous format-12 groups. */
   struct group { uint32_t start, end, start_gid; };
-  struct group *groups = (struct group *)malloc(m * sizeof(*groups));
+  size_t group_bytes;
+  if (!npdf_size_mul(m, sizeof(struct group), &group_bytes)) {
+    free(sorted);
+    return NULL;
+  }
+  struct group *groups = (struct group *)malloc(group_bytes);
   if (!groups) { free(sorted); return NULL; }
   size_t ng = 0;
   for (size_t i = 0; i < m; ++i) {

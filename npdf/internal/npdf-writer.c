@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "npdf-document.h"
+#include "npdf-safemath.h"
 #include "stb_truetype.h"
 
 typedef struct {
@@ -234,10 +235,23 @@ int npdf_writer_write(npdf_writer *w, uint8_t **out_data, size_t *out_size) {
 
   size_t F = w->font_count;
   size_t P = w->page_count;
-  size_t info_obj = 2 + 3 * F + 2 * P + 1;
+  size_t info_obj;
+  {
+    size_t f_objs, p_objs;
+    if (!npdf_size_mul(3, F, &f_objs) || !npdf_size_mul(2, P, &p_objs) ||
+        !npdf_size_add(f_objs, p_objs, &info_obj) ||
+        !npdf_size_add(info_obj, 2, &info_obj) ||
+        !npdf_size_add(info_obj, 1, &info_obj)) {
+      return 0;
+    }
+  }
   size_t total_objs = info_obj;
   /* offsets for xref (objects 1..info_obj) */
-  size_t *offsets = (size_t *)malloc(total_objs * sizeof(size_t));
+  size_t obytes;
+  if (!npdf_size_mul(total_objs, sizeof(size_t), &obytes)) {
+    return 0;
+  }
+  size_t *offsets = (size_t *)malloc(obytes);
   if (!offsets) return 0;
 
   w->size = 0;
@@ -601,20 +615,29 @@ int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
 
   size_t P = w->page_count;
   size_t F = w->font_count;
-  /* new objects per page: page dict + content stream */
-  size_t new_page_objs = 2 * P;
-  size_t new_font_objs = F * 3; /* font dict + descriptor + FontFile2 */
-  size_t new_total = new_page_objs + new_font_objs;
-  if (new_total == 0) return 0;
-
-  uint32_t *new_objs = (uint32_t *)malloc(new_total * sizeof(uint32_t));
-  size_t *offsets = (size_t *)malloc(new_total * sizeof(size_t));
-  if (!new_objs || !offsets) {
-    free(new_objs);
-    free(offsets);
+  size_t new_page_objs, new_font_objs, new_total;
+  if (!npdf_size_mul(2, P, &new_page_objs) ||
+      !npdf_size_mul(3, F, &new_font_objs) ||
+      !npdf_size_add(new_page_objs, new_font_objs, &new_total)) {
     return 0;
   }
-  for (size_t i = 0; i < new_total; ++i) new_objs[i] = w->next_obj_id + (uint32_t)i;
+  if (new_total == 0) return 0;
+
+  size_t ubytes, sbytes, pbytes;
+  if (!npdf_size_mul(new_total, sizeof(uint32_t), &ubytes) ||
+      !npdf_size_mul(new_total, sizeof(size_t), &sbytes) ||
+      !npdf_size_mul(P, sizeof(uint32_t), &pbytes)) {
+    return 0;
+  }
+  uint32_t *new_objs = (uint32_t *)malloc(ubytes);
+  size_t *offsets = (size_t *)malloc(sbytes);
+  uint32_t *page_objs = (uint32_t *)malloc(pbytes);
+  if (!new_objs || !offsets || !page_objs) {
+    free(new_objs);
+    free(offsets);
+    free(page_objs);
+    return 0;
+  }
 
   /* Write the incremental payload into the temp buffer. */
   w->size = 0;
@@ -652,12 +675,6 @@ int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
   }
 
   /* page objects + content streams */
-  uint32_t *page_objs = (uint32_t *)malloc(P * sizeof(uint32_t));
-  if (!page_objs) {
-    free(new_objs);
-    free(offsets);
-    return 0;
-  }
   for (size_t i = 0; i < P; ++i) {
     uint32_t page_obj = new_objs[obj_idx];
     uint32_t content_obj = new_objs[obj_idx + 1];
@@ -719,7 +736,6 @@ int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
   }
   w_printf(w, " /Prev %zu >>\n", w->prev_xref_offset);
   w_printf(w, "startxref\n%zu\n%%%%EOF\n", xref_offset);
-
   /* Assemble: original + update. */
   size_t update_len = w->size - body_start;
   size_t total = w->existing_size + update_len;

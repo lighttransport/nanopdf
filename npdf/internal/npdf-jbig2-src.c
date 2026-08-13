@@ -1,5 +1,6 @@
 #include "nanopdf_jbig2.h"
 #include "nanopdf_image_decoder.h"
+#include "npdf-safemath.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -82,6 +83,10 @@ static int jbig2_segment_table_add(
   }
   if (table->count >= table->capacity) {
     new_capacity = table->capacity == 0 ? 8u : table->capacity * 2u;
+    if (new_capacity < table->capacity ||
+        new_capacity > SIZE_MAX / sizeof(resized[0])) {
+      return 0;
+    }
     resized = (nanopdf_jbig2_segment*)nanopdf__allocator_realloc(
         &context->allocator, table->segments, new_capacity * sizeof(resized[0]));
     if (!resized) {
@@ -1058,7 +1063,10 @@ int nanopdf_jbig2_image_expand(
     return 0;
   }
   old_bytes = (size_t)image->stride * (size_t)image->height;
-  new_bytes = (size_t)image->stride * (size_t)height;
+  if (!npdf_size_mul((size_t)image->stride, (size_t)height, &new_bytes) ||
+      new_bytes < old_bytes) {
+    return 0;
+  }
   resized = (uint8_t*)nanopdf__allocator_realloc(&context->allocator, image->data, new_bytes);
   if (!resized) {
     return 0;
@@ -1151,7 +1159,14 @@ static int grow_image_array(
   }
   new_capacity = *capacity == 0 ? 4 : *capacity * 2;
   while (new_capacity < required) {
-    new_capacity *= 2;
+    size_t doubled = new_capacity * 2;
+    if (doubled < new_capacity) {
+      return 0;
+    }
+    new_capacity = doubled;
+  }
+  if (new_capacity > SIZE_MAX / sizeof((*images)[0])) {
+    return 0;
   }
   resized = (nanopdf_jbig2_image*)nanopdf__allocator_realloc(
       &context->allocator, *images, new_capacity * sizeof((*images)[0]));

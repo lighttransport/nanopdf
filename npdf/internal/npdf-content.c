@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-safemath.h"
+
 static int npdf_ctok_is_ws(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
 }
@@ -35,14 +37,36 @@ static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
                                 double num, uint8_t *str, size_t str_len) {
   if (t->elem_count >= t->elem_cap) {
     size_t new_cap = t->elem_cap ? t->elem_cap * 2 : 8;
-    npdf_ctok_kind *nk = (npdf_ctok_kind *)realloc(t->elem_kind, new_cap * sizeof(npdf_ctok_kind));
-    double *nn = (double *)realloc(t->elem_num, new_cap * sizeof(double));
-    uint8_t **ns = (uint8_t **)realloc(t->elem_str, new_cap * sizeof(uint8_t *));
-    size_t *nl = (size_t *)realloc(t->elem_str_len, new_cap * sizeof(size_t));
-    if (!nk || !nn || !ns || !nl) {
-      free(nk); free(nn); free(ns); free(nl);
+    size_t kb, nb, sb, lb;
+    if (new_cap < t->elem_cap ||
+        !npdf_size_mul(new_cap, sizeof(npdf_ctok_kind), &kb) ||
+        !npdf_size_mul(new_cap, sizeof(double), &nb) ||
+        !npdf_size_mul(new_cap, sizeof(uint8_t *), &sb) ||
+        !npdf_size_mul(new_cap, sizeof(size_t), &lb)) {
       return 0;
     }
+    /* Allocate all four before touching the token so a partial OOM leaves the
+     * token untouched (realloc would free old blocks before we know all four
+     * succeeded, leaving dangling pointers). */
+    npdf_ctok_kind *nk = (npdf_ctok_kind *)malloc(kb);
+    double *nn = (double *)malloc(nb);
+    uint8_t **ns = (uint8_t **)malloc(sb);
+    size_t *nl = (size_t *)malloc(lb);
+    if (!nk || !nn || !ns || !nl) {
+      free(nk);
+      free(nn);
+      free(ns);
+      free(nl);
+      return 0;
+    }
+    memcpy(nk, t->elem_kind, t->elem_count * sizeof(npdf_ctok_kind));
+    memcpy(nn, t->elem_num, t->elem_count * sizeof(double));
+    memcpy(ns, t->elem_str, t->elem_count * sizeof(uint8_t *));
+    memcpy(nl, t->elem_str_len, t->elem_count * sizeof(size_t));
+    free(t->elem_kind);
+    free(t->elem_num);
+    free(t->elem_str);
+    free(t->elem_str_len);
     t->elem_kind = nk;
     t->elem_num = nn;
     t->elem_str = ns;
@@ -467,7 +491,15 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
     out->kind = NPDF_CTOK_NUMBER;
     out->number = npdf_value_as_real(&num);
     out->is_integer = num.is_integer;
-    out->integer = num.is_integer ? num.as.integer : (int64_t)num.as.real;
+    if (num.is_integer) {
+      out->integer = num.as.integer;
+    } else {
+      int64_t iv;
+      if (!npdf_double_to_int64(num.as.real, &iv)) {
+        iv = (num.as.real < 0.0) ? INT64_MIN : INT64_MAX;
+      }
+      out->integer = iv;
+    }
     npdf_value_destroy(&num);
     return 1;
   }

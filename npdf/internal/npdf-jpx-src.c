@@ -2089,6 +2089,10 @@ static int jpx_codeblock_add_pass_length(
   }
   if (codeblock->pass_length_count == codeblock->pass_length_capacity) {
     new_capacity = codeblock->pass_length_capacity == 0 ? 4u : codeblock->pass_length_capacity * 2u;
+    if (new_capacity < codeblock->pass_length_capacity ||
+        new_capacity > SIZE_MAX / sizeof(int)) {
+      return 0;
+    }
     lengths = (int*)nanopdf__allocator_realloc(
         &context->allocator, codeblock->pass_lengths, sizeof(int) * new_capacity);
     if (!lengths) {
