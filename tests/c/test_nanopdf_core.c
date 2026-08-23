@@ -267,7 +267,8 @@ int main(int argc, char **argv) {
   test_content_name_inline_and_long_fallback();
   test_flate_fast_path_and_failure_cleanup();
   const char *pdf_path =
-      argc > 1 ? argv[1] : "data/checkerboard.pdf";
+      argc > 1 ? argv[1] :
+      "tests/fixtures/visual/synthetic_text_search_selection.pdf";
 
   uint8_t *data = NULL;
   size_t size = 0;

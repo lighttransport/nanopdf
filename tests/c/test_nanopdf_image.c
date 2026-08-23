@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_nanopdf_image.c — image XObject extraction smoke test.
  *
- * Extracts images from dcsdd page 0 and verifies the DCT image decodes to the
- * known dimensions with plausible pixels (the figure is dark with a bright
- * region at pixel (540,540) = RGB(204,170,124), matching the reference).
+ * Extracts the transformed image XObjects from the tracked synthetic visual
+ * fixture and verifies their decoded dimensions and representative pixels.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +35,8 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
 }
 
 int main(int argc, char **argv) {
-  const char *path = argc > 1 ? argv[1] : "data/dcsdd.pdf";
+  const char *path = argc > 1 ? argv[1] :
+      "tests/fixtures/visual/test_image_transform.pdf";
   uint8_t *data = NULL;
   size_t size = 0;
   if (!read_file(path, &data, &size)) {
@@ -55,26 +55,19 @@ int main(int argc, char **argv) {
   uint32_t n = 0;
   CHECK(npdf_page_collect_images(doc, &page, &imgs, &n));
   printf("images on page 0: %u\n", n);
-  CHECK(n >= 1);
+  CHECK(n == 4);
   if (n >= 1) {
     npdf_image *im = &imgs[0];
     printf("first image: %ux%u bpc=%d cs=%s pixels=%zu\n", im->width,
            im->height, im->bits_per_component, im->colorspace ? im->colorspace : "-",
            im->pixel_size);
-    CHECK(im->pixel_size > 0);
-    if (im->pixel_size > 0 && im->width >= 540 && im->height >= 540) {
-      /* DCT figure: pixel (540,540) is RGB(204,170,124). */
-      size_t off = ((size_t)540 * im->width + 540) * 3;
-      if (off + 2 < im->pixel_size) {
-        printf("pixel(540,540) = %d,%d,%d\n", im->pixels[off], im->pixels[off + 1],
-               im->pixels[off + 2]);
-        CHECK(im->pixels[off] > 150 && im->pixels[off + 1] > 120 &&
-              im->pixels[off + 2] > 80,
-              "expected a bright pixel at (540,540)");
-      }
-      /* top-left region is near-black */
-      CHECK(im->pixels[0] < 16 && im->pixels[1] < 16 && im->pixels[2] < 16,
-            "expected near-black top-left");
+    CHECK(im->width == 4 && im->height == 4);
+    CHECK(im->pixel_size == 4u * 4u * 3u);
+    if (im->pixel_size >= 6) {
+      CHECK(im->pixels[0] == 255 && im->pixels[1] == 0 && im->pixels[2] == 0,
+            "expected red first pixel");
+      CHECK(im->pixels[3] == 0 && im->pixels[4] == 255 && im->pixels[5] == 0,
+            "expected green second pixel");
     }
     for (uint32_t i = 0; i < n; ++i) {
       npdf_image_destroy(&imgs[i]);

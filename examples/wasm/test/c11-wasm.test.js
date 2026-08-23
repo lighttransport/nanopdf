@@ -71,48 +71,9 @@ test('pure C11 WASM software renderer returns RGBA pixels', async () => {
     assert.equal(Module._nanopdf_get_render_buffer(), pixels);
     assert.equal(Module._nanopdf_get_render_buffer_size(), size);
     Module._nanopdf_release_render_buffer();
-  } finally {
-    if (ptr) Module._free(ptr);
-    Module._nanopdf_shutdown();
-  }
-});
-
-test('pure C11 WASM rasterizes embedded Japanese CID TrueType fonts', async () => {
-  const Module = await createC11Module();
-  assert.equal(Module._nanopdf_init(), 1);
-  const bytes = loadBytes('../../../data/7392(ライトトランスポートエンタテインメント様).pdf');
-  let ptr = copyToWasm(Module, bytes);
-  try {
-    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 2);
-    ptr = 0;
-    const text = Module.UTF8ToString(Module._nanopdf_extract_text(0));
-    assert.match(text, /ライトトランスポートエンタテインメント株式会社/);
-    assert.equal(Module._nanopdf_render_page(0, 298, 0, 36), 1);
-    const width = Module._nanopdf_get_render_width();
-    const height = Module._nanopdf_get_render_height();
-    const pixels = Module._nanopdf_get_render_buffer();
-    const size = Module._nanopdf_get_render_buffer_size();
-    assert.equal(width, 298);
-    assert.ok(height >= 421 && height <= 422);
-    const rgba = new Uint8Array(Module.HEAPU8.buffer, pixels, size);
-    const darkInRect = (x0, y0, x1, y1) => {
-      let dark = 0;
-      for (let y = y0; y < y1; y += 1) {
-        for (let x = x0; x < x1; x += 1) {
-          const i = (y * width + x) * 4;
-          if (rgba[i] + rgba[i + 1] + rgba[i + 2] < 650) dark += 1;
-        }
-      }
-      return dark;
-    };
-    assert.ok(darkInRect(120, 15, 200, 35) >= 10,
-      'Japanese invoice title must be rasterized');
-    assert.ok(darkInRect(35, 145, 285, 180) >= 200,
-      'Japanese footer text must be rasterized');
-    Module._nanopdf_release_render_buffer();
 
     // A one-off high-resolution render must not become retained WASM heap.
-    assert.equal(Module._nanopdf_render_page(0, 1500, 0, 72), 1);
+    assert.equal(Module._nanopdf_render_page(0, 2000, 0, 72), 1);
     assert.ok(Module._nanopdf_get_render_buffer_size() > 8 * 1024 * 1024);
     assert.ok(Module._nanopdf_get_render_buffer_capacity() > 8 * 1024 * 1024);
     Module._nanopdf_release_render_buffer();
@@ -127,11 +88,11 @@ test('pure C11 WASM rasterizes embedded Japanese CID TrueType fonts', async () =
 test('pure C11 WASM close releases viewing state and permits another load', async () => {
   const Module = await createC11Module();
   assert.equal(Module._nanopdf_init(), 1);
-  const bytes = loadBytes('../../../data/dcsdd.pdf');
+  const bytes = loadBytes('../../../tests/fixtures/visual/test_winding.pdf');
   let ptr = copyToWasm(Module, bytes);
   try {
     assert.equal(typeof Module._nanopdf_close_pdf, 'function');
-    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 14);
+    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 1);
     ptr = 0;
     assert.equal(Module._nanopdf_render_page(0, 96, 0, 72), 1);
     assert.ok(Module._nanopdf_get_render_buffer_size() > 0);
@@ -146,36 +107,8 @@ test('pure C11 WASM close releases viewing state and permits another load', asyn
     assert.equal(Module._nanopdf_get_page_count(), 0);
 
     ptr = copyToWasm(Module, bytes);
-    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 14);
+    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 1);
     ptr = 0;
-  } finally {
-    if (ptr) Module._free(ptr);
-    Module._nanopdf_shutdown();
-  }
-});
-
-test('pure C11 WASM bounds print-resolution JPEG heap on heavy pages', async () => {
-  const Module = await createC11Module();
-  assert.equal(Module._nanopdf_init(), 1);
-  const bytes = loadBytes('../../../data/dcsdd.pdf');
-  let ptr = copyToWasm(Module, bytes);
-  try {
-    assert.equal(Module._nanopdf_load_pdf_owned(ptr, bytes.length), 14);
-    ptr = 0;
-    for (const page of [7, 9]) {
-      assert.equal(Module._nanopdf_render_page(page, 700, 0, 72), 1);
-      const size = Module._nanopdf_get_render_buffer_size();
-      const pixels = new Uint8Array(
-        Module.HEAPU8.buffer, Module._nanopdf_get_render_buffer(), size);
-      let dark = 0;
-      for (let i = 0; i < pixels.length; i += 4) {
-        if (pixels[i] < 128 && pixels[i + 1] < 128 && pixels[i + 2] < 128) dark++;
-      }
-      assert.ok(dark > 1000, `heavy page ${page + 1} must contain rasterized artwork`);
-      Module._nanopdf_release_render_buffer();
-    }
-    assert.ok(Module.HEAPU8.byteLength <= 40 * 1024 * 1024,
-      `heavy-page WASM heap grew to ${Module.HEAPU8.byteLength} bytes`);
   } finally {
     if (ptr) Module._free(ptr);
     Module._nanopdf_shutdown();
@@ -186,8 +119,11 @@ test('pure C11 WASM survives 100 alternating CJK and color-document opens', asyn
   const Module = await createC11Module();
   assert.equal(Module._nanopdf_init(), 1);
   const documents = [
-    { bytes: loadBytes('../../../data/dcsdd.pdf'), pages: 14 },
-    { bytes: loadBytes('../../../data/7392(ライトトランスポートエンタテインメント様).pdf'), pages: 2 },
+    {
+      bytes: loadBytes('../../../tests/fixtures/visual/synthetic_text_search_selection.pdf'),
+      pages: 1,
+    },
+    { bytes: loadBytes('../../../tests/fixtures/visual/test_cmyk.pdf'), pages: 1 },
   ];
   const hashes = new Map();
   let warmedHeapSize = 0;

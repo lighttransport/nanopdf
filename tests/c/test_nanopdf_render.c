@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_nanopdf_render.c — page rasterizer smoke test.
  *
- * Renders checkerboard.pdf (a vector checkerboard) and verifies the result is
- * a checkerboard: roughly 50% black, regular alternation along both axes.
+ * Renders the tracked synthetic winding-rule fixture and verifies that vector
+ * fills reach the RGB and RGBA raster paths with stable coverage.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +36,8 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
 }
 
 int main(int argc, char **argv) {
-  const char *path = argc > 1 ? argv[1] : "data/checkerboard.pdf";
+  const char *path = argc > 1 ? argv[1] :
+      "tests/fixtures/visual/test_winding.pdf";
   uint8_t *data = NULL;
   size_t size = 0;
   if (!read_file(path, &data, &size)) {
@@ -60,16 +61,16 @@ int main(int argc, char **argv) {
     CHECK(px_size == (size_t)w * h * 3, "pixel buffer size mismatch");
     CHECK(w > 0 && h > 0, "empty render");
     if (px_size == (size_t)w * h * 3 && w > 0 && h > 0) {
-      /* fraction of dark pixels ~ 0.5 for a checkerboard */
+      /* The synthetic winding fixture has stable dark vector coverage. */
       size_t dark = 0;
       for (size_t i = 0; i < px_size; i += 3) {
         if (px[i] < 128) dark++;
       }
       double frac = (double)dark / ((size_t)w * h);
       printf("dark fraction: %.3f\n", frac);
-      CHECK(frac > 0.35 && frac < 0.65, "expected ~50%% dark checkerboard");
-      /* coarse-grid alternation: sample a ~20x20 grid and require both dark
-       * and light cells with frequent alternation along each row */
+      CHECK(frac > 0.07 && frac < 0.11, "unexpected vector-fill coverage");
+      /* Sample a coarse grid and require both filled and empty cells with
+       * enough transitions to reject a blank or solid render. */
       unsigned gw = 20, gh = 20;
       if (w < 20) gw = w;
       if (h < 20) gh = h;
@@ -91,7 +92,7 @@ int main(int argc, char **argv) {
       CHECK(dark_cells > 0 && dark_cells < gw * gh,
             "expected both dark and light cells");
       CHECK(alternations >= gw * gh / 10,
-            "expected checkerboard-like alternation");
+            "expected vector-edge transitions");
     }
 
     uint8_t *rgba = NULL;
