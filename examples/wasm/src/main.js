@@ -8,6 +8,8 @@ import {
   chooseSelectedExportRoute,
   clamp,
   computeRenderSize,
+  createByteBoundedLruCache,
+  createLatestRequestGate,
   dashToStrokeDasharray,
   escapeHtml,
   escapeRegExp,
@@ -27,6 +29,7 @@ import {
   renderPageIntoImageData,
   resolvePdfDeepLink,
   shouldRenderPageStatus,
+  withWasmBytes,
 } from './viewer-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
@@ -36,23 +39,30 @@ const FONTS_BASE = `${import.meta.env.BASE_URL}fonts`;
 
 // State
 let Module = null;
+let RasterModule = null;
+let c11DocumentReady = false;
+let c11RasterFailedPages = new Set();
 let currentPage = 0;
 let totalPages = 0;
 let hasRendering = false;
-let renderBackend = 1; // 0 = LightVG, 1 = ThorVG
-let renderBackends = { lightvg: false, thorvg: false };
+let renderBackend = 1; // 0 = LightVG, 1 = ThorVG, 2 = nanopdf-c
+let renderBackends = { c11: false, lightvg: false, thorvg: false };
+let fullRendererStandardFontsPromise = null;
+let fullRendererCjkFontsPromise = null;
 let pendingPageScrollPlacement = null;
 let pendingSeamlessOffset = null;
 let lastPromoteTime = 0;
 let scrollSnapLocked = false;
 let lastCanvasScrollTop = 0;
 let renderDocumentVersion = 0;
+const pdfOpenRequests = createLatestRequestGate();
 let adjacentPreviewJobId = 0;
 let adjacentPreviewTimer = 0;
 let adjacentPreviewTimerKind = '';
 const adjacentPreviewRenderKeys = { prev: '', next: '' };
 let fullRenderJobId = 0;
 const fullRenderKeys = new Set();
+let lastMainFullRenderKey = '';
 let fileName = '';
 let fileSize = 0;
 let currentPdfBytes = null;
@@ -104,7 +114,20 @@ function saveViewState() {
 // Overlay/coordinate math uses these, NOT canvas.width/height (which are device px).
 let pageDisplayWidth = 0;
 let pageDisplayHeight = 0;
-let thumbnailCache = {}; // pageIndex -> ImageData
+const THUMBNAIL_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const thumbnailCache = createByteBoundedLruCache(THUMBNAIL_CACHE_MAX_BYTES);
+
+function resetThumbnailCache() {
+  thumbnailCache.clear();
+}
+
+function cachedThumbnail(pageIndex) {
+  return thumbnailCache.get(pageIndex) || null;
+}
+
+function cacheThumbnail(pageIndex, imageData) {
+  thumbnailCache.set(pageIndex, imageData);
+}
 let thumbnailRenderQueue = [];
 let isThumbnailRendering = false;
 // Monotonic counter incremented on every main-canvas render. The thumbnail
@@ -114,6 +137,7 @@ let isThumbnailRendering = false;
 let mainRenderCounter = 0;
 let thumbnailQueueStartedBeforeMainRender = 0;
 let thumbnailObserver = null;
+let thumbnailRenderTimer = 0;
 
 // Page selection state
 let selectedPages = new Set();
@@ -222,6 +246,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const BACKEND_LIGHTVG = 0;
 const BACKEND_THORVG = 1;
+const BACKEND_NANOPDF_C = 2;
 
 // DOM refs
 const loadingOverlay = document.getElementById('loading-overlay');
@@ -374,13 +399,62 @@ function updateZoomDisplay() {
 }
 
 function backendLabel(backendId) {
+  if (backendId === BACKEND_NANOPDF_C) return 'nanopdf-c';
   return backendId === BACKEND_LIGHTVG ? 'LightVG' : 'ThorVG';
+}
+
+function activeRasterModule(pageIndex = -1) {
+  return renderBackend === BACKEND_NANOPDF_C && c11DocumentReady &&
+      !c11RasterFailedPages.has(pageIndex)
+    ? RasterModule
+    : Module;
+}
+
+function renderRasterPageIntoImageData(pageIndex, width, height, dpi, budgetMs = 0) {
+  const raster = activeRasterModule(pageIndex);
+  let result = renderPageIntoImageData(raster, pageIndex, width, height, dpi, budgetMs);
+  if (!result.ok && !result.interrupted && raster === RasterModule) {
+    c11RasterFailedPages.add(pageIndex);
+    console.warn(`nanopdf-c could not rasterize page ${pageIndex + 1}; using full renderer:`,
+      result.error || 'unknown error');
+    if (RasterModule === Module) {
+      const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
+      setRenderBackendIfAvailable(fallback);
+    }
+    warmFullRendererFonts({ includeCjk: true, rerender: true });
+    result = renderPageIntoImageData(Module, pageIndex, width, height, dpi, budgetMs);
+  }
+  return result;
+}
+
+function renderRasterPageIntoCanvas(pageIndex, width, height, dpi, canvas, budgetMs = 0) {
+  const raster = activeRasterModule(pageIndex);
+  let result = renderPageIntoCanvas(raster, pageIndex, width, height, dpi, canvas, budgetMs);
+  if (!result.ok && !result.interrupted && raster === RasterModule) {
+    c11RasterFailedPages.add(pageIndex);
+    console.warn(`nanopdf-c could not rasterize page ${pageIndex + 1}; using full renderer:`,
+      result.error || 'unknown error');
+    if (RasterModule === Module) {
+      const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
+      setRenderBackendIfAvailable(fallback);
+    }
+    warmFullRendererFonts({ includeCjk: true, rerender: true });
+    result = renderPageIntoCanvas(Module, pageIndex, width, height, dpi, canvas, budgetMs);
+  }
+  return result;
+}
+
+function c11RasterAvailable() {
+  return renderBackends.c11 && (totalPages === 0 || c11DocumentReady);
 }
 
 function syncRenderBackendFromModule() {
   if (!Module || !hasRendering) return;
 
   renderBackends = {
+    c11: Module._nanopdf_render_backend_available
+      ? Module._nanopdf_render_backend_available(BACKEND_NANOPDF_C) === 1
+      : false,
     lightvg: Module._nanopdf_render_backend_available
       ? Module._nanopdf_render_backend_available(BACKEND_LIGHTVG) === 1
       : false,
@@ -389,7 +463,14 @@ function syncRenderBackendFromModule() {
       : true,
   };
 
-  if (Module._nanopdf_get_render_backend) {
+  if (renderBackends.c11) {
+    // The C11 renderer shares the full module's PDF bytes and heap, avoiding a
+    // second module and document copy while editing/signing remain available.
+    renderBackend = BACKEND_NANOPDF_C;
+    if (Module._nanopdf_set_render_backend) {
+      Module._nanopdf_set_render_backend(BACKEND_NANOPDF_C);
+    }
+  } else if (Module._nanopdf_get_render_backend) {
     const current = Module._nanopdf_get_render_backend();
     if (current === BACKEND_LIGHTVG || current === BACKEND_THORVG) {
       renderBackend = current;
@@ -403,7 +484,8 @@ function syncRenderBackendFromModule() {
 
 function updateBackendToggle() {
   if (!backendToggleBtn) return;
-  const availableCount = (renderBackends.lightvg ? 1 : 0) + (renderBackends.thorvg ? 1 : 0);
+  const availableCount = (c11RasterAvailable() ? 1 : 0) +
+    (renderBackends.lightvg ? 1 : 0) + (renderBackends.thorvg ? 1 : 0);
   backendToggleBtn.textContent = backendLabel(renderBackend);
   backendToggleBtn.disabled = !hasRendering || availableCount < 2;
   backendToggleBtn.hidden = !hasRendering || availableCount === 0;
@@ -413,22 +495,18 @@ function updateBackendToggle() {
 }
 
 function switchRenderBackend() {
-  if (!Module || !hasRendering || !Module._nanopdf_set_render_backend) return;
-  const nextBackend = renderBackend === BACKEND_THORVG ? BACKEND_LIGHTVG : BACKEND_THORVG;
-  const nextAvailable = nextBackend === BACKEND_LIGHTVG
-    ? renderBackends.lightvg
-    : renderBackends.thorvg;
-  if (!nextAvailable) return;
-
-  const result = Module._nanopdf_set_render_backend(nextBackend);
-  if (result !== 1) {
-    const error = wasmLastError() || 'backend unavailable';
-    setStatus('Backend switch failed: ' + error, true);
+  if (!Module || !hasRendering) return;
+  const available = [BACKEND_NANOPDF_C, BACKEND_LIGHTVG, BACKEND_THORVG]
+    .filter((id) => id === BACKEND_NANOPDF_C ? c11RasterAvailable()
+      : id === BACKEND_LIGHTVG ? renderBackends.lightvg : renderBackends.thorvg);
+  if (available.length < 2) return;
+  const currentIndex = available.indexOf(renderBackend);
+  const nextBackend = available[(currentIndex + 1) % available.length];
+  if (!setRenderBackendIfAvailable(nextBackend)) {
+    setStatus('Backend switch failed: ' + (wasmLastError() || 'backend unavailable'), true);
     return;
   }
-
-  renderBackend = nextBackend;
-  thumbnailCache = {};
+  resetThumbnailCache();
   thumbnailRenderQueue = [];
   isThumbnailRendering = false;
   updateBackendToggle();
@@ -1591,35 +1669,34 @@ async function doSign() {
   // Signature rectangle: bottom-left of the current page (page points).
   const x = 36, y = 36, w = 200, h = 48;
 
-  let pdfPtr = 0, p12Ptr = 0, passPtr = 0, reasonPtr = 0, locPtr = 0, contactPtr = 0;
-  const freeAll = () => {
-    if (pdfPtr) Module._nanopdf_free(pdfPtr);
-    if (p12Ptr) Module._nanopdf_free(p12Ptr);
-    if (passPtr) Module._free(passPtr);
-    if (reasonPtr) Module._free(reasonPtr);
-    if (locPtr) Module._free(locPtr);
-    if (contactPtr) Module._free(contactPtr);
-    pdfPtr = p12Ptr = passPtr = reasonPtr = locPtr = contactPtr = 0;
-  };
   const lastErr = () => readWasmString(Module, Module._nanopdf_get_last_error());
+  const withSigningInputs = (callback) => withWasmBytes(Module, currentPdfBytes,
+    (pdfPtr, pdfSize) => withWasmBytes(Module, signP12Bytes, (p12Ptr, p12Size) => {
+      const stringPtrs = [pass, reason, location, ''].map((value) => Module.stringToNewUTF8(value));
+      if (stringPtrs.some((ptr) => !ptr)) {
+        for (const ptr of stringPtrs) if (ptr) Module._free(ptr);
+        throw new Error('Out of WASM memory while allocating signature metadata');
+      }
+      try {
+        return callback({
+          pdfPtr, pdfSize, p12Ptr, p12Size,
+          passPtr: stringPtrs[0], reasonPtr: stringPtrs[1],
+          locPtr: stringPtrs[2], contactPtr: stringPtrs[3],
+        });
+      } finally {
+        for (const ptr of stringPtrs) Module._free(ptr);
+      }
+    }, { label: 'PKCS#12 data' }), { label: 'PDF signing source' });
 
   try {
-    pdfPtr = Module._nanopdf_malloc(currentPdfBytes.length);
-    Module.HEAPU8.set(currentPdfBytes, pdfPtr);
-    p12Ptr = Module._nanopdf_malloc(signP12Bytes.length);
-    Module.HEAPU8.set(signP12Bytes, p12Ptr);
-    passPtr = Module.stringToNewUTF8(pass);
-    reasonPtr = Module.stringToNewUTF8(reason);
-    locPtr = Module.stringToNewUTF8(location);
-    contactPtr = Module.stringToNewUTF8('');
-
     if (wantTsa && tsaUrl && Module._nanopdf_sign_prepare) {
       // Phase A: build the deterministic signature + RFC 3161 request.
       const nLo = secureRandomU32();
       const nHi = secureRandomU32();
-      const okPrep = Module._nanopdf_sign_prepare(
-        pdfPtr, currentPdfBytes.length, p12Ptr, signP12Bytes.length, passPtr,
-        reasonPtr, locPtr, contactPtr, currentPage, x, y, w, h, visible, nLo, nHi);
+      const okPrep = withSigningInputs((input) => Module._nanopdf_sign_prepare(
+        input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
+        input.reasonPtr, input.locPtr, input.contactPtr,
+        currentPage, x, y, w, h, visible, nLo, nHi));
       if (!okPrep) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
 
       const reqPtr = Module._nanopdf_sign_tsreq_buffer();
@@ -1644,9 +1721,10 @@ async function doSign() {
           return;
         }
         setSignStatus('Signing without timestamp…', '#c80');
-        const okPlain = Module._nanopdf_sign_pdf(
-          pdfPtr, currentPdfBytes.length, p12Ptr, signP12Bytes.length, passPtr,
-          reasonPtr, locPtr, contactPtr, currentPage, x, y, w, h, visible);
+        const okPlain = withSigningInputs((input) => Module._nanopdf_sign_pdf(
+          input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
+          input.reasonPtr, input.locPtr, input.contactPtr,
+          currentPage, x, y, w, h, visible));
         if (!okPlain) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
         const n = finishSign('signed');
         setSignStatus(`Signed without timestamp (${n} bytes). Downloaded.`, '#c80');
@@ -1655,10 +1733,9 @@ async function doSign() {
       }
 
       // Phase B: embed the TSA token.
-      const respPtr = Module._nanopdf_malloc(respBytes.length);
-      Module.HEAPU8.set(respBytes, respPtr);
-      const okFin = Module._nanopdf_sign_finalize(respPtr, respBytes.length);
-      Module._nanopdf_free(respPtr);
+      const okFin = withWasmBytes(Module, respBytes,
+        (ptr, size) => Module._nanopdf_sign_finalize(ptr, size),
+        { label: 'timestamp response' });
       if (!okFin) { setSignStatus('Timestamp failed: ' + lastErr(), '#c33'); return; }
       const n = finishSign('signed_ts');
       setSignStatus(`Signed + timestamped (${n} bytes). Downloaded.`, '#2a7');
@@ -1667,9 +1744,10 @@ async function doSign() {
     }
 
     // No timestamp: one-shot signing.
-    const ok = Module._nanopdf_sign_pdf(
-      pdfPtr, currentPdfBytes.length, p12Ptr, signP12Bytes.length, passPtr,
-      reasonPtr, locPtr, contactPtr, currentPage, x, y, w, h, visible);
+    const ok = withSigningInputs((input) => Module._nanopdf_sign_pdf(
+      input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
+      input.reasonPtr, input.locPtr, input.contactPtr,
+      currentPage, x, y, w, h, visible));
     if (!ok) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
     const n = finishSign('signed');
     setSignStatus(`Signed (${n} bytes). Downloaded.`, '#2a7');
@@ -1677,7 +1755,6 @@ async function doSign() {
   } catch (e) {
     setSignStatus('Sign error: ' + e, '#c33');
   } finally {
-    freeAll();
     clearSignSensitiveFields();
   }
 }
@@ -1695,7 +1772,7 @@ function renderPageToCanvas(pageIdx, canvas, maxW) {
   const scale = maxW / pw;
   const w = Math.max(1, Math.round(pw * scale));
   const h = Math.max(1, Math.round(ph * scale));
-  const result = renderPageIntoImageData(Module, pageIdx, w, h, 72 * (w / pw));
+  const result = renderRasterPageIntoImageData(pageIdx, w, h, 72 * (w / pw));
   if (!result.ok || !result.imageData) return false;
   const rw = result.w;
   const rh = result.h;
@@ -1821,10 +1898,9 @@ function renderOrganizeGrid() {
 }
 
 async function exportOrganizedViaWork(model) {
-  const ptr = Module._nanopdf_malloc(currentPdfBytes.length);
-  Module.HEAPU8.set(currentPdfBytes, ptr);
-  const docId = Module._nanopdf_doc_load(ptr, currentPdfBytes.length);
-  Module._nanopdf_free(ptr);
+  const docId = withWasmBytes(Module, currentPdfBytes,
+    (ptr, size) => Module._nanopdf_doc_load(ptr, size),
+    { label: 'organized PDF source' });
   if (docId < 0) throw new Error(wasmLastError() || 'Failed to load doc');
   try {
     Module._nanopdf_work_clear();
@@ -2070,12 +2146,15 @@ function setupThumbnailObserver() {
     thumbnailObserver.disconnect();
   }
 
+  const docVersion = renderDocumentVersion;
+
   thumbnailObserver = new IntersectionObserver((entries) => {
+    if (!isCurrentDocumentVersion(docVersion)) return;
     for (const entry of entries) {
       if (entry.isIntersecting) {
         const canvasEl = entry.target;
         const pageIdx = parseInt(canvasEl.dataset.page, 10);
-        queueThumbnailRender(pageIdx, canvasEl);
+        queueThumbnailRender(pageIdx, canvasEl, docVersion);
         thumbnailObserver.unobserve(canvasEl);
       }
     }
@@ -2098,20 +2177,23 @@ function setupThumbnailObserver() {
     c.style.height = thumbHeight + 'px';
 
     // If cached, draw immediately
-    if (thumbnailCache[pageIdx]) {
+    const cached = cachedThumbnail(pageIdx);
+    if (cached) {
       const ctx = c.getContext('2d');
-      ctx.putImageData(thumbnailCache[pageIdx], 0, 0);
+      ctx.putImageData(cached, 0, 0);
     } else {
       thumbnailObserver.observe(c);
     }
   });
 }
 
-function queueThumbnailRender(pageIdx, canvasEl) {
+function queueThumbnailRender(pageIdx, canvasEl, docVersion = renderDocumentVersion) {
+  if (!isCurrentDocumentVersion(docVersion)) return;
   // Don't queue if already cached and drawn
-  if (thumbnailCache[pageIdx]) {
+  const cached = cachedThumbnail(pageIdx);
+  if (cached) {
     const ctx = canvasEl.getContext('2d');
-    ctx.putImageData(thumbnailCache[pageIdx], 0, 0);
+    ctx.putImageData(cached, 0, 0);
     return;
   }
   if (thumbnailRenderQueue.length === 0) {
@@ -2119,15 +2201,22 @@ function queueThumbnailRender(pageIdx, canvasEl) {
     // can tell at drain-time whether the main canvas was clobbered.
     thumbnailQueueStartedBeforeMainRender = mainRenderCounter;
   }
-  thumbnailRenderQueue.push({ pageIdx, canvasEl });
+  thumbnailRenderQueue.push({ pageIdx, canvasEl, docVersion });
   processThumbnailQueue();
 }
 
 function processThumbnailQueue() {
+  thumbnailRenderTimer = 0;
   if (isThumbnailRendering || thumbnailRenderQueue.length === 0) return;
-  isThumbnailRendering = true;
 
-  const { pageIdx, canvasEl } = thumbnailRenderQueue.shift();
+  const { pageIdx, canvasEl, docVersion } = thumbnailRenderQueue.shift();
+  if (!isCurrentDocumentVersion(docVersion)) {
+    if (thumbnailRenderQueue.length > 0) {
+      thumbnailRenderTimer = setTimeout(processThumbnailQueue, 0);
+    }
+    return;
+  }
+  isThumbnailRendering = true;
 
   try {
     // Render at small thumbnail size to minimize memory usage
@@ -2139,7 +2228,7 @@ function processThumbnailQueue() {
     const height = Math.floor(ph * thumbScale);
     const dpi = 72 * thumbScale;
 
-    const result = renderPageIntoImageData(Module, pageIdx, width, height, dpi);
+    const result = renderRasterPageIntoImageData(pageIdx, width, height, dpi);
     if (result.ok && result.imageData) {
       const renderWidth = result.w;
       const renderHeight = result.h;
@@ -2148,7 +2237,7 @@ function processThumbnailQueue() {
       canvasEl.height = renderHeight;
       const ctx = canvasEl.getContext('2d');
       ctx.putImageData(result.imageData, 0, 0);
-      thumbnailCache[pageIdx] = result.imageData;
+      cacheThumbnail(pageIdx, result.imageData);
     }
   } catch (e) {
     console.warn('Thumbnail render failed for page', pageIdx, e);
@@ -2159,14 +2248,29 @@ function processThumbnailQueue() {
   if (thumbnailRenderQueue.length > 0) {
     // Use rAF to let the browser paint between renders; the 50 ms backstop
     // gives WASM memory time to settle on the first iteration.
-    setTimeout(processThumbnailQueue, 50);
+    thumbnailRenderTimer = setTimeout(processThumbnailQueue, 50);
   } else {
     // All visible thumbnails done; only re-render the main page if it was
     // rendered *before* the queue started (i.e. it was clobbered by our work).
     if (thumbnailQueueStartedBeforeMainRender) {
-      setTimeout(renderCurrentPage, 100);
+      thumbnailRenderTimer = setTimeout(() => {
+        thumbnailRenderTimer = 0;
+        if (isCurrentDocumentVersion(docVersion)) renderCurrentPage();
+      }, 100);
     }
   }
+}
+
+function cancelThumbnailWork() {
+  if (thumbnailObserver) {
+    thumbnailObserver.disconnect();
+    thumbnailObserver = null;
+  }
+  if (thumbnailRenderTimer) clearTimeout(thumbnailRenderTimer);
+  thumbnailRenderTimer = 0;
+  thumbnailRenderQueue = [];
+  isThumbnailRendering = false;
+  thumbnailQueueStartedBeforeMainRender = 0;
 }
 
 function updateThumbnailHighlight() {
@@ -2580,13 +2684,20 @@ function resetZoom() {
 }
 
 function setRenderBackendIfAvailable(backendId) {
-  if (!Module || !hasRendering || !Module._nanopdf_set_render_backend) return false;
-  const available = backendId === BACKEND_LIGHTVG
-    ? renderBackends.lightvg
-    : renderBackends.thorvg;
+  if (!Module || !hasRendering) return false;
+  const available = backendId === BACKEND_NANOPDF_C
+    ? c11RasterAvailable()
+    : backendId === BACKEND_LIGHTVG ? renderBackends.lightvg : renderBackends.thorvg;
   if (!available) return false;
-  if (Module._nanopdf_set_render_backend(backendId) !== 1) return false;
+  if (!Module._nanopdf_set_render_backend ||
+      Module._nanopdf_set_render_backend(backendId) !== 1) return false;
   renderBackend = backendId;
+  if (backendId === BACKEND_NANOPDF_C) {
+    c11RasterFailedPages = new Set();
+  }
+  if (backendId !== BACKEND_NANOPDF_C) {
+    warmFullRendererFonts({ includeCjk: true, rerender: true });
+  }
   return true;
 }
 
@@ -2684,7 +2795,7 @@ function renderViewerPageToCanvas(pageIndex, targetCanvas, options = {}) {
   // block on one heavy page. On a budget interruption keep the existing bitmap;
   // the idle scheduleFullResolutionRender re-renders the page without a budget.
   const budgetMs = Number.isFinite(options.budgetMs) && options.budgetMs > 0 ? options.budgetMs : 0;
-  const result = renderPageIntoCanvas(Module, pageIndex, layout.width, layout.height, dpi, targetCanvas, budgetMs);
+  const result = renderRasterPageIntoCanvas(pageIndex, layout.width, layout.height, dpi, targetCanvas, budgetMs);
   if (!result.ok) {
     if (result.interrupted) return { ok: false, interrupted: true };
     return { ok: false, error: result.error || 'unknown' };
@@ -3709,10 +3820,9 @@ async function loadStampImage(file) {
       img.src = dataURL;
     });
     // Register the encoded bytes with the WASM module.
-    const ptr = Module._nanopdf_malloc(buf.length);
-    Module.HEAPU8.set(buf, ptr);
-    const id = Module._nanopdf_register_stamp_image(ptr, buf.length);
-    Module._nanopdf_free(ptr);
+    const id = withWasmBytes(Module, buf,
+      (ptr, size) => Module._nanopdf_register_stamp_image(ptr, size),
+      { label: 'stamp image' });
     if (id < 0) {
       setStatus('Could not load image: ' +
         wasmLastError(), true);
@@ -4086,10 +4196,9 @@ async function saveEditableForm() {
   const alloced = [];
   const freeAll = () => { for (const p of alloced) if (p) Module._free(p); };
   try {
-    const ptr = Module._nanopdf_malloc(currentPdfBytes.length);
-    Module.HEAPU8.set(currentPdfBytes, ptr);
-    const ok = Module._nanopdf_form_load(ptr, currentPdfBytes.length);
-    Module._nanopdf_free(ptr);
+    const ok = withWasmBytes(Module, currentPdfBytes,
+      (ptr, size) => Module._nanopdf_form_load(ptr, size),
+      { label: 'form PDF source' });
     if (ok !== 1) {
       throw new Error(wasmLastError() || 'Failed to load form');
     }
@@ -4205,7 +4314,20 @@ function renderCurrentPage(options = {}) {
   const renderOptions = useColdPreview
     ? { preview: true, maxDim: 960, budgetMs: COLD_PREVIEW_BUDGET_MS }
     : {};
-  const result = renderViewerPageToCanvas(currentPage, canvas, renderOptions);
+  const canReuseCanvas = options.forceFull !== true && !useColdPreview &&
+    lastMainFullRenderKey === fullKey && canvas.width > 1 && canvas.height > 1;
+  const result = canReuseCanvas
+    ? {
+        ok: true,
+        ...computePageRenderLayout(currentPage),
+        width: canvas.width,
+        height: canvas.height,
+        renderMs: 0,
+        paintMs: 0,
+        totalMs: 0,
+        reused: true,
+      }
+    : renderViewerPageToCanvas(currentPage, canvas, renderOptions);
   if (result && result.interrupted) {
     // Heavy page hit its budget during a fast scroll: keep whatever is on the
     // canvas and finish the page off the critical path (the idle full-res pass
@@ -4222,6 +4344,7 @@ function renderCurrentPage(options = {}) {
   }
   if (!useColdPreview) {
     fullRenderKeys.add(fullKey);
+    lastMainFullRenderKey = fullKey;
   }
 
   const { pageWidth, pageHeight, cssWidth, cssHeight } = result;
@@ -4247,7 +4370,9 @@ function renderCurrentPage(options = {}) {
 
   const zoomPct = Math.round(zoomLevel * 100);
   if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
-    const rasterMs = Number.isFinite(result.renderMs) ? ` | raster ${result.renderMs.toFixed(1)} ms` : '';
+    const rasterMs = result.reused
+      ? ' | raster cached'
+      : Number.isFinite(result.renderMs) ? ` | raster ${result.renderMs.toFixed(1)} ms` : '';
     setStatus(`Page ${currentPage + 1} / ${totalPages} | ${backendLabel(renderBackend)} | ${pageWidth.toFixed(0)} x ${pageHeight.toFixed(0)} pts | ${zoomPct}%${rotation !== 0 ? ' | ' + rotation + '°' : ''}${rasterMs}`);
   }
   statusRight.textContent = fileName;
@@ -4735,6 +4860,128 @@ function copyCurrentSelection(e) {
 
 // Fetch a PDF from a URL and load it. Reports network/CORS/HTTP errors clearly.
 let urlFetchController = null;
+
+function invalidateDocumentWork() {
+  renderDocumentVersion++;
+  cancelScheduledAdjacentPreviewRender();
+  adjacentPreviewRenderKeys.prev = '';
+  adjacentPreviewRenderKeys.next = '';
+  setPreviewVisible(prevPageWrapper, false);
+  setPreviewVisible(nextPageWrapper, false);
+  fullRenderJobId++;
+  fullRenderKeys.clear();
+  lastMainFullRenderKey = '';
+  cancelThumbnailWork();
+  return renderDocumentVersion;
+}
+
+function closeNativeViewingDocuments() {
+  if (Module && Module._nanopdf_close_pdf) Module._nanopdf_close_pdf();
+  if (RasterModule && RasterModule !== Module &&
+      RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
+}
+
+function clearViewerDocumentState() {
+  invalidateDocumentWork();
+  clearTimeout(recoverySaveTimer);
+  recoverySaveTimer = 0;
+  recoveryActiveName = null;
+
+  totalPages = 0;
+  currentPage = 0;
+  fileName = '';
+  fileSize = 0;
+  currentPdfBytes = null;
+  c11DocumentReady = false;
+  c11RasterFailedPages = new Set();
+  resetThumbnailCache();
+  selectedPages = new Set();
+  lastClickedPage = 0;
+  outlineData = null;
+  signatureData = null;
+  editHistoryData = null;
+  formFieldsByPage = {};
+  searchResults = [];
+  currentSearchIndex = -1;
+  currentSearchTerm = '';
+  currentSelection = null;
+  selectionStartPoint = null;
+  selectionDragBox = null;
+  userBookmarks = [];
+  clearUndoHistory();
+  clearFormFieldControls();
+  resetAnnotations();
+
+  if (sidebarContent) sidebarContent.textContent = '';
+  if (textOverlay) textOverlay.textContent = '';
+  if (searchInput) searchInput.value = '';
+  if (searchInfo) searchInfo.textContent = '';
+  if (statusRight) statusRight.textContent = '';
+  if (pageDisplay) pageDisplay.textContent = 'Page 0 / 0';
+  canvas.width = 1;
+  canvas.height = 1;
+  canvas.style.display = 'none';
+  canvas.style.transform = '';
+  canvasWrapper.style.width = '';
+  canvasWrapper.style.height = '';
+  emptyState.style.display = '';
+
+  renderBtn.disabled = true;
+  extractBtn.disabled = true;
+  prevBtn.disabled = true;
+  nextBtn.disabled = true;
+  if (bookmarkBtn) bookmarkBtn.disabled = true;
+  sidebarToggleBtn.disabled = true;
+  searchInput.disabled = true;
+  if (searchCaseToggle) searchCaseToggle.disabled = true;
+  zoomInBtn.disabled = true;
+  zoomOutBtn.disabled = true;
+  if (zoomSlider) zoomSlider.disabled = true;
+  fitModeBtn.disabled = true;
+  rotateBtn.disabled = true;
+  setAnnotControlsEnabled(false);
+  updateExportButton();
+  updateBackendToggle();
+}
+
+function beginPdfOpenRequest(message) {
+  const requestId = pdfOpenRequests.begin();
+  if (urlFetchController) {
+    urlFetchController.abort();
+    urlFetchController = null;
+  }
+  showLoading(message);
+  return requestId;
+}
+
+function isCurrentPdfOpenRequest(requestId) {
+  return pdfOpenRequests.isCurrent(requestId);
+}
+
+function failPdfOpenRequest(requestId, err, prefix = 'Could not open PDF') {
+  if (!isCurrentPdfOpenRequest(requestId)) return false;
+  const message = (err && err.message) || String(err);
+  closeNativeViewingDocuments();
+  clearViewerDocumentState();
+  hideLoading();
+  setStatus(`${prefix}: ${message}`, true);
+  console.error(prefix, err);
+  return false;
+}
+
+async function loadPdfFromFile(file) {
+  if (!Module || !file) return false;
+  const requestId = beginPdfOpenRequest('Reading PDF...');
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    if (!isCurrentPdfOpenRequest(requestId)) return false;
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) throw new Error('The PDF is empty');
+    return await loadPDF(arrayBuffer, file.name, requestId);
+  } catch (err) {
+    return failPdfOpenRequest(requestId, err);
+  }
+}
+
 async function loadPdfFromUrl(url) {
   if (!Module || !url) return;
   try {
@@ -4743,10 +4990,9 @@ async function loadPdfFromUrl(url) {
     setStatus(err.message, true);
     return;
   }
-  if (urlFetchController) urlFetchController.abort();
+  const requestId = beginPdfOpenRequest('Fetching PDF...');
   urlFetchController = new AbortController();
   const controller = urlFetchController;
-  showLoading('Fetching PDF...');
   try {
     const res = await fetch(url, {
       redirect: 'follow',
@@ -4756,24 +5002,25 @@ async function loadPdfFromUrl(url) {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
+    if (!isCurrentPdfOpenRequest(requestId)) return false;
     const arrayBuffer = await res.arrayBuffer();
+    if (!isCurrentPdfOpenRequest(requestId)) return false;
     if (!arrayBuffer || arrayBuffer.byteLength === 0) {
       throw new Error('Empty response');
     }
     if (!looksLikePdf(arrayBuffer)) {
       throw new Error('The response is not a PDF document');
     }
-    await loadPDF(arrayBuffer, fileNameFromPdfUrl(res.url || url, window.location.href));
+    return await loadPDF(arrayBuffer,
+      fileNameFromPdfUrl(res.url || url, window.location.href), requestId);
   } catch (err) {
-    if (err && err.name === 'AbortError') return;
-    hideLoading();
+    if (!isCurrentPdfOpenRequest(requestId) || (err && err.name === 'AbortError')) return false;
     const msg = (err && err.message) || String(err);
     // fetch() rejects with a generic "Failed to fetch" on CORS / network errors.
     const hint = /failed to fetch|load failed|networkerror/i.test(msg)
       ? ' (network or CORS error — the server must allow cross-origin requests)'
       : '';
-    setStatus('Could not load URL: ' + msg + hint, true);
-    console.error('loadPdfFromUrl failed:', err);
+    return failPdfOpenRequest(requestId, new Error(msg + hint), 'Could not load URL');
   } finally {
     if (urlFetchController === controller) urlFetchController = null;
   }
@@ -4785,32 +5032,34 @@ function openUrlPrompt() {
   requestAnimationFrame(() => openUrlInput.focus());
 }
 
-async function loadDeferredDocumentMetadata(docVersion, name) {
-  if (!isCurrentDocumentVersion(docVersion)) return;
+async function loadDeferredDocumentMetadata(docVersion, name, requestId) {
+  const isCurrent = () => isCurrentDocumentVersion(docVersion) &&
+    isCurrentPdfOpenRequest(requestId);
+  if (!isCurrent()) return;
 
   clearRecovery().finally(() => {
-    if (!isCurrentDocumentVersion(docVersion)) return;
+    if (!isCurrent()) return;
     recoveryActiveName = name;
     scheduleRecoverySave();
   });
 
   loadFormFields();
-  if (!isCurrentDocumentVersion(docVersion)) return;
+  if (!isCurrent()) return;
   renderFormFields();
   updateSaveAnnotState();
   updateExportButton();
 
   loadOutline();
-  if (!isCurrentDocumentVersion(docVersion)) return;
+  if (!isCurrent()) return;
 
   loadSignatureInfo();
-  if (!isCurrentDocumentVersion(docVersion)) return;
+  if (!isCurrent()) return;
 
   const signatures = signatureData && Array.isArray(signatureData.signatures)
     ? signatureData.signatures
     : [];
   const history = await loadRevisionHistory(currentPdfBytes, signatures);
-  if (!isCurrentDocumentVersion(docVersion)) return;
+  if (!isCurrent()) return;
   editHistoryData = history;
 
   const hasOutline = outlineData && outlineData.outline && outlineData.outline.length > 0;
@@ -4839,37 +5088,83 @@ async function loadDeferredDocumentMetadata(docVersion, name) {
   }
 }
 
-async function loadPDF(arrayBuffer, name) {
-  if (!Module) return;
+async function loadPDF(arrayBuffer, name, requestId) {
+  if (!Module || !isCurrentPdfOpenRequest(requestId)) return false;
 
   showLoading('Loading PDF...');
-  const bytes = new Uint8Array(arrayBuffer);
+  const bytes = arrayBuffer instanceof Uint8Array
+    ? arrayBuffer
+    : new Uint8Array(arrayBuffer);
+  const fullLoadOwnsBytes = typeof Module._nanopdf_load_pdf_owned === 'function';
+  const loadedPages = withWasmBytes(Module, bytes,
+    (ptr, size) => fullLoadOwnsBytes
+      ? Module._nanopdf_load_pdf_owned(ptr, size)
+      : Module._nanopdf_load_pdf(ptr, size),
+    {
+      malloc: Module._nanopdf_malloc,
+      free: Module._nanopdf_free,
+      label: 'PDF data',
+      transferOwnership: fullLoadOwnsBytes,
+    });
+  if (loadedPages <= 0) {
+    const error = wasmLastError();
+    throw new Error(error || 'Failed to load PDF');
+  }
 
-  try {
-    const ptr = Module._nanopdf_malloc(bytes.length);
-    Module.HEAPU8.set(bytes, ptr);
-
-    totalPages = Module._nanopdf_load_pdf(ptr, bytes.length);
-    Module._nanopdf_free(ptr);
-
-    if (totalPages <= 0) {
-      const error = wasmLastError();
-      throw new Error(error || 'Failed to load PDF');
+  c11DocumentReady = false;
+  c11RasterFailedPages = new Set();
+  if (RasterModule === Module) {
+    c11DocumentReady = Module._nanopdf_c11_reader_active
+      ? Module._nanopdf_c11_reader_active() === 1
+      : false;
+  } else if (RasterModule) {
+    let rasterPtr = 0;
+    try {
+      rasterPtr = RasterModule._malloc(bytes.length);
+      const rasterEnd = rasterPtr + bytes.length;
+      if (!Number.isSafeInteger(rasterPtr) || rasterPtr <= 0) {
+        throw new Error('out of C11 WASM memory');
+      }
+      if (!Number.isSafeInteger(rasterEnd) || rasterEnd > RasterModule.HEAPU8.byteLength) {
+        throw new Error('invalid C11 WASM allocation');
+      }
+      RasterModule.HEAPU8.set(bytes, rasterPtr);
+      let c11Pages;
+      if (RasterModule._nanopdf_load_pdf_owned) {
+        const ownedPtr = rasterPtr;
+        rasterPtr = 0; // ownership is consumed on every native return path
+        c11Pages = RasterModule._nanopdf_load_pdf_owned(ownedPtr, bytes.length);
+      } else {
+        c11Pages = RasterModule._nanopdf_load_pdf(rasterPtr, bytes.length);
+      }
+      c11DocumentReady = c11Pages === loadedPages;
+      if (!c11DocumentReady) {
+        const detail = RasterModule._nanopdf_get_last_error
+          ? readWasmString(RasterModule, RasterModule._nanopdf_get_last_error())
+          : '';
+        if (RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
+        console.warn('nanopdf-c raster fallback:', detail ||
+          `page count mismatch (${c11Pages} != ${loadedPages})`);
+      }
+    } catch (e) {
+      if (RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
+      console.warn('nanopdf-c could not load this document; using full renderer:', e);
+    } finally {
+      if (rasterPtr) RasterModule._free(rasterPtr);
     }
+  }
+  if (renderBackend === BACKEND_NANOPDF_C && !c11DocumentReady) {
+    const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
+    setRenderBackendIfAvailable(fallback);
+  }
 
-    fileName = name;
-    fileSize = bytes.length;
-    currentPdfBytes = new Uint8Array(bytes);
-    currentPage = 0;
-    renderDocumentVersion++;
-    const docVersion = renderDocumentVersion;
-    cancelScheduledAdjacentPreviewRender();
-    adjacentPreviewRenderKeys.prev = '';
-    adjacentPreviewRenderKeys.next = '';
-    setPreviewVisible(prevPageWrapper, false);
-    setPreviewVisible(nextPageWrapper, false);
-    fullRenderJobId++;
-    fullRenderKeys.clear();
+  totalPages = loadedPages;
+  fileName = String(name || 'document.pdf');
+  fileSize = bytes.length;
+  currentPdfBytes = bytes;
+  currentPage = 0;
+  const docVersion = invalidateDocumentWork();
+  updateBackendToggle();
     outlineData = null;
     signatureData = null;
     editHistoryData = null;
@@ -4877,11 +5172,11 @@ async function loadPDF(arrayBuffer, name) {
     clearFormFieldControls();
     if (sidebarContent) sidebarContent.textContent = '';
 
-    // Reset view state, then apply persisted preferences.
+  // Reset view state, then apply persisted preferences.
     zoomLevel = 1.0;
     rotation = 0;
     fitMode = 'width';
-    const savedView = loadViewState();
+  const savedView = loadViewState();
     if (typeof savedView.zoom === 'number' && savedView.zoom > 0.05 && savedView.zoom <= 8) {
       zoomLevel = savedView.zoom;
     }
@@ -4889,17 +5184,17 @@ async function loadPDF(arrayBuffer, name) {
       fitMode = savedView.fitMode;
     }
     // Restore the backend if the saved one is available.
-    if (savedView.backend === BACKEND_LIGHTVG || savedView.backend === BACKEND_THORVG) {
+    if (savedView.backend === BACKEND_LIGHTVG ||
+        savedView.backend === BACKEND_THORVG ||
+        savedView.backend === BACKEND_NANOPDF_C) {
       setRenderBackendIfAvailable(savedView.backend);
     }
     // Restore the last viewed page for this specific file.
-    if (savedView.pages && Number.isInteger(savedView.pages[name])) {
-      const p = savedView.pages[name];
+    if (savedView.pages && Number.isInteger(savedView.pages[fileName])) {
+      const p = savedView.pages[fileName];
       if (p >= 0 && p < totalPages) currentPage = p;
     }
-    thumbnailCache = {};
-    thumbnailRenderQueue = [];
-    isThumbnailRendering = false;
+    resetThumbnailCache();
     selectedPages = new Set();
     lastClickedPage = 0;
     protectExport.checked = false;
@@ -4924,7 +5219,7 @@ async function loadPDF(arrayBuffer, name) {
     canvasWrapper.style.width = '';
     canvasWrapper.style.height = '';
 
-    // Enable controls
+  // Enable controls
     renderBtn.disabled = !hasRendering;
     updateBackendToggle();
     extractBtn.disabled = false;
@@ -4941,40 +5236,36 @@ async function loadPDF(arrayBuffer, name) {
     rotateBtn.disabled = !hasRendering;
     updateExportButton();
 
-    // Annotation tooling
+  // Annotation tooling
     resetAnnotations();
     setAnnotControlsEnabled(hasRendering);
     updateSaveAnnotState();
 
     updatePageDisplay();
 
-    // Render first page
+  // Render first page
     if (hasRendering) {
       pendingPageScrollPlacement = 'start';
       renderCurrentPage();
     } else {
       emptyState.style.display = 'none';
       canvas.style.display = 'none';
-      setStatus(`Loaded ${name}: ${totalPages} page(s) (no rendering backend)`);
+      setStatus(`Loaded ${fileName}: ${totalPages} page(s) (no rendering backend)`);
     }
 
-    await afterNextPaint();
-    if (!isCurrentDocumentVersion(docVersion)) return;
-    hideLoading();
-    setStatus(`Loaded ${name}: ${totalPages} page(s), ${formatFileSize(fileSize)}`);
-    statusRight.textContent = name;
-    scheduleDocumentIdleWork(() => {
-      loadDeferredDocumentMetadata(docVersion, name).catch((err) => {
-        if (!isCurrentDocumentVersion(docVersion)) return;
-        console.error('Deferred document metadata failed:', err);
-      });
+  await afterNextPaint();
+  if (!isCurrentPdfOpenRequest(requestId) || !isCurrentDocumentVersion(docVersion)) return false;
+  hideLoading();
+  setStatus(`Loaded ${fileName}: ${totalPages} page(s), ${formatFileSize(fileSize)}`);
+  statusRight.textContent = fileName;
+  scheduleDocumentIdleWork(() => {
+    if (!isCurrentPdfOpenRequest(requestId)) return;
+    loadDeferredDocumentMetadata(docVersion, fileName, requestId).catch((err) => {
+      if (!isCurrentPdfOpenRequest(requestId) || !isCurrentDocumentVersion(docVersion)) return;
+      console.error('Deferred document metadata failed:', err);
     });
-
-  } catch (err) {
-    hideLoading();
-    setStatus('Error: ' + err.message, true);
-    console.error(err);
-  }
+  });
+  return true;
 }
 
 function loadOutline() {
@@ -5187,12 +5478,11 @@ function checkSignatureTrust(index) {
     const file = input.files[0];
     if (!file) return;
     if (target) { target.textContent = 'Checking trust…'; target.className = 'signature-validation pending'; }
-    let pemPtr = 0;
     try {
       const pem = new Uint8Array(await file.arrayBuffer());
-      pemPtr = Module._nanopdf_malloc(pem.length);
-      Module.HEAPU8.set(pem, pemPtr);
-      const resStr = Module.UTF8ToString(Module._nanopdf_verify_trust(index, pemPtr, pem.length));
+      const resStr = withWasmBytes(Module, pem,
+        (ptr, size) => Module.UTF8ToString(Module._nanopdf_verify_trust(index, ptr, size)),
+        { label: 'trust bundle' });
       const r = JSON.parse(resStr);
       if (!target) return;
       if (r.error && !r.trustChecked) {
@@ -5213,8 +5503,6 @@ function checkSignatureTrust(index) {
       target.className = `signature-validation ${r.trusted ? 'success' : 'error'}`;
     } catch (e) {
       if (target) { target.textContent = 'Trust check error: ' + e.message; target.className = 'signature-validation error'; }
-    } finally {
-      if (pemPtr) Module._nanopdf_free(pemPtr);
     }
   });
   input.click();
@@ -5479,10 +5767,9 @@ async function exportViaWasm(pages, { protect, suffix }) {
 
   let docId = -1;
   try {
-    const ptr = Module._nanopdf_malloc(currentPdfBytes.length);
-    Module.HEAPU8.set(currentPdfBytes, ptr);
-    docId = Module._nanopdf_doc_load(ptr, currentPdfBytes.length);
-    Module._nanopdf_free(ptr);
+    docId = withWasmBytes(Module, currentPdfBytes,
+      (ptr, size) => Module._nanopdf_doc_load(ptr, size),
+      { label: 'export PDF source' });
     if (docId < 0) {
       throw new Error(wasmLastError() ||
         'Failed to load source document for export');
@@ -5551,13 +5838,9 @@ async function combinePdfs(files) {
   if (!files || !files.length) return;
   showLoading(`Combining ${files.length + 1} PDF(s)...`);
   await new Promise((r) => setTimeout(r, 30));
-  const addBytes = (bytes) => {
-    const ptr = Module._nanopdf_malloc(bytes.length);
-    Module.HEAPU8.set(bytes, ptr);
-    const r = Module._nanopdf_merge_add_pdf(ptr, bytes.length);
-    Module._nanopdf_free(ptr);
-    return r;
-  };
+  const addBytes = (bytes) => withWasmBytes(Module, bytes,
+    (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size),
+    { label: 'merge PDF input' });
   try {
     Module._nanopdf_merge_start();
     addBytes(currentPdfBytes);  // this document first
@@ -5644,10 +5927,9 @@ async function saveEditableAnnotations() {
   showLoading('Saving editable annotations...');
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const ptr = Module._nanopdf_malloc(currentPdfBytes.length);
-    Module.HEAPU8.set(currentPdfBytes, ptr);
-    const ok = Module._nanopdf_edit_load(ptr, currentPdfBytes.length);
-    Module._nanopdf_free(ptr);
+    const ok = withWasmBytes(Module, currentPdfBytes,
+      (ptr, size) => Module._nanopdf_edit_load(ptr, size),
+      { label: 'editable PDF source' });
     if (ok !== 1) {
       throw new Error(wasmLastError() || 'Failed to load for editing');
     }
@@ -5801,7 +6083,7 @@ function flattenOnePageToImagePdf(pageIdx, imgCache) {
   const scale = 150 / 72;
   const { width, height } = computeRenderSize(pw, ph, scale, 4096);
   const dpi = 72 * (width / pw);
-  const result = renderPageIntoImageData(Module, pageIdx, width, height, dpi);
+  const result = renderRasterPageIntoImageData(pageIdx, width, height, dpi);
   if (!result.ok || !result.imageData) return null;
   const rw = result.w;
   const rh = result.h;
@@ -5868,10 +6150,9 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
       // Merge the ordered parts (vector runs + rasterized pages) into one PDF.
       Module._nanopdf_merge_start();
       for (const b of parts) {
-        const ptr = Module._nanopdf_malloc(b.length);
-        Module.HEAPU8.set(b, ptr);
-        const ok = Module._nanopdf_merge_add_pdf(ptr, b.length);
-        Module._nanopdf_free(ptr);
+        const ok = withWasmBytes(Module, b,
+          (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size),
+          { label: 'flattened PDF part' });
         if (ok !== 1) {
           throw new Error(wasmLastError() || 'Merge input failed');
         }
@@ -6006,10 +6287,12 @@ if (printBtn) printBtn.addEventListener('click', printDocument);
 pdfInput.addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const arrayBuffer = await file.arrayBuffer();
-  loadPDF(arrayBuffer, file.name);
-  // Reset so the same file can be re-selected
-  pdfInput.value = '';
+  try {
+    await loadPdfFromFile(file);
+  } finally {
+    // Reset so the same file can be re-selected.
+    pdfInput.value = '';
+  }
 });
 
 // Drag and drop
@@ -6036,12 +6319,9 @@ document.addEventListener('drop', async (e) => {
   dropOverlay.classList.remove('active');
 
   const files = e.dataTransfer.files;
-  if (files.length > 0 && files[0].type === 'application/pdf') {
-    const arrayBuffer = await files[0].arrayBuffer();
-    loadPDF(arrayBuffer, files[0].name);
-  } else if (files.length > 0 && files[0].name.toLowerCase().endsWith('.pdf')) {
-    const arrayBuffer = await files[0].arrayBuffer();
-    loadPDF(arrayBuffer, files[0].name);
+  if (files.length > 0 &&
+      (files[0].type === 'application/pdf' || files[0].name.toLowerCase().endsWith('.pdf'))) {
+    await loadPdfFromFile(files[0]);
   } else if (files.length === 0) {
     const uriList = e.dataTransfer.getData('text/uri-list');
     const droppedUrl = uriList.split(/\r?\n/).find((line) => line && !line.startsWith('#'))
@@ -6692,14 +6972,17 @@ async function offerRecovery() {
   el.classList.remove('hidden');
   restore.addEventListener('click', async () => {
     hideRecoveryBanner();
+    const requestId = beginPdfOpenRequest('Restoring PDF...');
     try {
       // Copy into a fresh ArrayBuffer so the consumer can transfer it.
       const ab = new ArrayBuffer(item.bytes.byteLength);
       new Uint8Array(ab).set(item.bytes);
-      await loadPDF(ab, item.name);
-      setStatus(`Restored "${item.name}"`, 'success');
+      const loaded = await loadPDF(ab, item.name, requestId);
+      if (loaded && isCurrentPdfOpenRequest(requestId)) {
+        setStatus(`Restored "${item.name}"`, 'success');
+      }
     } catch (e) {
-      setStatus('Could not restore the previous document: ' + e.message, true);
+      failPdfOpenRequest(requestId, e, 'Could not restore the previous document');
     }
   });
   dismiss.addEventListener('click', async () => {
@@ -6713,13 +6996,79 @@ function hideRecoveryBanner() {
   if (el) el.classList.add('hidden');
 }
 
-async function loadExternalStandardFontsForWasm() {
-  showLoading('Loading fonts...');
+async function loadExternalStandardFontsForWasm(showProgress = false) {
+  if (showProgress) showLoading('Loading fonts...');
   const stdCount = await loadStandardFonts(Module, FONTS_BASE, (ratio, name) => {
-    loadingText.textContent = `Loading font: ${name} (${Math.round(ratio * 100)}%)`;
+    if (showProgress) {
+      loadingText.textContent = `Loading font: ${name} (${Math.round(ratio * 100)}%)`;
+    }
   });
   console.log(`Loaded ${stdCount} standard fonts from external files`);
   return stdCount;
+}
+
+function ensureFullRendererStandardFonts({ showProgress = false } = {}) {
+  if (fullRendererStandardFontsPromise) return fullRendererStandardFontsPromise;
+  fullRendererStandardFontsPromise = (async () => {
+    const embeddedFontsAvailable = Module._nanopdf_fonts_available() === 1;
+    if (embeddedFontsAvailable) {
+      try {
+        if (showProgress) showLoading('Registering embedded fonts...');
+        if (typeof Module._nanopdf_register_embedded_fonts !== 'function') {
+          throw new Error('Module._nanopdf_register_embedded_fonts is not a function');
+        }
+        const count = Module._nanopdf_register_embedded_fonts();
+        if (count > 0) {
+          console.log(`Registered ${count} embedded fonts with FontProvider`);
+          return count;
+        }
+      } catch (e) {
+        console.log('Embedded fonts not available:', e.message);
+      }
+    }
+    try {
+      return await loadExternalStandardFontsForWasm(showProgress);
+    } catch (e) {
+      console.log('External fonts not available:', e.message);
+      return 0;
+    }
+  })();
+  return fullRendererStandardFontsPromise;
+}
+
+function ensureFullRendererCjkFonts() {
+  if (Module._nanopdf_cjk_fonts_ready?.() === 1) return Promise.resolve(0);
+  if (fullRendererCjkFontsPromise) return fullRendererCjkFontsPromise;
+  fullRendererCjkFontsPromise = loadCDNCJKFonts(Module, (ratio, name) => {
+    console.log(`CJK font: ${name} (${Math.round(ratio * 100)}%)`);
+  }).then(count => {
+    if (count > 0) console.log(`Loaded ${count} CJK fonts from CDN`);
+    return count;
+  }).catch(e => {
+    console.log('CJK fonts not available:', e.message);
+    return 0;
+  });
+  return fullRendererCjkFontsPromise;
+}
+
+function warmFullRendererFonts({ includeCjk = false, rerender = false,
+                                 showProgress = false } = {}) {
+  if (!Module) return Promise.resolve([]);
+  const documentVersion = renderDocumentVersion;
+  const jobs = [ensureFullRendererStandardFonts({ showProgress })];
+  if (includeCjk) jobs.push(ensureFullRendererCjkFonts());
+  const ready = Promise.all(jobs);
+  if (rerender) {
+    ready.then(() => {
+      if (isCurrentDocumentVersion(documentVersion) && totalPages > 0 &&
+          hasRendering && (renderBackend !== BACKEND_NANOPDF_C ||
+            c11RasterFailedPages.has(currentPage))) {
+        lastMainFullRenderKey = '';
+        renderCurrentPage();
+      }
+    });
+  }
+  return ready;
 }
 
 // ---- Initialize ----
@@ -6739,47 +7088,21 @@ async function init() {
       throw new Error('Failed to initialize nanopdf');
     }
 
-    hasRendering = Module._nanopdf_has_rendering() === 1;
+    RasterModule = Module._nanopdf_render_backend_available &&
+        Module._nanopdf_render_backend_available(BACKEND_NANOPDF_C) === 1
+      ? Module
+      : null;
+
+    hasRendering = Module._nanopdf_has_rendering() === 1 || !!RasterModule;
     syncRenderBackendFromModule();
 
-    // Load/register embedded fonts when compiled into the module.
-    const embeddedFontsAvailable = Module._nanopdf_fonts_available() === 1;
-    let standardFontsReady = false;
-    if (embeddedFontsAvailable) {
-      try {
-        showLoading('Registering embedded fonts...');
-        if (typeof Module._nanopdf_register_embedded_fonts !== 'function') {
-          throw new Error('Module._nanopdf_register_embedded_fonts is not a function');
-        }
-        const count = Module._nanopdf_register_embedded_fonts();
-        standardFontsReady = count > 0;
-        console.log(`Registered ${count} embedded fonts with FontProvider`);
-      } catch (e) {
-        console.log('Embedded fonts not available:', e.message);
-      }
+    // nanopdf-c renders embedded PDF fonts itself. Keep the much larger full
+    // renderer fallback cold until it is actually selected or needed, avoiding
+    // font downloads and retained FontProvider blobs during the normal path.
+    if (!RasterModule) {
+      await ensureFullRendererStandardFonts({ showProgress: true });
+      warmFullRendererFonts({ includeCjk: true, rerender: true });
     }
-    if (!standardFontsReady) {
-      try {
-        await loadExternalStandardFontsForWasm();
-      } catch (e) {
-        console.log('External fonts not available:', e.message);
-      }
-    }
-
-    // CJK fonts are loaded in the background so PDFs with bold/emoji-like glyphs
-    // can re-render with the right face once ready.
-    loadCDNCJKFonts(Module, (ratio, name) => {
-      console.log(`CJK font: ${name} (${Math.round(ratio * 100)}%)`);
-    }).then(count => {
-      if (count > 0 && totalPages > 0 && hasRendering) {
-        console.log(`Loaded ${count} CJK fonts from CDN`);
-        renderCurrentPage();
-      }
-      return count;
-    }).catch(e => {
-      console.log('CJK fonts not available:', e.message);
-      return 0;
-    });
 
     hideLoading();
 

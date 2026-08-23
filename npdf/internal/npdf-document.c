@@ -19,7 +19,12 @@
 #include "npdf-safemath.h"
 #include "npdf-security.h"
 
-#define NPDF_MAX_CACHED_OBJECT_STREAM_BYTES (256 * 1024)
+/* Stream objects already borrow their source bytes only indirectly: parsing a
+ * stream materializes an owned copy. Keeping a second document-cache copy is
+ * expensive in WASM and rarely helps rasterization because image data must be
+ * decoded for each target size anyway. Cache dictionaries/arrays/scalars, but
+ * let stream values die with the operation that loaded them. */
+#define NPDF_MAX_CACHED_OBJECT_STREAM_BYTES 0
 #define NPDF_OBJECT_STREAM_CACHE_CAPACITY 4
 /* Depth cap for recursive object resolution (object streams referencing other
  * object streams). Prevents malicious mutual references from exhausting the
@@ -51,6 +56,7 @@ struct npdf_document {
   uint32_t prev;
 
   npdf_security security; /* encryption state (standard security handler) */
+  npdf_flate_context *flate_context; /* reused across stream decodes */
 
   /* document outline (bookmarks), lazily built */
   npdf_outline_item *outline_items;
@@ -990,13 +996,104 @@ static npdf_decode_params npdf_parse_decode_params(const npdf_value *params) {
   return result;
 }
 
+/* Estimate the raw bytes produced by FlateDecode for image streams. The
+ * estimate is exact for the common device-color and stencil cases and for
+ * predictors with explicit row geometry. It is deliberately omitted for
+ * indirect/complex color spaces: a missing hint is cheaper than speculative
+ * over-allocation in the constrained WASM heap. */
+static size_t npdf_flate_output_hint(const npdf_value *dict,
+                                     const npdf_decode_params *params) {
+  const size_t max_hint = (size_t)256 * 1024 * 1024;
+  const npdf_value *height_v = npdf_value_dict_get_const(dict, "Height");
+  if (!height_v || height_v->kind != NPDF_VALUE_NUMBER) return 0;
+  int64_t height_i = npdf_value_as_integer(height_v);
+  if (height_i <= 0 || (uint64_t)height_i > (uint64_t)SIZE_MAX) return 0;
+  size_t height = (size_t)height_i;
+
+  size_t columns = 0;
+  size_t colors = 0;
+  size_t bpc = 0;
+  if (params && params->predictor > 1) {
+    columns = (size_t)params->columns;
+    colors = (size_t)params->colors;
+    bpc = (size_t)params->bits_per_component;
+  } else {
+    const npdf_value *subtype_v = npdf_value_dict_get_const(dict, "Subtype");
+    if (!subtype_v || subtype_v->kind != NPDF_VALUE_NAME ||
+        strcmp(npdf_value_name(subtype_v), "Image") != 0) {
+      return 0;
+    }
+    const npdf_value *width_v = npdf_value_dict_get_const(dict, "Width");
+    if (!width_v || width_v->kind != NPDF_VALUE_NUMBER) return 0;
+    int64_t width_i = npdf_value_as_integer(width_v);
+    if (width_i <= 0 || (uint64_t)width_i > (uint64_t)SIZE_MAX) return 0;
+    columns = (size_t)width_i;
+
+    const npdf_value *mask_v = npdf_value_dict_get_const(dict, "ImageMask");
+    int image_mask = mask_v && mask_v->kind == NPDF_VALUE_BOOL &&
+                     mask_v->as.boolean;
+    if (image_mask) {
+      colors = 1;
+      bpc = 1;
+    } else {
+      const npdf_value *bpc_v =
+          npdf_value_dict_get_const(dict, "BitsPerComponent");
+      int64_t bpc_i = bpc_v && bpc_v->kind == NPDF_VALUE_NUMBER
+                          ? npdf_value_as_integer(bpc_v)
+                          : 8;
+      if (bpc_i <= 0 || bpc_i > 32) return 0;
+      bpc = (size_t)bpc_i;
+
+      const npdf_value *cs_v = npdf_value_dict_get_const(dict, "ColorSpace");
+      if (cs_v && cs_v->kind == NPDF_VALUE_NAME) {
+        const char *name = npdf_value_name(cs_v);
+        if (strcmp(name, "DeviceGray") == 0 || strcmp(name, "G") == 0) {
+          colors = 1;
+        } else if (strcmp(name, "DeviceRGB") == 0 || strcmp(name, "RGB") == 0) {
+          colors = 3;
+        } else if (strcmp(name, "DeviceCMYK") == 0 ||
+                   strcmp(name, "CMYK") == 0) {
+          colors = 4;
+        }
+      } else if (cs_v && cs_v->kind == NPDF_VALUE_ARRAY &&
+                 npdf_value_array_length(cs_v) > 0) {
+        const npdf_value *kind = npdf_value_array_get((npdf_value *)cs_v, 0);
+        if (kind && kind->kind == NPDF_VALUE_NAME &&
+            strcmp(npdf_value_name(kind), "Indexed") == 0) {
+          colors = 1;
+        }
+      }
+      if (colors == 0) return 0;
+    }
+  }
+
+  size_t row_samples = 0, row_bits = 0, rounded_bits = 0, row_bytes = 0;
+  size_t output_size = 0;
+  if (!npdf_size_mul(columns, colors, &row_samples) ||
+      !npdf_size_mul(row_samples, bpc, &row_bits) ||
+      !npdf_size_add(row_bits, 7, &rounded_bits)) {
+    return 0;
+  }
+  row_bytes = rounded_bits / 8;
+  if (params && params->predictor >= 10 && params->predictor <= 15 &&
+      !npdf_size_add(row_bytes, 1, &row_bytes)) {
+    return 0;
+  }
+  if (!npdf_size_mul(row_bytes, height, &output_size) ||
+      output_size == 0 || output_size > max_hint) {
+    return 0;
+  }
+  return output_size;
+}
+
 /* ------------------------------------------------------------------ */
 /* single-filter dispatch (port of apply_single_filter)                */
 /* ------------------------------------------------------------------ */
 
 static npdf_decoded_stream npdf_apply_single_filter(
     const char *filter_name, const uint8_t *data, size_t size,
-    const npdf_decode_params *params) {
+    const npdf_decode_params *params, int dct_reduction,
+    int *decoded_width, int *decoded_height, int *decoded_channels) {
   npdf_decoded_stream result;
   memset(&result, 0, sizeof(result));
 
@@ -1035,7 +1132,9 @@ static npdf_decoded_stream npdf_apply_single_filter(
     /* Decode the JPEG to raw pixels. */
     uint8_t *pixels = NULL;
     size_t pixel_size = 0;
-    if (npdf_dct_decode(data, size, &pixels, &pixel_size, NULL, NULL, NULL)) {
+    if (npdf_dct_decode_reduced(data, size, dct_reduction, &pixels,
+                                &pixel_size, decoded_width, decoded_height,
+                                decoded_channels)) {
       result.data = pixels;
       result.size = pixel_size;
       result.success = 1;
@@ -1073,11 +1172,15 @@ static npdf_decoded_stream npdf_apply_single_filter(
 /* stream decode (port of decode_stream)                               */
 /* ------------------------------------------------------------------ */
 
-npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
-                                                const npdf_value *stream_obj,
-                                                uint32_t obj_num, uint16_t gen) {
+static npdf_decoded_stream npdf_document_decode_stream_impl(
+    npdf_document *doc, const npdf_value *stream_obj, uint32_t obj_num,
+    uint16_t gen, int dct_reduction, int *decoded_width, int *decoded_height,
+    int *decoded_channels) {
   npdf_decoded_stream result;
   memset(&result, 0, sizeof(result));
+  if (decoded_width) *decoded_width = 0;
+  if (decoded_height) *decoded_height = 0;
+  if (decoded_channels) *decoded_channels = 0;
 
   if (!stream_obj || stream_obj->kind != NPDF_VALUE_STREAM) {
     result.error = "decode_stream: not a stream object";
@@ -1151,8 +1254,11 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
 
   const npdf_value *filter_v = npdf_value_dict_get_const(dict, "Filter");
   if (!filter_v) {
-    result.data = npdf_copy_bytes(current_data, current_size);
-    free(decrypted);
+    /* Decryption already produced caller-owned storage. Transfer it directly
+     * for an identity filter instead of allocating and copying it again. */
+    result.data = decrypted ? decrypted
+                            : npdf_copy_bytes(current_data, current_size);
+    decrypted = NULL;
     if (!result.data) {
       result.error = "out of memory";
       return result;
@@ -1172,6 +1278,7 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
     for (size_t i = 0; i < arr_len; ++i) {
       const npdf_value *item = npdf_value_array_get((npdf_value *)filter_v, i);
       if (!item || item->kind != NPDF_VALUE_NAME) {
+        free(decrypted);
         result.error = "decode_stream: Filter array contains non-name element";
         return result;
       }
@@ -1185,6 +1292,21 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
   } else {
     free(decrypted);
     result.error = "decode_stream: Filter must be a name or array";
+    return result;
+  }
+
+  /* An empty Filter array is the identity transform. It is unusual but valid
+   * enough to handle consistently with a missing Filter entry. */
+  if (filter_count == 0) {
+    result.data = decrypted ? decrypted
+                            : npdf_copy_bytes(current_data, current_size);
+    decrypted = NULL;
+    if (!result.data) {
+      result.error = "out of memory";
+      return result;
+    }
+    result.size = current_size;
+    result.success = 1;
     return result;
   }
 
@@ -1233,6 +1355,14 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
     def.end_of_block = 1;
     params_list[params_count++] = def;
   }
+  for (size_t i = 0; i < params_count; ++i) {
+    params_list[i].flate_context = doc->flate_context;
+    if (strcmp(filter_names[i], "FlateDecode") == 0 ||
+        strcmp(filter_names[i], "Fl") == 0) {
+      params_list[i].expected_output_size =
+          npdf_flate_output_hint(dict, &params_list[i]);
+    }
+  }
 
   /* Apply filters in sequence. */
   const uint8_t *cur = current_data;
@@ -1241,7 +1371,10 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
 
   for (size_t i = 0; i < filter_count; ++i) {
     npdf_decoded_stream step =
-        npdf_apply_single_filter(filter_names[i], cur, cur_size, &params_list[i]);
+        npdf_apply_single_filter(filter_names[i], cur, cur_size,
+                                 &params_list[i], dct_reduction,
+                                 decoded_width, decoded_height,
+                                 decoded_channels);
     if (!step.success) {
       free(owned);
       free(decrypted);
@@ -1259,6 +1392,23 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
   result.size = cur_size;
   result.success = 1;
   return result;
+}
+
+npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
+                                                const npdf_value *stream_obj,
+                                                uint32_t obj_num,
+                                                uint16_t gen) {
+  return npdf_document_decode_stream_impl(doc, stream_obj, obj_num, gen, 1,
+                                          NULL, NULL, NULL);
+}
+
+npdf_decoded_stream npdf_document_decode_stream_reduced_dct(
+    npdf_document *doc, const npdf_value *stream_obj, uint32_t obj_num,
+    uint16_t gen, int reduction, int *decoded_width, int *decoded_height,
+    int *decoded_channels) {
+  return npdf_document_decode_stream_impl(
+      doc, stream_obj, obj_num, gen, reduction, decoded_width, decoded_height,
+      decoded_channels);
 }
 
 void npdf_decoded_stream_destroy(npdf_decoded_stream *stream) {
@@ -1315,8 +1465,13 @@ static void npdf_osc_touch(npdf_document *doc, size_t idx) {
     }
     return;
   }
-  memmove(&doc->osc_order[at], &doc->osc_order[at + 1],
-          (doc->osc_order_count - at - 1) * sizeof(size_t));
+  /* Capacity is deliberately tiny (currently four). Calling the general
+   * memmove runtime for a 0--24 byte LRU rotation costs more than the copies,
+   * especially in WASM and for PDFs containing thousands of compressed
+   * objects. */
+  for (size_t i = at; i + 1 < doc->osc_order_count; ++i) {
+    doc->osc_order[i] = doc->osc_order[i + 1];
+  }
   doc->osc_order[doc->osc_order_count - 1] = idx;
 }
 
@@ -1611,6 +1766,7 @@ npdf_resolved_object npdf_document_load_object(npdf_document *doc,
 
   npdf_parser p;
   npdf_parser_init(&p, doc->data, doc->data_size);
+  p.borrow_stream_data = 1;
   p.pos = body_offset;
 
   if (!npdf_parser_skip_whitespace(&p)) {
@@ -1701,6 +1857,7 @@ int npdf_document_open(const uint8_t *data, size_t size, npdf_document **out) {
     return 0;
   }
   doc->last_error_kind = NPDF_ERROR_NONE;
+  doc->flate_context = npdf_flate_context_create();
   doc->osc_capacity = NPDF_OBJECT_STREAM_CACHE_CAPACITY;
   npdf_imap_init(&doc->object_offsets);
   npdf_imap_init(&doc->object_stream_entries);
@@ -1768,6 +1925,7 @@ void npdf_document_close(npdf_document *doc) {
   npdf_imap_destroy(&doc->object_stream_entries);
   npdf_imap_destroy(&doc->object_cache);
   npdf_imap_destroy(&doc->object_stream_cache);
+  npdf_flate_context_destroy(doc->flate_context);
   free(doc);
 }
 

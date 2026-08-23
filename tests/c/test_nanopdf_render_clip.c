@@ -6,6 +6,7 @@
  * blend modes (/BM in ExtGState) affect the pixels as specified.
  */
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -112,6 +113,29 @@ static void test_clip_intersect(void) {
     CHECK(rgb_near(in, 0, 0, 0, 5), "intersection black");
     CHECK(rgb_near(out_left, 255, 255, 255, 5), "right of clip white");
     CHECK(rgb_near(out_bottom, 255, 255, 255, 5), "above clip white");
+  }
+  free(px);
+}
+
+static void test_clip_q_restore(void) {
+  /* The child clip intersects the parent's left-half clip with the lower
+   * half. Q must restore the shared parent snapshot before the red upper-half
+   * fill; right-half pixels remain outside both scopes. */
+  const char *content =
+      "0 0 250 500 re W n "
+      "q 0 0 500 250 re W n 0 g 0 0 500 500 re f Q "
+      "1 0 0 rg 0 250 500 250 re f\n";
+  uint8_t *px = NULL;
+  uint32_t w = 0, h = 0;
+  CHECK(render_content(content, 500, 500, &px, &w, &h));
+  CHECK(px && w == 500 && h == 500, "q/Q clip render size");
+  if (px && w == 500 && h == 500) {
+    CHECK(rgb_near(pixel(px, w, 100, 400), 0, 0, 0, 5),
+          "nested lower-left clip is black");
+    CHECK(rgb_near(pixel(px, w, 100, 100), 255, 0, 0, 5),
+          "Q restores parent clip for upper-left red");
+    CHECK(rgb_near(pixel(px, w, 400, 100), 255, 255, 255, 5),
+          "restored parent clip still excludes right half");
   }
   free(px);
 }
@@ -238,11 +262,118 @@ static void test_blend_multiply(void) {
   free(px);
 }
 
+static int pdf_appendf(uint8_t *buf, size_t cap, size_t *len,
+                       const char *format, ...) {
+  if (!buf || !len || *len >= cap) return 0;
+  va_list args;
+  va_start(args, format);
+  int count = vsnprintf((char *)buf + *len, cap - *len, format, args);
+  va_end(args);
+  if (count < 0 || (size_t)count >= cap - *len) return 0;
+  *len += (size_t)count;
+  return 1;
+}
+
+static int pdf_append_bytes(uint8_t *buf, size_t cap, size_t *len,
+                            const uint8_t *bytes, size_t count) {
+  if (!buf || !len || !bytes || count > cap - *len) return 0;
+  memcpy(buf + *len, bytes, count);
+  *len += count;
+  return 1;
+}
+
+static size_t build_affine_image_pdf(uint8_t *pdf, size_t capacity) {
+  static const char content[] = "q 40 20 -20 40 40 20 cm /Im1 Do Q\n";
+  static const uint8_t image[] = {
+      255, 0,   0,   0,   255, 0, /* red, green */
+      0,   0,   255, 255, 255, 255 /* blue, white */
+  };
+  size_t len = 0;
+  size_t offset[6] = {0};
+  if (!pdf_appendf(pdf, capacity, &len, "%%PDF-1.4\n")) return 0;
+  offset[1] = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"))
+    return 0;
+  offset[2] = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n"
+                   "endobj\n"))
+    return 0;
+  offset[3] = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "3 0 obj\n<< /Type /Page /Parent 2 0 R "
+                   "/MediaBox [0 0 100 100] "
+                   "/Resources << /XObject << /Im1 5 0 R >> >> "
+                   "/Contents 4 0 R >>\nendobj\n"))
+    return 0;
+  offset[4] = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "4 0 obj\n<< /Length %zu >>\nstream\n%s"
+                   "endstream\nendobj\n",
+                   strlen(content), content))
+    return 0;
+  offset[5] = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "5 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 "
+                   "/Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                   "/Length %zu >>\nstream\n",
+                   sizeof(image)) ||
+      !pdf_append_bytes(pdf, capacity, &len, image, sizeof(image)) ||
+      !pdf_appendf(pdf, capacity, &len, "\nendstream\nendobj\n"))
+    return 0;
+
+  size_t xref = len;
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "xref\n0 6\n0000000000 65535 f \n"))
+    return 0;
+  for (size_t i = 1; i < 6; ++i) {
+    if (!pdf_appendf(pdf, capacity, &len, "%010zu 00000 n \n", offset[i]))
+      return 0;
+  }
+  if (!pdf_appendf(pdf, capacity, &len,
+                   "trailer\n<< /Size 6 /Root 1 0 R >>\n"
+                   "startxref\n%zu\n%%%%EOF\n",
+                   xref))
+    return 0;
+  return len;
+}
+
+static void test_affine_image(void) {
+  /* A 2x2 RGB image is transformed into a rotated/sheared parallelogram.
+   * Sampling the center of each source quadrant checks inverse mapping in
+   * both axes; an outside point catches accidental bbox-only painting. */
+  uint8_t pdf[2048];
+  size_t pdf_size = build_affine_image_pdf(pdf, sizeof(pdf));
+  CHECK(pdf_size > 0, "build affine image PDF");
+  if (pdf_size == 0) return;
+
+  uint8_t *px = NULL;
+  uint32_t w = 0, h = 0;
+  CHECK(render_pdf_data(pdf, pdf_size, &px, &w, &h));
+  CHECK(px && w == 100 && h == 100, "affine image render size");
+  if (px && w == 100 && h == 100) {
+    CHECK(rgb_near(pixel(px, w, 35, 45), 255, 0, 0, 5),
+          "affine top-left red");
+    CHECK(rgb_near(pixel(px, w, 55, 35), 0, 255, 0, 5),
+          "affine top-right green");
+    CHECK(rgb_near(pixel(px, w, 45, 65), 0, 0, 255, 5),
+          "affine bottom-left blue");
+    CHECK(rgb_near(pixel(px, w, 65, 55), 255, 255, 255, 5),
+          "affine bottom-right white");
+    CHECK(rgb_near(pixel(px, w, 10, 10), 255, 255, 255, 5),
+          "outside affine image stays white");
+  }
+  free(px);
+}
+
 int main(void) {
   test_clip_rect();
   test_clip_intersect();
+  test_clip_q_restore();
   test_clip_wstar();
   test_blend_multiply();
+  test_affine_image();
 
   printf(failures == 0 ? "render clip smoke: OK\n"
                        : "render clip smoke: %d failure(s)\n",

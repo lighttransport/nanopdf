@@ -20,7 +20,7 @@ extern "C" {
 typedef enum {
   NPDF_CTOK_EOF = 0,
   NPDF_CTOK_NUMBER, /* number: use `number` (or `integer` when is_integer) */
-  NPDF_CTOK_NAME,   /* decoded name, owned */
+  NPDF_CTOK_NAME,   /* decoded, NUL-terminated name */
   NPDF_CTOK_STRING, /* raw bytes, owned */
   NPDF_CTOK_ARRAY,  /* array of numbers and strings, owned */
   NPDF_CTOK_DICT,   /* dictionary (marked-content properties); consumed, no
@@ -31,16 +31,22 @@ typedef enum {
 typedef struct {
   npdf_ctok_kind kind;
   double number;
+  uint8_t *str;
+  size_t str_len;
+} npdf_content_element;
+
+typedef struct {
+  npdf_ctok_kind kind;
+  double number;
   int is_integer;
   int64_t integer;
-  char *name; /* NAME (owned) */
+  char *name; /* NAME; normally points to the inline buffer below */
+  char name_inline[64];
+  int name_owned;
   uint8_t *str; /* STRING raw bytes (owned) */
   size_t str_len;
-  /* ARRAY elements: parallel arrays */
-  npdf_ctok_kind *elem_kind;
-  double *elem_num;
-  uint8_t **elem_str;
-  size_t *elem_str_len;
+  /* ARRAY elements (owned; string payloads are owned individually). */
+  npdf_content_element *elements;
   size_t elem_count;
   size_t elem_cap;
   const char *op; /* OPERATOR text, NUL-terminated view into the input */

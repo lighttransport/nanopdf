@@ -210,7 +210,9 @@ int npdf_document_get_outline(npdf_document *doc, uint32_t index,
                               npdf_outline_item *out);
 
 /* Resolve object obj_num/gen (may come from the offset table or an object
- * stream). On success the caller owns result->value. */
+ * stream). On success the caller owns result->value. Direct stream payloads
+ * may borrow the document input buffer and therefore remain valid only until
+ * npdf_document_close(); copying the value materializes owned stream bytes. */
 npdf_resolved_object npdf_document_load_object(npdf_document *doc,
                                                uint32_t obj_num, uint16_t gen);
 void npdf_resolved_object_destroy(npdf_resolved_object *result);
@@ -220,6 +222,12 @@ npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
                                                 const npdf_value *stream_obj,
                                                 uint32_t obj_num,
                                                 uint16_t gen);
+/* As above, but permit DCTDecode to use 1/2, 1/4, or 1/8 native JPEG
+ * reduction. Decoded JPEG dimensions/channels are returned when present. */
+npdf_decoded_stream npdf_document_decode_stream_reduced_dct(
+    npdf_document *doc, const npdf_value *stream_obj, uint32_t obj_num,
+    uint16_t gen, int reduction, int *decoded_width, int *decoded_height,
+    int *decoded_channels);
 void npdf_decoded_stream_destroy(npdf_decoded_stream *stream);
 
 #ifdef __cplusplus

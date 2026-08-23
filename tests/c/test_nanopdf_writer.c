@@ -130,7 +130,10 @@ int main(void) {
               CHECK(npdf_page_render(doc, &page, 1.0, &px, &wpx, &hpx,
                                      &px_size));
               if (px) {
-                size_t o = ((size_t)100 * wpx + 100) * 3;
+                /* Sample strictly inside both rectangles. (100,100) lies on
+                 * page 0's upper-right edge, whose coverage is intentionally
+                 * excluded by half-open scanline fill rules.) */
+                size_t o = ((size_t)125 * wpx + 75) * 3;
                 if (i == 0) {
                   CHECK(px[o] < 32 && px[o + 1] < 32 && px[o + 2] > 200,
                         "page 0 is blue");

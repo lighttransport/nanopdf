@@ -3,6 +3,33 @@
  * Provides a convenient JavaScript interface to the nanopdf WASM module
  */
 
+function withTemporaryWasmBytes(module, data, callback, malloc, free,
+                                transferOwnership = false) {
+  const bytes = data instanceof Uint8Array
+    ? data
+    : data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : null;
+  if (!bytes || bytes.byteLength === 0) return { ok: false, value: undefined };
+  let ptr = 0;
+  let shouldFree = false;
+  try {
+    ptr = malloc(bytes.byteLength);
+    shouldFree = Number.isSafeInteger(ptr) && ptr > 0;
+    const end = ptr + bytes.byteLength;
+    if (!shouldFree || !Number.isSafeInteger(end) || end > module.HEAPU8.byteLength) {
+      return { ok: false, value: undefined };
+    }
+    module.HEAPU8.set(bytes, ptr);
+    if (transferOwnership) shouldFree = false;
+    return { ok: true, value: callback(ptr, bytes.byteLength) };
+  } finally {
+    if (shouldFree) free(ptr);
+  }
+}
+
 class NanoPDF {
   constructor(module) {
     this._module = module;
@@ -30,30 +57,28 @@ class NanoPDF {
     }
   }
 
+  /** Close only the active viewing document, keeping the module initialized. */
+  closePDF() {
+    if (this._module._nanopdf_close_pdf) this._module._nanopdf_close_pdf();
+  }
+
   /**
    * Load a PDF from an ArrayBuffer or Uint8Array
    * @param {ArrayBuffer|Uint8Array} data - PDF file data
    * @returns {number} Number of pages, or 0 on failure
    */
   loadPDF(data) {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-
-    // Allocate memory in WASM and copy data
-    const ptr = this._module._nanopdf_malloc(bytes.length);
-    if (!ptr) {
+    const owned = typeof this._module._nanopdf_load_pdf_owned === 'function';
+    const result = withTemporaryWasmBytes(this._module, data,
+      (ptr, size) => owned
+        ? this._module._nanopdf_load_pdf_owned(ptr, size)
+        : this._module._nanopdf_load_pdf(ptr, size),
+      this._module._nanopdf_malloc, this._module._nanopdf_free, owned);
+    if (!result.ok) {
       console.error('Failed to allocate memory for PDF data');
       return 0;
     }
-
-    this._module.HEAPU8.set(bytes, ptr);
-
-    // Load the PDF
-    const pageCount = this._module._nanopdf_load_pdf(ptr, bytes.length);
-
-    // Free the input buffer (the module keeps its own copy)
-    this._module._nanopdf_free(ptr);
-
-    return pageCount;
+    return result.value;
   }
 
   /**
@@ -99,27 +124,26 @@ class NanoPDF {
       return null;
     }
 
-    const bufferPtr = this._module._nanopdf_get_render_buffer();
-    const bufferSize = this._module._nanopdf_get_render_buffer_size();
-    const renderWidth = this._module._nanopdf_get_render_width();
-    const renderHeight = this._module._nanopdf_get_render_height();
-
-    if (!bufferPtr || bufferSize === 0) {
-      console.error('Render buffer is empty');
-      return null;
+    try {
+      const bufferPtr = this._module._nanopdf_get_render_buffer();
+      const bufferSize = this._module._nanopdf_get_render_buffer_size();
+      const renderWidth = this._module._nanopdf_get_render_width();
+      const renderHeight = this._module._nanopdf_get_render_height();
+      const expected = renderWidth * renderHeight * 4;
+      if (!Number.isSafeInteger(bufferPtr) || bufferPtr <= 0 ||
+          !Number.isSafeInteger(expected) || bufferSize !== expected ||
+          bufferPtr + bufferSize > this._module.HEAPU8.byteLength) {
+        console.error('Render buffer is invalid');
+        return null;
+      }
+      const rgbaData = new Uint8ClampedArray(
+        this._module.HEAPU8.buffer, bufferPtr, bufferSize).slice();
+      return new ImageData(rgbaData, renderWidth, renderHeight);
+    } finally {
+      if (this._module._nanopdf_release_render_buffer) {
+        this._module._nanopdf_release_render_buffer();
+      }
     }
-
-    // Copy the RGBA data from WASM memory
-    const rgbaData = new Uint8ClampedArray(
-      this._module.HEAPU8.buffer,
-      bufferPtr,
-      bufferSize
-    ).slice(); // Make a copy since WASM memory may be invalidated
-    if (this._module._nanopdf_release_render_buffer) {
-      this._module._nanopdf_release_render_buffer();
-    }
-
-    return new ImageData(rgbaData, renderWidth, renderHeight);
   }
 
   /**
@@ -460,15 +484,10 @@ class NanoPDF {
    * @returns {number} Document ID, or -1 on failure
    */
   docLoad(data) {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-    const ptr = this._module._nanopdf_malloc(bytes.length);
-    if (!ptr) return -1;
-
-    this._module.HEAPU8.set(bytes, ptr);
-    const docId = this._module._nanopdf_doc_load(ptr, bytes.length);
-    this._module._nanopdf_free(ptr);
-
-    return docId;
+    const result = withTemporaryWasmBytes(this._module, data,
+      (ptr, size) => this._module._nanopdf_doc_load(ptr, size),
+      this._module._nanopdf_malloc, this._module._nanopdf_free);
+    return result.ok ? result.value : -1;
   }
 
   /**
@@ -864,13 +883,10 @@ class NanoPDF {
    * @returns {boolean} True if font was registered
    */
   registerCJKFont(data, category = 4) {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-    const ptr = this._module._malloc(bytes.length);
-    if (!ptr) return false;
-    this._module.HEAPU8.set(bytes, ptr);
-    const result = this._module._nanopdf_register_cjk_font(ptr, bytes.length, category);
-    this._module._free(ptr);
-    return result === 1;
+    const result = withTemporaryWasmBytes(this._module, data,
+      (ptr, size) => this._module._nanopdf_register_cjk_font(ptr, size, category),
+      this._module._malloc, this._module._free);
+    return result.ok && result.value === 1;
   }
 
   /**

@@ -110,6 +110,72 @@ export function readWasmString(Module, ptr) {
   return ptr ? Module.UTF8ToString(ptr) : '';
 }
 
+function wasmBytes(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  throw new TypeError('WASM input must be an ArrayBuffer or typed array');
+}
+
+// Copy bytes into a temporary WASM allocation, run a synchronous native call,
+// and release the allocation exactly once.  Keeping the callback synchronous is
+// important: the pointer is invalid as soon as this function returns.
+export function withWasmBytes(Module, data, callback, options = {}) {
+  if (!Module || typeof callback !== 'function') {
+    throw new TypeError('A WASM module and callback are required');
+  }
+  const bytes = wasmBytes(data);
+  if (bytes.byteLength === 0) throw new Error('Cannot upload an empty WASM buffer');
+  const malloc = options.malloc || Module._nanopdf_malloc || Module._malloc;
+  const free = options.free || Module._nanopdf_free || Module._free;
+  const label = options.label || 'data';
+  const transferOwnership = options.transferOwnership === true;
+  if (typeof malloc !== 'function' || typeof free !== 'function') {
+    throw new Error(`WASM allocator is unavailable for ${label}`);
+  }
+
+  let ptr = 0;
+  let shouldFree = false;
+  try {
+    ptr = malloc(bytes.byteLength);
+    shouldFree = Number.isSafeInteger(ptr) && ptr > 0;
+    if (!shouldFree) throw new Error(`Out of WASM memory while allocating ${label}`);
+    const heap = Module.HEAPU8;
+    const heapLength = heap && Number.isFinite(heap.byteLength)
+      ? heap.byteLength
+      : heap && heap.buffer && Number.isFinite(heap.buffer.byteLength)
+        ? heap.buffer.byteLength : 0;
+    const end = ptr + bytes.byteLength;
+    if (!Number.isSafeInteger(end) || end > heapLength || typeof heap.set !== 'function') {
+      throw new Error(`Invalid WASM allocation for ${label}`);
+    }
+    heap.set(bytes, ptr);
+    // Owned native entry points consume the allocation on every return path.
+    // Relinquish it immediately before entering native code so the finally
+    // block cannot double-free the document buffer.
+    if (transferOwnership) shouldFree = false;
+    const result = callback(ptr, bytes.byteLength);
+    if (result && typeof result.then === 'function') {
+      throw new Error(`WASM callback for ${label} must be synchronous`);
+    }
+    return result;
+  } finally {
+    if (shouldFree) free(ptr);
+  }
+}
+
+export function createLatestRequestGate() {
+  let current = 0;
+  return {
+    begin() { current += 1; return current; },
+    isCurrent(id) { return id === current; },
+    invalidate() { current += 1; return current; },
+    current() { return current; },
+  };
+}
+
 export function getWasmAccelerationInfo(Module) {
   const simd = Module?._nanopdf_wasm_simd_enabled
     ? Module._nanopdf_wasm_simd_enabled() === 1
@@ -148,43 +214,80 @@ export function renderPageIntoImageData(Module, pageIdx, width, height, dpi, bud
     }
     renderMs = now() - renderStart;
   } catch (e) {
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, imageData: null, w: 0, h: 0, error: e?.message || String(e), renderMs, copyMs, totalMs: now() - totalStart };
   }
   if (ok === 2) {
     // Budget exceeded — not an error; caller keeps its current bitmap.
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, interrupted: true, imageData: null, w: 0, h: 0, error: '', renderMs, copyMs, totalMs: now() - totalStart };
   }
   if (ok !== 1) {
     const error = Module._nanopdf_get_last_error
-      ? Module.UTF8ToString(Module._nanopdf_get_last_error())
+      ? readWasmString(Module, Module._nanopdf_get_last_error())
       : '';
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, imageData: null, w: 0, h: 0, error, renderMs, copyMs, totalMs: now() - totalStart };
   }
-  const ptr = Module._nanopdf_get_render_buffer();
-  const size = Module._nanopdf_get_render_buffer_size();
-  const w = Module._nanopdf_get_render_width();
-  const h = Module._nanopdf_get_render_height();
-  if (!ptr || size <= 0) {
-    return { ok: false, imageData: null, w, h, error: 'empty render buffer', renderMs, copyMs, totalMs: now() - totalStart };
+  let w = 0;
+  let h = 0;
+  try {
+    const ptr = Module._nanopdf_get_render_buffer();
+    const size = Module._nanopdf_get_render_buffer_size();
+    w = Module._nanopdf_get_render_width();
+    h = Module._nanopdf_get_render_height();
+    const error = validateRenderBuffer(Module, ptr, size, w, h);
+    if (error) {
+      return { ok: false, imageData: null, w, h, error, renderMs, copyMs, totalMs: now() - totalStart };
+    }
+    // Detach from the WASM heap so subsequent renders cannot clobber us.
+    const copyStart = now();
+    const data = new Uint8ClampedArray(size);
+    data.set(new Uint8ClampedArray(Module.HEAPU8.buffer, ptr, size));
+    const imageData = typeof ImageData === 'function'
+      ? new ImageData(data, w, h)
+      : { data, width: w, height: h, w, h };
+    copyMs = now() - copyStart;
+    return { ok: true, imageData, w, h, error: '', renderMs, copyMs, totalMs: now() - totalStart };
+  } catch (e) {
+    return { ok: false, imageData: null, w, h, error: e?.message || String(e), renderMs, copyMs, totalMs: now() - totalStart };
+  } finally {
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
   }
-  // Detach from the WASM heap so subsequent renders can't clobber us. Build
-  // ImageData here so callers don't allocate another full-page pixel buffer.
-  const copyStart = now();
-  const data = new Uint8ClampedArray(size);
-  data.set(new Uint8ClampedArray(Module.HEAPU8.buffer, ptr, size));
-  if (Module._nanopdf_release_render_buffer) {
-    Module._nanopdf_release_render_buffer();
-  }
-  const imageData = typeof ImageData === 'function'
-    ? new ImageData(data, w, h)
-    : { data, width: w, height: h, w, h };
-  copyMs = now() - copyStart;
-  return { ok: true, imageData, w, h, error: '', renderMs, copyMs, totalMs: now() - totalStart };
 }
 
 // Render directly into a canvas without first detaching a full copy of the
 // WASM pixel buffer. The caller must not retain the returned pixel data; it is
 // released immediately after putImageData().
+const canvas2DContexts = new WeakMap();
+
+function fastCanvas2DContext(canvas) {
+  let context = canvas2DContexts.get(canvas);
+  if (!context) {
+    // Opaque output lets browsers skip alpha compositing. `desynchronized` is
+    // a hint only; browsers that do not implement it safely ignore it.
+    context = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    if (context) canvas2DContexts.set(canvas, context);
+  }
+  return context;
+}
+
+function validateRenderBuffer(Module, ptr, size, width, height) {
+  if (!Number.isSafeInteger(ptr) || ptr <= 0 ||
+      !Number.isSafeInteger(size) || size <= 0) return 'empty render buffer';
+  if (!Number.isSafeInteger(width) || width <= 0 ||
+      !Number.isSafeInteger(height) || height <= 0) return 'invalid render dimensions';
+  const expected = width * height * 4;
+  if (!Number.isSafeInteger(expected) || size !== expected) return 'invalid render buffer size';
+  const heapLength = Module.HEAPU8 && Number.isFinite(Module.HEAPU8.byteLength)
+    ? Module.HEAPU8.byteLength
+    : Module.HEAPU8 && Module.HEAPU8.buffer && Number.isFinite(Module.HEAPU8.buffer.byteLength)
+      ? Module.HEAPU8.buffer.byteLength : 0;
+  const end = ptr + size;
+  if (!Number.isSafeInteger(end) || end > heapLength) return 'render buffer is outside WASM memory';
+  return '';
+}
+
 export function renderPageIntoCanvas(Module, pageIdx, width, height, dpi, canvas, budgetMs = 0) {
   const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? () => performance.now()
@@ -202,36 +305,44 @@ export function renderPageIntoCanvas(Module, pageIdx, width, height, dpi, canvas
     }
     renderMs = now() - renderStart;
   } catch (e) {
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, w: 0, h: 0, error: e?.message || String(e), renderMs, paintMs, totalMs: now() - totalStart };
   }
   if (ok === 2) {
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, interrupted: true, w: 0, h: 0, error: '', renderMs, paintMs, totalMs: now() - totalStart };
   }
   if (ok !== 1) {
     const error = Module._nanopdf_get_last_error
-      ? Module.UTF8ToString(Module._nanopdf_get_last_error())
+      ? readWasmString(Module, Module._nanopdf_get_last_error())
       : '';
+    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
     return { ok: false, w: 0, h: 0, error, renderMs, paintMs, totalMs: now() - totalStart };
   }
-
-  const ptr = Module._nanopdf_get_render_buffer();
-  const size = Module._nanopdf_get_render_buffer_size();
-  const w = Module._nanopdf_get_render_width();
-  const h = Module._nanopdf_get_render_height();
-  if (!ptr || size <= 0) {
-    return { ok: false, w, h, error: 'empty render buffer', renderMs, paintMs, totalMs: now() - totalStart };
-  }
-
+  let w = 0;
+  let h = 0;
   try {
+    const ptr = Module._nanopdf_get_render_buffer();
+    const size = Module._nanopdf_get_render_buffer_size();
+    w = Module._nanopdf_get_render_width();
+    h = Module._nanopdf_get_render_height();
+    const error = validateRenderBuffer(Module, ptr, size, w, h);
+    if (error) return { ok: false, w, h, error, renderMs, paintMs, totalMs: now() - totalStart };
     const paintStart = now();
-    canvas.width = w;
-    canvas.height = h;
+    // Assigning width/height resets the entire 2D context and backing store.
+    // Keep it intact when a same-size page is repainted.
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
     const pixels = new Uint8ClampedArray(Module.HEAPU8.buffer, ptr, size);
     const imageData = typeof ImageData === 'function'
       ? new ImageData(pixels, w, h)
       : { data: pixels, width: w, height: h, w, h };
-    canvas.getContext('2d').putImageData(imageData, 0, 0);
+    const context = fastCanvas2DContext(canvas);
+    if (!context) throw new Error('2D canvas context is unavailable');
+    context.putImageData(imageData, 0, 0);
     paintMs = now() - paintStart;
+  } catch (e) {
+    return { ok: false, w, h, error: e?.message || String(e), renderMs, paintMs, totalMs: now() - totalStart };
   } finally {
     if (Module._nanopdf_release_render_buffer) {
       Module._nanopdf_release_render_buffer();
@@ -356,4 +467,43 @@ export function pdfQuadToScreenPoints(quad, pageHeight, scale) {
     x: p.x * scale,
     y: (pageHeight - p.y) * scale,
   }));
+}
+export function createByteBoundedLruCache(maxBytes, sizeOf = (value) =>
+  value?.data?.byteLength || 0) {
+  const byteLimit = Math.max(0, Number(maxBytes) || 0);
+  const entries = new Map();
+  let bytes = 0;
+  return {
+    get(key) {
+      const value = entries.get(key);
+      if (value === undefined) return undefined;
+      entries.delete(key);
+      entries.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      const previous = entries.get(key);
+      if (previous !== undefined) {
+        bytes -= Math.max(0, Number(sizeOf(previous)) || 0);
+        entries.delete(key);
+      }
+      entries.set(key, value);
+      bytes += Math.max(0, Number(sizeOf(value)) || 0);
+      // Preserve one oversize item: callers can still display the most recent
+      // result, but the next insertion will evict it.
+      while (bytes > byteLimit && entries.size > 1) {
+        const oldestKey = entries.keys().next().value;
+        const oldest = entries.get(oldestKey);
+        entries.delete(oldestKey);
+        bytes -= Math.max(0, Number(sizeOf(oldest)) || 0);
+      }
+      return value;
+    },
+    clear() {
+      entries.clear();
+      bytes = 0;
+    },
+    get size() { return entries.size; },
+    get bytes() { return bytes; },
+  };
 }

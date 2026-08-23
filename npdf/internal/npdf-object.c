@@ -8,6 +8,16 @@
 
 #include "npdf-safemath.h"
 
+static uint32_t npdf_dict_key_hash(const char *key) {
+  uint32_t hash = 2166136261u;
+  const unsigned char *p = (const unsigned char *)key;
+  while (*p) {
+    hash ^= *p++;
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
 static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
   size_t need;
   if (!npdf_size_add(d->count, extra, &need)) {
@@ -18,11 +28,16 @@ static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
   }
   size_t new_cap = d->capacity ? d->capacity : 8;
   while (new_cap < need) {
-    size_t doubled;
-    if (!npdf_size_mul(new_cap, 2, &doubled)) {
+    size_t grown;
+    /* Large PDF resource dictionaries can contain many thousands of entries.
+     * Doubling them leaves almost a second copy's worth of unused npdf_value
+     * slots at peak. Above 64 entries, 1.5x growth keeps append amortized while
+     * substantially reducing WASM heap pressure. */
+    size_t increment = new_cap >= 64 ? new_cap / 2 : new_cap;
+    if (!npdf_size_add(new_cap, increment, &grown)) {
       return 0;
     }
-    new_cap = doubled;
+    new_cap = grown;
   }
   size_t bytes;
   if (!npdf_size_mul(new_cap, sizeof(npdf_dict_entry), &bytes)) {
@@ -86,13 +101,16 @@ static void npdf_value_destroy_impl(npdf_value *v, int depth) {
         free(v->as.stream.dict);
       }
       v->as.stream.dict = NULL;
-      free(v->as.stream.data);
+      if (!(v->flags & NPDF_VALUE_FLAG_BORROWED_STREAM_DATA)) {
+        free(v->as.stream.data);
+      }
       v->as.stream.data = NULL;
       v->as.stream.size = 0;
       break;
     default:
       break;
   }
+  v->flags = 0;
 }
 
 void npdf_value_init(npdf_value *v) {
@@ -175,6 +193,7 @@ static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *src,
           return 0;
         }
         strcpy(de->key, e->key);
+        de->key_hash = e->key_hash;
         npdf_value_init(&de->value);
         if (!npdf_value_copy_impl(&de->value, &e->value, depth + 1)) {
           return 0;
@@ -325,6 +344,15 @@ int npdf_value_set_name(npdf_value *v, const char *name) {
   return 1;
 }
 
+int npdf_value_set_name_owned(npdf_value *v, char *name) {
+  if (!v || !name) return 0;
+  npdf_value_destroy_payload(v);
+  v->as.name = name;
+  v->kind = NPDF_VALUE_NAME;
+  v->is_integer = 0;
+  return 1;
+}
+
 void npdf_value_set_array(npdf_value *v) {
   npdf_value_destroy_payload(v);
   v->kind = NPDF_VALUE_ARRAY;
@@ -415,9 +443,10 @@ int npdf_value_dict_set(npdf_value *v, const char *key, npdf_value *value) {
   if (v->kind != NPDF_VALUE_DICT) {
     return 0;
   }
+  uint32_t key_hash = npdf_dict_key_hash(key);
   for (size_t i = 0; i < v->as.dict.count; ++i) {
     npdf_dict_entry *e = &v->as.dict.entries[i];
-    if (strcmp(e->key, key) == 0) {
+    if (e->key_hash == key_hash && strcmp(e->key, key) == 0) {
       npdf_value_destroy(&e->value);
       npdf_value_move(&e->value, value);
       return 1;
@@ -432,6 +461,42 @@ int npdf_value_dict_set(npdf_value *v, const char *key, npdf_value *value) {
     return 0;
   }
   strcpy(e->key, key);
+  e->key_hash = key_hash;
+  npdf_value_init(&e->value);
+  npdf_value_move(&e->value, value);
+  v->as.dict.count++;
+  return 1;
+}
+
+int npdf_value_dict_set_owned(npdf_value *v, char *key, npdf_value *value) {
+  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) return 0;
+  uint32_t key_hash = npdf_dict_key_hash(key);
+  for (size_t i = 0; i < v->as.dict.count; ++i) {
+    npdf_dict_entry *e = &v->as.dict.entries[i];
+    if (e->key_hash == key_hash && strcmp(e->key, key) == 0) {
+      npdf_value_destroy(&e->value);
+      npdf_value_move(&e->value, value);
+      free(key);
+      return 1;
+    }
+  }
+  if (!npdf_dict_reserve(&v->as.dict, 1)) return 0;
+  npdf_dict_entry *e = &v->as.dict.entries[v->as.dict.count];
+  e->key = key;
+  e->key_hash = key_hash;
+  npdf_value_init(&e->value);
+  npdf_value_move(&e->value, value);
+  v->as.dict.count++;
+  return 1;
+}
+
+int npdf_value_dict_append_owned(npdf_value *v, char *key,
+                                 npdf_value *value) {
+  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) return 0;
+  if (!npdf_dict_reserve(&v->as.dict, 1)) return 0;
+  npdf_dict_entry *e = &v->as.dict.entries[v->as.dict.count];
+  e->key = key;
+  e->key_hash = npdf_dict_key_hash(key);
   npdf_value_init(&e->value);
   npdf_value_move(&e->value, value);
   v->as.dict.count++;
@@ -442,9 +507,10 @@ npdf_value *npdf_value_dict_get(npdf_value *v, const char *key) {
   if (v->kind != NPDF_VALUE_DICT) {
     return NULL;
   }
+  uint32_t key_hash = npdf_dict_key_hash(key);
   for (size_t i = 0; i < v->as.dict.count; ++i) {
     npdf_dict_entry *e = &v->as.dict.entries[i];
-    if (strcmp(e->key, key) == 0) {
+    if (e->key_hash == key_hash && strcmp(e->key, key) == 0) {
       return &e->value;
     }
   }
@@ -456,9 +522,10 @@ const npdf_value *npdf_value_dict_get_const(const npdf_value *v,
   if (v->kind != NPDF_VALUE_DICT) {
     return NULL;
   }
+  uint32_t key_hash = npdf_dict_key_hash(key);
   for (size_t i = 0; i < v->as.dict.count; ++i) {
     const npdf_dict_entry *e = &v->as.dict.entries[i];
-    if (strcmp(e->key, key) == 0) {
+    if (e->key_hash == key_hash && strcmp(e->key, key) == 0) {
       return &e->value;
     }
   }

@@ -6,6 +6,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "npdf.h"
 #include "npdf-render.h"
@@ -92,6 +93,46 @@ int main(int argc, char **argv) {
       CHECK(alternations >= gw * gh / 10,
             "expected checkerboard-like alternation");
     }
+
+    uint8_t *rgba = NULL;
+    uint32_t rgba_w = 0, rgba_h = 0;
+    size_t rgba_size = 0;
+    CHECK(npdf_page_render_ex(doc, &page, 0.5, NPDF_PIXEL_FORMAT_RGBA,
+                              &rgba, &rgba_w, &rgba_h, &rgba_size));
+    CHECK(rgba_w == w && rgba_h == h, "RGBA dimensions differ from RGB");
+    CHECK(rgba_size == (size_t)rgba_w * rgba_h * 4,
+          "RGBA pixel buffer size mismatch");
+    if (rgba && rgba_w == w && rgba_h == h &&
+        rgba_size == (size_t)w * h * 4) {
+      for (size_t i = 0; i < (size_t)w * h; ++i) {
+        CHECK(rgba[i * 4] == px[i * 3] &&
+              rgba[i * 4 + 1] == px[i * 3 + 1] &&
+              rgba[i * 4 + 2] == px[i * 3 + 2],
+              "RGBA color differs from RGB");
+        CHECK(rgba[i * 4 + 3] == 255, "RGBA alpha must be opaque");
+      }
+
+      uint8_t *reused_storage = (uint8_t *)malloc(rgba_size);
+      uint8_t *reused_out = NULL;
+      uint32_t reused_w = 0, reused_h = 0;
+      size_t reused_size = 0;
+      CHECK(reused_storage != NULL, "caller-owned framebuffer allocation");
+      if (reused_storage) {
+        CHECK(npdf_page_render_into_ex(
+                  doc, &page, 0.5, NPDF_PIXEL_FORMAT_RGBA, reused_storage,
+                  rgba_size, &reused_out, &reused_w, &reused_h, &reused_size),
+              "render into caller-owned framebuffer");
+        CHECK(reused_out == reused_storage,
+              "renderer must return the caller-owned framebuffer");
+        CHECK(reused_w == rgba_w && reused_h == rgba_h &&
+                  reused_size == rgba_size,
+              "reused framebuffer dimensions differ");
+        CHECK(memcmp(reused_storage, rgba, rgba_size) == 0,
+              "reused framebuffer pixels differ");
+        free(reused_storage);
+      }
+    }
+    free(rgba);
     free(px);
   }
   npdf_value_destroy(&page);

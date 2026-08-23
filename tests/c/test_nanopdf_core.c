@@ -10,6 +10,9 @@
 #include <string.h>
 
 #include "npdf.h"
+#include "npdf-content.h"
+#include "npdf-flate.h"
+#include "npdf-parser.h"
 #include "npdf-text.h"
 
 static int tests_run = 0;
@@ -49,6 +52,139 @@ static int read_file(const char *path, uint8_t **out_data, size_t *out_size) {
   *out_data = buf;
   *out_size = got;
   return 1;
+}
+
+static void test_large_dictionary_duplicate_index(void) {
+  char source[4096];
+  size_t used = 0;
+  int written = snprintf(source, sizeof(source), "<< ");
+  CHECK(written > 0);
+  if (written <= 0) return;
+  used = (size_t)written;
+  for (int i = 0; i < 70; ++i) {
+    written = snprintf(source + used, sizeof(source) - used, "/K%d %d ", i,
+                       i);
+    CHECK(written > 0 && (size_t)written < sizeof(source) - used);
+    if (written <= 0 || (size_t)written >= sizeof(source) - used) return;
+    used += (size_t)written;
+  }
+  written = snprintf(source + used, sizeof(source) - used, "/K3 999 >>");
+  CHECK(written > 0 && (size_t)written < sizeof(source) - used);
+  if (written <= 0 || (size_t)written >= sizeof(source) - used) return;
+  used += (size_t)written;
+
+  npdf_parser parser;
+  npdf_parser_init(&parser, (const uint8_t *)source, used);
+  npdf_value dictionary;
+  npdf_value_init(&dictionary);
+  CHECK(npdf_parse_object(&parser, &dictionary));
+  CHECK(dictionary.kind == NPDF_VALUE_DICT);
+  CHECK(npdf_value_dict_length(&dictionary) == 70);
+  const npdf_value *duplicate =
+      npdf_value_dict_get_const(&dictionary, "K3");
+  CHECK(duplicate && duplicate->kind == NPDF_VALUE_NUMBER);
+  if (duplicate && duplicate->kind == NPDF_VALUE_NUMBER) {
+    CHECK(npdf_value_as_integer(duplicate) == 999);
+  }
+  npdf_value_destroy(&dictionary);
+}
+
+static void test_number_fast_path(void) {
+  static const char *const inputs[] = {
+      "9223372036854775807 ", "-9223372036854775808 ",
+      ".5 ", "-1.25 ", "1e2 "};
+  static const int64_t integers[] = {INT64_MAX, INT64_MIN};
+  for (size_t i = 0; i < 2; ++i) {
+    npdf_parser parser;
+    npdf_parser_init(&parser, (const uint8_t *)inputs[i], strlen(inputs[i]));
+    npdf_value value;
+    npdf_value_init(&value);
+    CHECK(npdf_parse_number(&parser, &value));
+    CHECK(value.kind == NPDF_VALUE_NUMBER && value.is_integer);
+    CHECK(npdf_value_as_integer(&value) == integers[i]);
+    npdf_value_destroy(&value);
+  }
+  static const double reals[] = {0.5, -1.25, 100.0};
+  for (size_t i = 0; i < 3; ++i) {
+    npdf_parser parser;
+    const char *input = inputs[i + 2];
+    npdf_parser_init(&parser, (const uint8_t *)input, strlen(input));
+    npdf_value value;
+    npdf_value_init(&value);
+    CHECK(npdf_parse_number(&parser, &value));
+    CHECK(value.kind == NPDF_VALUE_NUMBER && !value.is_integer);
+    CHECK(npdf_value_as_real(&value) == reals[i]);
+    npdf_value_destroy(&value);
+  }
+}
+
+static void test_content_number_fast_path(void) {
+  static const char source[] = "12 -1.25 .5 1e2 1234567890123456 cm";
+  static const double expected[] = {12.0, -1.25, 0.5, 100.0,
+                                    1234567890123456.0};
+  npdf_parser parser;
+  npdf_parser_init(&parser, (const uint8_t *)source, sizeof(source) - 1);
+  for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+    npdf_content_token token;
+    CHECK(npdf_content_next(&parser, &token));
+    CHECK(token.kind == NPDF_CTOK_NUMBER);
+    CHECK(token.number == expected[i]);
+    npdf_content_token_destroy(&token);
+  }
+  npdf_content_token op;
+  CHECK(npdf_content_next(&parser, &op));
+  CHECK(op.kind == NPDF_CTOK_OPERATOR && op.op_len == 2 &&
+        memcmp(op.op, "cm", 2) == 0);
+  npdf_content_token_destroy(&op);
+}
+
+static void test_content_name_inline_and_long_fallback(void) {
+  static const char source[] =
+      "/Short#20Name "
+      "/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789Long";
+  npdf_parser parser;
+  npdf_parser_init(&parser, (const uint8_t *)source, sizeof(source) - 1);
+
+  npdf_content_token token;
+  CHECK(npdf_content_next(&parser, &token));
+  CHECK(token.kind == NPDF_CTOK_NAME);
+  CHECK(token.name && strcmp(token.name, "Short Name") == 0);
+  CHECK(!token.name_owned);
+  npdf_content_token_destroy(&token);
+
+  CHECK(npdf_content_next(&parser, &token));
+  CHECK(token.kind == NPDF_CTOK_NAME);
+  CHECK(token.name && strlen(token.name) > sizeof(token.name_inline) - 1);
+  CHECK(token.name_owned);
+  npdf_content_token_destroy(&token);
+}
+
+static void test_flate_fast_path_and_failure_cleanup(void) {
+  static const uint8_t compressed[] = {
+      0x78, 0x9c, 0xcb, 0x4b, 0xcc, 0xcb, 0x2f, 0x48,
+      0x49, 0x53, 0x48, 0xcb, 0x49, 0x2c, 0x49, 0x55,
+      0x48, 0x4b, 0x2c, 0x2e, 0x51, 0x28, 0x48, 0x2c,
+      0xc9, 0x00, 0x00, 0x69, 0x43, 0x08, 0xae};
+  static const char expected[] = "nanopdf flate fast path";
+  uint8_t *decoded = NULL;
+  size_t decoded_size = 0;
+  CHECK(npdf_flate_inflate(compressed, sizeof(compressed), &decoded,
+                           &decoded_size));
+  CHECK(decoded_size == sizeof(expected) - 1);
+  if (decoded_size == sizeof(expected) - 1) {
+    CHECK(memcmp(decoded, expected, decoded_size) == 0);
+  }
+  free(decoded);
+
+  uint8_t damaged[sizeof(compressed)];
+  memcpy(damaged, compressed, sizeof(damaged));
+  damaged[sizeof(damaged) - 1] ^= 0xff;
+  decoded = (uint8_t *)1;
+  decoded_size = 123;
+  CHECK(!npdf_flate_inflate(damaged, sizeof(damaged), &decoded,
+                            &decoded_size));
+  CHECK(decoded == NULL);
+  CHECK(decoded_size == 0);
 }
 
 static void walk_pages(npdf_document *doc, npdf_value *node,
@@ -125,6 +261,11 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
 }
 
 int main(int argc, char **argv) {
+  test_large_dictionary_duplicate_index();
+  test_number_fast_path();
+  test_content_number_fast_path();
+  test_content_name_inline_and_long_fallback();
+  test_flate_fast_path_and_failure_cleanup();
   const char *pdf_path =
       argc > 1 ? argv[1] : "data/checkerboard.pdf";
 
