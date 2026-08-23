@@ -133,7 +133,8 @@ static char *extract_cpp(const uint8_t *data, size_t size, uint32_t page) {
 }
 
 int main(int argc, char **argv) {
-  const char *path = argc > 1 ? argv[1] : "data/dcsdd.pdf";
+  const char *path = argc > 1 ? argv[1] :
+      "tests/fixtures/visual/synthetic_text_search_selection.pdf";
   uint32_t page = argc > 2 ? (uint32_t)atoi(argv[2]) : 0;
   double threshold = argc > 3 ? atof(argv[3]) : 0.7;
 

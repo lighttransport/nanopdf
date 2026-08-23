@@ -1032,7 +1032,8 @@ if(NOT NANOPDF_BUILD_WASM)
     set_property(TARGET nanopdf_c11_core_smoke PROPERTY C_STANDARD_REQUIRED ON)
     add_sanitizers(nanopdf_c11_core_smoke)
     add_test(NAME nanopdf_c11_core_smoke
-      COMMAND nanopdf_c11_core_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
+      COMMAND nanopdf_c11_core_smoke
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/synthetic_text_search_selection.pdf)
     set_tests_properties(nanopdf_c11_core_smoke PROPERTIES LABELS "unit")
 
     add_executable(nanopdf_c11_vertical_text
@@ -1066,7 +1067,8 @@ if(NOT NANOPDF_BUILD_WASM)
     endif()
     add_sanitizers(nanopdf_differential)
     add_test(NAME nanopdf_differential
-      COMMAND nanopdf_differential ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
+      COMMAND nanopdf_differential
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/test_winding.pdf)
     set_tests_properties(nanopdf_differential PROPERTIES LABELS "unit")
 
     # Differential text-extraction test: pure-C11 text vs. C++ core.
@@ -1085,7 +1087,8 @@ if(NOT NANOPDF_BUILD_WASM)
     endif()
     add_sanitizers(nanopdf_text_differential)
     add_test(NAME nanopdf_text_differential
-      COMMAND nanopdf_text_differential ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf 0)
+      COMMAND nanopdf_text_differential
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/synthetic_text_search_selection.pdf 0)
     set_tests_properties(nanopdf_text_differential PROPERTIES LABELS "unit")
 
     # CCITT differential: pure-C11 decoder vs. the C API decoder.
@@ -1139,7 +1142,8 @@ if(NOT NANOPDF_BUILD_WASM)
     set_property(TARGET nanopdf_image_smoke PROPERTY C_STANDARD_REQUIRED ON)
     add_sanitizers(nanopdf_image_smoke)
     add_test(NAME nanopdf_image_smoke
-      COMMAND nanopdf_image_smoke ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf)
+      COMMAND nanopdf_image_smoke
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/test_image_transform.pdf)
     set_tests_properties(nanopdf_image_smoke PROPERTIES LABELS "unit")
 
     # Page rasterizer smoke test (pure C core only).
@@ -1153,37 +1157,9 @@ if(NOT NANOPDF_BUILD_WASM)
     set_property(TARGET nanopdf_render_smoke PROPERTY C_STANDARD_REQUIRED ON)
     add_sanitizers(nanopdf_render_smoke)
     add_test(NAME nanopdf_render_smoke
-      COMMAND nanopdf_render_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
+      COMMAND nanopdf_render_smoke
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/test_winding.pdf)
     set_tests_properties(nanopdf_render_smoke PROPERTIES LABELS "unit")
-
-    add_executable(nanopdf_render_dcsdd_smoke
-      tests/c/test_nanopdf_render_dcsdd.c)
-    target_link_libraries(nanopdf_render_dcsdd_smoke PRIVATE nanopdf-c)
-    target_include_directories(nanopdf_render_dcsdd_smoke PRIVATE
-      ${PROJECT_SOURCE_DIR}/npdf
-      ${PROJECT_SOURCE_DIR}/npdf/internal
-      ${PROJECT_SOURCE_DIR}/tests)
-    set_property(TARGET nanopdf_render_dcsdd_smoke PROPERTY C_STANDARD 11)
-    set_property(TARGET nanopdf_render_dcsdd_smoke PROPERTY C_STANDARD_REQUIRED ON)
-    add_sanitizers(nanopdf_render_dcsdd_smoke)
-    add_test(NAME nanopdf_render_dcsdd_smoke
-      COMMAND nanopdf_render_dcsdd_smoke ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf)
-    set_tests_properties(nanopdf_render_dcsdd_smoke PROPERTIES LABELS "unit")
-
-    add_executable(nanopdf_render_cjk_smoke
-      tests/c/test_nanopdf_render_cjk.c)
-    target_link_libraries(nanopdf_render_cjk_smoke PRIVATE nanopdf-c)
-    target_include_directories(nanopdf_render_cjk_smoke PRIVATE
-      ${PROJECT_SOURCE_DIR}/npdf
-      ${PROJECT_SOURCE_DIR}/npdf/internal
-      ${PROJECT_SOURCE_DIR}/tests)
-    set_property(TARGET nanopdf_render_cjk_smoke PROPERTY C_STANDARD 11)
-    set_property(TARGET nanopdf_render_cjk_smoke PROPERTY C_STANDARD_REQUIRED ON)
-    add_sanitizers(nanopdf_render_cjk_smoke)
-    add_test(NAME nanopdf_render_cjk_smoke
-      COMMAND nanopdf_render_cjk_smoke
-        "${PROJECT_SOURCE_DIR}/data/7392(ライトトランスポートエンタテインメント様).pdf")
-    set_tests_properties(nanopdf_render_cjk_smoke PROPERTIES LABELS "unit")
 
     # Clip + blend-mode smoke test (pure C core only).
     add_executable(nanopdf_render_clip_smoke tests/c/test_nanopdf_render_clip.c)

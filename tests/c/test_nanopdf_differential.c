@@ -219,7 +219,8 @@ static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
 }
 
 int main(int argc, char **argv) {
-  const char *path = argc > 1 ? argv[1] : "data/checkerboard.pdf";
+  const char *path = argc > 1 ? argv[1] :
+      "tests/fixtures/visual/test_winding.pdf";
 
   uint8_t *data = NULL;
   size_t size = 0;
