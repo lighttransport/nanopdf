@@ -27,8 +27,8 @@ test('pure C11 WASM parses mixed writing modes and extracts text', async () => {
     assert.equal(Module._nanopdf_get_page_height(0), 792);
     const textPtr = Module._nanopdf_extract_text(0);
     const text = Module.UTF8ToString(textPtr);
-    assert.match(text, /SEARCHABLE HORIZONTAL TEXT/);
-    assert.match(text, /縦書き日本語/);
+    assert.equal(text,
+      'SEARCHABLE HORIZONTAL TEXT\nSelect this horizontal line.\n縦書き日本語');
   } finally {
     Module._free(ptr);
     Module._nanopdf_shutdown();
