@@ -50,6 +50,7 @@ struct npdf_value {
    * Mirrors the C++ Value::ref_object_number/ref_generation_number. */
   uint32_t object_number;
   uint16_t generation;
+  uint16_t flags;
   union {
     int64_t integer;
     double real;
@@ -77,8 +78,11 @@ struct npdf_value {
   } as;
 };
 
+#define NPDF_VALUE_FLAG_BORROWED_STREAM_DATA 0x0001u
+
 struct npdf_dict_entry {
   char *key;       /* owned */
+  uint32_t key_hash; /* cached hash; strcmp is only needed on collisions */
   npdf_value value; /* owned */
 };
 
@@ -103,6 +107,9 @@ void npdf_value_set_number(npdf_value *v, double d, int is_integer);
 int npdf_value_set_string(npdf_value *v, const uint8_t *data, size_t size);
 int npdf_value_set_string_literal(npdf_value *v, const char *str);
 int npdf_value_set_name(npdf_value *v, const char *name);
+/* Transfer an already-allocated NUL-terminated name into `v`. On failure the
+ * caller retains ownership. */
+int npdf_value_set_name_owned(npdf_value *v, char *name);
 /* Sets v to an ARRAY; `capacity` is a hint (0 = default). */
 void npdf_value_set_array(npdf_value *v);
 void npdf_value_set_dict(npdf_value *v);
@@ -125,6 +132,15 @@ size_t npdf_value_array_length(const npdf_value *v);
 /* Insert or overwrite `key` with `value` (moved). Key is copied. Returns 1 on
  * success. */
 int npdf_value_dict_set(npdf_value *v, const char *key, npdf_value *value);
+/* Insert or overwrite using a caller-owned key. On success, ownership of
+ * `key` and `value` moves into `v` (a duplicate key is freed after its value
+ * is replaced). On failure both remain caller-owned. */
+int npdf_value_dict_set_owned(npdf_value *v, char *key, npdf_value *value);
+/* Append a caller-owned key known not to exist in the dictionary. On success,
+ * ownership of both `key` and `value` moves into `v`; on failure both remain
+ * caller-owned. Intended for parsers that maintain their own duplicate index. */
+int npdf_value_dict_append_owned(npdf_value *v, char *key,
+                                 npdf_value *value);
 npdf_value *npdf_value_dict_get(npdf_value *v, const char *key);
 const npdf_value *npdf_value_dict_get_const(const npdf_value *v,
                                             const char *key);

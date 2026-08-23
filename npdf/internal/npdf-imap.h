@@ -20,11 +20,13 @@ typedef struct {
   uint64_t key;
   uint64_t v0;
   uint64_t v1;
-  int used;
 } npdf_imap_entry;
 
 typedef struct {
   npdf_imap_entry *entries;
+  /* Keep occupancy out of the entry.  An inline flag would round the
+   * 24-byte payload up to 32 bytes on wasm32 and 64-bit native targets. */
+  unsigned char *used;
   size_t count;
   size_t capacity; /* power of two */
   size_t mask;

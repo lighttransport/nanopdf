@@ -1990,6 +1990,11 @@ typedef struct
    int            jfif;
    int            app14_color_transform; // Adobe APP14 tag
    int            rgb;
+#ifdef STBI_JPEG_REDUCED
+   /* nanopdf extension: power-of-two JPEG DCT reduction (1, 2, 4, or 8).
+    * The default remains 1, so upstream stb_image behavior is unchanged. */
+   int            reduce;
+#endif
 
    int scan_n, order[4];
    int restart_interval, todo;
@@ -2262,6 +2267,66 @@ static int stbi__jpeg_decode_block(stbi__jpeg *j, short data[64], stbi__huffman 
    return 1;
 }
 
+#ifdef STBI_JPEG_REDUCED
+/* At 1/8 scale the IDCT output is the block average, so only the DC
+ * coefficient is materialized. AC Huffman symbols still have to be consumed
+ * to reach the next block, but de-zigzagging, dequantization, stores, and the
+ * 128-byte coefficient clear are unnecessary. */
+static int stbi__jpeg_decode_block_reduced_8(stbi__jpeg *j, short data[64], stbi__huffman *hdc, stbi__huffman *hac, stbi__int16 *fac, int b, stbi__uint16 dequant_dc)
+{
+   int diff, dc, k;
+   int t;
+
+   if (j->code_bits < 16) stbi__grow_buffer_unsafe(j);
+   t = stbi__jpeg_huff_decode(j, hdc);
+   if (t < 0 || t > 15) return stbi__err("bad huffman code","Corrupt JPEG");
+   diff = t ? stbi__extend_receive(j, t) : 0;
+   if (!stbi__addints_valid(j->img_comp[b].dc_pred, diff)) return stbi__err("bad delta","Corrupt JPEG");
+   dc = j->img_comp[b].dc_pred + diff;
+   j->img_comp[b].dc_pred = dc;
+   if (!stbi__mul2shorts_valid(dc, dequant_dc)) return stbi__err("can't merge dc and ac", "Corrupt JPEG");
+   data[0] = (short) (dc * dequant_dc);
+
+   k = 1;
+   do {
+      int c, r, s;
+      if (j->code_bits < 16) stbi__grow_buffer_unsafe(j);
+      c = (j->code_buffer >> (32 - FAST_BITS)) & ((1 << FAST_BITS)-1);
+      r = fac[c];
+      if (r) {
+         k += (r >> 4) & 15;
+         s = r & 15;
+         if (s > j->code_bits) return stbi__err("bad huffman code", "Combined length longer than code bits available");
+         j->code_buffer <<= s;
+         j->code_bits -= s;
+         ++k;
+      } else {
+         int rs = stbi__jpeg_huff_decode(j, hac);
+         if (rs < 0) return stbi__err("bad huffman code","Corrupt JPEG");
+         s = rs & 15;
+         r = rs >> 4;
+         if (s == 0) {
+            if (rs != 0xf0) break;
+            k += 16;
+         } else {
+            k += r + 1;
+            (void)stbi__extend_receive(j, s);
+         }
+      }
+   } while (k < 64);
+   return 1;
+}
+
+static int stbi__jpeg_decode_block_scaled(stbi__jpeg *j, short data[64], stbi__huffman *hdc, stbi__huffman *hac, stbi__int16 *fac, int b, stbi__uint16 *dequant)
+{
+   if (j->reduce == 8)
+      return stbi__jpeg_decode_block_reduced_8(j, data, hdc, hac, fac, b, dequant[0]);
+   return stbi__jpeg_decode_block(j, data, hdc, hac, fac, b, dequant);
+}
+#else
+#define stbi__jpeg_decode_block_scaled stbi__jpeg_decode_block
+#endif
+
 static int stbi__jpeg_decode_block_prog_dc(stbi__jpeg *j, short data[64], stbi__huffman *hdc, int b)
 {
    int diff,dc;
@@ -2522,6 +2587,80 @@ static void stbi__idct_block(stbi_uc *out, int out_stride, short data[64])
       o[4] = stbi__clamp((x3-t0) >> 17);
    }
 }
+
+#ifdef STBI_JPEG_REDUCED
+static void stbi__idct_block_reduced_2(stbi_uc *out, int out_stride, short data[64])
+{
+   int i, val[32], *v = val;
+   short *d = data;
+   stbi_uc *o;
+
+   /* Preserve stb's exact integer IDCT, but materialize only source rows
+    * 1,3,5,7 and run the horizontal pass for those four rows. */
+   for (i = 0; i < 8; ++i, ++d, ++v) {
+      if (d[8] == 0 && d[16] == 0 && d[24] == 0 && d[32] == 0 &&
+          d[40] == 0 && d[48] == 0 && d[56] == 0) {
+         int dcterm = d[0] * 4;
+         v[0] = v[8] = v[16] = v[24] = dcterm;
+      } else {
+         STBI__IDCT_1D(d[0],d[8],d[16],d[24],d[32],d[40],d[48],d[56])
+         x0 += 512; x1 += 512; x2 += 512; x3 += 512;
+         v[0]  = (x1 + t2) >> 10;
+         v[8]  = (x3 + t0) >> 10;
+         v[16] = (x2 - t1) >> 10;
+         v[24] = (x0 - t3) >> 10;
+      }
+   }
+   for (i = 0, v = val, o = out; i < 4; ++i, v += 8, o += out_stride) {
+      STBI__IDCT_1D(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7])
+      x0 += 65536 + (128<<17); x1 += 65536 + (128<<17);
+      x2 += 65536 + (128<<17); x3 += 65536 + (128<<17);
+      o[0] = stbi__clamp((x1 + t2) >> 17);
+      o[1] = stbi__clamp((x3 + t0) >> 17);
+      o[2] = stbi__clamp((x2 - t1) >> 17);
+      o[3] = stbi__clamp((x0 - t3) >> 17);
+   }
+}
+
+static void stbi__idct_block_reduced_4(stbi_uc *out, int out_stride, short data[64])
+{
+   int i, val[16], *v = val;
+   short *d = data;
+   stbi_uc *o;
+
+   /* 1/4 output samples full-IDCT coordinates 2 and 6 in each axis. */
+   for (i = 0; i < 8; ++i, ++d, ++v) {
+      if (d[8] == 0 && d[16] == 0 && d[24] == 0 && d[32] == 0 &&
+          d[40] == 0 && d[48] == 0 && d[56] == 0) {
+         int dcterm = d[0] * 4;
+         v[0] = v[8] = dcterm;
+      } else {
+         STBI__IDCT_1D(d[0],d[8],d[16],d[24],d[32],d[40],d[48],d[56])
+         x0 += 512; x1 += 512; x2 += 512; x3 += 512;
+         STBI_NOTUSED(x0);
+         STBI_NOTUSED(x3);
+         v[0] = (x2 + t1) >> 10;
+         v[8] = (x1 - t2) >> 10;
+      }
+   }
+   for (i = 0, v = val, o = out; i < 2; ++i, v += 8, o += out_stride) {
+      STBI__IDCT_1D(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7])
+      x0 += 65536 + (128<<17); x1 += 65536 + (128<<17);
+      x2 += 65536 + (128<<17); x3 += 65536 + (128<<17);
+      STBI_NOTUSED(x0);
+      STBI_NOTUSED(x3);
+      o[0] = stbi__clamp((x2 + t1) >> 17);
+      o[1] = stbi__clamp((x1 - t2) >> 17);
+   }
+}
+
+static void stbi__idct_block_reduced_8(stbi_uc *out, int out_stride, short data[64])
+{
+   int sample = ((int)data[0] + 4) >> 3;
+   STBI_NOTUSED(out_stride);
+   out[0] = stbi__clamp(sample + 128);
+}
+#endif
 
 #ifdef STBI_SSE2
 // sse2 integer IDCT. not the fastest possible implementation but it
@@ -2930,6 +3069,11 @@ static stbi_uc stbi__get_marker(stbi__jpeg *j)
 // in each scan, we'll have scan_n components, and the order
 // of the components is specified by order[]
 #define STBI__RESTART(x)     ((x) >= 0xd0 && (x) <= 0xd7)
+#ifdef STBI_JPEG_REDUCED
+#define STBI__JPEG_BLOCK_SIDE(z) (8 / (z)->reduce)
+#else
+#define STBI__JPEG_BLOCK_SIDE(z) 8
+#endif
 
 // after a restart interval, stbi__jpeg_reset the entropy decoder and
 // the dc prediction
@@ -2963,8 +3107,13 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
          for (j=0; j < h; ++j) {
             for (i=0; i < w; ++i) {
                int ha = z->img_comp[n].ha;
-               if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
-               z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
+               if (!stbi__jpeg_decode_block_scaled(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+               {
+                  int bs = STBI__JPEG_BLOCK_SIDE(z);
+                  z->idct_block_kernel(z->img_comp[n].data+
+                      z->img_comp[n].w2*j*bs+i*bs,
+                      z->img_comp[n].w2, data);
+               }
                // every data block is an MCU, so countdown the restart interval
                if (--z->todo <= 0) {
                   if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
@@ -2988,10 +3137,11 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                   // by the basic H and V specified for the component
                   for (y=0; y < z->img_comp[n].v; ++y) {
                      for (x=0; x < z->img_comp[n].h; ++x) {
-                        int x2 = (i*z->img_comp[n].h + x)*8;
-                        int y2 = (j*z->img_comp[n].v + y)*8;
+                        int bs = STBI__JPEG_BLOCK_SIDE(z);
+                        int x2 = (i*z->img_comp[n].h + x)*bs;
+                        int y2 = (j*z->img_comp[n].v + y)*bs;
                         int ha = z->img_comp[n].ha;
-                        if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+                        if (!stbi__jpeg_decode_block_scaled(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
                         z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*y2+x2, z->img_comp[n].w2, data);
                      }
                   }
@@ -3089,7 +3239,12 @@ static void stbi__jpeg_finish(stbi__jpeg *z)
             for (i=0; i < w; ++i) {
                short *data = z->img_comp[n].coeff + 64 * (i + j * z->img_comp[n].coeff_w);
                stbi__jpeg_dequantize(data, z->dequant[z->img_comp[n].tq]);
-               z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
+               {
+                  int bs = STBI__JPEG_BLOCK_SIDE(z);
+                  z->idct_block_kernel(z->img_comp[n].data+
+                      z->img_comp[n].w2*j*bs+i*bs,
+                      z->img_comp[n].w2, data);
+               }
             }
          }
       }
@@ -3265,6 +3420,9 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
 {
    stbi__context *s = z->s;
    int Lf,p,i,q, h_max=1,v_max=1,c;
+#ifdef STBI_JPEG_REDUCED
+   int block_side;
+#endif
    Lf = stbi__get16be(s);         if (Lf < 11) return stbi__err("bad SOF len","Corrupt JPEG"); // JPEG
    p  = stbi__get8(s);            if (p != 8) return stbi__err("only 8-bit","JPEG format not supported: 8-bit only"); // JPEG baseline
    s->img_y = stbi__get16be(s);   if (s->img_y == 0) return stbi__err("no header height", "JPEG format not supported: delayed height"); // Legal, but we don't handle it--but neither does IJG
@@ -3296,6 +3454,18 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
    if (scan != STBI__SCAN_load) return 1;
 
    if (!stbi__mad3sizes_valid(s->img_x, s->img_y, s->img_n, 0)) return stbi__err("too large", "Image too large to decode");
+
+#ifdef STBI_JPEG_REDUCED
+   /* Progressive scans retain full coefficient blocks and are uncommon in
+    * PDF image XObjects. Keep their established full-resolution path. */
+   if (z->progressive) {
+      z->reduce = 1;
+      z->idct_block_kernel = stbi__idct_block;
+   }
+   if (z->reduce != 2 && z->reduce != 4 && z->reduce != 8)
+      z->reduce = 1;
+   block_side = 8 / z->reduce;
+#endif
 
    for (i=0; i < s->img_n; ++i) {
       if (z->img_comp[i].h > h_max) h_max = z->img_comp[i].h;
@@ -3329,8 +3499,18 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
       //
       // img_mcu_x, img_mcu_y: <=17 bits; comp[i].h and .v are <=4 (checked earlier)
       // so these muls can't overflow with 32-bit ints (which we require)
-      z->img_comp[i].w2 = z->img_mcu_x * z->img_comp[i].h * 8;
-      z->img_comp[i].h2 = z->img_mcu_y * z->img_comp[i].v * 8;
+      z->img_comp[i].w2 = z->img_mcu_x * z->img_comp[i].h
+#ifdef STBI_JPEG_REDUCED
+                           * block_side;
+#else
+                           * 8;
+#endif
+      z->img_comp[i].h2 = z->img_mcu_y * z->img_comp[i].v
+#ifdef STBI_JPEG_REDUCED
+                           * block_side;
+#else
+                           * 8;
+#endif
       z->img_comp[i].coeff = 0;
       z->img_comp[i].raw_coeff = 0;
       z->img_comp[i].linebuf = NULL;
@@ -3340,10 +3520,11 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
       // align blocks for idct using mmx/sse
       z->img_comp[i].data = (stbi_uc*) (((size_t) z->img_comp[i].raw_data + 15) & ~15);
       if (z->progressive) {
-         // w2, h2 are multiples of 8 (see above)
-         z->img_comp[i].coeff_w = z->img_comp[i].w2 / 8;
-         z->img_comp[i].coeff_h = z->img_comp[i].h2 / 8;
-         z->img_comp[i].raw_coeff = stbi__malloc_mad3(z->img_comp[i].w2, z->img_comp[i].h2, sizeof(short), 15);
+         z->img_comp[i].coeff_w = z->img_mcu_x * z->img_comp[i].h;
+         z->img_comp[i].coeff_h = z->img_mcu_y * z->img_comp[i].v;
+         z->img_comp[i].raw_coeff = stbi__malloc_mad3(
+             z->img_comp[i].coeff_w, z->img_comp[i].coeff_h,
+             64 * sizeof(short), 15);
          if (z->img_comp[i].raw_coeff == NULL)
             return stbi__free_jpeg_components(z, i+1, stbi__err("outofmem", "Out of memory"));
          z->img_comp[i].coeff = (short*) (((size_t) z->img_comp[i].raw_coeff + 15) & ~15);
@@ -3820,6 +4001,9 @@ static void stbi__YCbCr_to_RGB_simd(stbi_uc *out, stbi_uc const *y, stbi_uc cons
 // set up the kernels
 static void stbi__setup_jpeg(stbi__jpeg *j)
 {
+#ifdef STBI_JPEG_REDUCED
+   j->reduce = 1;
+#endif
    j->idct_block_kernel = stbi__idct_block;
    j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_row;
    j->resample_row_hv_2_kernel = stbi__resample_row_hv_2;
@@ -3838,6 +4022,19 @@ static void stbi__setup_jpeg(stbi__jpeg *j)
    j->resample_row_hv_2_kernel = stbi__resample_row_hv_2_simd;
 #endif
 }
+
+#ifdef STBI_JPEG_REDUCED
+static void stbi__jpeg_set_reduce(stbi__jpeg *j, int reduce)
+{
+   j->reduce = reduce == 2 || reduce == 4 || reduce == 8 ? reduce : 1;
+   if (j->reduce == 2)
+      j->idct_block_kernel = stbi__idct_block_reduced_2;
+   else if (j->reduce == 4)
+      j->idct_block_kernel = stbi__idct_block_reduced_4;
+   else if (j->reduce == 8)
+      j->idct_block_kernel = stbi__idct_block_reduced_8;
+}
+#endif
 
 // clean up the temporary component buffers
 static void stbi__cleanup_jpeg(stbi__jpeg *j)
@@ -3865,6 +4062,7 @@ static stbi_uc stbi__blinn_8x8(stbi_uc x, stbi_uc y)
 static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp, int req_comp)
 {
    int n, decode_n, is_rgb;
+   int output_x, output_y, output_reduce;
    z->s->img_n = 0; // make stbi__cleanup_jpeg safe
 
    // validate req_comp
@@ -3872,6 +4070,16 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
 
    // load a jpeg image from whichever source, but leave in YCbCr format
    if (!stbi__decode_jpeg_image(z)) { stbi__cleanup_jpeg(z); return NULL; }
+
+#ifdef STBI_JPEG_REDUCED
+   output_reduce = z->reduce;
+   output_x = (z->s->img_x + z->reduce - 1) / z->reduce;
+   output_y = (z->s->img_y + z->reduce - 1) / z->reduce;
+#else
+   output_reduce = 1;
+   output_x = z->s->img_x;
+   output_y = z->s->img_y;
+#endif
 
    // determine actual number of components to generate
    n = req_comp ? req_comp : z->s->img_n >= 3 ? 3 : 1;
@@ -3901,13 +4109,13 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
 
          // allocate line buffer big enough for upsampling off the edges
          // with upsample factor of 4
-         z->img_comp[k].linebuf = (stbi_uc *) stbi__malloc(z->s->img_x + 3);
+         z->img_comp[k].linebuf = (stbi_uc *) stbi__malloc(output_x + 3);
          if (!z->img_comp[k].linebuf) { stbi__cleanup_jpeg(z); return stbi__errpuc("outofmem", "Out of memory"); }
 
          r->hs      = z->img_h_max / z->img_comp[k].h;
          r->vs      = z->img_v_max / z->img_comp[k].v;
          r->ystep   = r->vs >> 1;
-         r->w_lores = (z->s->img_x + r->hs-1) / r->hs;
+         r->w_lores = (output_x + r->hs-1) / r->hs;
          r->ypos    = 0;
          r->line0   = r->line1 = z->img_comp[k].data;
 
@@ -3919,12 +4127,12 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
       }
 
       // can't error after this so, this is safe
-      output = (stbi_uc *) stbi__malloc_mad3(n, z->s->img_x, z->s->img_y, 1);
+      output = (stbi_uc *) stbi__malloc_mad3(n, output_x, output_y, 1);
       if (!output) { stbi__cleanup_jpeg(z); return stbi__errpuc("outofmem", "Out of memory"); }
 
       // now go ahead and resample
-      for (j=0; j < z->s->img_y; ++j) {
-         stbi_uc *out = output + n * z->s->img_x * j;
+      for (j=0; j < (unsigned int) output_y; ++j) {
+         stbi_uc *out = output + n * output_x * j;
          for (k=0; k < decode_n; ++k) {
             stbi__resample *r = &res_comp[k];
             int y_bot = r->ystep >= (r->vs >> 1);
@@ -3935,7 +4143,8 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
             if (++r->ystep >= r->vs) {
                r->ystep = 0;
                r->line0 = r->line1;
-               if (++r->ypos < z->img_comp[k].y)
+               if (++r->ypos <
+                   (z->img_comp[k].y + output_reduce - 1) / output_reduce)
                   r->line1 += z->img_comp[k].w2;
             }
          }
@@ -3943,7 +4152,7 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
             stbi_uc *y = coutput[0];
             if (z->s->img_n == 3) {
                if (is_rgb) {
-                  for (i=0; i < z->s->img_x; ++i) {
+                  for (i=0; i < (unsigned int) output_x; ++i) {
                      out[0] = y[i];
                      out[1] = coutput[1][i];
                      out[2] = coutput[2][i];
@@ -3951,11 +4160,11 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
                      out += n;
                   }
                } else {
-                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], z->s->img_x, n);
+                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], output_x, n);
                }
             } else if (z->s->img_n == 4) {
                if (z->app14_color_transform == 0) { // CMYK
-                  for (i=0; i < z->s->img_x; ++i) {
+                  for (i=0; i < (unsigned int) output_x; ++i) {
                      stbi_uc m = coutput[3][i];
                      out[0] = stbi__blinn_8x8(coutput[0][i], m);
                      out[1] = stbi__blinn_8x8(coutput[1][i], m);
@@ -3964,8 +4173,8 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
                      out += n;
                   }
                } else if (z->app14_color_transform == 2) { // YCCK
-                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], z->s->img_x, n);
-                  for (i=0; i < z->s->img_x; ++i) {
+                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], output_x, n);
+                  for (i=0; i < (unsigned int) output_x; ++i) {
                      stbi_uc m = coutput[3][i];
                      out[0] = stbi__blinn_8x8(255 - out[0], m);
                      out[1] = stbi__blinn_8x8(255 - out[1], m);
@@ -3973,10 +4182,10 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
                      out += n;
                   }
                } else { // YCbCr + alpha?  Ignore the fourth channel for now
-                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], z->s->img_x, n);
+                  z->YCbCr_to_RGB_kernel(out, y, coutput[1], coutput[2], output_x, n);
                }
             } else
-               for (i=0; i < z->s->img_x; ++i) {
+               for (i=0; i < (unsigned int) output_x; ++i) {
                   out[0] = out[1] = out[2] = y[i];
                   out[3] = 255; // not used if n==3
                   out += n;
@@ -3984,16 +4193,16 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
          } else {
             if (is_rgb) {
                if (n == 1)
-                  for (i=0; i < z->s->img_x; ++i)
+                  for (i=0; i < (unsigned int) output_x; ++i)
                      *out++ = stbi__compute_y(coutput[0][i], coutput[1][i], coutput[2][i]);
                else {
-                  for (i=0; i < z->s->img_x; ++i, out += 2) {
+                  for (i=0; i < (unsigned int) output_x; ++i, out += 2) {
                      out[0] = stbi__compute_y(coutput[0][i], coutput[1][i], coutput[2][i]);
                      out[1] = 255;
                   }
                }
             } else if (z->s->img_n == 4 && z->app14_color_transform == 0) {
-               for (i=0; i < z->s->img_x; ++i) {
+               for (i=0; i < (unsigned int) output_x; ++i) {
                   stbi_uc m = coutput[3][i];
                   stbi_uc r = stbi__blinn_8x8(coutput[0][i], m);
                   stbi_uc g = stbi__blinn_8x8(coutput[1][i], m);
@@ -4003,7 +4212,7 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
                   out += n;
                }
             } else if (z->s->img_n == 4 && z->app14_color_transform == 2) {
-               for (i=0; i < z->s->img_x; ++i) {
+               for (i=0; i < (unsigned int) output_x; ++i) {
                   out[0] = stbi__blinn_8x8(255 - coutput[0][i], coutput[3][i]);
                   out[1] = 255;
                   out += n;
@@ -4011,15 +4220,15 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
             } else {
                stbi_uc *y = coutput[0];
                if (n == 1)
-                  for (i=0; i < z->s->img_x; ++i) out[i] = y[i];
+                  for (i=0; i < (unsigned int) output_x; ++i) out[i] = y[i];
                else
-                  for (i=0; i < z->s->img_x; ++i) { *out++ = y[i]; *out++ = 255; }
+                  for (i=0; i < (unsigned int) output_x; ++i) { *out++ = y[i]; *out++ = 255; }
             }
          }
       }
       stbi__cleanup_jpeg(z);
-      *out_x = z->s->img_x;
-      *out_y = z->s->img_y;
+      *out_x = output_x;
+      *out_y = output_y;
       if (comp) *comp = z->s->img_n >= 3 ? 3 : 1; // report original components, not output
       return output;
    }

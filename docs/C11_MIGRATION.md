@@ -126,16 +126,63 @@ extraction (`npdf-image`) resolves images recursively through Form XObjects,
 applies `/Decode` and converts DeviceGray/RGB/CMYK + Indexed to 8-bit RGB
 (verified pixel-exact on dcsdd DCT figures).
 
-**Rendering: started.** `npdf-render` interprets content streams and
-rasterizes vector graphics: m/l/c/h/re paths, f/f* fills (scanline, nonzero
-winding), S strokes, colors (rg/RG/g/G), cm transforms, q/Q state stack,
-image XObjects and Form-XObject recursion into an 8-bit RGB framebuffer.
-Renders checkerboard.pdf as a true checkerboard (50% dark) and dcsdd's DCT
-figures. **Text glyph rendering** resolves embedded TrueType fonts
-(/FontFile2 via stb_truetype) and rasterizes text operators (BT/ET, Tf,
-Td/TD/Tm, Tj/TJ) into the framebuffer — verified by a writer→render
-round-trip with the repo Tinos font. `npdf-extract-text --render` writes
-pages to PPM. Clipping, blends and Type1/CFF fonts remain.
+**Rendering: substantially complete.** `npdf-render` interprets content
+streams and rasterizes vector graphics: m/l/c/h/re paths (Bézier flattening
+via De Casteljau), f/f* fills (scanline, nonzero + even-odd winding),
+S/s strokes, composite B/b/B*/b* (fill+stroke), W/W* clips with q/Q
+save/restore, cm transforms, q/Q state stack, image XObjects and
+Form-XObject recursion into an 8-bit RGB framebuffer.
+
+- **W1 (vector geometry): done.** verified via nonzero-vs-even-odd winding
+  (pentagon fills), clip W/W* with q/Q save/restore, composite paths.
+- **W2 (color fidelity) + W0.3 (foundations): done.** `npdf-color.c` +
+  `npdf-function.c` resolve PDF color spaces (DeviceGray/RGB/CMYK, CalGray,
+  CalRGB, Lab, Indexed, Separation, DeviceN, ICCBased) and convert to sRGB;
+  wired in via gstate fill/stroke `npdf_color_space` and the
+  `g/G/rg/RG/k/K/cs/CS/sc/SC/scn/SCN` operators (named color spaces via the
+  resource `ColorSpace` dict or standard names; inline-array `cs` is not
+  supported — the content tokenizer drops names/dicts inside arrays).
+  CMYK→RGB, Indexed lookups, CalGray/CalRGB/Lab all verified by render +
+  unit tests (parser dict keys carry no leading slash).
+- **W3 (image fidelity): done.** `npdf_render_draw_image` routes every color
+  space (name or array) through `npdf_color_resolve` + `npdf_color_to_rgb`;
+  supports `/Decode`, `/ImageMask` (1-bit stencil in current fill color),
+  `/Mask` color-key, `/SMask` 8-bit alpha composite, bit depths 1–16
+  (MSB-first via `npdf_image_sample`), and channel inference from data size
+  for /Indexed/ICCBased/CIE images with no explicit `ColorSpace`. Verified on
+  synthetic PDFs: DeviceCMYK(red), Indexed(red+green), Decode inversion
+  (cyan/magenta/yellow/black), ImageMask(black), /Mask(holes), /SMask(alpha).
+
+Renders checkerboard.pdf as a true checkerboard (50% dark), dcsdd's DCT
+figures, and all 16 corpus PDFs without crashing. `npdf-extract-text
+--render` writes pages to PPM. `nanopdf_c11_core_smoke` (29 checks) passes.
+The format-selectable render API can also emit Canvas-ready RGBA directly;
+the browser demo uses the compact `nanopdf-c.wasm` module as its default
+raster backend, avoiding the former full-frame RGB-to-RGBA allocation and
+conversion. Its ownership-taking load entry point also removes the second PDF
+input copy inside the C11 module. Scan conversion is bounded to each path,
+reuses row scratch storage, and allocates clipping masks lazily, reducing work
+and peak memory for pages containing many small vector paths.
+
+**Text glyph rendering:** resolves embedded **TrueType** (`/FontFile2` via
+stb_truetype) and **CFF/Type1C** (`/FontFile3`, wrapped via `npdf-cff`), and
+rasterizes text operators (BT/ET, Tf, Td/TD/Tm, Tj/TJ) — verified by a
+writer→render round-trip with the repo Tinos font. Raw **Type1** (`/FontFile`)
+PostScript fonts are decrypted, decoded and rasterized by `npdf-type1`; PDF
+`/Encoding /Differences`, decimal `FontMatrix`, `lenIV=-1`, subroutines and
+flex OtherSubrs are supported. Per-render font and glyph caches retain decoded
+programs across `Tf` switches. This path is covered by `data/dcsdd.pdf`, whose
+first page embeds custom-encoded LinLibertine/LinBiolinum Type1 programs.
+Composite CJK **Type0/CIDFontType2** fonts resolve through indirect
+`DescendantFonts`, load the descendant `/FontFile2`, consume two-byte
+Identity-H character codes, and apply either `/CIDToGIDMap /Identity` or a
+decoded CID-to-GID stream. Native and WASM regressions use the embedded
+MS-PGothic/HGGothicE subsets in
+`data/7392(ライトトランスポートエンタテインメント様).pdf`.
+**Remaining for Phase 4:** transparency groups/blend modes (W5), shading
+patterns (W6), JBIG2/JPX (no corpus data), and the visual-regression parity
+gate (W7).
+
 
 JBIG2/JPX: no JBIG2/JPX streams exist in the corpus and no encoder is
 available to generate test data, so a port would be unverifiable; deferred

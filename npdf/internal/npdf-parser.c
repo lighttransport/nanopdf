@@ -33,6 +33,7 @@ void npdf_parser_init(npdf_parser *p, const uint8_t *data, size_t size) {
   p->size = size;
   p->pos = 0;
   p->depth = 0;
+  p->borrow_stream_data = 0;
 }
 
 int npdf_parser_read(npdf_parser *p, uint8_t *ch) {
@@ -146,61 +147,47 @@ int npdf_parse_name(npdf_parser *p, char **out) {
     return 0;
   }
   *out = NULL;
+  size_t start = p->pos;
+  size_t cursor = start;
+  size_t decoded_len = 0;
 
-  /* Growable byte buffer for the decoded name. */
-  size_t cap = 32;
-  size_t len = 0;
-  char *buf = (char *)malloc(cap);
-  if (!buf) {
-    return 0;
-  }
-
-  for (;;) {
-    uint8_t raw;
-    if (!npdf_parser_read(p, &raw)) {
-      break;
-    }
-    if (npdf_is_delimiter_char(raw) || npdf_is_whitespace_char(raw)) {
-      npdf_parser_unread(p, 1);
-      break;
-    }
+  /* First validate and measure directly in the input. Names become retained
+   * dictionary keys/values, so allocating their exact size avoids preserving
+   * geometric-buffer slack for the document lifetime. */
+  while (cursor < p->size) {
+    uint8_t raw = p->data[cursor];
+    if (npdf_is_delimiter_char(raw) || npdf_is_whitespace_char(raw)) break;
     if (raw == '#') {
-      uint8_t h1, h2;
-      if (!npdf_parser_read(p, &h1) || !npdf_parser_read(p, &h2)) {
-        free(buf);
+      if (p->size - cursor < 3 ||
+          npdf_hex_value(p->data[cursor + 1]) < 0 ||
+          npdf_hex_value(p->data[cursor + 2]) < 0) {
         return 0;
       }
-      int hi = npdf_hex_value(h1);
-      int lo = npdf_hex_value(h2);
-      if (hi < 0 || lo < 0) {
-        free(buf);
-        return 0;
-      }
-      if (len + 1 >= cap) {
-        cap *= 2;
-        char *tmp = (char *)realloc(buf, cap);
-        if (!tmp) {
-          free(buf);
-          return 0;
-        }
-        buf = tmp;
-      }
-      buf[len++] = (char)((hi << 4) | lo);
-      continue;
+      cursor += 3;
+    } else {
+      ++cursor;
     }
-    if (len + 1 >= cap) {
-      cap *= 2;
-      char *tmp = (char *)realloc(buf, cap);
-      if (!tmp) {
-        free(buf);
-        return 0;
-      }
-      buf = tmp;
-    }
-    buf[len++] = (char)raw;
+    if (decoded_len == SIZE_MAX) return 0;
+    ++decoded_len;
   }
+  if (decoded_len == SIZE_MAX) return 0;
+  char *buf = (char *)malloc(decoded_len + 1);
+  if (!buf) return 0;
 
-  buf[len] = '\0';
+  size_t src = start;
+  size_t dst = 0;
+  while (src < cursor) {
+    uint8_t raw = p->data[src++];
+    if (raw == '#') {
+      int hi = npdf_hex_value(p->data[src++]);
+      int lo = npdf_hex_value(p->data[src++]);
+      buf[dst++] = (char)((hi << 4) | lo);
+    } else {
+      buf[dst++] = (char)raw;
+    }
+  }
+  buf[dst] = '\0';
+  p->pos = cursor;
   *out = buf;
   return 1;
 }
@@ -394,20 +381,19 @@ int npdf_parse_string(npdf_parser *p, npdf_value *out) {
   return 0;
 }
 
-int npdf_parse_number(npdf_parser *p, npdf_value *out) {
+int npdf_parse_number_scalar(npdf_parser *p, double *out_value,
+                             int *out_is_integer, int64_t *out_integer) {
+  if (!p || !out_value || !out_is_integer || !out_integer) return 0;
   char token[128];
   size_t token_len = 0;
   int has_digit = 0;
 
-  for (;;) {
-    uint8_t raw;
-    if (!npdf_parser_read(p, &raw)) {
-      break;
-    }
+  while (p->pos < p->size) {
+    uint8_t raw = p->data[p->pos];
     if (npdf_is_delimiter_char(raw)) {
-      npdf_parser_unread(p, 1);
       break;
     }
+    ++p->pos;
     if (!npdf_is_whitespace_char(raw)) {
       if (token_len + 1 >= sizeof(token)) {
         return 0; /* absurdly long number token */
@@ -435,18 +421,109 @@ int npdf_parse_number(npdf_parser *p, npdf_value *out) {
     }
   }
 
-  double value = strtod(token, NULL);
   if (is_integer) {
+    size_t i = 0;
+    int negative = 0;
+    uint64_t magnitude = 0;
+    int valid = 1;
+    if (token[i] == '+' || token[i] == '-') {
+      negative = token[i] == '-';
+      ++i;
+    }
+    if (i == token_len) valid = 0;
+    for (; valid && i < token_len; ++i) {
+      unsigned digit = (unsigned)(token[i] - '0');
+      if (digit > 9 || magnitude > (UINT64_MAX - digit) / 10) {
+        valid = 0;
+        break;
+      }
+      magnitude = magnitude * 10 + digit;
+    }
+    if (valid) {
+      uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
+      if (magnitude <= limit) {
+        int64_t iv;
+        if (negative) {
+          iv = magnitude == (uint64_t)INT64_MAX + 1u
+                   ? INT64_MIN
+                   : -(int64_t)magnitude;
+        } else {
+          iv = (int64_t)magnitude;
+        }
+        *out_value = (double)iv;
+        *out_is_integer = 1;
+        *out_integer = iv;
+        return 1;
+      }
+    }
+    double value = strtod(token, NULL);
     int64_t iv;
     if (!npdf_double_to_int64(value, &iv)) {
-      /* Out-of-range integer token: saturate instead of invoking UB
-       * float->int conversion (traps in WASM). */
-      iv = (value < 0.0) ? INT64_MIN : INT64_MAX;
+      iv = value < 0.0 ? INT64_MIN : INT64_MAX;
     }
-    npdf_value_set_integer(out, iv);
-  } else {
-    npdf_value_set_real(out, value);
+    *out_value = (double)iv;
+    *out_is_integer = 1;
+    *out_integer = iv;
+    return 1;
   }
+
+  /* PDF real numbers are normally short fixed-point decimals. With at most
+   * 15 digits, both the numerator and decimal scale are exact doubles, so one
+   * division produces the correctly rounded result without locale machinery. */
+  size_t i = 0;
+  int negative = 0;
+  if (token[i] == '+' || token[i] == '-') {
+    negative = token[i] == '-';
+    ++i;
+  }
+  uint64_t magnitude = 0;
+  unsigned digit_count = 0;
+  unsigned fractional_digits = 0;
+  int saw_dot = 0;
+  int valid_decimal = i < token_len;
+  for (; valid_decimal && i < token_len; ++i) {
+    if (token[i] == '.' && !saw_dot) {
+      saw_dot = 1;
+      continue;
+    }
+    unsigned digit = (unsigned)(token[i] - '0');
+    if (digit > 9 || digit_count >= 15) {
+      valid_decimal = 0;
+      break;
+    }
+    magnitude = magnitude * 10 + digit;
+    ++digit_count;
+    if (saw_dot) ++fractional_digits;
+  }
+  if (valid_decimal && saw_dot && digit_count > 0) {
+    uint64_t scale = 1;
+    for (unsigned n = 0; n < fractional_digits; ++n) scale *= 10;
+    double value = (double)magnitude / (double)scale;
+    value = negative ? -value : value;
+    *out_value = value;
+    *out_is_integer = 0;
+    if (!npdf_double_to_int64(value, out_integer))
+      *out_integer = value < 0.0 ? INT64_MIN : INT64_MAX;
+    return 1;
+  }
+
+  *out_value = strtod(token, NULL);
+  *out_is_integer = 0;
+  if (!npdf_double_to_int64(*out_value, out_integer))
+    *out_integer = *out_value < 0.0 ? INT64_MIN : INT64_MAX;
+  return 1;
+}
+
+int npdf_parse_number(npdf_parser *p, npdf_value *out) {
+  double value;
+  int is_integer;
+  int64_t integer;
+  if (!out ||
+      !npdf_parse_number_scalar(p, &value, &is_integer, &integer)) return 0;
+  if (is_integer)
+    npdf_value_set_integer(out, integer);
+  else
+    npdf_value_set_real(out, value);
   return 1;
 }
 
@@ -560,41 +637,113 @@ int npdf_parse_array(npdf_parser *p, npdf_value *out) {
   }
 }
 
+#define NPDF_PARSE_DICT_INDEX_THRESHOLD 64u
+
+static uint32_t npdf_parse_dict_key_hash(const char *key) {
+  uint32_t hash = 2166136261u;
+  const unsigned char *cursor = (const unsigned char *)key;
+  while (*cursor) {
+    hash ^= *cursor++;
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+static int npdf_parse_dict_index_rebuild(uint32_t **slots_io,
+                                         size_t *capacity_io,
+                                         const npdf_value *dict,
+                                         size_t minimum_capacity) {
+  size_t capacity = 128;
+  size_t count = npdf_value_dict_length(dict);
+  const npdf_dict_entry *entries = npdf_value_dict_entries(dict);
+  while (capacity < minimum_capacity) {
+    if (capacity > SIZE_MAX / 2) return 0;
+    capacity *= 2;
+  }
+  if (count >= UINT32_MAX || capacity > SIZE_MAX / sizeof(uint32_t)) return 0;
+  uint32_t *slots = (uint32_t *)calloc(capacity, sizeof(uint32_t));
+  if (!slots) return 0;
+  for (size_t i = 0; i < count; ++i) {
+    size_t slot = (size_t)entries[i].key_hash & (capacity - 1);
+    while (slots[slot]) slot = (slot + 1) & (capacity - 1);
+    slots[slot] = (uint32_t)i + 1u;
+  }
+  free(*slots_io);
+  *slots_io = slots;
+  *capacity_io = capacity;
+  return 1;
+}
+
+static size_t npdf_parse_dict_index_find(const uint32_t *slots,
+                                         size_t capacity,
+                                         const npdf_value *dict,
+                                         const char *key, uint32_t hash) {
+  const npdf_dict_entry *entries = npdf_value_dict_entries(dict);
+  size_t slot = (size_t)hash & (capacity - 1);
+  for (size_t probes = 0; probes < capacity; ++probes) {
+    uint32_t indexed = slots[slot];
+    if (!indexed) return SIZE_MAX;
+    const npdf_dict_entry *entry = &entries[indexed - 1u];
+    if (entry->key_hash == hash && strcmp(entry->key, key) == 0) {
+      return (size_t)indexed - 1u;
+    }
+    slot = (slot + 1) & (capacity - 1);
+  }
+  return SIZE_MAX;
+}
+
+static void npdf_parse_dict_index_insert(uint32_t *slots, size_t capacity,
+                                         uint32_t hash, size_t entry_index) {
+  size_t slot = (size_t)hash & (capacity - 1);
+  while (slots[slot]) slot = (slot + 1) & (capacity - 1);
+  slots[slot] = (uint32_t)entry_index + 1u;
+}
+
 int npdf_parse_dictionary(npdf_parser *p, npdf_value *out) {
+  uint32_t *index_slots = NULL;
+  size_t index_capacity = 0;
   if (!out || out->kind != NPDF_VALUE_DICT) {
     return 0;
   }
 
   for (;;) {
     if (!npdf_parser_skip_whitespace(p)) {
+      free(index_slots);
       return 0;
     }
     uint8_t ch;
     if (!npdf_parser_read(p, &ch)) {
+      free(index_slots);
       return 0;
     }
     if (ch == '>') {
       uint8_t next;
       if (!npdf_parser_read(p, &next)) {
+        free(index_slots);
         return 0;
       }
       if (next != '>') {
+        free(index_slots);
         return 0;
       }
+      free(index_slots);
       return 1;
     }
     if (ch == '%') {
       if (!npdf_parser_skip_until_newline(p)) {
+        free(index_slots);
         return 0;
       }
       continue;
     }
     if (ch != '/') {
+      free(index_slots);
       return 0;
     }
 
     char *key = NULL;
     if (!npdf_parse_name(p, &key)) {
+      free(index_slots);
       return 0;
     }
 
@@ -603,14 +752,56 @@ int npdf_parse_dictionary(npdf_parser *p, npdf_value *out) {
     if (!npdf_parse_object(p, &val)) {
       free(key);
       npdf_value_destroy(&val);
+      free(index_slots);
       return 0;
     }
-    if (!npdf_value_dict_set(out, key, &val)) {
+
+    size_t count = npdf_value_dict_length(out);
+    if (!index_slots && count >= NPDF_PARSE_DICT_INDEX_THRESHOLD) {
+      size_t desired = count <= SIZE_MAX / 2 ? count * 2 : SIZE_MAX;
+      (void)npdf_parse_dict_index_rebuild(
+          &index_slots, &index_capacity, out, desired);
+    }
+    if (index_slots) {
+      uint32_t hash = npdf_parse_dict_key_hash(key);
+      size_t existing = npdf_parse_dict_index_find(
+          index_slots, index_capacity, out, key, hash);
+      if (existing != SIZE_MAX) {
+        npdf_dict_entry *entries = out->as.dict.entries;
+        npdf_value_destroy(&entries[existing].value);
+        npdf_value_move(&entries[existing].value, &val);
+        free(key);
+        continue;
+      }
+      if (count + 1 > index_capacity - index_capacity / 4) {
+        size_t grown_capacity = index_capacity <= SIZE_MAX / 2
+                                    ? index_capacity * 2
+                                    : SIZE_MAX;
+        if (grown_capacity == SIZE_MAX ||
+            !npdf_parse_dict_index_rebuild(
+                &index_slots, &index_capacity, out, grown_capacity)) {
+          free(index_slots);
+          index_slots = NULL;
+          index_capacity = 0;
+        }
+      }
+      if (index_slots) {
+        if (!npdf_value_dict_append_owned(out, key, &val)) {
+          free(key);
+          npdf_value_destroy(&val);
+          free(index_slots);
+          return 0;
+        }
+        npdf_parse_dict_index_insert(index_slots, index_capacity, hash, count);
+        continue;
+      }
+    }
+    if (!npdf_value_dict_set_owned(out, key, &val)) {
       free(key);
       npdf_value_destroy(&val);
+      free(index_slots);
       return 0;
     }
-    free(key);
   }
 }
 
@@ -692,17 +883,22 @@ int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
     npdf_value_destroy(&dict_val);
     return 0;
   }
-  uint8_t *data = (uint8_t *)malloc(length > 0 ? length : 1);
-  if (!data) {
-    npdf_value_destroy(&dict_val);
-    return 0;
+  uint8_t *data;
+  if (p->borrow_stream_data) {
+    data = (uint8_t *)(p->data + p->pos);
+  } else {
+    data = (uint8_t *)malloc(length > 0 ? length : 1);
+    if (!data) {
+      npdf_value_destroy(&dict_val);
+      return 0;
+    }
+    if (length > 0) memcpy(data, p->data + p->pos, length);
   }
-  if (length > 0) {
-    memcpy(data, p->data + p->pos, length);
-    p->pos += length;
-  }
+  p->pos += length;
 
   npdf_value_set_stream(out, &dict_val, data, length);
+  if (p->borrow_stream_data)
+    out->flags |= NPDF_VALUE_FLAG_BORROWED_STREAM_DATA;
 
   if (!npdf_parser_skip_whitespace(p)) {
     return 0;
@@ -777,8 +973,8 @@ static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out) {
     if (!npdf_parse_name(p, &name)) {
       return 0;
     }
-    int rc = npdf_value_set_name(out, name);
-    free(name);
+    int rc = npdf_value_set_name_owned(out, name);
+    if (!rc) free(name);
     return rc;
   } else if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {
     npdf_parser_unread(p, 1);

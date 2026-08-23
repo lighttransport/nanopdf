@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-color.h — Pure C11 PDF color space resolution & conversion.
+ *
+ * Resolves a PDF color space object (name, inline array, or reference) into a
+ * `npdf_color_space` and converts component values to 0..1 sRGB for the
+ * software rasterizer. Covers DeviceGray/RGB/CMYK, CalGray, CalRGB, Lab,
+ * Indexed, Separation, DeviceN and ICCBased (via its /Alternate space).
+ */
+#ifndef NANOPDF_COLOR_H_
+#define NANOPDF_COLOR_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "npdf-object.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct npdf_document npdf_document;
+
+typedef enum {
+  NPDF_CS_GRAY = 0,
+  NPDF_CS_RGB,
+  NPDF_CS_CMYK,
+  NPDF_CS_CALGRAY,
+  NPDF_CS_CALRGB,
+  NPDF_CS_LAB,
+  NPDF_CS_INDEXED,
+  NPDF_CS_SEPARATION,
+  NPDF_CS_DEVICEN,
+  NPDF_CS_ICCBASED,
+  NPDF_CS_PATTERN,
+  NPDF_CS_UNKNOWN
+} npdf_cs_kind;
+
+typedef struct npdf_color_space npdf_color_space;
+
+struct npdf_color_space {
+  npdf_cs_kind kind;
+  int n_comps; /* components in THIS space */
+
+  /* CalGray / CalRGB */
+  double white_point[3];
+  double black_point[3];
+  double gamma[3]; /* CalGray: gamma[0]; CalRGB: 3 */
+  double matrix[9];
+  double lab_range[4]; /* amin, amax, bmin, bmax */
+
+  /* Indexed */
+  npdf_color_space *indexed_base; /* owned (NULL = DeviceRGB) */
+  int hival;
+  uint8_t *lookup; /* owned, (hival+1)*base_n bytes */
+  size_t lookup_size;
+  int base_n;
+
+  /* Separation / DeviceN */
+  npdf_color_space *alt; /* owned alternate space */
+  struct npdf_function *tint; /* owned tint transform (NULL = identity) */
+  int n_seps;
+
+  /* ICCBased */
+  npdf_color_space *icc_alt; /* owned alternate */
+};
+
+/* Resolve a color space object into an owned npdf_color_space. `resources`
+ * (may be NULL) is consulted for named color spaces. Returns NULL on failure.
+ * The caller owns the result and must free it with npdf_color_space_destroy. */
+npdf_color_space *npdf_color_resolve(npdf_document *doc,
+                                     const npdf_value *cs_obj,
+                                     const npdf_value *resources);
+
+/* Convenience: resolve a standard name (DeviceGray/RGB/CMYK/Pattern). */
+npdf_color_space *npdf_color_resolve_name(npdf_document *doc, const char *name);
+
+void npdf_color_space_destroy(npdf_color_space *cs);
+
+/* Convert `n` component values in `cs` to 0..1 sRGB, written to *r,*g,*b. */
+void npdf_color_to_rgb(const npdf_color_space *cs, const double *comps, int n,
+                       double *r, double *g, double *b);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NANOPDF_COLOR_H */

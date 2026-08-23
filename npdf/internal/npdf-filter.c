@@ -31,6 +31,14 @@ static npdf_decode_result make_result(const uint8_t *data, size_t len,
   return r;
 }
 
+static npdf_decode_result take_result(uint8_t *data, size_t len) {
+  npdf_decode_result result = {0};
+  result.data = data;
+  result.length = len;
+  result.success = 1;
+  return result;
+}
+
 void npdf_free(npdf_decode_result *result) {
   if (result) {
     free(result->data);
@@ -129,9 +137,7 @@ npdf_decode_result npdf_decode_ascii85(const uint8_t *data, size_t size,
   }
 
   {
-  npdf_decode_result _r = make_result(output, out_pos, 1, NULL);
-  free(output);
-  return _r;
+  return take_result(output, out_pos);
 }
 }
 
@@ -193,9 +199,7 @@ npdf_decode_result npdf_decode_asciihex(const uint8_t *data, size_t size,
   }
 
   {
-  npdf_decode_result _r = make_result(output, out_pos, 1, NULL);
-  free(output);
-  return _r;
+  return take_result(output, out_pos);
 }
 }
 
@@ -266,9 +270,7 @@ npdf_decode_result npdf_decode_runlength(const uint8_t *data, size_t size,
   }
 
   {
-  npdf_decode_result _r = make_result(output, out_pos, 1, NULL);
-  free(output);
-  return _r;
+  return take_result(output, out_pos);
 }
 }
 /* ============================================================
@@ -509,9 +511,7 @@ npdf_decode_result npdf_decode_lzw(const uint8_t *data, size_t size,
   free(dict_len);
 
   {
-  npdf_decode_result _r = make_result(output, out_pos, 1, NULL);
-  free(output);
-  return _r;
+  return take_result(output, out_pos);
 }
 }
 
@@ -530,7 +530,9 @@ npdf_decode_result npdf_decode_flate(const uint8_t *data, size_t size,
 
   uint8_t *raw = NULL;
   size_t raw_len = 0;
-  if (!npdf_flate_inflate(data, size, &raw, &raw_len)) {
+  if (!npdf_flate_inflate_with_context_hint(
+          params ? params->flate_context : NULL, data, size,
+          params ? params->expected_output_size : 0, &raw, &raw_len)) {
     result.success = 0;
     result.error = "FlateDecode: decompression failed";
     return result;
@@ -682,10 +684,12 @@ npdf_decode_result npdf_decode_predictor_tiff(const uint8_t *data, size_t size,
   }
 
   {
-  npdf_decode_result _r = make_result(output, size, 1, NULL);
-  free(output);
-  return _r;
-}
+    npdf_decode_result result = {0};
+    result.data = output;
+    result.length = size;
+    result.success = 1;
+    return result;
+  }
 }
 
 npdf_decode_result npdf_decode_predictor_png(const uint8_t *data, size_t size,
@@ -747,8 +751,10 @@ npdf_decode_result npdf_decode_predictor_png(const uint8_t *data, size_t size,
   }
 
   {
-  npdf_decode_result _r = make_result(output, out_size, 1, NULL);
-  free(output);
-  return _r;
-}
+    npdf_decode_result result = {0};
+    result.data = output;
+    result.length = out_size;
+    result.success = 1;
+    return result;
+  }
 }

@@ -506,13 +506,20 @@ endif ()
 # error (libdeflate is stricter about malformed/streaming zlib than zlib).
 if(NANOPDF_USE_LIBDEFLATE)
   set(LIBDEFLATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/libdeflate)
-  target_sources(${BUILD_TARGET} PRIVATE
+  set(NANOPDF_LIBDEFLATE_SOURCES
     ${LIBDEFLATE_DIR}/lib/zlib_decompress.c
     ${LIBDEFLATE_DIR}/lib/deflate_decompress.c
     ${LIBDEFLATE_DIR}/lib/adler32.c
     ${LIBDEFLATE_DIR}/lib/utils.c
     ${LIBDEFLATE_DIR}/lib/x86/cpu_features.c
     ${LIBDEFLATE_DIR}/lib/arm/cpu_features.c)
+  target_sources(${BUILD_TARGET} PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
+  if(NOT MSVC)
+    # nanopdf's warning policy applies to its own sources; keep vendored
+    # libdeflate's upstream diagnostics from obscuring those warnings.
+    set_source_files_properties(${NANOPDF_LIBDEFLATE_SOURCES} PROPERTIES
+      COMPILE_OPTIONS "-w")
+  endif()
   target_include_directories(${BUILD_TARGET} PRIVATE ${LIBDEFLATE_DIR})
   target_compile_definitions(${BUILD_TARGET} PRIVATE "NANOPDF_USE_LIBDEFLATE")
   message(STATUS "libdeflate FlateDecode fast path enabled")
@@ -949,6 +956,9 @@ set(NANOPDF_C11_SOURCES
     npdf/internal/npdf-dct.c
     npdf/internal/npdf-image.c
     npdf/internal/npdf-render.c
+    npdf/internal/npdf-color.c
+    npdf/internal/npdf-function.c
+    npdf/internal/npdf-type1.c
     npdf/internal/npdf-security.c
     npdf/internal/npdf-truetype.c
     npdf/internal/npdf-writer.c
@@ -966,6 +976,17 @@ target_include_directories(nanopdf-c
             ${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal
             ${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include
           ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
+if(NANOPDF_USE_LIBDEFLATE)
+  target_sources(nanopdf-c PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
+  target_include_directories(nanopdf-c PRIVATE ${LIBDEFLATE_DIR})
+  target_compile_definitions(nanopdf-c PRIVATE NANOPDF_USE_LIBDEFLATE=1)
+endif()
+if(EMSCRIPTEN)
+  # Emscripten's optimized zlib inflate is materially faster than the compact
+  # miniz fallback for image-heavy PDFs. Native/pure-C builds remain dependency
+  # free and continue using the bundled implementation.
+  target_compile_definitions(nanopdf-c PRIVATE NPDF_USE_SYSTEM_ZLIB=1)
+endif()
 set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
 set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
 set_property(TARGET nanopdf-c PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -1135,6 +1156,35 @@ if(NOT NANOPDF_BUILD_WASM)
       COMMAND nanopdf_render_smoke ${PROJECT_SOURCE_DIR}/data/checkerboard.pdf)
     set_tests_properties(nanopdf_render_smoke PROPERTIES LABELS "unit")
 
+    add_executable(nanopdf_render_dcsdd_smoke
+      tests/c/test_nanopdf_render_dcsdd.c)
+    target_link_libraries(nanopdf_render_dcsdd_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_render_dcsdd_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_render_dcsdd_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_render_dcsdd_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_render_dcsdd_smoke)
+    add_test(NAME nanopdf_render_dcsdd_smoke
+      COMMAND nanopdf_render_dcsdd_smoke ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf)
+    set_tests_properties(nanopdf_render_dcsdd_smoke PROPERTIES LABELS "unit")
+
+    add_executable(nanopdf_render_cjk_smoke
+      tests/c/test_nanopdf_render_cjk.c)
+    target_link_libraries(nanopdf_render_cjk_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_render_cjk_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_render_cjk_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_render_cjk_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_render_cjk_smoke)
+    add_test(NAME nanopdf_render_cjk_smoke
+      COMMAND nanopdf_render_cjk_smoke
+        "${PROJECT_SOURCE_DIR}/data/7392(ライトトランスポートエンタテインメント様).pdf")
+    set_tests_properties(nanopdf_render_cjk_smoke PROPERTIES LABELS "unit")
+
     # Clip + blend-mode smoke test (pure C core only).
     add_executable(nanopdf_render_clip_smoke tests/c/test_nanopdf_render_clip.c)
     target_link_libraries(nanopdf_render_clip_smoke PRIVATE nanopdf-c)
@@ -1162,6 +1212,19 @@ if(NOT NANOPDF_BUILD_WASM)
     add_test(NAME nanopdf_render_cff_smoke
       COMMAND nanopdf_render_cff_smoke)
     set_tests_properties(nanopdf_render_cff_smoke PROPERTIES LABELS "unit")
+
+    add_executable(nanopdf_color_function_smoke
+      tests/c/test_nanopdf_color_function.c)
+    target_link_libraries(nanopdf_color_function_smoke PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_color_function_smoke PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_color_function_smoke PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_color_function_smoke PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_color_function_smoke)
+    add_test(NAME nanopdf_color_function_smoke COMMAND nanopdf_color_function_smoke)
+    set_tests_properties(nanopdf_color_function_smoke PROPERTIES LABELS "unit")
 
     # PDF writer round-trip test (pure C core only).
     add_executable(nanopdf_writer_roundtrip tests/c/test_nanopdf_writer.c)
@@ -1247,7 +1310,7 @@ if(NANOPDF_BUILD_WASM)
   set_target_properties(nanopdf-c-wasm PROPERTIES
     OUTPUT_NAME "nanopdf-c"
     SUFFIX ".js"
-    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s ALLOW_MEMORY_GROWTH=1 --no-entry"
+    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 --no-entry"
   )
   add_custom_command(TARGET nanopdf-c-wasm POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy

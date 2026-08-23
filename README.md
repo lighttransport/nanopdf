@@ -136,8 +136,8 @@ cmake --build build
 ### Pure C11 WebAssembly
 
 The `nanopdf-c-wasm` target builds a standalone ES module from C sources only.
-It currently exposes memory loading, page count/size, text extraction, and the
-software RGBA renderer:
+It exposes owned/copying memory loads, document-only close/reset, page
+count/size, text extraction, and the software RGBA renderer:
 
 ```bash
 emcmake cmake -S . -B build_wasm \
@@ -148,6 +148,12 @@ cmake --build build_wasm --target nanopdf-c-wasm
 The resulting `nanopdf-c.js` and `nanopdf-c.wasm` are copied to
 `examples/wasm/src/`. The existing `nanopdf` WASM target remains the full
 C++ compatibility module for authoring and signing features.
+
+Both modules expose `nanopdf_load_pdf_owned()` for zero-copy native loading;
+it consumes a buffer allocated by that module on every return path. The C11
+renderer also reuses identical viewport renders and retains at most 8 MiB of
+released framebuffer storage; larger high-resolution buffers are freed
+immediately.
 
 ## Tests
 

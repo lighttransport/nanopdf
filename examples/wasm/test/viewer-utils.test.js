@@ -7,6 +7,8 @@ import {
   chooseSelectedExportRoute,
   clamp,
   computeRenderSize,
+  createByteBoundedLruCache,
+  createLatestRequestGate,
   dashToStrokeDasharray,
   escapeHtml,
   escapeRegExp,
@@ -26,7 +28,91 @@ import {
   renderPageIntoImageData,
   resolvePdfDeepLink,
   shouldRenderPageStatus,
+  withWasmBytes,
 } from '../src/viewer-utils.js';
+
+test('byte-bounded LRU cache evicts old thumbnail storage', () => {
+  const cache = createByteBoundedLruCache(10, (value) => value.bytes);
+  cache.set('a', { bytes: 4 });
+  cache.set('b', { bytes: 4 });
+  assert.equal(cache.get('a').bytes, 4); // a is newest
+  cache.set('c', { bytes: 4 });
+  assert.equal(cache.get('b'), undefined);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.bytes, 8);
+  cache.set('large', { bytes: 20 });
+  assert.equal(cache.size, 1);
+  assert.equal(cache.get('large').bytes, 20);
+  cache.clear();
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+});
+
+test('latest request gate rejects completions from older requests', () => {
+  const gate = createLatestRequestGate();
+  const first = gate.begin();
+  const second = gate.begin();
+  assert.equal(gate.isCurrent(first), false);
+  assert.equal(gate.isCurrent(second), true);
+  gate.invalidate();
+  assert.equal(gate.isCurrent(second), false);
+});
+
+test('withWasmBytes rejects allocation failure without writing address zero', () => {
+  const heap = new Uint8Array(32);
+  heap[0] = 0x5a;
+  let nativeCalls = 0;
+  let frees = 0;
+  const Module = {
+    HEAPU8: heap,
+    _nanopdf_malloc: () => 0,
+    _nanopdf_free: () => { frees++; },
+  };
+  assert.throws(() => withWasmBytes(Module, new Uint8Array([1, 2, 3]),
+    () => { nativeCalls++; }), /Out of WASM memory/);
+  assert.equal(heap[0], 0x5a);
+  assert.equal(nativeCalls, 0);
+  assert.equal(frees, 0);
+});
+
+test('withWasmBytes validates bounds and frees exactly once on errors', () => {
+  const heap = new Uint8Array(32);
+  let frees = 0;
+  const Module = {
+    HEAPU8: heap,
+    _nanopdf_malloc: () => 30,
+    _nanopdf_free: (ptr) => { assert.ok(ptr === 30 || ptr === 8); frees++; },
+  };
+  assert.throws(() => withWasmBytes(Module, new Uint8Array([1, 2, 3]), () => 1),
+    /Invalid WASM allocation/);
+  assert.equal(frees, 1);
+
+  Module._nanopdf_malloc = () => 8;
+  assert.throws(() => withWasmBytes(Module, new Uint8Array([7, 8]), () => {
+    throw new Error('native failure');
+  }), /native failure/);
+  assert.equal(frees, 2);
+  assert.deepEqual([...heap.slice(8, 10)], [7, 8]);
+});
+
+test('withWasmBytes transfers an owned native allocation without freeing it', () => {
+  const heap = new Uint8Array(32);
+  let frees = 0;
+  const Module = {
+    HEAPU8: heap,
+    _nanopdf_malloc: () => 8,
+    _nanopdf_free: () => { frees++; },
+  };
+  const result = withWasmBytes(Module, new Uint8Array([1, 2, 3]),
+    (ptr, size) => {
+      assert.equal(ptr, 8);
+      assert.equal(size, 3);
+      return 7;
+    }, { transferOwnership: true });
+  assert.equal(result, 7);
+  assert.equal(frees, 0);
+  assert.deepEqual([...heap.slice(8, 11)], [1, 2, 3]);
+});
 
 test('escapeHtml escapes text and attribute delimiters', () => {
   assert.equal(
@@ -240,16 +326,40 @@ test('renderPageIntoImageData surfaces the C-side error on failure', () => {
 });
 
 test('renderPageIntoImageData returns an empty-buffer error if the bridge returns 0', () => {
+  let releases = 0;
   const Module = {
     _nanopdf_render_page: () => 1,
     _nanopdf_get_render_buffer: () => 0,
     _nanopdf_get_render_buffer_size: () => 0,
     _nanopdf_get_render_width: () => 0,
     _nanopdf_get_render_height: () => 0,
+    _nanopdf_release_render_buffer: () => { releases++; },
   };
   const result = renderPageIntoImageData(Module, 0, 1, 1, 72);
   assert.equal(result.ok, false);
   assert.equal(result.error, 'empty render buffer');
+  assert.equal(releases, 1);
+});
+
+test('render helpers reject invalid buffer metadata and still release storage', () => {
+  const heap = new ArrayBuffer(0x2000);
+  let releases = 0;
+  const Module = {
+    _nanopdf_render_page: () => 1,
+    _nanopdf_get_render_buffer: () => 0x1000,
+    _nanopdf_get_render_buffer_size: () => 15,
+    _nanopdf_get_render_width: () => 2,
+    _nanopdf_get_render_height: () => 2,
+    _nanopdf_release_render_buffer: () => { releases++; },
+    HEAPU8: { buffer: heap },
+  };
+  const image = renderPageIntoImageData(Module, 0, 2, 2, 72);
+  assert.equal(image.ok, false);
+  assert.equal(image.error, 'invalid render buffer size');
+  const canvas = renderPageIntoCanvas(Module, 0, 2, 2, 72, { width: 0, height: 0 });
+  assert.equal(canvas.ok, false);
+  assert.equal(canvas.error, 'invalid render buffer size');
+  assert.equal(releases, 2);
 });
 
 test('renderPageIntoCanvas paints from the WASM buffer and releases it', () => {
@@ -290,6 +400,38 @@ test('renderPageIntoCanvas paints from the WASM buffer and releases it', () => {
   assert.equal(calls.render, 1);
   assert.equal(calls.paint, 1);
   assert.equal(calls.release, 1);
+});
+
+test('renderPageIntoCanvas reuses a same-size opaque canvas context', () => {
+  const w = 2, h = 2, size = w * h * 4;
+  const heap = new ArrayBuffer(0x10000);
+  const calls = { context: 0, paint: 0 };
+  let contextOptions = null;
+  const context = { putImageData: () => { calls.paint++; } };
+  const canvas = {
+    width: w,
+    height: h,
+    getContext: (_kind, options) => {
+      calls.context++;
+      contextOptions = options;
+      return context;
+    },
+  };
+  const Module = {
+    _nanopdf_render_page: () => 1,
+    _nanopdf_get_render_buffer: () => 0x1000,
+    _nanopdf_get_render_buffer_size: () => size,
+    _nanopdf_get_render_width: () => w,
+    _nanopdf_get_render_height: () => h,
+    _nanopdf_release_render_buffer: () => {},
+    HEAPU8: { buffer: heap },
+  };
+
+  assert.equal(renderPageIntoCanvas(Module, 0, w, h, 72, canvas).ok, true);
+  assert.equal(renderPageIntoCanvas(Module, 0, w, h, 72, canvas).ok, true);
+  assert.equal(calls.context, 1);
+  assert.equal(calls.paint, 2);
+  assert.deepEqual(contextOptions, { alpha: false, desynchronized: true });
 });
 
 test('assertOkOrThrow passes through success and throws on failure', () => {

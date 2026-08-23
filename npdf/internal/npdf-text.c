@@ -611,12 +611,13 @@ static int npdf_text_process(npdf_text_state *st, const uint8_t *data,
       if (npdf_content_next(&p, &op) && op.kind == NPDF_CTOK_OPERATOR &&
           op.op_len == 2 && memcmp(op.op, "TJ", 2) == 0) {
         for (size_t i = 0; i < tok.elem_count; ++i) {
-          if (tok.elem_kind[i] == NPDF_CTOK_STRING) {
-            npdf_text_show(st, tok.elem_str[i], tok.elem_str_len[i]);
-          } else if (tok.elem_kind[i] == NPDF_CTOK_NUMBER) {
+          if (tok.elements[i].kind == NPDF_CTOK_STRING) {
+            npdf_text_show(st, tok.elements[i].str,
+                           tok.elements[i].str_len);
+          } else if (tok.elements[i].kind == NPDF_CTOK_NUMBER) {
             /* A large negative adjustment (in thousandths of text units) is a
              * word gap. */
-            if (tok.elem_num[i] < -100.0) {
+            if (tok.elements[i].number < -100.0) {
               if (st->out_len > 0 && st->out[st->out_len - 1] != ' ' &&
                   st->out[st->out_len - 1] != '\n') {
                 npdf_text_append(st, " ", 1);
@@ -805,6 +806,14 @@ int npdf_page_extract_text(npdf_document *doc, const npdf_value *page_dict,
   }
 
   npdf_text_font_destroy(&st.font);
+  /* Plain-text extraction shares the parser with positioned-run extraction,
+   * so npdf_text_show() also populated st.runs.  The caller only takes st.out;
+   * release every run and the backing array here instead of leaking them once
+   * per text-show operation. */
+  for (uint32_t i = 0; i < st.run_count; ++i) {
+    free(st.runs[i].text);
+  }
+  free(st.runs);
   if (!st.out) {
     st.out = (char *)calloc(1, 1);
   }

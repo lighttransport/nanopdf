@@ -59,7 +59,8 @@
 // ============================================================
 static nanopdf::Pdf* g_pdf = nullptr;
 static npdf_document* g_c11_pdf = nullptr;
-static std::vector<uint8_t> g_pdf_data;
+static uint8_t* g_pdf_data = nullptr;
+static size_t g_pdf_size = 0;
 static std::string g_last_error;
 // Set true when the most recent render was cancelled by its time budget rather
 // than failing. Lets the JS viewer tell "scrolled away / too slow" apart from a
@@ -70,6 +71,9 @@ static bool g_last_render_interrupted = false;
 static std::vector<uint8_t> g_render_buffer;
 static uint32_t g_render_width = 0;
 static uint32_t g_render_height = 0;
+static bool g_render_backend_c11 = false;
+static constexpr size_t kMaxRetainedRenderBufferBytes =
+    8ull * 1024ull * 1024ull;
 static nanopdf::BackendKind g_render_backend =
 #ifdef NANOPDF_USE_THORVG
     nanopdf::BackendKind::ThorVG;
@@ -95,7 +99,10 @@ struct CachedRenderPage {
   std::vector<uint8_t> pixels;
 };
 static CachedRenderPage g_cached_render_page;
-static constexpr size_t kMaxCachedRenderPageBytes = 96ull * 1024ull * 1024ull;
+// A cached full-renderer page is a second RGBA copy alongside the buffer that
+// JavaScript is painting. Keep ordinary viewport pages fast, but do not let a
+// high-zoom page retain tens of MiB after one render.
+static constexpr size_t kMaxCachedRenderPageBytes = 8ull * 1024ull * 1024ull;
 
 // Text buffer
 static std::string g_text_buffer;
@@ -108,8 +115,19 @@ static nanopdf::EncryptionConfig g_export_encryption_config;
 // Font buffer (for embedded fonts)
 static std::vector<uint8_t> g_font_buffer;
 
-static void release_render_buffer_storage() {
+static void clear_render_buffer_storage() {
   std::vector<uint8_t>().swap(g_render_buffer);
+  g_render_width = 0;
+  g_render_height = 0;
+}
+
+static void release_render_buffer_storage() {
+  if (g_render_backend_c11 &&
+      g_render_buffer.capacity() <= kMaxRetainedRenderBufferBytes) {
+    g_render_buffer.clear();
+  } else {
+    std::vector<uint8_t>().swap(g_render_buffer);
+  }
   g_render_width = 0;
   g_render_height = 0;
 }
@@ -124,6 +142,27 @@ static void reset_cached_render_backend() {
 
 static void reset_cached_render_page() {
   g_cached_render_page = CachedRenderPage{};
+}
+
+// Release only the document currently used by the viewer.  Unlike
+// nanopdf_shutdown(), this intentionally leaves renderer initialization,
+// registered fonts, writer state, and separately loaded editing documents
+// intact so the browser can recover from a failed replacement open.
+static void close_viewing_document() {
+  clear_render_buffer_storage();
+  reset_cached_render_backend();
+  reset_cached_render_page();
+  if (g_c11_pdf) {
+    npdf_document_close(g_c11_pdf);
+    g_c11_pdf = nullptr;
+  }
+  if (g_pdf) {
+    delete g_pdf;
+    g_pdf = nullptr;
+  }
+  free(g_pdf_data);
+  g_pdf_data = nullptr;
+  g_pdf_size = 0;
 }
 
 // ============================================================
@@ -220,19 +259,14 @@ const char* nanopdf_fpnge_active_isa() {
 }
 
 EMSCRIPTEN_KEEPALIVE
+void nanopdf_close_pdf() {
+  close_viewing_document();
+  g_last_error.clear();
+}
+
+EMSCRIPTEN_KEEPALIVE
 void nanopdf_shutdown() {
-  if (g_c11_pdf) {
-    npdf_document_close(g_c11_pdf);
-    g_c11_pdf = nullptr;
-  }
-  if (g_pdf) {
-    delete g_pdf;
-    g_pdf = nullptr;
-  }
-  g_pdf_data.clear();
-  release_render_buffer_storage();
-  reset_cached_render_backend();
-  reset_cached_render_page();
+  close_viewing_document();
 
   // Clean up writer
   if (g_writer) {
@@ -262,36 +296,33 @@ void nanopdf_shutdown() {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_load_pdf(const uint8_t* data, size_t size) {
+  // Replacement loading is deliberately destroy-first.  This keeps peak WASM
+  // memory bounded; callers can use nanopdf_close_pdf() to make the same state
+  // transition explicit when staging fails before this function is reached.
+  close_viewing_document();
   if (!data || size == 0) {
     g_last_error = "Invalid input data";
     return 0;
   }
 
-  if (g_c11_pdf) {
-    npdf_document_close(g_c11_pdf);
-    g_c11_pdf = nullptr;
+  g_pdf_data = static_cast<uint8_t*>(malloc(size));
+  if (!g_pdf_data) {
+    g_last_error = "Out of memory copying PDF data";
+    return 0;
   }
-  if (g_pdf) {
-    delete g_pdf;
-    g_pdf = nullptr;
-  }
-  reset_cached_render_backend();
-  reset_cached_render_page();
-
-  g_pdf_data.assign(data, data + size);
+  memcpy(g_pdf_data, data, size);
+  g_pdf_size = size;
 
   g_pdf = new nanopdf::Pdf();
-  if (!nanopdf::parse_from_memory(g_pdf_data.data(), g_pdf_data.size(), g_pdf)) {
+  if (!nanopdf::parse_from_memory(g_pdf_data, g_pdf_size, g_pdf)) {
     g_last_error = "Failed to parse PDF";
-    delete g_pdf;
-    g_pdf = nullptr;
+    close_viewing_document();
     return 0;
   }
 
   if (!g_pdf->load_document_structure()) {
     g_last_error = "Failed to parse document catalog";
-    delete g_pdf;
-    g_pdf = nullptr;
+    close_viewing_document();
     return 0;
   }
 
@@ -299,8 +330,38 @@ int nanopdf_load_pdf(const uint8_t* data, size_t size) {
   // source buffer remains owned by g_pdf_data for the lifetime of both views.
   // Basic text extraction below already prefers this reader; unsupported
   // documents retain the established C++ fallback while parity work proceeds.
-  npdf_document_open(g_pdf_data.data(), g_pdf_data.size(), &g_c11_pdf);
+  npdf_document_open(g_pdf_data, g_pdf_size, &g_c11_pdf);
 
+  g_last_error.clear();
+  return static_cast<int>(g_pdf->catalog.pages.size());
+}
+
+// Zero-copy counterpart for browser callers that allocated `data` with
+// nanopdf_malloc(). Ownership is consumed on every return path.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_load_pdf_owned(uint8_t* data, size_t size) {
+  close_viewing_document();
+  if (!data || size == 0) {
+    free(data);
+    g_last_error = "Invalid input data";
+    return 0;
+  }
+
+  g_pdf_data = data;
+  g_pdf_size = size;
+  g_pdf = new nanopdf::Pdf();
+  if (!nanopdf::parse_from_memory(g_pdf_data, g_pdf_size, g_pdf)) {
+    g_last_error = "Failed to parse PDF";
+    close_viewing_document();
+    return 0;
+  }
+  if (!g_pdf->load_document_structure()) {
+    g_last_error = "Failed to parse document catalog";
+    close_viewing_document();
+    return 0;
+  }
+  npdf_document_open(g_pdf_data, g_pdf_size, &g_c11_pdf);
+  g_last_error.clear();
   return static_cast<int>(g_pdf->catalog.pages.size());
 }
 
@@ -345,11 +406,86 @@ float nanopdf_get_page_height(int page_index) {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_has_rendering() {
-#if defined(NANOPDF_USE_LIGHTVG) || defined(NANOPDF_USE_THORVG) || defined(NANOPDF_USE_BLEND2D)
   return 1;
-#else
-  return 0;
-#endif
+}
+
+static bool render_page_with_c11(int page_index, int width, float dpi) {
+  release_render_buffer_storage();
+  g_last_render_interrupted = false;
+  if (!g_c11_pdf || page_index < 0 || width <= 0) {
+    g_last_error = "Invalid C11 page render request";
+    return false;
+  }
+
+  npdf_value page;
+  npdf_value_init(&page);
+  if (!npdf_document_get_page(g_c11_pdf, static_cast<uint32_t>(page_index),
+                              &page)) {
+    npdf_value_destroy(&page);
+    g_last_error = "C11 page lookup failed";
+    return false;
+  }
+  const npdf_value* box = npdf_value_dict_get_const(&page, "CropBox");
+  if (!box) box = npdf_value_dict_get_const(&page, "MediaBox");
+  double page_width = 0.0;
+  double page_height = 0.0;
+  if (box && box->kind == NPDF_VALUE_ARRAY &&
+      npdf_value_array_length(box) >= 4) {
+    const npdf_value* x0 = npdf_value_array_get(
+        const_cast<npdf_value*>(box), 0);
+    const npdf_value* y0 = npdf_value_array_get(
+        const_cast<npdf_value*>(box), 1);
+    const npdf_value* x1 = npdf_value_array_get(
+        const_cast<npdf_value*>(box), 2);
+    const npdf_value* y1 = npdf_value_array_get(
+        const_cast<npdf_value*>(box), 3);
+    if (x0 && y0 && x1 && y1 && x0->kind == NPDF_VALUE_NUMBER &&
+        y0->kind == NPDF_VALUE_NUMBER && x1->kind == NPDF_VALUE_NUMBER &&
+        y1->kind == NPDF_VALUE_NUMBER) {
+      page_width = npdf_value_as_real(x1) - npdf_value_as_real(x0);
+      page_height = npdf_value_as_real(y1) - npdf_value_as_real(y0);
+    }
+  }
+  double scale = width > 0 && page_width > 0.0
+                     ? static_cast<double>(width) / page_width
+                     : (dpi > 0.0f ? static_cast<double>(dpi) / 72.0 : 1.0);
+  double scaled_width = std::ceil(page_width * scale);
+  double scaled_height = std::ceil(page_height * scale);
+  if (!std::isfinite(scaled_width) || !std::isfinite(scaled_height) ||
+      scaled_width <= 0.0 || scaled_height <= 0.0 ||
+      scaled_width > 16384.0 || scaled_height > 16384.0 ||
+      static_cast<size_t>(scaled_width) >
+          SIZE_MAX / static_cast<size_t>(scaled_height) ||
+      static_cast<size_t>(scaled_width) * static_cast<size_t>(scaled_height) >
+          SIZE_MAX / 4u) {
+    npdf_value_destroy(&page);
+    g_last_error = "Invalid C11 render dimensions";
+    return false;
+  }
+  size_t required = static_cast<size_t>(scaled_width) *
+                    static_cast<size_t>(scaled_height) * 4u;
+  g_render_buffer.resize(required);
+
+  uint8_t* pixels = nullptr;
+  size_t output_size = 0;
+  uint32_t output_width = 0;
+  uint32_t output_height = 0;
+  bool ok = npdf_page_render_into_ex(
+                g_c11_pdf, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
+                g_render_buffer.data(), g_render_buffer.size(), &pixels,
+                &output_width, &output_height, &output_size) != 0;
+  npdf_value_destroy(&page);
+  if (!ok || pixels != g_render_buffer.data() ||
+      output_size != static_cast<size_t>(output_width) * output_height * 4u) {
+    clear_render_buffer_storage();
+    g_last_error = "C11 page rendering failed";
+    return false;
+  }
+  g_render_buffer.resize(output_size);
+  g_render_width = output_width;
+  g_render_height = output_height;
+  g_last_error.clear();
+  return true;
 }
 
 static bool render_page_with_selected_backend(const nanopdf::Pdf& pdf,
@@ -491,6 +627,7 @@ static bool backend_kind_from_wasm_id(int backend_id,
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_render_backend_available(int backend_id) {
+  if (backend_id == 2) return 1;
   nanopdf::BackendKind kind;
   if (!backend_kind_from_wasm_id(backend_id, &kind)) return 0;
   return nanopdf::backend_available(kind) ? 1 : 0;
@@ -498,6 +635,7 @@ int nanopdf_render_backend_available(int backend_id) {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_render_backend() {
+  if (g_render_backend_c11) return 2;
   switch (g_render_backend) {
     case nanopdf::BackendKind::LightVG: return 0;
     case nanopdf::BackendKind::ThorVG: return 1;
@@ -507,6 +645,15 @@ int nanopdf_get_render_backend() {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_set_render_backend(int backend_id) {
+  if (backend_id == 2) {
+    if (!g_render_backend_c11) {
+      clear_render_buffer_storage();
+      g_render_backend_c11 = true;
+      reset_cached_render_backend();
+      reset_cached_render_page();
+    }
+    return 1;
+  }
   nanopdf::BackendKind kind;
   if (!backend_kind_from_wasm_id(backend_id, &kind)) {
     g_last_error = "Unknown rendering backend";
@@ -517,7 +664,9 @@ int nanopdf_set_render_backend(int backend_id) {
                    nanopdf::backend_kind_name(kind);
     return 0;
   }
-  if (g_render_backend != kind) {
+  if (g_render_backend_c11 || g_render_backend != kind) {
+    clear_render_buffer_storage();
+    g_render_backend_c11 = false;
     g_render_backend = kind;
     reset_cached_render_backend();
     reset_cached_render_page();
@@ -536,6 +685,10 @@ int nanopdf_render_page(int page_index, int width, int height, float dpi) {
   if (width <= 0 || height <= 0) {
     g_last_error = "Invalid dimensions";
     return 0;
+  }
+
+  if (g_render_backend_c11) {
+    return render_page_with_c11(page_index, width, dpi) ? 1 : 0;
   }
 
   const auto& page = g_pdf->catalog.pages[page_index];
@@ -558,6 +711,9 @@ int nanopdf_render_page_budget(int page_index, int width, int height, float dpi,
   if (width <= 0 || height <= 0) {
     g_last_error = "Invalid dimensions";
     return 0;
+  }
+  if (g_render_backend_c11) {
+    return render_page_with_c11(page_index, width, dpi) ? 1 : 0;
   }
   const auto& page = g_pdf->catalog.pages[page_index];
   if (render_page_with_selected_backend(*g_pdf, page, page_index, width, height,
@@ -582,11 +738,11 @@ int nanopdf_last_render_interrupted() {
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_render_revision_page(unsigned int byte_len, int page_index,
                                  int width, int height, float dpi) {
-  if (!g_pdf || g_pdf_data.empty()) {
+  if (!g_pdf || !g_pdf_data || g_pdf_size == 0) {
     g_last_error = "No PDF loaded";
     return 0;
   }
-  if (byte_len == 0 || byte_len > g_pdf_data.size()) {
+  if (byte_len == 0 || byte_len > g_pdf_size) {
     g_last_error = "Invalid revision byte length";
     return 0;
   }
@@ -597,7 +753,7 @@ int nanopdf_render_revision_page(unsigned int byte_len, int page_index,
 
   // Re-parse the truncated byte range as a standalone document snapshot.
   nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data.data(), byte_len, &rev_pdf) ||
+  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
       !rev_pdf.load_document_structure()) {
     g_last_error = "Failed to parse revision snapshot";
     return 0;
@@ -618,10 +774,10 @@ int nanopdf_render_revision_page(unsigned int byte_len, int page_index,
 // revisions, so the diff UI needs the per-revision count).
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_revision_page_count(unsigned int byte_len) {
-  if (!g_pdf || g_pdf_data.empty()) return 0;
-  if (byte_len == 0 || byte_len > g_pdf_data.size()) return 0;
+  if (!g_pdf || !g_pdf_data || g_pdf_size == 0) return 0;
+  if (byte_len == 0 || byte_len > g_pdf_size) return 0;
   nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data.data(), byte_len, &rev_pdf) ||
+  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
       !rev_pdf.load_document_structure()) {
     return 0;
   }
@@ -637,6 +793,11 @@ uint8_t* nanopdf_get_render_buffer() {
 EMSCRIPTEN_KEEPALIVE
 size_t nanopdf_get_render_buffer_size() {
   return g_render_buffer.size();
+}
+
+EMSCRIPTEN_KEEPALIVE
+size_t nanopdf_get_render_buffer_capacity() {
+  return g_render_buffer.capacity();
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -689,12 +850,12 @@ EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_extract_revision_text(unsigned int byte_len,
                                           int page_index) {
   g_text_buffer.clear();
-  if (!g_pdf || g_pdf_data.empty() || byte_len == 0 ||
-      byte_len > g_pdf_data.size()) {
+  if (!g_pdf || !g_pdf_data || g_pdf_size == 0 || byte_len == 0 ||
+      byte_len > g_pdf_size) {
     return g_text_buffer.c_str();
   }
   nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data.data(), byte_len, &rev_pdf) ||
+  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
       !rev_pdf.load_document_structure()) {
     return g_text_buffer.c_str();
   }

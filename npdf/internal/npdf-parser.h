@@ -23,6 +23,8 @@ typedef struct {
   size_t pos;
   /* Recursion depth guard for nested arrays/dictionaries (DoS defense). */
   unsigned depth;
+  /* Stream payloads may borrow `data` when its owner outlives parsed values. */
+  int borrow_stream_data;
 } npdf_parser;
 
 #define NPDF_MAX_PARSE_DEPTH 64
@@ -62,6 +64,10 @@ int npdf_parse_name(npdf_parser *p, char **out);
 int npdf_parse_string(npdf_parser *p, npdf_value *out);
 /* Parse a number into `out` (kind NUMBER). */
 int npdf_parse_number(npdf_parser *p, npdf_value *out);
+/* Parse the same grammar directly into scalar fields. This is used by the
+ * content-stream tokenizer to avoid constructing a temporary object. */
+int npdf_parse_number_scalar(npdf_parser *p, double *value, int *is_integer,
+                             int64_t *integer);
 /* Parse "N G R" into `out` (kind REFERENCE). Caller restores pos on failure. */
 int npdf_parse_reference(npdf_parser *p, npdf_value *out);
 /* Parse stream data. `out` must be a DICT value; converted to STREAM. */

@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-flate.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +28,8 @@ typedef struct {
   int black_is_1;
   int rows;
   int damaged_rows_before_error;
+  size_t expected_output_size; /* optional bounded Flate allocation hint */
+  npdf_flate_context *flate_context; /* optional reusable decoder state */
 } npdf_decode_params;
 
 /* Result of decoding a stream. */

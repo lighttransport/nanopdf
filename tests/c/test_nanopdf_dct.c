@@ -76,6 +76,60 @@ int main(int argc, char **argv) {
               "%s: decoded pixels differ", argv[a]);
       }
       CHECK(my_size == (size_t)w1 * h1 * c1, "%s: size != w*h*c", argv[a]);
+
+      for (int reduction = 2; reduction <= 8; reduction *= 2) {
+        uint8_t *reduced = NULL;
+        size_t reduced_size = 0;
+        int rw = 0, rh = 0, rc = 0;
+        int reduced_ok = npdf_dct_decode_reduced(
+            data, size, reduction, &reduced, &reduced_size, &rw, &rh, &rc);
+        CHECK(reduced_ok, "%s: 1/%d reduced decode failed", argv[a],
+              reduction);
+        if (reduced_ok) {
+          CHECK(rw == (w1 + reduction - 1) / reduction,
+                "%s: 1/%d width mismatch (%d)", argv[a], reduction, rw);
+          CHECK(rh == (h1 + reduction - 1) / reduction,
+                "%s: 1/%d height mismatch (%d)", argv[a], reduction, rh);
+          CHECK(rc == c1, "%s: 1/%d channel mismatch (%d)", argv[a],
+                reduction, rc);
+          CHECK(reduced_size == (size_t)rw * rh * rc,
+                "%s: 1/%d size mismatch (%zu)", argv[a], reduction,
+                reduced_size);
+          if (rc == c1) {
+            unsigned int max_delta = 0;
+            uint64_t total_delta = 0;
+            size_t sample_count = 0;
+            for (int y = 0; y < rh; ++y) {
+              int source_y = y * reduction + reduction / 2;
+              if (source_y >= h1) source_y = h1 - 1;
+              for (int x = 0; x < rw; ++x) {
+                int source_x = x * reduction + reduction / 2;
+                if (source_x >= w1) source_x = w1 - 1;
+                for (int channel = 0; channel < rc; ++channel) {
+                  unsigned int actual =
+                      reduced[((size_t)y * rw + x) * rc + channel];
+                  unsigned int expected =
+                      my_pixels[((size_t)source_y * w1 + source_x) * c1 +
+                                channel];
+                  unsigned int delta = actual > expected ? actual - expected
+                                                         : expected - actual;
+                  if (delta > max_delta) max_delta = delta;
+                  total_delta += delta;
+                  ++sample_count;
+                }
+              }
+            }
+            if (rc == 1) {
+              CHECK(max_delta <= 2,
+                    "%s: 1/%d grayscale sample delta too large (%u)",
+                    argv[a], reduction, max_delta);
+            }
+            (void)total_delta;
+            (void)sample_count;
+          }
+        }
+        free(reduced);
+      }
     }
     free(my_pixels);
     free(cpp_pixels);

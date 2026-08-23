@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache 2.0
 // Copyright 2024 - Present, Light Transport Entertainment Inc.
+
+import { withWasmBytes } from './viewer-utils.js';
 //
 // External font loader for nanopdf WASM builds.
 // Fetches fonts from a served directory or CDN and registers them via FontProvider.
@@ -54,11 +56,9 @@ export async function loadManifest(basePath) {
  * @param {number} category - Font category (0=sans, 1=mono, 2=serif, 3=symbol, 4=cjk_sans, 5=cjk_serif)
  */
 export function registerFont(Module, data, category) {
-  const bytes = new Uint8Array(data);
-  const ptr = Module._malloc(bytes.byteLength);
-  Module.HEAPU8.set(bytes, ptr);
-  Module._nanopdf_register_font(ptr, bytes.byteLength, category);
-  Module._free(ptr);
+  return withWasmBytes(Module, data,
+    (ptr, size) => Module._nanopdf_register_font(ptr, size, category) === 1,
+    { malloc: Module._malloc, free: Module._free, label: 'font data' });
 }
 
 /**
@@ -70,11 +70,10 @@ export function registerFont(Module, data, category) {
  * @param {boolean} italic - Whether this is an italic font (default false)
  */
 export function registerFontEx(Module, data, category, weight = 400, italic = false) {
-  const bytes = new Uint8Array(data);
-  const ptr = Module._malloc(bytes.byteLength);
-  Module.HEAPU8.set(bytes, ptr);
-  Module._nanopdf_register_font_ex(ptr, bytes.byteLength, category, weight, italic ? 1 : 0);
-  Module._free(ptr);
+  return withWasmBytes(Module, data,
+    (ptr, size) => Module._nanopdf_register_font_ex(
+      ptr, size, category, weight, italic ? 1 : 0) === 1,
+    { malloc: Module._malloc, free: Module._free, label: 'font data' });
 }
 
 /**
@@ -90,8 +89,8 @@ async function fetchAndRegister(Module, font) {
     return false;
   }
   const data = await res.arrayBuffer();
-  registerFontEx(Module, data, font.category, font.weight ?? 400, font.italic ?? false);
-  return true;
+  return registerFontEx(Module, data, font.category,
+    font.weight ?? 400, font.italic ?? false);
 }
 
 /**
@@ -155,8 +154,7 @@ export async function loadStandardFonts(Module, basePath, onProgress) {
       const data = await res.arrayBuffer();
       const weight = font.weight ?? 400;
       const italic = font.italic ?? false;
-      registerFontEx(Module, data, font.category, weight, italic);
-      loaded++;
+      if (registerFontEx(Module, data, font.category, weight, italic)) loaded++;
     } catch (e) {
       console.warn(`Failed to load font ${font.name}:`, e);
     }
@@ -188,8 +186,7 @@ export async function loadCJKFonts(Module, basePath, onProgress) {
       const data = await res.arrayBuffer();
       const weight = font.weight ?? 400;
       const italic = font.italic ?? false;
-      registerFontEx(Module, data, font.category, weight, italic);
-      loaded++;
+      if (registerFontEx(Module, data, font.category, weight, italic)) loaded++;
     } catch (e) {
       console.warn(`Failed to load CJK font ${font.name}:`, e);
     }
@@ -223,9 +220,10 @@ export async function loadAllFonts(Module, basePath, onProgress) {
       const data = await res.arrayBuffer();
       const weight = font.weight ?? 400;
       const italic = font.italic ?? false;
-      registerFontEx(Module, data, font.category, weight, italic);
-      if (font.category >= 4) cjk++;
-      else standard++;
+      if (registerFontEx(Module, data, font.category, weight, italic)) {
+        if (font.category >= 4) cjk++;
+        else standard++;
+      }
     } catch (e) {
       console.warn(`Failed to load font ${font.name}:`, e);
     }

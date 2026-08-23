@@ -2,6 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024 - Present, Light Transport Entertainment Inc.
 
+function withTemporaryWasmBytes(module, data, callback,
+                                transferOwnership = false) {
+  const bytes = data instanceof Uint8Array
+    ? data
+    : data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : null;
+  if (!bytes || bytes.byteLength === 0) return { ok: false, value: undefined };
+  let ptr = 0;
+  let shouldFree = false;
+  try {
+    ptr = module._nanopdf_malloc(bytes.byteLength);
+    shouldFree = Number.isSafeInteger(ptr) && ptr > 0;
+    const end = ptr + bytes.byteLength;
+    if (!shouldFree || !Number.isSafeInteger(end) || end > module.HEAPU8.byteLength) {
+      return { ok: false, value: undefined };
+    }
+    module.HEAPU8.set(bytes, ptr);
+    if (transferOwnership) shouldFree = false;
+    return { ok: true, value: callback(ptr, bytes.byteLength) };
+  } finally {
+    if (shouldFree) module._nanopdf_free(ptr);
+  }
+}
+
 /**
  * NanoPDF - PDF manipulation library
  */
@@ -31,6 +58,11 @@ class NanoPDF {
     }
   }
 
+  /** Close only the active viewing document, keeping the module initialized. */
+  closePDF() {
+    if (this.module._nanopdf_close_pdf) this.module._nanopdf_close_pdf();
+  }
+
   /**
    * Get the last error message
    */
@@ -56,12 +88,12 @@ class NanoPDF {
    * @returns {number} Number of pages, or 0 on error
    */
   loadPDF(data) {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-    const ptr = this.module._nanopdf_malloc(bytes.length);
-    this.module.HEAPU8.set(bytes, ptr);
-    const pageCount = this.module._nanopdf_load_pdf(ptr, bytes.length);
-    this.module._nanopdf_free(ptr);
-    return pageCount;
+    const owned = typeof this.module._nanopdf_load_pdf_owned === 'function';
+    const result = withTemporaryWasmBytes(this.module, data,
+      (ptr, size) => owned
+        ? this.module._nanopdf_load_pdf_owned(ptr, size)
+        : this.module._nanopdf_load_pdf(ptr, size), owned);
+    return result.ok ? result.value : 0;
   }
 
   /**
@@ -89,15 +121,22 @@ class NanoPDF {
       return null;
     }
 
-    const bufPtr = this.module._nanopdf_get_render_buffer();
-    const bufSize = this.module._nanopdf_get_render_buffer_size();
-    const w = this.module._nanopdf_get_render_width();
-    const h = this.module._nanopdf_get_render_height();
-
-    if (!bufPtr || bufSize === 0) return null;
-
-    const pixels = new Uint8ClampedArray(this.module.HEAPU8.buffer, bufPtr, bufSize);
-    return new ImageData(new Uint8ClampedArray(pixels), w, h);
+    try {
+      const bufPtr = this.module._nanopdf_get_render_buffer();
+      const bufSize = this.module._nanopdf_get_render_buffer_size();
+      const w = this.module._nanopdf_get_render_width();
+      const h = this.module._nanopdf_get_render_height();
+      const expected = w * h * 4;
+      if (!Number.isSafeInteger(bufPtr) || bufPtr <= 0 ||
+          !Number.isSafeInteger(expected) || bufSize !== expected ||
+          bufPtr + bufSize > this.module.HEAPU8.byteLength) return null;
+      const pixels = new Uint8ClampedArray(this.module.HEAPU8.buffer, bufPtr, bufSize);
+      return new ImageData(new Uint8ClampedArray(pixels), w, h);
+    } finally {
+      if (this.module._nanopdf_release_render_buffer) {
+        this.module._nanopdf_release_render_buffer();
+      }
+    }
   }
 
   /**
@@ -137,12 +176,9 @@ class NanoPDF {
    * @returns {number} Document ID, or -1 on error
    */
   docLoad(data) {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-    const ptr = this.module._nanopdf_malloc(bytes.length);
-    this.module.HEAPU8.set(bytes, ptr);
-    const docId = this.module._nanopdf_doc_load(ptr, bytes.length);
-    this.module._nanopdf_free(ptr);
-    return docId;
+    const result = withTemporaryWasmBytes(this.module, data,
+      (ptr, size) => this.module._nanopdf_doc_load(ptr, size));
+    return result.ok ? result.value : -1;
   }
 
   /**

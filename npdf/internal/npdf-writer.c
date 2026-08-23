@@ -621,7 +621,7 @@ int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
       !npdf_size_add(new_page_objs, new_font_objs, &new_total)) {
     return 0;
   }
-  if (new_total == 0) return 0;
+  if (new_total == 0 || new_total > UINT32_MAX - w->next_obj_id) return 0;
 
   size_t ubytes, sbytes, pbytes;
   if (!npdf_size_mul(new_total, sizeof(uint32_t), &ubytes) ||
@@ -637,6 +637,9 @@ int npdf_writer_write_incremental(npdf_writer *w, uint8_t **out_data,
     free(offsets);
     free(page_objs);
     return 0;
+  }
+  for (size_t i = 0; i < new_total; ++i) {
+    new_objs[i] = w->next_obj_id + (uint32_t)i;
   }
 
   /* Write the incremental payload into the temp buffer. */

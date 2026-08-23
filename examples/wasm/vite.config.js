@@ -14,11 +14,13 @@ export default defineConfig({
       'nanopdf-wasm': resolve(srcDir, 'nanopdf.js'),
       // Import .wasm file as a URL asset
       'nanopdf-wasm-bin': resolve(srcDir, 'nanopdf.wasm?url'),
+      'nanopdf-c-wasm': resolve(srcDir, 'nanopdf-c.js'),
+      'nanopdf-c-wasm-bin': resolve(srcDir, 'nanopdf-c.wasm?url'),
     },
   },
   optimizeDeps: {
     // Emscripten glue code must not be pre-bundled
-    exclude: ['nanopdf-wasm'],
+    exclude: ['nanopdf-wasm', 'nanopdf-c-wasm'],
   },
   build: {
     target: 'es2020',
