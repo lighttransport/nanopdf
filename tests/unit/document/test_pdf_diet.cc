@@ -73,5 +73,29 @@ TEST_CASE("Visual flatten emits a parseable image-only document") {
   CHECK_EQ(flattened.catalog.pages.size(), source.catalog.pages.size());
 }
 
+TEST_CASE("Structural diet follows references from imported page streams") {
+  std::vector<uint8_t> input = test::create_minimal_pdf();
+  Pdf source;
+  REQUIRE(parse_from_memory(input.data(), input.size(), &source));
+
+  PdfWriter writer;
+  REQUIRE_EQ(writer.import_pages_from(source, {0}), 1);
+  ImageData image;
+  image.width = image.height = 1;
+  image.channels = 3;
+  image.raw_data = {255, 0, 0};
+  writer.add_image_page_fit(image);
+  std::vector<uint8_t> composed;
+  REQUIRE(writer.write_to_memory(composed).success);
+
+  Pdf parsed;
+  REQUIRE(parse_from_memory(composed.data(), composed.size(), &parsed));
+  std::vector<uint8_t> reduced;
+  REQUIRE(diet_pdf(parsed, PdfDietOptions{}, reduced).success);
+  Pdf checked;
+  REQUIRE(parse_from_memory(reduced.data(), reduced.size(), &checked));
+  CHECK_EQ(checked.catalog.pages.size(), size_t{2});
+}
+
 
 }  // TEST_SUITE

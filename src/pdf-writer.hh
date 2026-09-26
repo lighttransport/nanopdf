@@ -278,6 +278,10 @@ struct ImageData {
   /// Load image from memory
   static ImageData FromMemory(const uint8_t* data, size_t size);
 
+  /// Read JPEG dimensions without expanding its pixels. Suitable for JPEG
+  /// passthrough when the caller will not need the decoded pixel data.
+  static ImageData FromJpegPassthrough(const uint8_t* data, size_t size);
+
   /// Check if valid
   bool valid() const { return width > 0 && height > 0 && channels > 0; }
 

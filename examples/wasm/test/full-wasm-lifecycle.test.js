@@ -83,3 +83,60 @@ test('full WASM module renders through its shared C11 document and bounded buffe
     Module._nanopdf_shutdown();
   }
 });
+
+test('full WASM composes selected PDF pages and an image with a target size', async () => {
+  const Module = await createModule();
+  assert.equal(Module._nanopdf_init(), 1);
+  const first = loadBytes('../../../tests/fixtures/visual/test_winding.pdf');
+  const second = loadBytes('../../../tests/fixtures/visual/synthetic_text_search_selection.pdf');
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+    'base64');
+  const addPdf = (bytes, pages) => {
+    const selection = Module.stringToNewUTF8(JSON.stringify(pages));
+    try {
+      return withWasmBytes(Module, bytes,
+        (ptr, size) => Module._nanopdf_merge_add_pdf_pages(ptr, size, selection),
+        { label: 'test compose PDF' });
+    } finally { Module._free(selection); }
+  };
+  try {
+    Module._nanopdf_merge_start();
+    assert.equal(addPdf(first, [9]), 0);
+    Module._nanopdf_merge_start();
+    assert.equal(addPdf(first, [0]), 1);
+    assert.equal(addPdf(second, [0]), 1);
+    assert.equal(withWasmBytes(Module, png,
+      (ptr, size) => Module._nanopdf_merge_add_image(ptr, size),
+      { label: 'test compose image' }), 1);
+    assert.equal(Module._nanopdf_merge_finish(), 1,
+      Module.UTF8ToString(Module._nanopdf_get_last_error()));
+    const ptr = Module._nanopdf_merge_get_buffer();
+    const size = Module._nanopdf_merge_get_size();
+    assert.ok(size > 0);
+    const output = new Uint8Array(Module.HEAPU8.buffer, ptr, size).slice();
+    Module._nanopdf_merge_clear();
+    assert.equal(Module._nanopdf_merge_get_size(), 0);
+    assert.equal(loadPdf(Module, output), 3);
+    Module._nanopdf_merge_start();
+    assert.equal(withWasmBytes(Module, output,
+      (data, length) => Module._nanopdf_merge_add_pdf(data, length),
+      { label: 'legacy merge input' }), 1);
+    assert.equal(withWasmBytes(Module, first,
+      (data, length) => Module._nanopdf_merge_add_pdf(data, length),
+      { label: 'legacy merge input' }), 2);
+    Module._nanopdf_merge_clear();
+    assert.equal(withWasmBytes(Module, output,
+      (data, length) => Module._nanopdf_diet_bytes_target(data, length, 0, 150, 75, 1024),
+      { label: 'test target diet' }), 1);
+    const reducedSize = Module._nanopdf_export_get_size();
+    assert.ok(reducedSize > 0 && reducedSize <= size);
+    const reduced = new Uint8Array(Module.HEAPU8.buffer,
+      Module._nanopdf_export_get_buffer(), reducedSize).slice();
+    Module._nanopdf_export_clear_buffer();
+    assert.equal(Module._nanopdf_export_get_size(), 0);
+    assert.equal(loadPdf(Module, reduced), 3);
+  } finally {
+    Module._nanopdf_shutdown();
+  }
+});

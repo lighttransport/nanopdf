@@ -706,7 +706,6 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: width 0.3s, height 0.3s;
   position: relative;
 }
 .page-preview-wrapper {
@@ -1256,6 +1255,38 @@ body {
 .url-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .url-dialog-actions button { padding: 7px 16px; }
 .url-dialog-actions .primary { background: #007bff; border-color: #0062cc; color: #fff; }
+
+.author-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(85vh, 800px);
+  border: 1px solid #c7cbd1;
+  border-radius: 10px;
+  padding: 0;
+  color: #202124;
+}
+.author-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.author-dialog form { padding: 20px; }
+.author-dialog h2 { margin: 0 0 12px; }
+.author-dialog p { margin: 8px 0 14px; color: #555; font-size: 13px; }
+.author-dialog label { display: block; font-size: 13px; font-weight: 600; }
+.author-dialog input:not([type=file]), .author-dialog select {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 5px 0 10px;
+  padding: 7px;
+  border: 1px solid #bdc1c6;
+  border-radius: 4px;
+}
+.author-settings { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.author-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.author-actions .primary { background: #007bff; border-color: #0062cc; color: #fff; }
+.compose-sources { max-height: 270px; overflow: auto; margin: 10px 0; }
+.compose-source { display: grid; grid-template-columns: minmax(0, 1fr) 150px auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #e2e5e9; }
+.compose-source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compose-source input { margin: 0 !important; }
+.compose-source-actions { display: flex; gap: 3px; }
+.compose-source-actions button { min-width: 26px; }
+@media (max-width: 550px) { .author-settings { grid-template-columns: 1fr; } .compose-source { grid-template-columns: 1fr; } }
 
 /* Drag-drop overlay */
 .drop-overlay {

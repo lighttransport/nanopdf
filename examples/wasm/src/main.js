@@ -31,6 +31,7 @@ import {
   shouldRenderPageStatus,
   withWasmBytes,
 } from './viewer-utils.js';
+import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
 // from Vite's BASE_URL so it works both at the dev-server root ('/') and under
@@ -51,6 +52,7 @@ let fullRendererStandardFontsPromise = null;
 let fullRendererCjkFontsPromise = null;
 let pendingPageScrollPlacement = null;
 let pendingSeamlessOffset = null;
+let pendingSeamlessPreview = null;
 let lastPromoteTime = 0;
 let scrollSnapLocked = false;
 let lastCanvasScrollTop = 0;
@@ -61,7 +63,6 @@ let adjacentPreviewTimer = 0;
 let adjacentPreviewTimerKind = '';
 const adjacentPreviewRenderKeys = { prev: '', next: '' };
 let fullRenderJobId = 0;
-const fullRenderKeys = new Set();
 let lastMainFullRenderKey = '';
 let fileName = '';
 let fileSize = 0;
@@ -260,7 +261,10 @@ const openUrlForm = document.getElementById('open-url-form');
 const openUrlInput = document.getElementById('open-url-input');
 const openUrlCancel = document.getElementById('open-url-cancel');
 const combineBtn = document.getElementById('combine-btn');
-const combineInput = document.getElementById('combine-input');
+const composeDialog = document.getElementById('compose-dialog');
+const composeForm = document.getElementById('compose-form');
+const composeSources = document.getElementById('compose-sources');
+const composeInput = document.getElementById('compose-input');
 const extractPagesBtn = document.getElementById('extract-pages-btn');
 const organizeBtn = document.getElementById('organize-btn');
 const signBtn = document.getElementById('sign-btn');
@@ -301,6 +305,8 @@ const rotateBtn = document.getElementById('rotate-btn');
 const canvasScroll = document.getElementById('canvas-scroll');
 const exportBtn = document.getElementById('export-btn');
 const dietBtn = document.getElementById('diet-btn');
+const dietDialog = document.getElementById('diet-dialog');
+const dietForm = document.getElementById('diet-form');
 const dietMode = document.getElementById('diet-mode');
 const protectExport = document.getElementById('protect-export');
 const exportPasswordForm = document.getElementById('export-password-form');
@@ -2109,14 +2115,13 @@ function updateExportButton() {
 
   exportBtn.disabled = !hasSelection;
   if (dietBtn) dietBtn.disabled = !(docLoaded && Module && Module._nanopdf_diet_pdf);
-  if (dietMode) dietMode.disabled = dietBtn ? dietBtn.disabled : true;
   exportBtn.classList.toggle('has-selection', hasSelection);
   exportBtn.textContent = hasSelection
     ? `Export (${selectedPages.size})`
     : 'Export';
 
-  // Combine works on the whole document; Extract needs a page selection.
-  if (combineBtn) combineBtn.disabled = !(totalPages > 0 && Module && Module._nanopdf_merge_start);
+  // A new PDF can be created from uploaded files even with no open document.
+  if (combineBtn) combineBtn.disabled = !(Module && Module._nanopdf_merge_add_pdf_pages && Module._nanopdf_merge_add_image);
   if (extractPagesBtn) {
     // Extract keeps vector content but ignores annotations. If any selected
     // page has annotations/form-fill to bake, suggest Export instead.
@@ -2489,6 +2494,8 @@ function downloadAttachment(index, name) {
 
 function goToPage(pageIndex) {
   if (pageIndex < 0 || pageIndex >= totalPages) return;
+  pendingSeamlessOffset = null;
+  pendingSeamlessPreview = null;
   scrollSnapLocked = true;
   lastCanvasScrollTop = canvasScroll.scrollTop || 0;
   setTimeout(() => { scrollSnapLocked = false; }, 220);
@@ -4301,7 +4308,7 @@ function renderCurrentPage(options = {}) {
 
   const fullKey = mainRenderKey(currentPage);
   if (options.expectedKey && options.expectedKey !== fullKey) return;
-  const useColdPreview = options.forceFull !== true && !fullRenderKeys.has(fullKey);
+  const useColdPreview = options.forceFull !== true && lastMainFullRenderKey !== fullKey;
   // The low-res -> full-res upgrade (forceFull) re-renders the same page in
   // place; it must not move the viewport. Capture the scroll position so a
   // canvas resize during the upgrade can't snap us back to the page top. Skip
@@ -4316,7 +4323,7 @@ function renderCurrentPage(options = {}) {
     : {};
   const canReuseCanvas = options.forceFull !== true && !useColdPreview &&
     lastMainFullRenderKey === fullKey && canvas.width > 1 && canvas.height > 1;
-  const result = canReuseCanvas
+  let result = canReuseCanvas
     ? {
         ok: true,
         ...computePageRenderLayout(currentPage),
@@ -4329,23 +4336,39 @@ function renderCurrentPage(options = {}) {
       }
     : renderViewerPageToCanvas(currentPage, canvas, renderOptions);
   if (result && result.interrupted) {
-    // Heavy page hit its budget during a fast scroll: keep whatever is on the
-    // canvas and finish the page off the critical path (the idle full-res pass
-    // re-renders it unbudgeted once we settle here), so scrolling stays smooth.
-    if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
-      setStatus(`Page ${currentPage + 1} / ${totalPages} | rendering…`);
+    // A timed-out handoff must not leave the previous page's bitmap under the
+    // new page number. Promote the adjacent preview if available; otherwise
+    // show a blank page at the correct size until the idle render completes.
+    if (pendingSeamlessOffset !== null) {
+      const layout = computePageRenderLayout(currentPage, { preview: true });
+      const preview = pendingSeamlessPreview;
+      canvas.width = preview && preview.width > 1 ? preview.width : 1;
+      canvas.height = preview && preview.height > 1 ? preview.height : 1;
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      if (preview && preview.width > 1 && preview.height > 1) {
+        context.drawImage(preview, 0, 0);
+      }
+      canvas.style.width = `${layout.cssWidth}px`;
+      canvas.style.height = `${layout.cssHeight}px`;
+      result = { ok: true, ...layout, renderMs: 0, paintMs: 0, totalMs: 0 };
+    } else {
+      if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
+        setStatus(`Page ${currentPage + 1} / ${totalPages} | rendering…`);
+      }
+      scheduleFullResolutionRender(fullKey, currentPage);
+      return;
     }
-    scheduleFullResolutionRender(fullKey, currentPage);
-    return;
   }
   if (!result || !result.ok) {
+    pendingSeamlessOffset = null;
+    pendingSeamlessPreview = null;
+    scrollSnapLocked = false;
     setStatus('Render error: ' + (result.error || 'unknown'), true);
     return;
   }
-  if (!useColdPreview) {
-    fullRenderKeys.add(fullKey);
-    lastMainFullRenderKey = fullKey;
-  }
+  lastMainFullRenderKey = useColdPreview ? '' : fullKey;
 
   const { pageWidth, pageHeight, cssWidth, cssHeight } = result;
   pageDisplayWidth = cssWidth;
@@ -4362,11 +4385,9 @@ function renderCurrentPage(options = {}) {
   renderTextOverlay();
   renderAnnotations();
   renderFormFields();
-  if (useColdPreview) {
-    cancelScheduledAdjacentPreviewRender();
-  } else {
-    renderAdjacentPagePreviews();
-  }
+  // Update the neighboring page layout on every promotion. Delaying this
+  // until the full render leaves stale preview slots in the scroll stack.
+  renderAdjacentPagePreviews();
 
   const zoomPct = Math.round(zoomLevel * 100);
   if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
@@ -4396,6 +4417,7 @@ function renderCurrentPage(options = {}) {
     // viewport offset its preview occupied, so the content does not jump.
     const offset = pendingSeamlessOffset;
     pendingSeamlessOffset = null;
+    pendingSeamlessPreview = null;
     // Two frames: the first lets the adjacent-page previews toggle visibility
     // (which changes the layout at the first/last page); the second measures the
     // settled position so the promoted page lands exactly where its preview was.
@@ -4869,7 +4891,6 @@ function invalidateDocumentWork() {
   setPreviewVisible(prevPageWrapper, false);
   setPreviewVisible(nextPageWrapper, false);
   fullRenderJobId++;
-  fullRenderKeys.clear();
   lastMainFullRenderKey = '';
   cancelThumbnailWork();
   return renderDocumentVersion;
@@ -5245,7 +5266,7 @@ async function loadPDF(arrayBuffer, name, requestId) {
 
   // Render first page
     if (hasRendering) {
-      pendingPageScrollPlacement = 'start';
+      pendingPageScrollPlacement = 'top';
       renderCurrentPage();
     } else {
       emptyState.style.display = 'none';
@@ -5828,36 +5849,148 @@ async function exportViaWasm(pages, { protect, suffix }) {
   }
 }
 
-// ---- Combine (merge) & Extract (split) ----
+// ---- Create PDF from selected PDF pages and images ----
 
-async function combinePdfs(files) {
-  if (!Module || !Module._nanopdf_merge_start || !currentPdfBytes) {
-    setStatus('Combine not available', true);
-    return;
+let composeItems = [];
+
+function renderComposeSources() {
+  composeSources.replaceChildren();
+  for (const [index, item] of composeItems.entries()) {
+    const row = document.createElement('div');
+    row.className = 'compose-source';
+    const name = document.createElement('span');
+    name.className = 'compose-source-name';
+    name.textContent = item.name;
+    name.title = item.name;
+    row.appendChild(name);
+    if (item.kind === 'pdf') {
+      const pages = document.createElement('input');
+      pages.type = 'text';
+      pages.value = item.pages;
+      pages.placeholder = 'All pages';
+      pages.setAttribute('aria-label', `Pages from ${item.name}`);
+      pages.addEventListener('input', () => { item.pages = pages.value; });
+      row.appendChild(pages);
+    } else {
+      const label = document.createElement('span');
+      label.textContent = 'Image page';
+      row.appendChild(label);
+    }
+    const actions = document.createElement('span');
+    actions.className = 'compose-source-actions';
+    for (const [symbol, direction, title] of [['↑', -1, 'Move up'], ['↓', 1, 'Move down']]) {
+      const button = document.createElement('button');
+      button.type = 'button'; button.textContent = symbol; button.title = title;
+      button.disabled = index + direction < 0 || index + direction >= composeItems.length;
+      button.addEventListener('click', () => {
+        [composeItems[index], composeItems[index + direction]] =
+          [composeItems[index + direction], composeItems[index]];
+        renderComposeSources();
+      });
+      actions.appendChild(button);
+    }
+    const remove = document.createElement('button');
+    remove.type = 'button'; remove.textContent = '×'; remove.title = 'Remove';
+    remove.addEventListener('click', () => { composeItems.splice(index, 1); renderComposeSources(); });
+    actions.appendChild(remove);
+    row.appendChild(actions);
+    composeSources.appendChild(row);
   }
-  if (!files || !files.length) return;
-  showLoading(`Combining ${files.length + 1} PDF(s)...`);
-  await new Promise((r) => setTimeout(r, 30));
-  const addBytes = (bytes) => withWasmBytes(Module, bytes,
-    (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size),
-    { label: 'merge PDF input' });
+}
+
+function openCompose() {
+  composeItems = currentPdfBytes && totalPages > 0 ? [{
+    kind: 'pdf', name: fileName || 'Open PDF', current: true,
+    pages: selectedPages.size
+      ? [...selectedPages].sort((a, b) => a - b).map((p) => p + 1).join(', ')
+      : '',
+  }] : [];
+  renderComposeSources();
+  composeDialog.showModal();
+}
+
+async function prepareImageForPdf(file, maxSide, quality) {
+  if (!maxSide && quality === 100 && /\.(jpe?g)$/i.test(file.name)) {
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = maxSide > 0 ? Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height)) : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality / 100));
+    canvas.width = canvas.height = 0;
+    if (!blob) throw new Error(`Could not compress ${file.name}`);
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function createComposedPdf() {
+  if (!composeItems.length) throw new Error('Add at least one PDF or image');
+  const maxSide = Number(document.getElementById('compose-image-size').value);
+  const quality = Number(document.getElementById('compose-image-quality').value);
+  const target = targetMiBToBytes(document.getElementById('compose-target').value);
+  if (!Number.isInteger(maxSide) || maxSide < 0 || maxSide > 10000 ||
+      !Number.isInteger(quality) || quality < 25 || quality > 100) {
+    throw new Error('Image settings are out of range');
+  }
+  const selections = composeItems.map((item) => item.kind === 'pdf'
+    ? parsePageSelection(item.pages, item.current ? totalPages : null) : null);
+  showLoading(`Creating PDF from ${composeItems.length} source(s)...`);
+  await new Promise((resolve) => setTimeout(resolve, 30));
   try {
     Module._nanopdf_merge_start();
-    addBytes(currentPdfBytes);  // this document first
-    for (const f of files) {
-      addBytes(new Uint8Array(await f.arrayBuffer()));
+    for (const [index, item] of composeItems.entries()) {
+      loadingText.textContent = `Adding ${index + 1} / ${composeItems.length}: ${item.name}`;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const bytes = item.current ? currentPdfBytes : item.kind === 'pdf'
+        ? new Uint8Array(await item.file.arrayBuffer())
+        : await prepareImageForPdf(item.file, maxSide, quality);
+      let ok;
+      if (item.kind === 'pdf') {
+        const json = selections[index] === null ? null : JSON.stringify(selections[index]);
+        const jsonPtr = json === null ? 0 : Module.stringToNewUTF8(json);
+        try {
+          ok = withWasmBytes(Module, bytes,
+            (ptr, size) => Module._nanopdf_merge_add_pdf_pages(ptr, size, jsonPtr),
+            { label: `PDF ${item.name}` });
+        } finally { if (jsonPtr) Module._free(jsonPtr); }
+      } else {
+        ok = withWasmBytes(Module, bytes,
+          (ptr, size) => Module._nanopdf_merge_add_image(ptr, size),
+          { label: `image ${item.name}` });
+      }
+      if (!ok) throw new Error(`${item.name}: ${wasmLastError() || 'could not add source'}`);
     }
-    if (Module._nanopdf_merge_finish() !== 1) {
-      throw new Error(wasmLastError() || 'Merge failed');
+    if (Module._nanopdf_merge_finish() !== 1) throw new Error(wasmLastError() || 'Could not finish PDF');
+    let output = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
+    if (!output) throw new Error('Empty PDF output');
+    Module._nanopdf_merge_clear();
+    if (target) {
+      loadingText.textContent = 'Reducing PDF to target size...';
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const ok = withWasmBytes(Module, output,
+        (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, 0, 150, quality, target),
+        { label: 'PDF size reduction' });
+      if (ok !== 1) throw new Error(wasmLastError() || 'Could not reduce PDF size');
+      output = copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
     }
-    const out = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-    if (!out) throw new Error('Empty merge output');
-    downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_combined.pdf');
-    setStatus(`Combined ${files.length + 1} PDF(s)`);
-  } catch (err) {
-    setStatus('Combine error: ' + err.message, true);
-    console.error(err);
+    downloadNamedPdf(output, 'created.pdf');
+    const targetUnmet = target && output.length > target;
+    setOperationStatus(`Created PDF (${formatFileSize(output.length)})` +
+      (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : ''),
+      targetUnmet ? 'info' : 'success', targetUnmet ? 5000 : 2500);
+    composeDialog.close();
   } finally {
+    Module._nanopdf_merge_clear?.();
+    Module._nanopdf_export_clear_buffer?.();
     hideLoading();
   }
 }
@@ -5889,6 +6022,7 @@ async function extractSelectedPages() {
     setStatus('Extract error: ' + err.message, true);
     console.error(err);
   } finally {
+    Module._nanopdf_merge_clear?.();
     hideLoading();
   }
 }
@@ -6175,6 +6309,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     console.error(err);
     return false;
   } finally {
+    Module._nanopdf_merge_clear?.();
     hideLoading();
     renderCurrentPage();
   }
@@ -6236,6 +6371,7 @@ async function exportSelectedPages() {
       setStatus('Export error: ' + err.message, true);
       console.error(err);
     } finally {
+      Module._nanopdf_merge_clear?.();
       hideLoading();
     }
     return;
@@ -6271,11 +6407,21 @@ openUrlForm.addEventListener('submit', (e) => {
   openUrlDialog.close();
   loadPdfFromUrl(url);
 });
-combineBtn.addEventListener('click', () => combineInput.click());
-combineInput.addEventListener('change', async (e) => {
-  const files = [...e.target.files];
-  combineInput.value = '';
-  if (files.length) await combinePdfs(files);
+combineBtn.addEventListener('click', openCompose);
+document.getElementById('compose-add').addEventListener('click', () => composeInput.click());
+document.getElementById('compose-cancel').addEventListener('click', () => composeDialog.close());
+composeInput.addEventListener('change', (e) => {
+  for (const file of e.target.files) {
+    const kind = file.type === 'application/pdf' || /\.pdf$/i.test(file.name) ? 'pdf' : 'image';
+    composeItems.push({ kind, name: file.name, file, pages: '' });
+  }
+  composeInput.value = '';
+  renderComposeSources();
+});
+composeForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try { await createComposedPdf(); }
+  catch (error) { setStatus('Create PDF error: ' + error.message, true); }
 });
 extractPagesBtn.addEventListener('click', extractSelectedPages);
 organizeBtn.addEventListener('click', openOrganize);
@@ -6386,6 +6532,7 @@ function seamlessAdvancePage(dir) {
   const incomingOffset = incoming.getBoundingClientRect().top - scrollRect.top;
   scrollSnapLocked = true;
   pendingSeamlessOffset = incomingOffset;
+  pendingSeamlessPreview = dir > 0 ? nextPageCanvas : prevPageCanvas;
   currentPage += dir;
   selectedAnnotId = null;
   hoveredAnnotId = null;
@@ -6464,8 +6611,14 @@ canvasScroll.addEventListener('wheel', (e) => {
 // Advance to the next/previous page when native wheel/trackpad scrolling crosses
 // a page boundary. Without this, scrolling past the end of a page never turns the
 // page (snapPageFromScroll was defined but never wired to the scroll event).
+let scrollCheckScheduled = false;
 canvasScroll.addEventListener('scroll', () => {
-  snapPageFromScroll();
+  if (scrollCheckScheduled) return;
+  scrollCheckScheduled = true;
+  requestAnimationFrame(() => {
+    scrollCheckScheduled = false;
+    snapPageFromScroll();
+  });
 }, { passive: true });
 
 // Pan the page by dragging with the middle mouse (wheel) button.
@@ -6644,26 +6797,44 @@ backendToggleBtn.addEventListener('click', switchRenderBackend);
 extractBtn.addEventListener('click', extractText);
 exportBtn.addEventListener('click', exportSelectedPages);
 if (dietBtn) {
-  dietBtn.addEventListener('click', async () => {
+  dietBtn.addEventListener('click', () => dietDialog.showModal());
+  document.getElementById('diet-cancel').addEventListener('click', () => dietDialog.close());
+  dietForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
     if (!currentPdfBytes || !Module._nanopdf_diet_pdf) {
       setStatus('Diet requires rebuilding the nanopdf WASM module', true);
       return;
     }
-    showLoading('Dieting PDF...');
-    await new Promise(r => setTimeout(r, 30));
     try {
-      const mode = dietMode ? Number(dietMode.value) : 0;
-      if (Module._nanopdf_diet_pdf(mode, 150, 75) !== 1) {
+      const mode = Number(dietMode.value);
+      const dpi = Number(document.getElementById('diet-dpi').value);
+      const quality = Number(document.getElementById('diet-quality').value);
+      const target = targetMiBToBytes(document.getElementById('diet-target').value);
+      if (!Number.isInteger(dpi) || dpi < 50 || dpi > 600 ||
+          !Number.isInteger(quality) || quality < 25 || quality > 100) {
+        throw new Error('Image settings are out of range');
+      }
+      showLoading('Reducing PDF size...');
+      await new Promise(r => setTimeout(r, 30));
+      const ok = target
+        ? Module._nanopdf_diet_pdf_target(mode, dpi, quality, target)
+        : Module._nanopdf_diet_pdf(mode, dpi, quality);
+      if (ok !== 1) {
         throw new Error(wasmLastError() || 'PDF diet failed');
       }
       const outPtr = Module._nanopdf_export_get_buffer();
       const outSize = Module._nanopdf_export_get_size();
       const bytes = new Uint8Array(Module.HEAPU8.buffer, outPtr, outSize).slice();
       downloadPdfBytes(bytes, 'dieted', []);
-      setOperationStatus(`Dieted PDF: ${(currentPdfBytes.length / 1048576).toFixed(1)} → ${(bytes.length / 1048576).toFixed(1)} MiB`, 'success');
+      const targetUnmet = target && bytes.length > target;
+      setOperationStatus(`PDF size: ${formatFileSize(currentPdfBytes.length)} → ${formatFileSize(bytes.length)}` +
+        (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : ''),
+        targetUnmet ? 'info' : 'success', targetUnmet ? 5000 : 2500);
+      dietDialog.close();
     } catch (err) {
       setStatus('Diet error: ' + err.message, true);
     } finally {
+      Module._nanopdf_export_clear_buffer?.();
       hideLoading();
     }
   });
@@ -7095,6 +7266,7 @@ async function init() {
 
     hasRendering = Module._nanopdf_has_rendering() === 1 || !!RasterModule;
     syncRenderBackendFromModule();
+    updateExportButton();
 
     // nanopdf-c renders embedded PDF fonts itself. Keep the much larger full
     // renderer fallback cold until it is actually selected or needed, avoiding
