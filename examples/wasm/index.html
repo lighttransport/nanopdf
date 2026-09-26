@@ -31,15 +31,44 @@
     </form>
   </dialog>
 
+  <dialog id="compose-dialog" class="author-dialog" aria-labelledby="compose-title">
+    <form id="compose-form">
+      <h2 id="compose-title">Create PDF</h2>
+      <p>Add PDFs and images in the order they should appear. Enter PDF pages such as <code>1-3, 5</code>, or leave blank for all pages. Transparent images use a white background.</p>
+      <div id="compose-sources" class="compose-sources"></div>
+      <button type="button" id="compose-add">Add PDFs or images</button>
+      <input type="file" id="compose-input" class="visually-hidden" accept=".pdf,image/*" multiple />
+      <div class="author-settings">
+        <label>Image longest side (px, 0 = original)<input id="compose-image-size" type="number" min="0" max="10000" value="2400" /></label>
+        <label>JPEG quality (%)<input id="compose-image-quality" type="number" min="25" max="100" value="80" /></label>
+        <label>Target PDF size (MiB, optional)<input id="compose-target" type="number" min="0.1" step="0.1" placeholder="No target" /></label>
+      </div>
+      <div class="author-actions"><button type="button" id="compose-cancel">Cancel</button><button type="submit" class="primary">Create PDF</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="diet-dialog" class="author-dialog" aria-labelledby="diet-title">
+    <form id="diet-form">
+      <h2 id="diet-title">Reduce PDF size</h2>
+      <label>Mode<select id="diet-mode" name="mode"><option value="0">Preserve structure</option><option value="1">Render pages as JPEG</option></select></label>
+      <p>Rendering pages removes searchable text, links, forms, and annotations.</p>
+      <div class="author-settings">
+        <label>Maximum image resolution (DPI)<input id="diet-dpi" type="number" min="50" max="600" value="150" /></label>
+        <label>JPEG quality (%)<input id="diet-quality" type="number" min="25" max="100" value="75" /></label>
+        <label>Target PDF size (MiB, optional)<input id="diet-target" type="number" min="0.1" step="0.1" placeholder="No target" /></label>
+      </div>
+      <div class="author-actions"><button type="button" id="diet-cancel">Cancel</button><button type="submit" class="primary">Reduce size</button></div>
+    </form>
+  </dialog>
+
   <!-- Toolbar -->
   <div class="toolbar">
     <h1>nanopdf</h1>
     <div class="toolbar-separator"></div>
     <button type="button" id="open-pdf-btn" title="Open a PDF file">Open PDF</button>
     <button type="button" id="open-url-btn" title="Open a PDF from a URL">Open URL</button>
-    <button type="button" id="combine-btn" disabled title="Append other PDF files to this document">Combine</button>
+    <button type="button" id="combine-btn" disabled title="Create a PDF from selected pages and images">Create PDF</button>
     <input type="file" id="pdf-input" class="visually-hidden" accept=".pdf" tabindex="-1" aria-hidden="true" />
-    <input type="file" id="combine-input" class="visually-hidden" accept=".pdf" multiple tabindex="-1" aria-hidden="true" />
     <div class="toolbar-separator"></div>
     <div class="page-nav">
       <button id="prev-btn" disabled title="Previous page (Left arrow)">&larr;</button>
@@ -65,10 +94,6 @@
     <button id="backend-toggle-btn" class="backend-toggle" disabled title="Switch rendering backend">Backend</button>
     <button id="export-btn" disabled title="Export selected pages as PDF">Export</button>
     <button id="diet-btn" disabled title="Reduce PDF size while preserving structure">Diet</button>
-    <select id="diet-mode" disabled title="Diet preservation mode">
-      <option value="0">Preserve structure</option>
-      <option value="1">Rendered PDF (JPEG)</option>
-    </select>
     <button id="extract-pages-btn" disabled title="Extract selected pages into a new PDF (vector content preserved, annotations not baked in)">Extract</button>
     <button id="organize-btn" disabled title="Reorder, rotate, or delete pages">Organize</button>
     <button id="sign-btn" disabled title="Digitally sign with a PKCS#12 (.p12/.pfx) certificate">Sign</button>

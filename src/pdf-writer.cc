@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -1353,6 +1354,25 @@ ImageData ImageData::FromMemory(const uint8_t* data, size_t size) {
   stbi_image_free(decoded);
 
   return img;
+}
+
+ImageData ImageData::FromJpegPassthrough(const uint8_t* data, size_t size) {
+  ImageData image;
+  if (!data || size < 4 || size > static_cast<size_t>(INT_MAX) ||
+      data[0] != 0xff || data[1] != 0xd8) return image;
+  int width = 0, height = 0, channels = 0;
+  if (!stbi_info_from_memory(data, static_cast<int>(size), &width, &height,
+                             &channels) ||
+      width <= 0 || height <= 0 || (channels != 1 && channels != 3)) {
+    return image;
+  }
+  image.width = width;
+  image.height = height;
+  image.channels = channels;
+  image.format = ImageFormat::JPEG;
+  image.is_jpeg = true;
+  image.encoded_data.assign(data, data + size);
+  return image;
 }
 
 std::vector<uint8_t> ImageData::extract_alpha() const {

@@ -752,7 +752,10 @@ class DietSerializer {
     };
 
     ImageParseOptions parse_options;
-    parse_options.keep_raw_data = true;
+    // The serializer already owns the encoded stream. Avoid another encoded
+    // copy and avoid retaining every decoded image in the source PDF cache.
+    parse_options.keep_raw_data = false;
+    parse_options.cache_decoded_stream = false;
     ImageXObject image = parse_image_xobject(source_, source_value, object,
                                              generation, parse_options);
     if (image.width <= 0 || image.height <= 0 || image.bits_per_component != 8 ||
@@ -790,9 +793,13 @@ class DietSerializer {
       output_height = target_it->second.second;
     }
 
-    std::vector<uint8_t> pixels = image.data;
+    // Keep the decoded source in place. Only allocate a second pixel buffer
+    // when the image really needs downsampling; large scanned pages otherwise
+    // doubled peak memory for no benefit.
+    std::vector<uint8_t> resized_pixels;
+    const uint8_t* pixels = image.data.data();
     if (output_width < image.width || output_height < image.height) {
-      pixels.resize(static_cast<size_t>(output_width) * output_height * channels);
+      resized_pixels.resize(static_cast<size_t>(output_width) * output_height * channels);
       for (int y = 0; y < output_height; ++y) {
         const int source_y = std::min(image.height - 1,
                                       y * image.height / output_height);
@@ -804,13 +811,14 @@ class DietSerializer {
           const size_t target_offset =
               (static_cast<size_t>(y) * output_width + x) * channels;
           std::copy_n(image.data.data() + source_offset, channels,
-                      pixels.data() + target_offset);
+                      resized_pixels.data() + target_offset);
         }
       }
+      pixels = resized_pixels.data();
     }
 
     std::vector<uint8_t> encoded;
-    if (!diet_encode_jpeg(pixels.data(), output_width, output_height,
+    if (!diet_encode_jpeg(pixels, output_width, output_height,
                           channels, options_.jpeg_quality, &encoded) ||
         encoded.empty() || encoded.size() >= target->data.size()) {
       preserve();
@@ -871,10 +879,15 @@ class DietSerializer {
         if (image_width < width * 0.75 || image_height < height * 0.75) continue;
         const int target_width = static_cast<int>(std::ceil(width * options_.max_image_dpi / 72.0));
         const int target_height = static_cast<int>(std::ceil(height * options_.max_image_dpi / 72.0));
-        if (target_width < image_width || target_height < image_height) {
-          image_targets_[entry.second.ref_object_number] =
-              {std::max(1, target_width), std::max(1, target_height)};
-        }
+        const double scale = std::min({1.0,
+            static_cast<double>(target_width) / image_width,
+            static_cast<double>(target_height) / image_height});
+        const std::pair<int, int> target = {
+            std::max(1, static_cast<int>(std::round(image_width * scale))),
+            std::max(1, static_cast<int>(std::round(image_height * scale)))};
+        auto& stored = image_targets_[entry.second.ref_object_number];
+        stored.first = std::max(stored.first, target.first);
+        stored.second = std::max(stored.second, target.second);
       }
     }
   }
@@ -925,6 +938,27 @@ static WriteResult diet_structural(const Pdf& source,
     return result;
   }
 
+  // Serialization can discover references inside stream dictionaries and
+  // trailer entries. Traverse those before sizing the xref table or iterating
+  // the object vector; appending objects during that iteration invalidates
+  // references and leaves the xref too short.
+  std::vector<std::pair<std::string, std::string>> trailer_entries;
+  for (const auto& entry : source.trailer) {
+    if (entry.first == "Size" || entry.first == "Root" || entry.first == "Info" ||
+        entry.first == "Prev" || entry.first == "Encrypt") continue;
+    trailer_entries.emplace_back(diet_name(entry.first),
+                                 serializer.serialize_value(entry.second));
+  }
+  std::vector<std::string> stream_dicts;
+  for (size_t i = 0; i < serializer.objects().size(); ++i) {
+    stream_dicts.emplace_back();
+    if (serializer.objects()[i].stream) {
+      const Dictionary dict = serializer.objects()[i].dict;
+      const size_t length = serializer.objects()[i].data.size();
+      stream_dicts[i] = diet_stream_dictionary(&serializer, dict, length);
+    }
+  }
+
   std::ostringstream out;
   int major = source.version_major > 0 ? source.version_major : 1;
   int minor = source.version_minor >= 0 ? source.version_minor : 4;
@@ -935,8 +969,7 @@ static WriteResult diet_structural(const Pdf& source,
     offsets[object.id] = static_cast<size_t>(out.tellp());
     out << object.id << " 0 obj\n";
     if (object.stream) {
-      out << diet_stream_dictionary(&serializer, object.dict, object.data.size())
-          << "\nstream\n";
+      out << stream_dicts[object.id - 1] << "\nstream\n";
       out.write(reinterpret_cast<const char*>(object.data.data()),
                 static_cast<std::streamsize>(object.data.size()));
       out << "\nendstream\n";
@@ -956,13 +989,8 @@ static WriteResult diet_structural(const Pdf& source,
   out << "trailer\n<<\n/Size " << offsets.size() << "\n/Root " << root
       << " 0 R\n";
   if (info) out << "/Info " << info << " 0 R\n";
-  for (const auto& entry : source.trailer) {
-    if (entry.first == "Size" || entry.first == "Root" || entry.first == "Info" ||
-        entry.first == "Prev" || entry.first == "Encrypt") {
-      continue;
-    }
-    out << diet_name(entry.first) << " " << serializer.serialize_value(entry.second)
-        << "\n";
+  for (const auto& entry : trailer_entries) {
+    out << entry.first << " " << entry.second << "\n";
   }
   out << ">>\nstartxref\n" << xref_offset << "\n%%EOF\n";
 

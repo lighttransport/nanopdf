@@ -12,6 +12,15 @@ The viewer can open local files or fetch an HTTP(S) PDF with **Open URL**. A PDF
 can also be linked directly with `?pdf=https%3A%2F%2Fexample.com%2Ffile.pdf`;
 cross-origin servers must send an appropriate `Access-Control-Allow-Origin` header.
 
+The viewer's **Create PDF** dialog combines uploaded PDFs and images, with
+ordered sources and page ranges such as `1-3, 5` for each PDF. It can start from
+the open document or create a PDF from uploaded files alone. Image pages have a
+longest-side resize limit and JPEG quality control. **Diet** offers structural
+rewriting or smaller, rendered JPEG pages, with DPI, quality, and an optional
+target file size. A target is best effort; the viewer reports when it cannot be
+met. Imported pages retain page content, but interactive forms and annotations
+are not carried over. Rendered reduction also removes searchable text and links.
+
 ## Features
 
 ### Core Parsing

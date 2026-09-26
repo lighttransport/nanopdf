@@ -7,6 +7,7 @@
 #ifdef __EMSCRIPTEN__
 
 #include <emscripten.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
@@ -2238,10 +2239,79 @@ int nanopdf_diet_pdf(int mode, int max_image_dpi, int jpeg_quality) {
   return 1;
 }
 
+// Try progressively smaller image settings until the requested byte limit is
+// met. Keep only one candidate and the best result at a time. The original is
+// a fallback, so an impossible target never makes the document larger.
+static int diet_to_target(const nanopdf::Pdf& pdf, const uint8_t* original,
+                          size_t original_size, int mode, int max_image_dpi,
+                          int jpeg_quality, size_t target_bytes) {
+  if (!original || !original_size || !target_bytes) {
+    g_last_error = "Invalid PDF or target size";
+    return 0;
+  }
+  const int base_dpi = std::max(50, std::min(600, max_image_dpi));
+  const int base_quality = std::max(25, std::min(100, jpeg_quality));
+  g_output_buffer.assign(original, original + original_size);
+  if (original_size <= target_bytes) return 1;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    nanopdf::PdfDietOptions options;
+    options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
+                             : nanopdf::PdfDietMode::Structural;
+    options.max_image_dpi = static_cast<uint32_t>(
+        std::max(50, base_dpi * (100 - attempt * 15) / 100));
+    options.jpeg_quality = std::max(25, base_quality - attempt * 12);
+    std::vector<uint8_t> candidate;
+    nanopdf::WriteResult result = nanopdf::diet_pdf(pdf, options, candidate);
+    if (!result.success) {
+      g_last_error = result.error;
+      g_output_buffer.clear();
+      return 0;
+    }
+    if (!candidate.empty() && candidate.size() < g_output_buffer.size()) {
+      g_output_buffer.swap(candidate);
+    }
+    if (g_output_buffer.size() <= target_bytes) break;
+  }
+  return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_diet_pdf_target(int mode, int max_image_dpi, int jpeg_quality,
+                            size_t target_bytes) {
+  if (!g_pdf || !g_pdf_data) {
+    g_last_error = "No PDF loaded";
+    return 0;
+  }
+  return diet_to_target(*g_pdf, g_pdf_data, g_pdf_size, mode,
+                        max_image_dpi, jpeg_quality, target_bytes);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_diet_bytes_target(const uint8_t* data, size_t size, int mode,
+                              int max_image_dpi, int jpeg_quality,
+                              size_t target_bytes) {
+  if (!data || !size) {
+    g_last_error = "No PDF input";
+    return 0;
+  }
+  nanopdf::Pdf pdf;
+  if (!nanopdf::parse_from_memory(data, size, &pdf)) {
+    g_last_error = "Could not parse PDF input";
+    return 0;
+  }
+  return diet_to_target(pdf, data, size, mode, max_image_dpi,
+                        jpeg_quality, target_bytes);
+}
+
 // Get export buffer size
 EMSCRIPTEN_KEEPALIVE
 size_t nanopdf_export_get_size() {
   return g_output_buffer.size();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void nanopdf_export_clear_buffer() {
+  std::vector<uint8_t>().swap(g_output_buffer);
 }
 
 // ============================================================
@@ -3778,35 +3848,147 @@ size_t nanopdf_sign_get_size() {
 // PDF Merge / Split API
 // ============================================================
 
-static std::vector<std::vector<uint8_t>> g_merge_inputs;
+static std::unique_ptr<nanopdf::PdfWriter> g_merge_writer;
+static int g_merge_page_count = 0;
+static int g_merge_input_count = 0;
 static std::vector<uint8_t> g_merge_output;
+
+// Page selections arrive as a small JSON array of zero-based indices. Reject
+// malformed input instead of silently importing a different set of pages.
+static bool parse_merge_page_indices(const char* text, std::vector<int>* out) {
+  if (!text || !out) return false;
+  out->clear();
+  const char* p = text;
+  auto skip_space = [&]() { while (*p == ' ' || *p == '\n' || *p == '\t') ++p; };
+  skip_space();
+  if (*p++ != '[') return false;
+  skip_space();
+  if (*p == ']') { ++p; skip_space(); return *p == '\0'; }
+  for (;;) {
+    if (*p < '0' || *p > '9') return false;
+    int value = 0;
+    while (*p >= '0' && *p <= '9') {
+      const int digit = *p++ - '0';
+      if (value > (INT32_MAX - digit) / 10) return false;
+      value = value * 10 + digit;
+    }
+    out->push_back(value);
+    skip_space();
+    if (*p == ']') { ++p; skip_space(); return *p == '\0'; }
+    if (*p++ != ',') return false;
+    skip_space();
+  }
+}
 
 EMSCRIPTEN_KEEPALIVE
 void nanopdf_merge_start() {
-  g_merge_inputs.clear();
-  g_merge_output.clear();
+  g_merge_writer = std::make_unique<nanopdf::PdfWriter>();
+  g_merge_page_count = 0;
+  g_merge_input_count = 0;
+  std::vector<uint8_t>().swap(g_merge_output);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void nanopdf_merge_clear() {
+  g_merge_writer.reset();
+  g_merge_page_count = 0;
+  g_merge_input_count = 0;
+  std::vector<uint8_t>().swap(g_merge_output);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_pdf_pages(const uint8_t* data, size_t size,
+                                const char* page_indices_json) {
+  if (!g_merge_writer || !data || size == 0) {
+    g_last_error = "Invalid PDF data for merge";
+    return 0;
+  }
+  std::vector<int> indices;
+  if (page_indices_json &&
+      !parse_merge_page_indices(page_indices_json, &indices)) {
+    g_last_error = "Invalid page selection";
+    return 0;
+  }
+  if (page_indices_json && indices.empty()) {
+    g_last_error = "No pages selected";
+    return 0;
+  }
+  nanopdf::Pdf source;
+  if (!nanopdf::parse_from_memory(data, size, &source)) {
+    g_last_error = "Could not parse PDF input";
+    return 0;
+  }
+  const int page_count = static_cast<int>(source.catalog.pages.size());
+  for (int index : indices) {
+    if (index >= page_count) {
+      g_last_error = "Selected page is out of range";
+      return 0;
+    }
+  }
+  const int imported = g_merge_writer->import_pages_from(source, indices);
+  if (imported <= 0 || (page_indices_json && !indices.empty() &&
+                        imported != static_cast<int>(indices.size()))) {
+    g_last_error = "Could not import selected PDF pages";
+    return 0;
+  }
+  g_merge_page_count += imported;
+  ++g_merge_input_count;
+  return imported;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_add_pdf(const uint8_t* data, size_t size) {
-  if (!data || size == 0) {
-    g_last_error = "Invalid PDF data for merge";
+  return nanopdf_merge_add_pdf_pages(data, size, nullptr) > 0
+      ? g_merge_input_count : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_image(const uint8_t* data, size_t size) {
+  if (!g_merge_writer || !data || !size) {
+    g_last_error = "Invalid image input";
     return 0;
   }
-  g_merge_inputs.emplace_back(data, data + size);
-  return static_cast<int>(g_merge_inputs.size());
+  nanopdf::ImageData image = size >= 2 && data[0] == 0xff && data[1] == 0xd8
+      ? nanopdf::ImageData::FromJpegPassthrough(data, size)
+      : nanopdf::ImageData::FromMemory(data, size);
+  if (!image.valid()) {
+    g_last_error = "Could not decode image input";
+    return 0;
+  }
+  if (image.channels == 2 || image.channels == 4) {
+    const size_t count = static_cast<size_t>(image.width) * image.height;
+    std::vector<uint8_t> rgb(count * 3);
+    for (size_t i = 0; i < count; ++i) {
+      const uint8_t alpha = image.raw_data[i * image.channels + image.channels - 1];
+      for (int channel = 0; channel < 3; ++channel) {
+        const uint8_t source = image.raw_data[i * image.channels +
+            (image.channels == 2 ? 0 : channel)];
+        rgb[i * 3 + channel] = static_cast<uint8_t>(
+            (static_cast<unsigned>(source) * alpha +
+             255u * (255u - alpha) + 127u) / 255u);
+      }
+    }
+    image.raw_data.swap(rgb);
+    image.channels = 3;
+  }
+  g_merge_writer->add_image_page_fit(image);
+  ++g_merge_page_count;
+  ++g_merge_input_count;
+  return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_finish() {
-  if (g_merge_inputs.empty()) {
-    g_last_error = "No PDFs added for merge";
+  if (!g_merge_writer || !g_merge_page_count) {
+    g_last_error = "No pages added for merge";
     return 0;
   }
 
   g_merge_output.clear();
-  auto result = nanopdf::PdfWriter::merge_pdfs(g_merge_inputs, g_merge_output);
-  g_merge_inputs.clear();
+  auto result = g_merge_writer->write_to_memory(g_merge_output);
+  g_merge_writer.reset();
+  g_merge_page_count = 0;
+  g_merge_input_count = 0;
 
   if (!result.success) {
     g_last_error = "Merge failed: " + result.error;
