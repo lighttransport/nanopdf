@@ -53,6 +53,8 @@ typedef struct {
  */
 int npdf_document_open(const uint8_t *data, size_t size, npdf_document **out);
 void npdf_document_close(npdf_document *doc);
+/* SHA-256 of the original input, hex encoded (65-byte output). */
+void npdf_document_fingerprint(const npdf_document *doc, char out[65]);
 
 int npdf_document_version_major(const npdf_document *doc);
 int npdf_document_version_minor(const npdf_document *doc);

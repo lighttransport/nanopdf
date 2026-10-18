@@ -6,6 +6,7 @@
  * load_object, load_object_from_stream, decode_stream). Single-threaded.
  */
 #include "npdf-document.h"
+#include "ncrypto/nc_hash.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1098,6 +1099,9 @@ static npdf_decoded_stream npdf_apply_single_filter(
   memset(&result, 0, sizeof(result));
 
   npdf_decode_result step = {0};
+#ifdef NPDF_NO_IMAGES
+  (void)dct_reduction; (void)decoded_width; (void)decoded_height; (void)decoded_channels;
+#endif
   if (strcmp(filter_name, "FlateDecode") == 0 || strcmp(filter_name, "Fl") == 0) {
     step = npdf_decode_flate(data, size, params);
   } else if (strcmp(filter_name, "ASCII85Decode") == 0 || strcmp(filter_name, "A85") == 0) {
@@ -1108,7 +1112,9 @@ static npdf_decoded_stream npdf_apply_single_filter(
     step = npdf_decode_lzw(data, size, params);
   } else if (strcmp(filter_name, "RunLengthDecode") == 0 || strcmp(filter_name, "RL") == 0) {
     step = npdf_decode_runlength(data, size, params);
-  } else if (strcmp(filter_name, "CCITTFaxDecode") == 0 ||
+  }
+#ifndef NPDF_NO_IMAGES
+  else if (strcmp(filter_name, "CCITTFaxDecode") == 0 ||
              strcmp(filter_name, "CCF") == 0) {
     /* CCITT needs the image dimensions from the caller (DecodeParms). For
      * CCITTFaxDecode the Width/Height come from the image XObject dict, which
@@ -1142,7 +1148,10 @@ static npdf_decoded_stream npdf_apply_single_filter(
     }
     result.error = "DCTDecode: failed to decode JPEG data";
     return result;
-  } else if (strcmp(filter_name, "JPXDecode") == 0 || strcmp(filter_name, "Crypt") == 0) {
+
+  }
+#endif
+  else if (strcmp(filter_name, "JPXDecode") == 0 || strcmp(filter_name, "Crypt") == 0) {
     /* Pass-through codecs (JPX / identity crypt handled at the higher layer). */
     uint8_t *copy = npdf_copy_bytes(data, size);
     if (!copy) {
@@ -1187,6 +1196,11 @@ static npdf_decoded_stream npdf_document_decode_stream_impl(
     return result;
   }
 
+  /* Resolved streams retain the identity used by object-key encryption. */
+  if (!obj_num && stream_obj->object_number) {
+    obj_num = stream_obj->object_number;
+    gen = stream_obj->generation;
+  }
   const npdf_value *dict = npdf_value_stream_dict((npdf_value *)stream_obj);
   const uint8_t *current_data = npdf_value_stream_data(stream_obj);
   size_t current_size = npdf_value_stream_size(stream_obj);
@@ -1745,6 +1759,8 @@ npdf_resolved_object npdf_document_load_object(npdf_document *doc,
                                             &from_stream);
       doc->resolve_depth--;
       if (ok) {
+        from_stream.object_number = obj_num;
+        from_stream.generation = gen;
         if (npdf_should_cache_resolved_object(&from_stream)) {
           npdf_cache_object(doc, key, &from_stream);
         }
@@ -1792,6 +1808,8 @@ npdf_resolved_object npdf_document_load_object(npdf_document *doc,
     return result;
   }
 
+  result.value.object_number = obj_num;
+  result.value.generation = gen;
   result.success = 1;
   if (npdf_should_cache_resolved_object(&result.value)) {
     npdf_cache_object(doc, key, &result.value);
@@ -2025,6 +2043,15 @@ static int npdf_pages_walk(npdf_document *doc, npdf_value *node,
       continue;
     }
     if (ro.value.kind == NPDF_VALUE_DICT) {
+      const char *inherited[] = {"Resources", "MediaBox", "CropBox", "Rotate"};
+      for (size_t k = 0; k < 4; ++k) {
+        const npdf_value *v = npdf_value_dict_get_const(node, inherited[k]);
+        if (v && !npdf_value_dict_get_const(&ro.value, inherited[k])) {
+          npdf_value copy; npdf_value_init(&copy);
+          if (npdf_value_copy(&copy, v)) npdf_value_dict_set(&ro.value, inherited[k], &copy);
+          npdf_value_destroy(&copy);
+        }
+      }
       if (npdf_pages_walk(doc, &ro.value, want, cur, out, count, depth + 1,
                           visited)) {
         npdf_resolved_object_destroy(&ro);
@@ -2928,4 +2955,10 @@ int npdf_page_get_annotation(npdf_document *doc, const npdf_value *page_dict,
   npdf_value_destroy(&ann);
   npdf_value_destroy(&annots);
   return 1;
+}
+
+void npdf_document_fingerprint(const npdf_document *doc, char out[65]) {
+  uint8_t digest[32]; const char *hex="0123456789abcdef";
+  nc_sha256(doc->data, doc->data_size, digest);
+  for (int i=0;i<32;i++){out[2*i]=hex[digest[i]>>4];out[2*i+1]=hex[digest[i]&15];} out[64]=0;
 }

@@ -2,9 +2,18 @@ cmake_minimum_required(VERSION 3.16)
 
 set(BUILD_TARGET "nanopdf")
 set(TEST_TARGET "test_nanopdf")
-project(${BUILD_TARGET} LANGUAGES C CXX)
+option(NANOPDF_PURE_C "Build only the C11 core and standalone profiles" OFF)
+if(NANOPDF_PURE_C)
+  project(${BUILD_TARGET} LANGUAGES C)
+else()
+  project(${BUILD_TARGET} LANGUAGES C CXX)
+endif()
 
 include(CTest)
+if(NANOPDF_PURE_C)
+  include(cmake/npdf-pure.cmake)
+  return()
+endif()
 
 # options
 option(NANOPDF_USE_CCACHE "Use ccache for faster recompile." ON)
@@ -12,6 +21,7 @@ option(NANOPDF_USE_NANOSTL "Use nanostl." OFF)
 option(NANOPDF_USE_STB_TRUETYPE "Use stb_truetype to load fonts." ON)
 option(NANOPDF_BUILD_TESTS "Build test executables" ${BUILD_TESTING})
 option(NANOPDF_BUILD_WASM "Build for WebAssembly with Emscripten" OFF)
+option(NANOPDF_SYNC_WASM_DEMO "Copy built WASM artifacts into the demo" OFF)
 option(NANOPDF_BUILD_MCP "Build the MCP server target for native builds" ON)
 option(NANOPDF_USE_LIGHTVG "Use lightui VG software rasterizer (default backend)" ON)
 option(NANOPDF_USE_THORVG "Use ThorVG for rendering backend" OFF)
@@ -942,32 +952,9 @@ endif()
 # become the canonical `npdf` library at cutover; the C++-backed C API
 # wrapper above was renamed to `nanopdf-capi`.
 # ============================================================
-set(NANOPDF_C11_SOURCES
-    npdf/internal/npdf-log.c
-    npdf/internal/npdf-stream.c
-    npdf/internal/npdf-imap.c
-    npdf/internal/npdf-object.c
-    npdf/internal/npdf-parser.c
-    npdf/internal/npdf-content.c
-    npdf/internal/npdf-filter.c
-    npdf/internal/npdf-flate.c
-    npdf/internal/npdf-ccitt.c
-    npdf/internal/npdf-cff.c
-    npdf/internal/npdf-dct.c
-    npdf/internal/npdf-image.c
-    npdf/internal/npdf-render.c
-    npdf/internal/npdf-color.c
-    npdf/internal/npdf-function.c
-    npdf/internal/npdf-type1.c
-    npdf/internal/npdf-security.c
-    npdf/internal/npdf-truetype.c
-    npdf/internal/npdf-writer.c
-    npdf/internal/npdf-text.c
-    npdf/internal/npdf-document.c
-    ncrypto/src/nc_aes.c
-    ncrypto/src/nc_hash.c
-    src/third_party/miniz.c
-)
+include(cmake/npdf-sources.cmake)
+set(NANOPDF_C11_SOURCES ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES}
+    npdf/internal/npdf-writer.c)
 
 add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
 target_include_directories(nanopdf-c
@@ -1007,10 +994,12 @@ endif()
 
 if(NOT NANOPDF_BUILD_WASM)
   install(TARGETS nanopdf-c DESTINATION lib)
-  install(FILES npdf/npdf.h DESTINATION include/nanopdf)
+  install(FILES npdf/npdf.h npdf/npdf-rag.h DESTINATION include/nanopdf)
+  install(DIRECTORY npdf/internal/ DESTINATION include/nanopdf/internal FILES_MATCHING PATTERN "*.h")
 
   # Pure-C11 text extraction CLI (links only the pure C core).
-  add_executable(npdf-extract-text examples/npdf-extract-text/npdf-extract-text.c)
+  add_executable(npdf-extract-text examples/npdf-extract-text/npdf-extract-text.c
+    examples/npdf-extract-text/npdf-rag-cli.c)
   target_link_libraries(npdf-extract-text PRIVATE nanopdf-c)
   target_include_directories(npdf-extract-text PRIVATE
     ${PROJECT_SOURCE_DIR}/npdf
@@ -1022,6 +1011,13 @@ if(NOT NANOPDF_BUILD_WASM)
 
   # C11 core smoke test (pure C, links only the pure C core + miniz).
   if(NANOPDF_BUILD_TESTS)
+    add_executable(nanopdf_rag_tests tests/c/test_nanopdf_rag.c)
+    target_link_libraries(nanopdf_rag_tests PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_rag_tests PRIVATE ${PROJECT_SOURCE_DIR}/npdf)
+    set_property(TARGET nanopdf_rag_tests PROPERTY C_STANDARD 11)
+    add_sanitizers(nanopdf_rag_tests)
+    add_test(NAME nanopdf_rag_tests COMMAND nanopdf_rag_tests)
+    set_tests_properties(nanopdf_rag_tests PROPERTIES LABELS "unit")
     add_executable(nanopdf_c11_core_smoke tests/c/test_nanopdf_core.c)
     target_link_libraries(nanopdf_c11_core_smoke PRIVATE nanopdf-c)
     target_include_directories(nanopdf_c11_core_smoke PRIVATE
@@ -1288,6 +1284,7 @@ if(NANOPDF_BUILD_WASM)
     SUFFIX ".js"
     LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 --no-entry"
   )
+  if(NANOPDF_SYNC_WASM_DEMO)
   add_custom_command(TARGET nanopdf-c-wasm POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
       $<TARGET_FILE_DIR:nanopdf-c-wasm>/nanopdf-c.js
@@ -1297,6 +1294,7 @@ if(NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/examples/wasm/src/nanopdf-c.wasm
     COMMENT "Copying pure C11 WASM artifacts to examples/wasm/src/"
   )
+  endif()
 
   # Set output as JavaScript module with --no-entry (no main function)
   set_target_properties(${BUILD_TARGET} PROPERTIES
@@ -1305,6 +1303,7 @@ if(NANOPDF_BUILD_WASM)
   )
 
   # Copy .js and .wasm files to examples/wasm/src/ after build
+  if(NANOPDF_SYNC_WASM_DEMO)
   add_custom_command(TARGET ${BUILD_TARGET} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
       $<TARGET_FILE_DIR:${BUILD_TARGET}>/${BUILD_TARGET}.js
@@ -1314,6 +1313,7 @@ if(NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/examples/wasm/src/${BUILD_TARGET}.wasm
     COMMENT "Copying WASM build artifacts to examples/wasm/src/"
   )
+  endif()
 
   # Install headers for potential Node.js usage
   install(FILES src/nanopdf.hh DESTINATION include)

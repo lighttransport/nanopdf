@@ -1,4 +1,4 @@
-project('nanopdf', 'c', 'cpp',
+project('nanopdf', 'c',
   version: '1.0.0',
   license: 'Apache-2.0',
   meson_version: '>=1.1.0',
@@ -8,6 +8,84 @@ project('nanopdf', 'c', 'cpp',
     'warning_level=2',
   ],
 )
+
+if get_option('pure_c')
+  c = meson.get_compiler('c')
+  inc = include_directories('npdf', 'npdf/internal', 'ncrypto/include', 'src/third_party')
+  math = c.find_library('m', required: false)
+  reader = files(
+    'npdf/internal/npdf-log.c',
+    'npdf/internal/npdf-stream.c',
+    'npdf/internal/npdf-imap.c',
+    'npdf/internal/npdf-object.c',
+    'npdf/internal/npdf-parser.c',
+    'npdf/internal/npdf-content.c',
+    'npdf/internal/npdf-filter.c',
+    'npdf/internal/npdf-flate.c',
+    'npdf/internal/npdf-security.c',
+    'npdf/internal/npdf-document.c',
+    'npdf/internal/npdf-text-util.c',
+    'npdf/internal/npdf-font.c',
+    'npdf/internal/npdf-text.c',
+    'npdf/internal/npdf-layout.c',
+    'npdf/internal/npdf-rag.c',
+    'ncrypto/src/nc_aes.c',
+    'ncrypto/src/nc_hash.c',
+    'src/third_party/miniz.c',
+  )
+  raster = files(
+    'npdf/internal/npdf-ccitt.c',
+    'npdf/internal/npdf-cff.c',
+    'npdf/internal/npdf-dct.c',
+    'npdf/internal/npdf-image.c',
+    'npdf/internal/npdf-render.c',
+    'npdf/internal/npdf-color.c',
+    'npdf/internal/npdf-function.c',
+    'npdf/internal/npdf-type1.c',
+    'npdf/internal/npdf-truetype.c',
+  )
+  core = static_library('nanopdf-c', reader + raster + files('npdf/internal/npdf-writer.c'), include_directories: inc, dependencies: math, install: true)
+  static_library('nanopdf-extract-core', reader, c_args: ['-DNPDF_NO_IMAGES=1'], include_directories: inc, dependencies: math, install: true)
+  executable('npdf-extract-text', ['examples/npdf-extract-text/npdf-extract-text.c', 'examples/npdf-extract-text/npdf-rag-cli.c'], include_directories: inc, link_with: core, dependencies: math, install: true)
+  install_headers('npdf/npdf.h', 'npdf/npdf-rag.h', subdir: 'nanopdf')
+  install_headers(
+    'npdf/internal/npdf-analysis.h',
+    'npdf/internal/npdf-ccitt.h',
+    'npdf/internal/npdf-cff-data.h',
+    'npdf/internal/npdf-cff.h',
+    'npdf/internal/npdf-color.h',
+    'npdf/internal/npdf-content.h',
+    'npdf/internal/npdf-crypto.h',
+    'npdf/internal/npdf-dct.h',
+    'npdf/internal/npdf-document.h',
+    'npdf/internal/npdf-filter.h',
+    'npdf/internal/npdf-flate.h',
+    'npdf/internal/npdf-font.h',
+    'npdf/internal/npdf-function.h',
+    'npdf/internal/npdf-glyphnames.h',
+    'npdf/internal/npdf-image.h',
+    'npdf/internal/npdf-imap.h',
+    'npdf/internal/npdf-log.h',
+    'npdf/internal/npdf-object.h',
+    'npdf/internal/npdf-parser.h',
+    'npdf/internal/npdf-render.h',
+    'npdf/internal/npdf-safemath.h',
+    'npdf/internal/npdf-security.h',
+    'npdf/internal/npdf-stream.h',
+    'npdf/internal/npdf-text-util.h',
+    'npdf/internal/npdf-text.h',
+    'npdf/internal/npdf-type1.h',
+    'npdf/internal/npdf-writer.h',
+    subdir: 'nanopdf/internal')
+  if get_option('build_tests')
+    foreach name : ['core', 'vertical_text', 'render', 'text_render', 'color_function', 'writer', 'rag']
+      exe = executable('test_c11_' + name, 'tests/c/test_nanopdf_' + name + '.c', include_directories: inc, link_with: core, dependencies: math)
+      test('c11_' + name, exe, workdir: meson.project_source_root())
+    endforeach
+  endif
+  subdir_done()
+endif
+add_languages('cpp', required: true)
 
 # ── Options ──────────────────────────────────────────────────────────
 
