@@ -18,3 +18,5 @@ option('build_mcp', type: 'boolean', value: true,
        description: 'Build MCP (Model Context Protocol) server')
 option('log_level', type: 'integer', value: 3, min: 0, max: 5,
        description: 'Log level (0=None, 1=Error, 2=Warn, 3=Info, 4=Debug, 5=Trace)')
+
+option('pure_c', type: 'boolean', value: false, description: 'Build C11 extraction/rendering without a C++ compiler')

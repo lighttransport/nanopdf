@@ -166,6 +166,9 @@ immediately.
 
 ## Tests
 
+For standalone C11 builds, structured LLM/RAG extraction, table/chunk APIs,
+and the smaller WASM profiles, see [the C11 guide](npdf/README.md).
+
 ### Unit, integration, and validation tests
 
 ```bash

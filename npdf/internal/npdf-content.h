@@ -51,6 +51,8 @@ typedef struct {
   size_t elem_cap;
   const char *op; /* OPERATOR text, NUL-terminated view into the input */
   size_t op_len;
+  const uint8_t *dict_data; /* borrowed, includes << >> */
+  size_t dict_size;
 } npdf_content_token;
 
 void npdf_content_token_destroy(npdf_content_token *t);

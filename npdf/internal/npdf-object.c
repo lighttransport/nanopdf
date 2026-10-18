@@ -264,7 +264,10 @@ static int npdf_value_copy_impl(npdf_value *dst, const npdf_value *src,
     default:
       break;
   }
-  return npdf_value_copy_payload(dst, src, depth);
+  int ok = npdf_value_copy_payload(dst, src, depth);
+  dst->object_number = src->object_number;
+  dst->generation = src->generation;
+  return ok;
 }
 
 int npdf_value_copy(npdf_value *dst, const npdf_value *src) {

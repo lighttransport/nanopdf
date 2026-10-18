@@ -3,7 +3,7 @@
  *
  * Interprets page content streams and rasterizes vector graphics (paths,
  * fills, strokes, colors, transforms, graphics-state stack) into an 8-bit
- * RGB framebuffer. Text, images, clipping and blends are not handled yet.
+ * RGB/RGBA framebuffer, including embedded fonts, images and clipping.
  */
 #ifndef NANOPDF_RENDER_H_
 #define NANOPDF_RENDER_H_
@@ -23,31 +23,58 @@ typedef enum {
   NPDF_PIXEL_FORMAT_RGBA = 4
 } npdf_pixel_format;
 
+/* A document-scoped, bounded glyph bitmap cache for page batches. The document
+ * is borrowed and must outlive the context. A zero budget disables retention.
+ */
+typedef struct npdf_render_context npdf_render_context;
+npdf_render_context* npdf_render_context_create(npdf_document* doc,
+                                                size_t cache_bytes);
+void npdf_render_context_destroy(npdf_render_context* context);
+size_t npdf_render_context_cache_bytes(const npdf_render_context* context);
+int npdf_render_context_page(npdf_render_context* context, uint32_t page_index,
+                             double scale, uint32_t max_dimension,
+                             npdf_pixel_format format, uint8_t** out,
+                             uint32_t* width, uint32_t* height, size_t* size);
+
+int npdf_render_context_into(npdf_render_context* context,
+                             const npdf_value* page, double scale,
+                             npdf_pixel_format format, uint8_t* storage,
+                             size_t capacity, uint8_t** out, uint32_t* width,
+                             uint32_t* height, size_t* size);
+
+/* Crop coordinates are displayed page points (top-left), after rotation and
+ * UserUnit. The crop is intersected with the visible page before rendering. */
+int npdf_render_context_region(npdf_render_context* context,
+                               uint32_t page_index, const double crop_xywh[4],
+                               double scale, uint32_t max_dimension,
+                               npdf_pixel_format format, uint8_t** out,
+                               uint32_t* width, uint32_t* height, size_t* size);
+
 /* Rasterize a page into an 8-bit RGB framebuffer (width*height*3 bytes).
  * Renders at the page's CropBox (falling back to MediaBox) scaled to `scale`
  * (1.0 = 1 pixel per point; 1.5 gives a 150%-sized image). `out` is malloc'd
  * (free() it). */
-int npdf_page_render(npdf_document *doc, const npdf_value *page_dict,
-                     double scale, uint8_t **out, uint32_t *out_width,
-                     uint32_t *out_height, size_t *out_size);
+int npdf_page_render(npdf_document* doc, const npdf_value* page_dict,
+                     double scale, uint8_t** out, uint32_t* out_width,
+                     uint32_t* out_height, size_t* out_size);
 
 /* Format-selectable renderer. RGBA output is straight-alpha with an opaque
  * white page background and is laid out exactly as HTML ImageData expects.
  * This avoids a full-frame RGB-to-RGBA conversion in WebAssembly callers. */
-int npdf_page_render_ex(npdf_document *doc, const npdf_value *page_dict,
-                        double scale, npdf_pixel_format format, uint8_t **out,
-                        uint32_t *out_width, uint32_t *out_height,
-                        size_t *out_size);
+int npdf_page_render_ex(npdf_document* doc, const npdf_value* page_dict,
+                        double scale, npdf_pixel_format format, uint8_t** out,
+                        uint32_t* out_width, uint32_t* out_height,
+                        size_t* out_size);
 
 /* Render into caller-owned storage. `buffer_capacity` must be large enough for
  * width*height*channels bytes. On success `out` points at `buffer`; ownership
  * remains with the caller. This is useful for interactive renderers that want
  * to reuse a bounded framebuffer instead of allocating one for every paint. */
-int npdf_page_render_into_ex(npdf_document *doc, const npdf_value *page_dict,
+int npdf_page_render_into_ex(npdf_document* doc, const npdf_value* page_dict,
                              double scale, npdf_pixel_format format,
-                             uint8_t *buffer, size_t buffer_capacity,
-                             uint8_t **out, uint32_t *out_width,
-                             uint32_t *out_height, size_t *out_size);
+                             uint8_t* buffer, size_t buffer_capacity,
+                             uint8_t** out, uint32_t* out_width,
+                             uint32_t* out_height, size_t* out_size);
 
 #ifdef __cplusplus
 }

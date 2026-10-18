@@ -1,0 +1,402 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "npdf-font.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "npdf-content.h"
+#include "npdf-glyphnames.h"
+static uint32_t be(const uint8_t* s, size_t n) {
+  uint32_t v = 0;
+  for (size_t i = 0; i < n; i++) v = (v << 8) | s[i];
+  return v;
+}
+static int add_map(npdf_font* f, uint32_t code, unsigned len, const uint8_t* s,
+                   size_t n) {
+  if (f->map_count >= 1048576) return 0;
+  if (f->map_count == f->map_cap) {
+    size_t cap = f->map_cap ? f->map_cap * 2 : 64;
+    void* p = realloc(f->map, cap * sizeof(*f->map));
+    if (!p) return 0;
+    f->map = p;
+    f->map_cap = cap;
+  }
+  char* text = npdf_utf16(s, n, 0);
+  if (!text) return 0;
+  f->map[f->map_count++] = (npdf_unicode_entry){code, len, text};
+  return 1;
+}
+static int cmp_map(const void* a, const void* b) {
+  const npdf_unicode_entry *x = a, *y = b;
+  if (x->len != y->len) return x->len < y->len ? -1 : 1;
+  return x->code < y->code ? -1 : x->code > y->code;
+}
+static int cmap(npdf_font* f, const uint8_t* data, size_t size) {
+  npdf_parser p;
+  npdf_parser_init(&p, data, size);
+  int mode = 0, ok = 1;
+  npdf_content_token a = {0}, b = {0}, c = {0};
+  while (npdf_content_next(&p, &a) && a.kind != NPDF_CTOK_EOF) {
+    if (a.kind == NPDF_CTOK_OPERATOR) {
+      if (a.op_len == 11 && !memcmp(a.op, "beginbfchar", 11))
+        mode = 1;
+      else if (a.op_len == 12 && !memcmp(a.op, "beginbfrange", 12))
+        mode = 2;
+      else if (a.op_len == 19 && !memcmp(a.op, "begincodespacerange", 19))
+        mode = 3;
+      else
+        mode = 0;
+    } else if (a.kind == NPDF_CTOK_NAME && !strcmp(a.name, "WMode")) {
+      if (npdf_content_next(&p, &b) && b.kind == NPDF_CTOK_NUMBER)
+        f->vertical = b.number == 1;
+      npdf_content_token_destroy(&b);
+    } else if (mode && a.kind == NPDF_CTOK_STRING && a.str_len > 0 &&
+               a.str_len <= 4) {
+      if (!npdf_content_next(&p, &b) || b.kind != NPDF_CTOK_STRING) {
+        ok = 0;
+        break;
+      }
+      uint32_t lo = be(a.str, a.str_len), hi = be(b.str, b.str_len);
+      if (mode == 1)
+        ok = add_map(f, lo, (unsigned)a.str_len, b.str, b.str_len);
+      else if (mode == 3) {
+        if (b.str_len == a.str_len && f->space_count < 64)
+          f->spaces[f->space_count++] =
+              (npdf_codespace){lo, hi, (unsigned)a.str_len};
+      } else {
+        if (!npdf_content_next(&p, &c)) {
+          ok = 0;
+          break;
+        }
+        if (b.str_len == a.str_len && hi >= lo && (uint64_t)hi - lo < 65536) {
+          if (c.kind == NPDF_CTOK_ARRAY) {
+            for (uint64_t code = lo; code <= hi && code - lo < c.elem_count;
+                 code++) {
+              npdf_content_element* e = &c.elements[code - lo];
+              if (e->kind == NPDF_CTOK_STRING &&
+                  !add_map(f, (uint32_t)code, (unsigned)a.str_len, e->str,
+                           e->str_len)) {
+                ok = 0;
+                break;
+              }
+            }
+          } else if (c.kind == NPDF_CTOK_STRING && c.str_len) {
+            for (uint64_t code = lo; code <= hi; code++) {
+              if (!add_map(f, (uint32_t)code, (unsigned)a.str_len, c.str,
+                           c.str_len)) {
+                ok = 0;
+                break;
+              }
+              for (size_t j = c.str_len; j > 0; j--) {
+                if (++c.str[j - 1]) break;
+              }
+            }
+          }
+        }
+      }
+      npdf_content_token_destroy(&b);
+      npdf_content_token_destroy(&c);
+      if (!ok) break;
+    }
+    npdf_content_token_destroy(&a);
+  }
+  npdf_content_token_destroy(&a);
+  npdf_content_token_destroy(&b);
+  npdf_content_token_destroy(&c);
+  if (f->map_count) qsort(f->map, f->map_count, sizeof(*f->map), cmp_map);
+  return ok;
+}
+static uint32_t glyph_unicode(const char* name) {
+  char base[128];
+  size_t length = strcspn(name, ".");
+  if (length >= sizeof(base)) return 0xfffd;
+  memcpy(base, name, length);
+  base[length] = 0;
+  for (size_t i = 0;
+       i < sizeof(npdf_glyph_name_table) / sizeof(*npdf_glyph_name_table); i++)
+    if (!strcmp(base, npdf_glyph_name_table[i].name))
+      return npdf_glyph_name_table[i].unicode;
+  static const struct {
+    const char* name;
+    uint32_t cp;
+  } aliases[] = {{"parenleftbig", 0x28},      {"parenrightbig", 0x29},
+                 {"parenleftBig", 0x28},      {"parenrightBig", 0x29},
+                 {"parenleftbigg", 0x28},     {"parenrightbigg", 0x29},
+                 {"parenleftBigg", 0x28},     {"parenrightBigg", 0x29},
+                 {"bardblex", 0x2225},        {"summationtext", 0x2211},
+                 {"summationdisplay", 0x2211}};
+  for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); i++)
+    if (!strcmp(base, aliases[i].name)) return aliases[i].cp;
+  const char* hex = NULL;
+  if (!strncmp(base, "uni", 3) && length == 7)
+    hex = base + 3;
+  else if (base[0] == 'u' && length >= 5 && length <= 7)
+    hex = base + 1;
+  if (hex) {
+    uint32_t cp = 0;
+    for (const char* p = hex; *p; p++) {
+      unsigned digit = *p >= '0' && *p <= '9'   ? (unsigned)(*p - '0')
+                       : *p >= 'a' && *p <= 'f' ? (unsigned)(*p - 'a' + 10)
+                       : *p >= 'A' && *p <= 'F' ? (unsigned)(*p - 'A' + 10)
+                                                : 16;
+      if (digit > 15) return 0xfffd;
+      cp = cp * 16 + digit;
+    }
+    if (cp && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) return cp;
+  }
+  return 0xfffd;
+}
+/* Read only the cleartext Type 1 Encoding declaration. Never execute PostScript
+ * or pull the rasterizer/charstring interpreter into the extraction profile. */
+static void builtin_type1_encoding(npdf_document* doc,
+                                   const npdf_value* descriptor, npdf_font* f) {
+  npdf_value program;
+  npdf_value_init(&program);
+  if (!npdf_resolve_copy(doc, npdf_value_dict_get_const(descriptor, "FontFile"),
+                         &program) ||
+      program.kind != NPDF_VALUE_STREAM) {
+    npdf_value_destroy(&program);
+    return;
+  }
+  npdf_decoded_stream d = npdf_document_decode_stream(
+      doc, &program, program.object_number, program.generation);
+  if (d.success) {
+    size_t size = d.size;
+    double clear =
+        npdf_dict_number(npdf_value_stream_dict(&program), "Length1", 0);
+    if (clear > 0 && clear < (double)size) size = (size_t)clear;
+    if (size > 1024 * 1024) size = 1024 * 1024;
+    npdf_parser parser;
+    npdf_parser_init(&parser, d.data, size);
+    npdf_content_token t = {0};
+    int encoding = 0, state = 0, code = -1;
+    uint32_t cp = 0xfffd;
+    while (npdf_content_next(&parser, &t) && t.kind != NPDF_CTOK_EOF) {
+      if (t.kind == NPDF_CTOK_OPERATOR && t.op_len == 5 &&
+          !memcmp(t.op, "eexec", 5))
+        break;
+      if (t.kind == NPDF_CTOK_NAME && !strcmp(t.name, "Encoding")) {
+        encoding = 1;
+        state = 0;
+      } else if (encoding) {
+        if (t.kind == NPDF_CTOK_OPERATOR &&
+            ((t.op_len == 3 && !memcmp(t.op, "def", 3)) ||
+             (t.op_len == 8 && !memcmp(t.op, "readonly", 8))))
+          break;
+        if (t.kind == NPDF_CTOK_OPERATOR && t.op_len == 3 &&
+            !memcmp(t.op, "dup", 3))
+          state = 1;
+        else if (state == 1 && t.kind == NPDF_CTOK_NUMBER && t.is_integer &&
+                 t.integer >= 0 && t.integer < 256) {
+          code = (int)t.integer;
+          state = 2;
+        } else if (state == 2 && t.kind == NPDF_CTOK_NAME) {
+          cp = glyph_unicode(t.name);
+          state = 3;
+        } else if (state == 3 && t.kind == NPDF_CTOK_OPERATOR &&
+                   t.op_len == 3 && !memcmp(t.op, "put", 3)) {
+          f->encoding[code] = cp;
+          f->encoding_known[code] = cp != 0xfffd;
+          state = 0;
+        } else
+          state = 0;
+      }
+      npdf_content_token_destroy(&t);
+    }
+    npdf_content_token_destroy(&t);
+  }
+  npdf_decoded_stream_destroy(&d);
+  npdf_value_destroy(&program);
+}
+void npdf_font_destroy(npdf_font* f) {
+  for (size_t i = 0; i < f->map_count; i++) free(f->map[i].text);
+  free(f->map);
+  npdf_value_destroy(&f->dictionary);
+  npdf_value_destroy(&f->widths);
+  memset(f, 0, sizeof(*f));
+}
+int npdf_font_load(npdf_document* doc, const npdf_value* resources,
+                   const char* name, npdf_font* f) {
+  memset(f, 0, sizeof(*f));
+  f->default_width = 500;
+  f->ascent = 800;
+  f->descent = -200;
+  static const uint16_t win[32] = {
+      0x20ac, 0xfffd, 0x201a, 0x192,  0x201e, 0x2026, 0x2020, 0x2021,
+      0x2c6,  0x2030, 0x160,  0x2039, 0x152,  0xfffd, 0x17d,  0xfffd,
+      0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+      0x2dc,  0x2122, 0x161,  0x203a, 0x153,  0xfffd, 0x17e,  0x178};
+  for (int i = 0; i < 256; i++) {
+    f->encoding[i] = (uint32_t)i;
+    f->simple_widths[i] = 500;
+  }
+  f->simple_widths[32] = 250;
+  npdf_value fonts, enc, desc, cid, children, tu;
+  npdf_value_init(&fonts);
+  npdf_value_init(&enc);
+  npdf_value_init(&desc);
+  npdf_value_init(&cid);
+  npdf_value_init(&children);
+  npdf_value_init(&tu);
+  int ok = 1;
+  if (!npdf_resolve_copy(doc, npdf_value_dict_get_const(resources, "Font"),
+                         &fonts) ||
+      !npdf_resolve_copy(doc, npdf_value_dict_get_const(&fonts, name),
+                         &f->dictionary))
+    goto done;
+  f->object_number = f->dictionary.object_number;
+  f->generation = f->dictionary.generation;
+  const npdf_value* sub = npdf_value_dict_get_const(&f->dictionary, "Subtype");
+  f->composite =
+      sub && sub->kind == NPDF_VALUE_NAME && !strcmp(sub->as.name, "Type0");
+  const npdf_value* metrics = &f->dictionary;
+  if (f->composite) {
+    f->default_width = 1000;
+    npdf_resolve_copy(
+        doc, npdf_value_dict_get_const(metrics, "DescendantFonts"), &children);
+    if (children.kind == NPDF_VALUE_ARRAY && children.as.array.count &&
+        npdf_resolve_copy(doc, &children.as.array.items[0], &cid))
+      metrics = &cid;
+    f->default_width = npdf_dict_number(metrics, "DW", 1000);
+    npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "W"), &f->widths);
+  } else {
+    npdf_value w;
+    npdf_value_init(&w);
+    npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "Widths"), &w);
+    double first_value = npdf_dict_number(metrics, "FirstChar", 0);
+    int first = first_value >= 0 && first_value <= 255 ? (int)first_value : 0;
+    if (w.kind == NPDF_VALUE_ARRAY) {
+      f->has_widths = 1;
+      for (size_t i = 0; i < w.as.array.count && i < 256; i++) {
+        int code = first + (int)i;
+        if (code >= 0 && code < 256)
+          f->simple_widths[code] = npdf_value_as_real(&w.as.array.items[i]);
+      }
+    }
+    npdf_value_destroy(&w);
+  }
+  npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "FontDescriptor"),
+                    &desc);
+  f->ascent = npdf_dict_number(&desc, "Ascent", 800);
+  f->descent = npdf_dict_number(&desc, "Descent", -200);
+  if (!f->composite)
+    f->default_width = npdf_dict_number(&desc, "MissingWidth", 500);
+  npdf_resolve_copy(doc, npdf_value_dict_get_const(&f->dictionary, "Encoding"),
+                    &enc);
+  const char* encoding = enc.kind == NPDF_VALUE_NAME ? enc.as.name : NULL;
+  if (enc.kind == NPDF_VALUE_DICT) {
+    const npdf_value* base = npdf_value_dict_get_const(&enc, "BaseEncoding");
+    if (base && base->kind == NPDF_VALUE_NAME) encoding = base->as.name;
+  }
+  if (!encoding || !strcmp(encoding, "WinAnsiEncoding")) {
+    for (int i = 0; i < 32; i++) f->encoding[i + 128] = win[i];
+  }
+  if (encoding) {
+    size_t n = strlen(encoding);
+    f->vertical = n >= 2 && !strcmp(encoding + n - 2, "-V");
+  }
+  if (!f->composite &&
+      (enc.kind == NPDF_VALUE_NULL || enc.kind == NPDF_VALUE_UNDEFINED))
+    builtin_type1_encoding(doc, &desc, f);
+  if (enc.kind == NPDF_VALUE_DICT) {
+    const npdf_value* d = npdf_value_dict_get_const(&enc, "Differences");
+    int code = -1;
+    if (d && d->kind == NPDF_VALUE_ARRAY)
+      for (size_t i = 0; i < d->as.array.count; i++) {
+        const npdf_value* v = &d->as.array.items[i];
+        if (v->kind == NPDF_VALUE_NUMBER) {
+          int64_t value = npdf_value_as_integer(v);
+          code = value >= 0 && value <= 255 ? (int)value : -1;
+        } else if (v->kind == NPDF_VALUE_NAME && code >= 0 && code < 256) {
+          f->encoding[code] = glyph_unicode(v->as.name);
+          f->encoding_known[code] = f->encoding[code] != 0xfffd;
+          code++;
+        }
+      }
+  }
+  if (npdf_resolve_copy(
+          doc, npdf_value_dict_get_const(&f->dictionary, "ToUnicode"), &tu) &&
+      tu.kind == NPDF_VALUE_STREAM) {
+    npdf_decoded_stream d =
+        npdf_document_decode_stream(doc, &tu, tu.object_number, tu.generation);
+    if (d.success) ok = cmap(f, d.data, d.size);
+    npdf_decoded_stream_destroy(&d);
+  }
+  if (enc.kind == NPDF_VALUE_STREAM) {
+    npdf_decoded_stream d = npdf_document_decode_stream(
+        doc, &enc, enc.object_number, enc.generation);
+    if (d.success) {
+      for (size_t i = 0; i + 8 < d.size; i++)
+        if (!memcmp(d.data + i, "/WMode", 6)) {
+          size_t j = i + 6;
+          while (j < d.size && d.data[j] <= 32) j++;
+          if (j < d.size) f->vertical = d.data[j] == '1';
+        }
+    }
+    npdf_decoded_stream_destroy(&d);
+  }
+done:
+  npdf_value_destroy(&fonts);
+  npdf_value_destroy(&enc);
+  npdf_value_destroy(&desc);
+  npdf_value_destroy(&cid);
+  npdf_value_destroy(&children);
+  npdf_value_destroy(&tu);
+  if (!ok) npdf_font_destroy(f);
+  return ok;
+}
+size_t npdf_font_decode(const npdf_font* f, const uint8_t* s, size_t n,
+                        uint32_t* code, const char** text, char scratch[8],
+                        int* unmapped) {
+  if (!n) return 0;
+  unsigned len = f->composite && n >= 2 ? 2 : 1;
+  for (unsigned j = 1; j <= 4 && j <= n; j++) {
+    uint32_t v = be(s, j);
+    int valid = 0;
+    for (size_t k = 0; k < f->space_count; k++)
+      if (f->spaces[k].len == j && v >= f->spaces[k].lo && v <= f->spaces[k].hi)
+        valid = 1;
+    npdf_unicode_entry key = {v, j, NULL};
+    npdf_unicode_entry* e = f->map_count ? bsearch(&key, f->map, f->map_count,
+                                                   sizeof(*f->map), cmp_map)
+                                         : NULL;
+    if (e) {
+      *code = v;
+      *text = e->text;
+      *unmapped = 0;
+      return j;
+    }
+    if (valid) {
+      len = j;
+      break;
+    }
+  }
+  *code = be(s, len);
+  uint32_t cp = f->composite ? 0xfffd : f->encoding[*code & 255];
+  if (f->map_count && (f->composite || !f->encoding_known[*code & 255]))
+    cp = 0xfffd;
+  *unmapped = cp == 0xfffd || cp == 0;
+  size_t z = npdf_utf8_encode(cp ? cp : 0xfffd, scratch);
+  scratch[z] = 0;
+  *text = scratch;
+  return len;
+}
+double npdf_font_width(const npdf_font* f, uint32_t code) {
+  if (!f->composite)
+    return code < 256 ? f->simple_widths[code] : f->default_width;
+  const npdf_value* w = &f->widths;
+  if (w->kind == NPDF_VALUE_ARRAY)
+    for (size_t i = 0; i + 1 < w->as.array.count;) {
+      uint32_t lo = (uint32_t)npdf_value_as_integer(&w->as.array.items[i++]);
+      const npdf_value* v = &w->as.array.items[i++];
+      if (v->kind == NPDF_VALUE_ARRAY) {
+        if (code >= lo && (uint64_t)code - lo < v->as.array.count)
+          return npdf_value_as_real(&v->as.array.items[code - lo]);
+      } else if (i < w->as.array.count) {
+        uint32_t hi = (uint32_t)npdf_value_as_integer(v);
+        double width = npdf_value_as_real(&w->as.array.items[i++]);
+        if (code >= lo && code <= hi) return width;
+      }
+    }
+  return f->default_width;
+}

@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <vector>
+#include <cstdint>
 
 namespace nanopdf {
 namespace jbig2 {

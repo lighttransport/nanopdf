@@ -17,6 +17,7 @@
 #include "internal/npdf-document.h"
 #include "internal/npdf-render.h"
 #include "internal/npdf-text.h"
+#include "npdf-rag.h"
 
 #ifdef __cplusplus
 extern "C" {

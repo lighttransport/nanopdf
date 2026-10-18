@@ -34,7 +34,11 @@ static int read_file(const char *path, uint8_t **out, size_t *out_size) {
   return 1;
 }
 
+int npdf_rag_cli(int argc, char **argv);
+
 int main(int argc, char **argv) {
+  int rag_result = npdf_rag_cli(argc, argv);
+  if (rag_result != -2) return rag_result;
   int outline_mode = 0;
   int images_mode = 0;
   int render_mode = 0;

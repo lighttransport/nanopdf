@@ -491,6 +491,7 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
     /* "<<" dictionary or "<" hex string. */
     uint8_t next;
     if (npdf_parser_peek(p, &next) && next == '<') {
+      size_t dict_start = p->pos - 1;
       p->pos++;
       /* consume the balanced dictionary (handling nested <<>> and strings). */
       int depth = 1;
@@ -522,7 +523,9 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
         }
       }
       out->kind = NPDF_CTOK_DICT;
-      return 1;
+      out->dict_data = p->data + dict_start;
+      out->dict_size = p->pos - dict_start;
+      return depth == 0;
     }
     npdf_parser_unread(p, 1);
     return npdf_ctok_string(p, out);
