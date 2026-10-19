@@ -1437,8 +1437,12 @@ void npdf_decoded_stream_destroy(npdf_decoded_stream *stream) {
 /* object cache                                                        */
 /* ------------------------------------------------------------------ */
 
+#define NPDF_OBJECT_CACHE_MAX 1024
 static int npdf_cache_object(npdf_document *doc, uint64_t key,
                              const npdf_value *value) {
+  if (doc->cached_count >= NPDF_OBJECT_CACHE_MAX) {
+    return 0;
+  }
   if (doc->cached_count >= doc->cached_cap) {
     size_t new_cap = doc->cached_cap ? doc->cached_cap * 2 : 16;
     npdf_value *tmp =

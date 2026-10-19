@@ -1157,6 +1157,21 @@ if(NOT NANOPDF_BUILD_WASM)
         ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/test_winding.pdf)
     set_tests_properties(nanopdf_render_smoke PROPERTIES LABELS "unit")
 
+    # dcsdd render regression (pure C core only).
+    add_executable(nanopdf_render_dcsdd_regression tests/c/test_nanopdf_render_dcsdd.c)
+    target_link_libraries(nanopdf_render_dcsdd_regression PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_render_dcsdd_regression PRIVATE
+      ${PROJECT_SOURCE_DIR}/npdf
+      ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests)
+    set_property(TARGET nanopdf_render_dcsdd_regression PROPERTY C_STANDARD 11)
+    set_property(TARGET nanopdf_render_dcsdd_regression PROPERTY C_STANDARD_REQUIRED ON)
+    add_sanitizers(nanopdf_render_dcsdd_regression)
+    add_test(NAME nanopdf_render_dcsdd_regression
+      COMMAND nanopdf_render_dcsdd_regression
+        ${PROJECT_SOURCE_DIR}/data/dcsdd.pdf)
+    set_tests_properties(nanopdf_render_dcsdd_regression PROPERTIES LABELS "unit")
+
     # Clip + blend-mode smoke test (pure C core only).
     add_executable(nanopdf_render_clip_smoke tests/c/test_nanopdf_render_clip.c)
     target_link_libraries(nanopdf_render_clip_smoke PRIVATE nanopdf-c)
