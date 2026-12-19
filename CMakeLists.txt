@@ -849,6 +849,20 @@ if(NANOPDF_BUILD_MCP AND NOT NANOPDF_BUILD_WASM)
   install(TARGETS nanopdf-mcp DESTINATION bin)
 
   message(STATUS "MCP server target enabled: nanopdf-mcp")
+
+  if(NANOPDF_BUILD_TESTS)
+    add_executable(nanopdf_mcp_rag_tools_test tests/mcp/test_mcp_rag_tools.cc)
+    target_link_libraries(nanopdf_mcp_rag_tools_test PRIVATE nanopdf_mcp)
+    target_include_directories(nanopdf_mcp_rag_tools_test PRIVATE
+      ${PROJECT_SOURCE_DIR}
+      ${PROJECT_SOURCE_DIR}/src
+      ${PROJECT_SOURCE_DIR}/src/mcp)
+    add_sanitizers(nanopdf_mcp_rag_tools_test)
+    add_test(NAME nanopdf_mcp_rag_tools_test
+      COMMAND nanopdf_mcp_rag_tools_test)
+    set_tests_properties(nanopdf_mcp_rag_tools_test PROPERTIES
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  endif()
 endif()
 
 # Build test executables only if requested and not building for WASM

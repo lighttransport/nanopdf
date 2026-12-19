@@ -5,12 +5,16 @@
 
 #include "mcp-tools.hh"
 #include "text-layout.hh"
+#include "table-extraction.hh"
+#include "render-backend.hh"
+#include "third_party/stb_image_write.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <set>
 
 namespace nanopdf {
 namespace mcp {
@@ -212,6 +216,175 @@ static JsonValue make_object_schema(const std::string& description,
 }
 
 // ============================================================
+
+// ============================================================
+// RAG helpers
+// ============================================================
+
+struct RagChunk {
+  int page{0};
+  int block_index{0};
+  std::string text;
+  double x{0.0}, y{0.0}, width{0.0}, height{0.0};
+  int char_start{0};
+  int char_end{0};
+  int token_estimate{0};
+  bool is_table{false};
+  int table_index{-1};
+  int row_start{-1};
+  int row_end{-1};
+};
+
+static int count_unicode_scalars(const std::string& text) {
+  int count = 0;
+  size_t i = 0;
+  while (i < text.size()) {
+    unsigned char c = static_cast<unsigned char>(text[i]);
+    if ((c & 0x80) == 0) i += 1;
+    else if ((c & 0xE0) == 0xC0) i += 2;
+    else if ((c & 0xF0) == 0xE0) i += 3;
+    else if ((c & 0xF8) == 0xF0) i += 4;
+    else { i += 1; }
+    ++count;
+  }
+  return count;
+}
+
+static std::string to_lower_copy(const std::string& s) {
+  std::string out = s;
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+static JsonValue chunk_to_json(const RagChunk& chunk) {
+  JsonValue obj = JsonValue::object();
+  obj["page"] = JsonValue(chunk.page);
+  obj["block"] = JsonValue(chunk.block_index);
+  obj["text"] = JsonValue(chunk.text);
+  obj["bounds"] = JsonValue::object();
+  obj["bounds"]["x"] = JsonValue(chunk.x);
+  obj["bounds"]["y"] = JsonValue(chunk.y);
+  obj["bounds"]["width"] = JsonValue(chunk.width);
+  obj["bounds"]["height"] = JsonValue(chunk.height);
+  obj["char_start"] = JsonValue(chunk.char_start);
+  obj["char_end"] = JsonValue(chunk.char_end);
+  obj["token_estimate"] = JsonValue(chunk.token_estimate);
+  obj["is_table"] = JsonValue(chunk.is_table);
+  if (chunk.is_table) {
+    obj["table"] = JsonValue(chunk.table_index);
+    obj["row_start"] = JsonValue(chunk.row_start);
+    obj["row_end"] = JsonValue(chunk.row_end);
+  }
+  return obj;
+}
+
+static bool is_margin_line(const TextLine& line, double page_height) {
+  double center_y = line.y + line.height * 0.5;
+  return center_y < page_height * 0.08 || center_y > page_height * 0.92;
+}
+
+static std::string normalize_margin_text(const std::string& text) {
+  std::string out;
+  for (char c : text) {
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      if (!out.empty() && out.back() != ' ') out.push_back(' ');
+    } else {
+      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+static std::vector<RagChunk> chunk_page_lines(const TextPage& text_page,
+                                             int page_number,
+                                             int chunk_chars,
+                                             int overlap_chars,
+                                             const std::set<std::string>& suppressed_margins) {
+  std::vector<RagChunk> chunks;
+  struct LineInfo {
+    std::string text;
+    TextLine line;
+    int tokens{0};
+  };
+  std::vector<LineInfo> lines;
+  int total_chars = 0;
+  for (const auto& line : text_page.lines) {
+    std::string text = line.get_text();
+    if (text.empty()) continue;
+    if (is_margin_line(line, text_page.page_height) &&
+        suppressed_margins.count(normalize_margin_text(text))) {
+      continue;
+    }
+    LineInfo info;
+    info.text = text;
+    info.line = line;
+    info.tokens = count_unicode_scalars(text);
+    lines.push_back(info);
+    total_chars += static_cast<int>(text.size());
+  }
+
+  size_t i = 0;
+  int block_index = 0;
+  while (i < lines.size()) {
+    RagChunk chunk;
+    chunk.page = page_number;
+    chunk.block_index = block_index++;
+    chunk.x = lines[i].line.x;
+    chunk.y = lines[i].line.y;
+    chunk.width = lines[i].line.width;
+    chunk.height = lines[i].line.height;
+    chunk.char_start = 0;
+
+    int current_tokens = 0;
+    size_t start = i;
+    while (i < lines.size() && (current_tokens == 0 || current_tokens + lines[i].tokens <= chunk_chars)) {
+      if (!chunk.text.empty()) chunk.text += "\n";
+      chunk.text += lines[i].text;
+      current_tokens += lines[i].tokens;
+      chunk.x = std::min(chunk.x, lines[i].line.x);
+      chunk.y = std::min(chunk.y, lines[i].line.y);
+      chunk.width = std::max(chunk.width, lines[i].line.x + lines[i].line.width - chunk.x);
+      chunk.height = std::max(chunk.height, lines[i].line.y + lines[i].line.height - chunk.y);
+      ++i;
+    }
+    chunk.token_estimate = current_tokens;
+    chunk.char_end = chunk.char_start + static_cast<int>(chunk.text.size());
+
+    // overlap: carry trailing lines into next chunk
+    size_t next = i;
+    if (overlap_chars > 0 && i < lines.size()) {
+      int carried = 0;
+      size_t j = i;
+      while (j > start && carried + lines[j - 1].tokens <= overlap_chars) {
+        --j;
+        carried += lines[j].tokens;
+      }
+      if (j < i) next = j;
+    }
+    i = next;
+    if (i == start) ++i; // avoid infinite loop
+    chunks.push_back(chunk);
+  }
+  if (chunks.empty()) {
+    RagChunk chunk;
+    chunk.page = page_number;
+    chunk.block_index = 0;
+    chunk.text = text_page.get_text();
+    chunk.token_estimate = count_unicode_scalars(chunk.text);
+    chunk.char_end = static_cast<int>(chunk.text.size());
+    if (!text_page.lines.empty()) {
+      chunk.x = text_page.lines.front().x;
+      chunk.y = text_page.lines.front().y;
+      chunk.width = text_page.page_width;
+      chunk.height = text_page.page_height;
+    }
+    chunks.push_back(chunk);
+  }
+  return chunks;
+}
+
 // Tool implementations
 // ============================================================
 
@@ -518,6 +691,358 @@ ToolResult extract_text_layout_tool(const JsonValue& args) {
   }
   result["chars"] = chars_array;
 
+  return ToolResult::ok(result);
+}
+
+
+ToolResult get_rag_metadata_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+
+  g_pdf_state.pdf->ensure_metadata_loaded();
+  const auto& info = g_pdf_state.pdf->catalog.document_info;
+
+  JsonValue result = JsonValue::object();
+  result["filename"] = JsonValue(g_pdf_state.filename);
+  result["pageCount"] = JsonValue(static_cast<int>(g_pdf_state.pdf->catalog.pages.size()));
+  result["title"] = JsonValue(info.title);
+  result["author"] = JsonValue(info.author);
+  result["subject"] = JsonValue(info.subject);
+  result["keywords"] = JsonValue(info.keywords);
+  result["creator"] = JsonValue(info.creator);
+  result["producer"] = JsonValue(info.producer);
+  result["outlineCount"] = JsonValue(static_cast<int>(g_pdf_state.pdf->catalog.outlines.size()));
+  result["pageLabelCount"] = JsonValue(static_cast<int>(g_pdf_state.pdf->catalog.page_labels.labels.size()));
+  result["schemaVersion"] = JsonValue(1);
+  return ToolResult::ok(result);
+}
+
+ToolResult get_page_chunks_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+  if (!args.has("page")) {
+    return ToolResult::error("Missing required parameter: 'page'");
+  }
+
+  int page_num = args["page"].get_int();
+  if (page_num < 0 || page_num >= static_cast<int>(g_pdf_state.pdf->catalog.pages.size())) {
+    return ToolResult::error("Page index out of range");
+  }
+
+  int chunk_chars = args.has("chunk_chars") ? args["chunk_chars"].get_int() : 2000;
+  int overlap_chars = args.has("overlap_chars") ? args["overlap_chars"].get_int() : 200;
+  if (chunk_chars < 1) chunk_chars = 2000;
+  if (overlap_chars < 0) overlap_chars = 0;
+
+  const auto& page = g_pdf_state.pdf->catalog.pages[page_num];
+  auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+  if (!text_page) {
+    return ToolResult::error("Failed to extract text layout");
+  }
+
+  std::set<std::string> empty;
+  auto chunks = chunk_page_lines(*text_page, page_num, chunk_chars, overlap_chars, empty);
+
+  JsonValue arr = JsonValue::array();
+  for (const auto& chunk : chunks) arr.push_back(chunk_to_json(chunk));
+
+  JsonValue result = JsonValue::object();
+  result["page"] = JsonValue(page_num);
+  result["chunkCount"] = JsonValue(static_cast<int>(chunks.size()));
+  result["chunks"] = arr;
+  return ToolResult::ok(result);
+}
+
+ToolResult get_document_chunks_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+
+  int start_page = 0;
+  int end_page = static_cast<int>(g_pdf_state.pdf->catalog.pages.size()) - 1;
+  if (args.has("start_page")) start_page = args["start_page"].get_int();
+  if (args.has("end_page")) end_page = args["end_page"].get_int();
+  int max_page = static_cast<int>(g_pdf_state.pdf->catalog.pages.size()) - 1;
+  if (start_page < 0 || end_page > max_page || start_page > end_page) {
+    return ToolResult::error("Invalid page range");
+  }
+
+  int chunk_chars = args.has("chunk_chars") ? args["chunk_chars"].get_int() : 2000;
+  int overlap_chars = args.has("overlap_chars") ? args["overlap_chars"].get_int() : 200;
+  bool include_tables = !args.has("include_tables") || args["include_tables"].get_boolean();
+
+  // First pass: identify repeated margin text.
+  std::map<std::string, int> margin_counts;
+  for (int i = start_page; i <= end_page; ++i) {
+    const auto& page = g_pdf_state.pdf->catalog.pages[i];
+    auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+    if (!text_page) continue;
+    for (const auto& line : text_page->lines) {
+      if (!is_margin_line(line, text_page->page_height)) continue;
+      std::string normalized = normalize_margin_text(line.get_text());
+      if (!normalized.empty()) ++margin_counts[normalized];
+    }
+  }
+  std::set<std::string> suppressed;
+  for (const auto& kv : margin_counts) {
+    if (kv.second >= 2) suppressed.insert(kv.first);
+  }
+
+  JsonValue all_chunks = JsonValue::array();
+  int block_counter = 0;
+  for (int i = start_page; i <= end_page; ++i) {
+    const auto& page = g_pdf_state.pdf->catalog.pages[i];
+    auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+    if (!text_page) continue;
+
+    auto chunks = chunk_page_lines(*text_page, i, chunk_chars, overlap_chars, suppressed);
+    for (auto& chunk : chunks) {
+      chunk.block_index = block_counter++;
+      all_chunks.push_back(chunk_to_json(chunk));
+    }
+
+    if (include_tables) {
+      auto tables = extract_tables(*text_page);
+      for (size_t t = 0; t < tables.size(); ++t) {
+        RagChunk chunk;
+        chunk.page = i;
+        chunk.block_index = block_counter++;
+        chunk.is_table = true;
+        chunk.table_index = static_cast<int>(t);
+        chunk.text = tables[t].to_markdown();
+        chunk.token_estimate = count_unicode_scalars(chunk.text);
+        chunk.x = tables[t].x;
+        chunk.y = tables[t].y;
+        chunk.width = tables[t].width;
+        chunk.height = tables[t].height;
+        chunk.char_start = 0;
+        chunk.char_end = static_cast<int>(chunk.text.size());
+        all_chunks.push_back(chunk_to_json(chunk));
+      }
+    }
+  }
+
+  JsonValue result = JsonValue::object();
+  result["start_page"] = JsonValue(start_page);
+  result["end_page"] = JsonValue(end_page);
+  result["chunkCount"] = JsonValue(static_cast<int>(all_chunks.size()));
+  result["chunks"] = all_chunks;
+  result["suppressedMargins"] = JsonValue(static_cast<int>(suppressed.size()));
+  return ToolResult::ok(result);
+}
+
+ToolResult get_rag_table_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+  if (!args.has("page")) {
+    return ToolResult::error("Missing required parameter: 'page'");
+  }
+  int page_num = args["page"].get_int();
+  if (page_num < 0 || page_num >= static_cast<int>(g_pdf_state.pdf->catalog.pages.size())) {
+    return ToolResult::error("Page index out of range");
+  }
+
+  std::string format = args.has("format") ? args["format"].get_string() : "markdown";
+  const auto& page = g_pdf_state.pdf->catalog.pages[page_num];
+  auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+  if (!text_page) {
+    return ToolResult::error("Failed to extract text layout");
+  }
+
+  auto tables = extract_tables(*text_page);
+  JsonValue arr = JsonValue::array();
+  for (size_t i = 0; i < tables.size(); ++i) {
+    JsonValue table = JsonValue::object();
+    table["index"] = JsonValue(static_cast<int>(i));
+    table["rows"] = JsonValue(tables[i].rows);
+    table["cols"] = JsonValue(tables[i].cols);
+    table["x"] = JsonValue(tables[i].x);
+    table["y"] = JsonValue(tables[i].y);
+    table["width"] = JsonValue(tables[i].width);
+    table["height"] = JsonValue(tables[i].height);
+    if (format == "csv") table["content"] = JsonValue(tables[i].to_csv());
+    else if (format == "json") table["content"] = JsonValue(tables[i].to_json());
+    else if (format == "html") table["content"] = JsonValue(tables[i].to_html());
+    else table["content"] = JsonValue(tables[i].to_markdown());
+    arr.push_back(table);
+  }
+
+  JsonValue result = JsonValue::object();
+  result["page"] = JsonValue(page_num);
+  result["tableCount"] = JsonValue(static_cast<int>(tables.size()));
+  result["tables"] = arr;
+  return ToolResult::ok(result);
+}
+
+
+static void stbi_write_callback(void* context, void* data, int size) {
+  auto* out = static_cast<std::vector<uint8_t>*>(context);
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  out->insert(out->end(), bytes, bytes + size);
+}
+
+ToolResult render_page_for_llm_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+  if (!args.has("page")) {
+    return ToolResult::error("Missing required parameter: 'page'");
+  }
+  int page_num = args["page"].get_int();
+  if (page_num < 0 || page_num >= static_cast<int>(g_pdf_state.pdf->catalog.pages.size())) {
+    return ToolResult::error("Page index out of range");
+  }
+
+  int dpi = args.has("dpi") ? args["dpi"].get_int() : 96;
+  if (dpi < 36) dpi = 36;
+  if (dpi > 300) dpi = 300;
+
+  const auto& page = g_pdf_state.pdf->catalog.pages[page_num];
+  auto backend = make_backend(BackendKind::LightVG);
+  if (!backend) {
+    return ToolResult::error("No rendering backend available");
+  }
+
+  RenderOptions options;
+  options.dpi = static_cast<float>(dpi);
+  options.format = RenderOptions::Format::PNG;
+  auto result = backend->render_page(*g_pdf_state.pdf, page, options);
+  if (!result.success || result.pixels.empty()) {
+    return ToolResult::error("Failed to render page: " + result.error);
+  }
+
+  std::vector<uint8_t> png;
+  int ok = stbi_write_png_to_func(stbi_write_callback, &png, static_cast<int>(result.width),
+                                  static_cast<int>(result.height), 4, result.pixels.data(),
+                                  static_cast<int>(result.width) * 4);
+  if (!ok || png.empty()) {
+    return ToolResult::error("Failed to encode PNG");
+  }
+
+  JsonValue out = JsonValue::object();
+  out["page"] = JsonValue(page_num);
+  out["width"] = JsonValue(static_cast<int>(result.width));
+  out["height"] = JsonValue(static_cast<int>(result.height));
+  out["format"] = JsonValue("png");
+  out["data"] = JsonValue(base64_encode(png.data(), png.size()));
+  return ToolResult::ok(out);
+}
+
+ToolResult build_rag_context_tool(const JsonValue& args) {
+  if (!g_pdf_state.pdf) {
+    return ToolResult::error("No PDF loaded. Call load_pdf first.");
+  }
+
+  int max_tokens = args.has("max_tokens") ? args["max_tokens"].get_int() : 4000;
+  if (max_tokens < 1) max_tokens = 4000;
+  std::string query = args.has("query") ? args["query"].get_string() : "";
+  std::string query_lower = to_lower_copy(query);
+
+  int start_page = 0;
+  int end_page = static_cast<int>(g_pdf_state.pdf->catalog.pages.size()) - 1;
+  if (args.has("start_page")) start_page = args["start_page"].get_int();
+  if (args.has("end_page")) end_page = args["end_page"].get_int();
+
+  // Reuse document chunk generation.
+  // Rebuild chunks in memory (duplicate collection, acceptable for MCP request).
+  int chunk_chars = 1200;
+  int overlap_chars = 120;
+  std::map<std::string, int> margin_counts;
+  for (int i = start_page; i <= end_page; ++i) {
+    const auto& page = g_pdf_state.pdf->catalog.pages[i];
+    auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+    if (!text_page) continue;
+    for (const auto& line : text_page->lines) {
+      if (!is_margin_line(line, text_page->page_height)) continue;
+      std::string normalized = normalize_margin_text(line.get_text());
+      if (!normalized.empty()) ++margin_counts[normalized];
+    }
+  }
+  std::set<std::string> suppressed;
+  for (const auto& kv : margin_counts) {
+    if (kv.second >= 2) suppressed.insert(kv.first);
+  }
+
+  struct Candidate {
+    RagChunk chunk;
+    bool matches{false};
+  };
+  std::vector<Candidate> candidates;
+  for (int i = start_page; i <= end_page; ++i) {
+    const auto& page = g_pdf_state.pdf->catalog.pages[i];
+    auto text_page = extract_text_layout(*g_pdf_state.pdf, page);
+    if (!text_page) continue;
+    auto chunks = chunk_page_lines(*text_page, i, chunk_chars, overlap_chars, suppressed);
+    for (auto& c : chunks) {
+      Candidate cand;
+      cand.chunk = c;
+      cand.matches = query_lower.empty() || to_lower_copy(c.text).find(query_lower) != std::string::npos;
+      candidates.push_back(cand);
+    }
+    if (args.has("include_tables") ? args["include_tables"].get_boolean() : true) {
+      auto tables = extract_tables(*text_page);
+      for (size_t t = 0; t < tables.size(); ++t) {
+        Candidate cand;
+        cand.chunk.page = i;
+        cand.chunk.is_table = true;
+        cand.chunk.table_index = static_cast<int>(t);
+        cand.chunk.text = tables[t].to_markdown();
+        cand.chunk.token_estimate = count_unicode_scalars(cand.chunk.text);
+        cand.chunk.x = tables[t].x;
+        cand.chunk.y = tables[t].y;
+        cand.chunk.width = tables[t].width;
+        cand.chunk.height = tables[t].height;
+        cand.matches = query_lower.empty() || to_lower_copy(cand.chunk.text).find(query_lower) != std::string::npos;
+        candidates.push_back(cand);
+      }
+    }
+  }
+
+  // Prioritize query matches, then page order.
+  std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.matches != b.matches) return a.matches > b.matches;
+    if (a.chunk.page != b.chunk.page) return a.chunk.page < b.chunk.page;
+    return a.chunk.block_index < b.chunk.block_index;
+  });
+
+  std::ostringstream context;
+  JsonValue citations = JsonValue::array();
+  int used_tokens = 0;
+  int included = 0;
+  for (const auto& cand : candidates) {
+    if (used_tokens + cand.chunk.token_estimate > max_tokens && included > 0) break;
+    if (!context.str().empty()) context << "\n\n";
+    context << cand.chunk.text;
+    used_tokens += cand.chunk.token_estimate;
+    ++included;
+
+    JsonValue citation = JsonValue::object();
+    citation["page"] = JsonValue(cand.chunk.page);
+    citation["block"] = JsonValue(cand.chunk.block_index);
+    citation["token_estimate"] = JsonValue(cand.chunk.token_estimate);
+    if (cand.chunk.is_table) {
+      citation["table"] = JsonValue(cand.chunk.table_index);
+      citation["row_start"] = JsonValue(cand.chunk.row_start);
+      citation["row_end"] = JsonValue(cand.chunk.row_end);
+    }
+    citation["bounds"] = JsonValue::object();
+    citation["bounds"]["x"] = JsonValue(cand.chunk.x);
+    citation["bounds"]["y"] = JsonValue(cand.chunk.y);
+    citation["bounds"]["width"] = JsonValue(cand.chunk.width);
+    citation["bounds"]["height"] = JsonValue(cand.chunk.height);
+    citations.push_back(citation);
+  }
+
+  JsonValue result = JsonValue::object();
+  result["context"] = JsonValue(context.str());
+  result["max_tokens"] = JsonValue(max_tokens);
+  result["used_tokens"] = JsonValue(used_tokens);
+  result["chunk_count"] = JsonValue(included);
+  result["total_candidates"] = JsonValue(static_cast<int>(candidates.size()));
+  result["citations"] = citations;
   return ToolResult::ok(result);
 }
 
@@ -1648,6 +2173,80 @@ void register_all_tools() {
               "native dimensions, CTM matrix, and derived display position/size.",
               make_object_schema("Get image placements parameters", props, {"page"}));
     registry.register_tool(tool, get_image_placements_tool);
+  }
+
+  // render_page_for_llm
+  {
+    std::map<std::string, JsonValue> props;
+    props["page"] = make_number_property("Page number (0-indexed)");
+    props["dpi"] = make_number_property("Render DPI (36-300, default 96)");
+
+    Tool tool("render_page_for_llm",
+              "Render a page to a bounded PNG for LLM vision",
+              make_object_schema("Render page for LLM parameters", props, {"page"}));
+    registry.register_tool(tool, render_page_for_llm_tool);
+  }
+
+  // get_rag_metadata
+  {
+    Tool tool("get_rag_metadata",
+              "Get retrieval metadata for the loaded PDF",
+              make_object_schema("RAG metadata parameters", {}));
+    registry.register_tool(tool, get_rag_metadata_tool);
+  }
+
+  // get_page_chunks
+  {
+    std::map<std::string, JsonValue> props;
+    props["page"] = make_number_property("Page number (0-indexed)");
+    props["chunk_chars"] = make_number_property("Target chunk size in Unicode scalars");
+    props["overlap_chars"] = make_number_property("Overlap size in Unicode scalars");
+
+    Tool tool("get_page_chunks",
+              "Chunk a page into retrieval units with citations",
+              make_object_schema("Page chunks parameters", props, {"page"}));
+    registry.register_tool(tool, get_page_chunks_tool);
+  }
+
+  // get_document_chunks
+  {
+    std::map<std::string, JsonValue> props;
+    props["start_page"] = make_number_property("First page (0-indexed)");
+    props["end_page"] = make_number_property("Last page (0-indexed)");
+    props["chunk_chars"] = make_number_property("Target chunk size in Unicode scalars");
+    props["overlap_chars"] = make_number_property("Overlap size in Unicode scalars");
+    props["include_tables"] = make_bool_property("Include table chunks");
+
+    Tool tool("get_document_chunks",
+              "Chunk a page range into retrieval units with citations",
+              make_object_schema("Document chunks parameters", props));
+    registry.register_tool(tool, get_document_chunks_tool);
+  }
+
+  // get_rag_table
+  {
+    std::map<std::string, JsonValue> props;
+    props["page"] = make_number_property("Page number (0-indexed)");
+    props["format"] = make_string_property("Output format: markdown, csv, json, or html");
+
+    Tool tool("get_rag_table",
+              "Extract tables from a page for retrieval",
+              make_object_schema("RAG table parameters", props, {"page"}));
+    registry.register_tool(tool, get_rag_table_tool);
+  }
+
+  // build_rag_context
+  {
+    std::map<std::string, JsonValue> props;
+    props["query"] = make_string_property("Optional query for prioritization");
+    props["max_tokens"] = make_number_property("Token budget using Unicode scalar counts");
+    props["start_page"] = make_number_property("First page (0-indexed)");
+    props["end_page"] = make_number_property("Last page (0-indexed)");
+
+    Tool tool("build_rag_context",
+              "Build a token-budgeted RAG context with citations",
+              make_object_schema("Build RAG context parameters", props));
+    registry.register_tool(tool, build_rag_context_tool);
   }
 }
 

@@ -116,6 +116,12 @@ ToolResult query_region_tool(const JsonValue& args);
 ToolResult get_page_structure_tool(const JsonValue& args);
 ToolResult query_annotations_tool(const JsonValue& args);
 ToolResult get_image_placements_tool(const JsonValue& args);
+ToolResult get_rag_metadata_tool(const JsonValue& args);
+ToolResult get_page_chunks_tool(const JsonValue& args);
+ToolResult get_document_chunks_tool(const JsonValue& args);
+ToolResult get_rag_table_tool(const JsonValue& args);
+ToolResult build_rag_context_tool(const JsonValue& args);
+ToolResult render_page_for_llm_tool(const JsonValue& args);
 
 // Helper functions
 std::vector<uint8_t> base64_decode(const std::string& encoded);
