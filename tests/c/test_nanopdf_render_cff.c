@@ -12,7 +12,7 @@
 #include "npdf.h"
 #include "npdf-render.h"
 
-static int failures = 0;
+static _Atomic int failures = 0;
 #define CHECK(cond, ...)                                            \
   do {                                                              \
     if (!(cond)) {                                                  \
@@ -21,29 +21,40 @@ static int failures = 0;
     }                                                               \
   } while (0)
 
-static int render_pdf(const uint8_t *pdf, size_t sz, uint8_t **out_px,
-                      uint32_t *out_w, uint32_t *out_h) {
+static int render_pdf(const uint8_t *__counted_by(sz) pdf, size_t sz,
+                      uint8_t *_Owned _Nullable *out_px, uint32_t *out_w,
+                      uint32_t *out_h) {
   npdf_document_out _doc_out = {0};
-  npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &_doc_out)) return 0;
-  doc = _doc_out.doc;
+  npdf_document *__single _Owned _Nullable doc = NULL;
+  if (!npdf_document_open(pdf, sz, &_doc_out)) {
+    npdf_document *_Owned _Nullable stale = _Take(_doc_out.doc);
+    if (stale) npdf_document_close(stale);
+    return 0;
+  }
+  doc = _Take(_doc_out.doc);
+  if (!doc) return 0;
   npdf_value page;
   npdf_value_init(&page);
   npdf_document_get_page(doc, 0, &page);
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   size_t psz = 0;
   if (!npdf_page_render(doc, &page, 1.0, &px, &w, &h, &psz)) {
+    if (px) free(_Take(px));
     npdf_value_destroy(&page);
     npdf_document_close(doc);
     return 0;
   }
   npdf_value_destroy(&page);
   npdf_document_close(doc);
-  *out_px = px;
-  *out_w = w;
-  *out_h = h;
-  return 1;
+  if (px) {
+    if (*out_px) free(_Take(*out_px));
+    *out_px = _Take(px);
+    *out_w = w;
+    *out_h = h;
+    return 1;
+  }
+  return 0;
 }
 
 /* A small PDF that embeds a 123-byte raw CFF font (3 glyphs: .notdef, H, e)
@@ -146,7 +157,7 @@ static const uint8_t cff_text_pdf[] = {
 static const size_t cff_text_pdf_size = 1107;
 
 int main(void) {
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   CHECK(render_pdf(cff_text_pdf, cff_text_pdf_size, &px, &w, &h));
   CHECK(px && w == 300 && h == 200, "cff render size");
@@ -154,15 +165,19 @@ int main(void) {
     /* The "He" text is drawn near user (60,100) at 72pt; count dark pixels in
      * the lower half of the page (user y ~ 100 maps to fb y ~ 100..200). */
     size_t dark = 0;
+    const uint8_t *__bidi_indexable px_v =
+        npdf_bytes_view(px, (size_t)w * h * 3);
     for (size_t i = 0; i < (size_t)w * h * 3; i += 3) {
-      if (px[i] < 128) dark++;
+      if (px_v[i] < 128) dark++;
     }
     printf("cff dark pixels: %zu\n", dark);
     CHECK(dark > 100, "embedded CFF glyphs rasterized");
   }
   free(px);
-  printf(failures == 0 ? "render cff smoke: OK\n"
-                       : "render cff smoke: %d failure(s)\n",
-         failures);
+  if (failures == 0) {
+    printf("render cff smoke: OK\n");
+  } else {
+    printf("render cff smoke: %d failure(s)\n", failures);
+  }
   return failures == 0 ? 0 : 1;
 }
