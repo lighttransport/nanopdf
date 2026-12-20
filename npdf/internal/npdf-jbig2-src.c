@@ -54,7 +54,7 @@ typedef struct jbig2_segment_table {
 
 static void jbig2_segment_table_init(jbig2_segment_table* table) {
   if (table) {
-    memset(table, 0, sizeof(*table));
+    npdf_memset_bytes(table, 0, sizeof(*table));
   }
 }
 
@@ -69,7 +69,7 @@ static void jbig2_segment_table_destroy(nanopdf_context* context, jbig2_segment_
   if (context) {
     nanopdf__allocator_free(&context->allocator, table->segments);
   }
-  memset(table, 0, sizeof(*table));
+  npdf_memset_bytes(table, 0, sizeof(*table));
 }
 
 static int jbig2_segment_table_add(
@@ -92,7 +92,7 @@ static int jbig2_segment_table_add(
     if (!resized) {
       return 0;
     }
-    memset(resized + table->capacity, 0, (new_capacity - table->capacity) * sizeof(resized[0]));
+    npdf_memset_bytes(resized + table->capacity, 0, (new_capacity - table->capacity) * sizeof(resized[0]));
     table->segments = resized;
     table->capacity = new_capacity;
   }
@@ -911,7 +911,7 @@ int nanopdf_jbig2_image_init(
   if (!context || !image) {
     return 0;
   }
-  memset(image, 0, sizeof(*image));
+  npdf_memset_bytes(image, 0, sizeof(*image));
   if (width <= 0 || height <= 0 || width > INT_MAX - 31) {
     return 0;
   }
@@ -926,10 +926,10 @@ int nanopdf_jbig2_image_init(
   total_bytes = (size_t)image->stride * (size_t)image->height;
   image->data = (uint8_t*)nanopdf__allocator_alloc(&context->allocator, total_bytes);
   if (!image->data) {
-    memset(image, 0, sizeof(*image));
+    npdf_memset_bytes(image, 0, sizeof(*image));
     return 0;
   }
-  memset(image->data, 0, total_bytes);
+  npdf_memset_bytes(image->data, 0, total_bytes);
   return 1;
 }
 
@@ -943,7 +943,7 @@ int nanopdf_jbig2_image_init_external(
   if (!image) {
     return 0;
   }
-  memset(image, 0, sizeof(*image));
+  npdf_memset_bytes(image, 0, sizeof(*image));
   if (width < 0 || height < 0 || stride < 0 || stride % 4 != 0) {
     return 0;
   }
@@ -969,7 +969,7 @@ void nanopdf_jbig2_image_destroy(nanopdf_context* context, nanopdf_jbig2_image* 
   if (context && image->owns_data) {
     nanopdf__allocator_free(&context->allocator, image->data);
   }
-  memset(image, 0, sizeof(*image));
+  npdf_memset_bytes(image, 0, sizeof(*image));
 }
 
 int nanopdf_jbig2_image_copy(
@@ -982,7 +982,7 @@ int nanopdf_jbig2_image_copy(
     return 0;
   }
   total_bytes = (size_t)source->stride * (size_t)source->height;
-  memcpy(out_image->data, source->data, total_bytes);
+  npdf_memcpy_bytes(out_image->data, source->data, total_bytes);
   return 1;
 }
 
@@ -1037,17 +1037,17 @@ void nanopdf_jbig2_image_copy_line(nanopdf_jbig2_image* image, int32_t dest_y, i
     return;
   }
   if (!src) {
-    memset(dest, 0, (size_t)image->stride);
+    npdf_memset_bytes(dest, 0, (size_t)image->stride);
     return;
   }
-  memcpy(dest, src, (size_t)image->stride);
+  npdf_memcpy_bytes(dest, src, (size_t)image->stride);
 }
 
 void nanopdf_jbig2_image_fill(nanopdf_jbig2_image* image, int value) {
   if (!image || !image->data || image->width <= 0 || image->height <= 0) {
     return;
   }
-  memset(image->data, value ? 0xff : 0, (size_t)image->stride * (size_t)image->height);
+  npdf_memset_bytes(image->data, value ? 0xff : 0, (size_t)image->stride * (size_t)image->height);
 }
 
 int nanopdf_jbig2_image_expand(
@@ -1071,7 +1071,7 @@ int nanopdf_jbig2_image_expand(
   if (!resized) {
     return 0;
   }
-  memset(resized + old_bytes, value ? 0xff : 0, new_bytes - old_bytes);
+  npdf_memset_bytes(resized + old_bytes, value ? 0xff : 0, new_bytes - old_bytes);
   image->data = resized;
   image->height = height;
   return 1;
@@ -1173,7 +1173,7 @@ static int grow_image_array(
   if (!resized) {
     return 0;
   }
-  memset(resized + *capacity, 0, (new_capacity - *capacity) * sizeof(resized[0]));
+  npdf_memset_bytes(resized + *capacity, 0, (new_capacity - *capacity) * sizeof(resized[0]));
   *images = resized;
   *capacity = new_capacity;
   return 1;
@@ -1181,7 +1181,7 @@ static int grow_image_array(
 
 void nanopdf_jbig2_symbol_dict_init(nanopdf_jbig2_symbol_dict* dict) {
   if (dict) {
-    memset(dict, 0, sizeof(*dict));
+    npdf_memset_bytes(dict, 0, sizeof(*dict));
   }
 }
 
@@ -1198,7 +1198,7 @@ void nanopdf_jbig2_symbol_dict_destroy(
   if (context) {
     nanopdf__allocator_free(&context->allocator, dict->images);
   }
-  memset(dict, 0, sizeof(*dict));
+  npdf_memset_bytes(dict, 0, sizeof(*dict));
 }
 
 int nanopdf_jbig2_symbol_dict_add_image(
@@ -1250,7 +1250,7 @@ const nanopdf_jbig2_image* nanopdf_jbig2_symbol_dict_get_const(
 
 void nanopdf_jbig2_pattern_dict_init(nanopdf_jbig2_pattern_dict* dict) {
   if (dict) {
-    memset(dict, 0, sizeof(*dict));
+    npdf_memset_bytes(dict, 0, sizeof(*dict));
   }
 }
 
@@ -1267,7 +1267,7 @@ void nanopdf_jbig2_pattern_dict_destroy(
   if (context) {
     nanopdf__allocator_free(&context->allocator, dict->patterns);
   }
-  memset(dict, 0, sizeof(*dict));
+  npdf_memset_bytes(dict, 0, sizeof(*dict));
 }
 
 int nanopdf_jbig2_pattern_dict_add(
@@ -1314,7 +1314,7 @@ void nanopdf_jbig2_segment_init(nanopdf_jbig2_segment* segment) {
   if (!segment) {
     return;
   }
-  memset(segment, 0, sizeof(*segment));
+  npdf_memset_bytes(segment, 0, sizeof(*segment));
   segment->state = NANOPDF_JBIG2_SEGMENT_HEADER_UNPARSED;
   segment->result_type = NANOPDF_JBIG2_VOID_POINTER;
 }
@@ -1343,7 +1343,7 @@ void nanopdf_jbig2_segment_destroy(nanopdf_context* context, nanopdf_jbig2_segme
       nanopdf__allocator_free(&context->allocator, segment->huffman_table);
     }
   }
-  memset(segment, 0, sizeof(*segment));
+  npdf_memset_bytes(segment, 0, sizeof(*segment));
 }
 
 int nanopdf_jbig2_segment_set_referred_count(
@@ -1361,7 +1361,7 @@ int nanopdf_jbig2_segment_set_referred_count(
     if (!numbers) {
       return 0;
     }
-    memset(numbers, 0, (size_t)count * sizeof(numbers[0]));
+    npdf_memset_bytes(numbers, 0, (size_t)count * sizeof(numbers[0]));
   }
   nanopdf__allocator_free(&context->allocator, segment->referred_to_segment_numbers);
   segment->referred_to_segment_numbers = numbers;
@@ -1475,7 +1475,7 @@ int nanopdf_jbig2_segment_parse_header(
 
 void nanopdf_jbig2_huffman_table_init(nanopdf_jbig2_huffman_table* table) {
   if (table) {
-    memset(table, 0, sizeof(*table));
+    npdf_memset_bytes(table, 0, sizeof(*table));
   }
 }
 
@@ -1491,7 +1491,7 @@ void nanopdf_jbig2_huffman_table_destroy(
     nanopdf__allocator_free(&context->allocator, table->range_lengths);
     nanopdf__allocator_free(&context->allocator, table->range_lows);
   }
-  memset(table, 0, sizeof(*table));
+  npdf_memset_bytes(table, 0, sizeof(*table));
 }
 
 static int huffman_alloc_arrays(
@@ -1509,10 +1509,10 @@ static int huffman_alloc_arrays(
     nanopdf_jbig2_huffman_table_destroy(context, table);
     return 0;
   }
-  memset(table->codes, 0, count * sizeof(table->codes[0]));
-  memset(table->prefix_lengths, 0, count * sizeof(table->prefix_lengths[0]));
-  memset(table->range_lengths, 0, count * sizeof(table->range_lengths[0]));
-  memset(table->range_lows, 0, count * sizeof(table->range_lows[0]));
+  npdf_memset_bytes(table->codes, 0, count * sizeof(table->codes[0]));
+  npdf_memset_bytes(table->prefix_lengths, 0, count * sizeof(table->prefix_lengths[0]));
+  npdf_memset_bytes(table->range_lengths, 0, count * sizeof(table->range_lengths[0]));
+  npdf_memset_bytes(table->range_lows, 0, count * sizeof(table->range_lows[0]));
   table->count = count;
   return 1;
 }
@@ -1554,9 +1554,9 @@ int nanopdf_jbig2_huffman_table_init_standard(
     nanopdf__allocator_free(&context->allocator, next_codes);
     return 0;
   }
-  memset(length_counts, 0, (size_t)(max_prefix_length + 1) * sizeof(length_counts[0]));
-  memset(first_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(first_codes[0]));
-  memset(next_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(next_codes[0]));
+  npdf_memset_bytes(length_counts, 0, (size_t)(max_prefix_length + 1) * sizeof(length_counts[0]));
+  npdf_memset_bytes(first_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(first_codes[0]));
+  npdf_memset_bytes(next_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(next_codes[0]));
   for (i = 0; i < line_count; ++i) {
     if (lines[i].prefix_length > 0) {
       length_counts[lines[i].prefix_length]++;
@@ -1690,9 +1690,9 @@ int nanopdf_jbig2_huffman_table_init_encoded(
     nanopdf_jbig2_huffman_table_destroy(context, table);
     return 0;
   }
-  memset(length_counts, 0, (size_t)(max_prefix_length + 1) * sizeof(length_counts[0]));
-  memset(first_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(first_codes[0]));
-  memset(next_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(next_codes[0]));
+  npdf_memset_bytes(length_counts, 0, (size_t)(max_prefix_length + 1) * sizeof(length_counts[0]));
+  npdf_memset_bytes(first_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(first_codes[0]));
+  npdf_memset_bytes(next_codes, 0, (size_t)(max_prefix_length + 1) * sizeof(next_codes[0]));
   for (i = 0; i < entry_count; ++i) {
     if (table->prefix_lengths[i] > 0) {
       length_counts[table->prefix_lengths[i]]++;
@@ -1840,7 +1840,7 @@ void nanopdf_jbig2_arith_decoder_init(
   if (!decoder) {
     return;
   }
-  memset(decoder, 0, sizeof(*decoder));
+  npdf_memset_bytes(decoder, 0, sizeof(*decoder));
   decoder->stream = stream;
   decoder->b = nanopdf_jbig2_bitstream_current_byte_arith(stream);
   decoder->c = ((uint32_t)(decoder->b ^ 0xffu)) << 16;
@@ -1964,7 +1964,7 @@ int nanopdf_jbig2_arith_iaid_decoder_init(
   if (!context || !decoder || symbol_code_len >= sizeof(size_t) * CHAR_BIT) {
     return 0;
   }
-  memset(decoder, 0, sizeof(*decoder));
+  npdf_memset_bytes(decoder, 0, sizeof(*decoder));
   count = (size_t)1u << symbol_code_len;
   decoder->iaid = (nanopdf_jbig2_arith_ctx*)nanopdf__allocator_alloc(
       &context->allocator, count * sizeof(decoder->iaid[0]));
@@ -1986,7 +1986,7 @@ void nanopdf_jbig2_arith_iaid_decoder_destroy(
     return;
   }
   nanopdf__allocator_free(&context->allocator, decoder->iaid);
-  memset(decoder, 0, sizeof(*decoder));
+  npdf_memset_bytes(decoder, 0, sizeof(*decoder));
 }
 
 void nanopdf_jbig2_arith_iaid_decode(
@@ -2009,7 +2009,7 @@ void nanopdf_jbig2_grd_proc_init(nanopdf_jbig2_grd_proc* proc) {
   if (!proc) {
     return;
   }
-  memset(proc, 0, sizeof(*proc));
+  npdf_memset_bytes(proc, 0, sizeof(*proc));
   proc->gbat[0] = 3;
   proc->gbat[1] = -1;
   proc->gbat[2] = -3;
@@ -2254,7 +2254,7 @@ int nanopdf_jbig2_grd_proc_decode_mmr(
     return 0;
   }
 
-  memset(&params, 0, sizeof(params));
+  npdf_memset_bytes(&params, 0, sizeof(params));
   params.columns = (int)proc->width;
   params.rows = (int)proc->height;
   params.k = -1;
@@ -2283,9 +2283,9 @@ int nanopdf_jbig2_grd_proc_decode_mmr(
       nanopdf__allocator_free(&context->allocator, decoded);
       return 0;
     }
-    memcpy(dest, decoded + (size_t)y * (size_t)ccitt_pitch, (size_t)ccitt_pitch);
+    npdf_memcpy_bytes(dest, decoded + (size_t)y * (size_t)ccitt_pitch, (size_t)ccitt_pitch);
     if (out_image->stride > ccitt_pitch) {
-      memset(dest + ccitt_pitch, 0, (size_t)(out_image->stride - ccitt_pitch));
+      npdf_memset_bytes(dest + ccitt_pitch, 0, (size_t)(out_image->stride - ccitt_pitch));
     }
   }
   nanopdf__allocator_free(&context->allocator, decoded);
@@ -2299,7 +2299,7 @@ int nanopdf_jbig2_parse_region_info(
   if (!stream || !out_region) {
     return 0;
   }
-  memset(out_region, 0, sizeof(*out_region));
+  npdf_memset_bytes(out_region, 0, sizeof(*out_region));
   return nanopdf_jbig2_bitstream_read_u32(stream, &out_region->width) == 0 &&
          nanopdf_jbig2_bitstream_read_u32(stream, &out_region->height) == 0 &&
          nanopdf_jbig2_bitstream_read_u32(stream, &out_region->x) == 0 &&
@@ -2314,7 +2314,7 @@ int nanopdf_jbig2_parse_page_info(
   if (!stream || !out_page_info) {
     return 0;
   }
-  memset(out_page_info, 0, sizeof(*out_page_info));
+  npdf_memset_bytes(out_page_info, 0, sizeof(*out_page_info));
   if (nanopdf_jbig2_bitstream_read_u32(stream, &out_page_info->width) != 0 ||
       nanopdf_jbig2_bitstream_read_u32(stream, &out_page_info->height) != 0 ||
       nanopdf_jbig2_bitstream_read_u32(stream, &out_page_info->x_resolution) != 0 ||
@@ -2377,7 +2377,7 @@ int nanopdf_jbig2_parse_symbol_dict_header(
   if (!stream || !out_header) {
     return 0;
   }
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   if (nanopdf_jbig2_bitstream_read_u16(stream, &flags) != 0) {
     return 0;
   }
@@ -2421,7 +2421,7 @@ int nanopdf_jbig2_parse_text_region_header(
   if (!stream || !out_header) {
     return 0;
   }
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   if (!nanopdf_jbig2_parse_region_info(stream, &out_header->region) ||
       nanopdf_jbig2_bitstream_read_u16(stream, &flags) != 0) {
     return 0;
@@ -2474,7 +2474,7 @@ int nanopdf_jbig2_parse_pattern_dict_header(
   if (!stream || !out_header) {
     return 0;
   }
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   if (nanopdf_jbig2_bitstream_read_byte(stream, &flags) != 0 ||
       nanopdf_jbig2_bitstream_read_byte(stream, &width) != 0 ||
       nanopdf_jbig2_bitstream_read_byte(stream, &height) != 0 ||
@@ -2496,7 +2496,7 @@ int nanopdf_jbig2_parse_generic_refinement_region_header(
   if (!stream || !out_header) {
     return 0;
   }
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   for (i = 0; i < 4; ++i) {
     out_header->grat[i] = -1;
   }
@@ -2526,7 +2526,7 @@ int nanopdf_jbig2_parse_halftone_region_header(
   if (!stream || !out_header) {
     return 0;
   }
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   if (!nanopdf_jbig2_parse_region_info(stream, &out_header->region) ||
       nanopdf_jbig2_bitstream_read_byte(stream, &flags) != 0 ||
       nanopdf_jbig2_bitstream_read_u32(stream, &out_header->grid_width) != 0 ||

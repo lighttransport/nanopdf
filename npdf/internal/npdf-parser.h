@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
 #include "npdf-object.h"
 
 #ifdef __cplusplus
@@ -18,7 +19,7 @@ extern "C" {
 #endif
 
 typedef struct {
-  const uint8_t *data;
+  const uint8_t *_Unchecked data; /* borrowed, size bytes */
   size_t size;
   size_t pos;
   /* Recursion depth guard for nested arrays/dictionaries (DoS defense). */
@@ -29,7 +30,7 @@ typedef struct {
 
 #define NPDF_MAX_PARSE_DEPTH 64
 
-void npdf_parser_init(npdf_parser *p, const uint8_t *data, size_t size);
+void npdf_parser_init(npdf_parser *p, const uint8_t *__counted_by(size) data, size_t size);
 
 /* Read one byte; returns 0 on EOF. */
 int npdf_parser_read(npdf_parser *p, uint8_t *ch);
@@ -46,7 +47,7 @@ int npdf_parser_read_uint32_ws(npdf_parser *p, uint32_t *out);
 /* Skip whitespace and %-comments. Returns 1 on success. */
 int npdf_parser_skip_whitespace(npdf_parser *p);
 /* Consume `keyword` bytes verbatim. Returns 1 if matched. */
-int npdf_parser_consume_keyword(npdf_parser *p, const char *keyword);
+int npdf_parser_consume_keyword(npdf_parser *p, const char *__null_terminated keyword);
 /* Consume up to and including the next newline (as Parser::SkipUntilNewline). */
 int npdf_parser_skip_until_newline(npdf_parser *p);
 
@@ -58,8 +59,9 @@ int npdf_parse_object(npdf_parser *p, npdf_value *out);
 int npdf_parse_dictionary(npdf_parser *p, npdf_value *out);
 /* Parse an array body (after "["). `out` must be an ARRAY value. */
 int npdf_parse_array(npdf_parser *p, npdf_value *out);
-/* Parse a name (after "/"); returns malloc'd name via `out`. */
-int npdf_parse_name(npdf_parser *p, char **out);
+typedef struct { char *_Nullable _Owned __null_terminated name; } npdf_name_out;
+/* Parse a name (after "/"); returns malloc'd name via `out->name`. */
+int npdf_parse_name(npdf_parser *p, npdf_name_out *out);
 /* Parse a literal or hex string into `out` (kind STRING). */
 int npdf_parse_string(npdf_parser *p, npdf_value *out);
 /* Parse a number into `out` (kind NUMBER). */

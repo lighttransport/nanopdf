@@ -140,7 +140,7 @@ static const uint8_t kFaxWhiteRunIns[] = {
     0xff,
 };
 
-static uint32_t ccitt_next_bit(const uint8_t *src, size_t src_size,
+static uint32_t ccitt_next_bit(const uint8_t *__counted_by(src_size) src, size_t src_size,
                                uint32_t *bitpos) {
   if (*bitpos / 8 >= src_size) {
     return 0;
@@ -149,7 +149,7 @@ static uint32_t ccitt_next_bit(const uint8_t *src, size_t src_size,
   return !!(src[pos / 8] & (1 << (7 - pos % 8)));
 }
 
-static int ccitt_find_bit(const uint8_t *data, size_t data_size, int max_pos,
+static int ccitt_find_bit(const uint8_t *__counted_by(data_size) data, size_t data_size, int max_pos,
                           int start_pos, int bit) {
   if (start_pos < 0) start_pos = 0;
   if (start_pos >= max_pos) return max_pos;
@@ -172,12 +172,11 @@ static int ccitt_find_bit(const uint8_t *data, size_t data_size, int max_pos,
 
   static const int kBulkReadSize = 8;
   if (max_byte >= kBulkReadSize && byte_pos < max_byte - kBulkReadSize) {
-    uint8_t skip_block_0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint8_t skip_block_1[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    const uint8_t *skip_block = bit ? skip_block_0 : skip_block_1;
+    uint8_t skip_block[8];
+    for (int _b = 0; _b < 8; ++_b) skip_block[_b] = bit ? 0 : 0xff;
     while (byte_pos < max_byte - kBulkReadSize &&
            (size_t)(byte_pos + kBulkReadSize) <= data_size &&
-           memcmp(data + byte_pos, skip_block, kBulkReadSize) == 0) {
+           npdf_memcmp_bytes(data + byte_pos, skip_block, kBulkReadSize) == 0) {
       byte_pos += kBulkReadSize;
     }
   }
@@ -193,7 +192,7 @@ static int ccitt_find_bit(const uint8_t *data, size_t data_size, int max_pos,
   return max_pos;
 }
 
-static void ccitt_g4_find_b1b2(const uint8_t *ref, size_t ref_size, int columns,
+static void ccitt_g4_find_b1b2(const uint8_t *__counted_by(ref_size) ref, size_t ref_size, int columns,
                                int a0, int a0color, int *b1, int *b2) {
   int first_bit = (a0 < 0) ? 1
                   : ((size_t)(a0 / 8) < ref_size &&
@@ -214,7 +213,7 @@ static void ccitt_g4_find_b1b2(const uint8_t *ref, size_t ref_size, int columns,
   *b2 = ccitt_find_bit(ref, ref_size, columns, *b1 + 1, first_bit);
 }
 
-static void ccitt_fill_bits(uint8_t *dest, size_t dest_size, int columns,
+static void ccitt_fill_bits(uint8_t *__counted_by(dest_size) dest, size_t dest_size, int columns,
                             int startpos, int endpos) {
   if (startpos < 0) startpos = 0;
   if (endpos > columns) endpos = columns;
@@ -240,12 +239,13 @@ static void ccitt_fill_bits(uint8_t *dest, size_t dest_size, int columns,
     dest[last_byte] = (uint8_t)(dest[last_byte] - (1 << (7 - i)));
   }
   if (last_byte > first_byte + 1) {
-    memset(dest + first_byte + 1, 0, last_byte - first_byte - 1);
+    npdf_memset_bytes(dest + first_byte + 1, 0, last_byte - first_byte - 1);
   }
 }
 
-static int ccitt_get_run(const uint8_t *ins_array, const uint8_t *src,
-                         size_t src_size, uint32_t *bitpos) {
+static int ccitt_get_run(const uint8_t *__counted_by(ins_size) ins_array,
+                         const uint8_t *__counted_by(src_size) src,
+                         size_t src_size, size_t ins_size, uint32_t *bitpos) {
   uint32_t bitsize = (uint32_t)(src_size * 8);
   uint32_t code = 0;
   int ins_off = 0;
@@ -267,9 +267,9 @@ static int ccitt_get_run(const uint8_t *ins_array, const uint8_t *src,
   }
 }
 
-static void ccitt_g4_get_row(const uint8_t *src, size_t src_size,
-                             uint32_t *bitpos, uint8_t *dest, size_t dest_size,
-                             const uint8_t *ref, size_t ref_size, int columns) {
+static void ccitt_g4_get_row(const uint8_t *__counted_by(src_size) src, size_t src_size,
+                             uint32_t *bitpos, uint8_t *__counted_by(dest_size) dest, size_t dest_size,
+                             const uint8_t *__counted_by(ref_size) ref, size_t ref_size, int columns) {
   int a0 = -1;
   int a0color = 1;
   uint32_t bitsize = (uint32_t)(src_size * 8);
@@ -294,7 +294,9 @@ static void ccitt_g4_get_row(const uint8_t *src, size_t src_size,
         int run_len1 = 0;
         for (;;) {
           int run = ccitt_get_run(a0color ? kFaxWhiteRunIns : kFaxBlackRunIns,
-                                  src, src_size, bitpos);
+                                  src, src_size,
+                                  a0color ? sizeof(kFaxWhiteRunIns) : sizeof(kFaxBlackRunIns),
+                                  bitpos);
           if (run < 0) break;
           run_len1 += run;
           if (run < 64) break;
@@ -310,7 +312,9 @@ static void ccitt_g4_get_row(const uint8_t *src, size_t src_size,
         int run_len2 = 0;
         for (;;) {
           int run = ccitt_get_run(a0color ? kFaxBlackRunIns : kFaxWhiteRunIns,
-                                  src, src_size, bitpos);
+                                  src, src_size,
+                                  a0color ? sizeof(kFaxBlackRunIns) : sizeof(kFaxWhiteRunIns),
+                                  bitpos);
           if (run < 0) break;
           run_len2 += run;
           if (run < 64) break;
@@ -374,7 +378,7 @@ static void ccitt_g4_get_row(const uint8_t *src, size_t src_size,
   }
 }
 
-static void ccitt_skip_eol(const uint8_t *src, size_t src_size,
+static void ccitt_skip_eol(const uint8_t *__counted_by(src_size) src, size_t src_size,
                            uint32_t *bitpos) {
   uint32_t bitsize = (uint32_t)(src_size * 8);
   uint32_t startbit = *bitpos;
@@ -387,8 +391,8 @@ static void ccitt_skip_eol(const uint8_t *src, size_t src_size,
   }
 }
 
-static void ccitt_get_1d_line(const uint8_t *src, size_t src_size,
-                              uint32_t *bitpos, uint8_t *dest,
+static void ccitt_get_1d_line(const uint8_t *__counted_by(src_size) src, size_t src_size,
+                              uint32_t *bitpos, uint8_t *__counted_by(dest_size) dest,
                               size_t dest_size, int columns) {
   uint32_t bitsize = (uint32_t)(src_size * 8);
   int color = 1;
@@ -400,7 +404,9 @@ static void ccitt_get_1d_line(const uint8_t *src, size_t src_size,
     int run_len = 0;
     for (;;) {
       int run = ccitt_get_run(color ? kFaxWhiteRunIns : kFaxBlackRunIns, src,
-                              src_size, bitpos);
+                              src_size,
+                              color ? sizeof(kFaxWhiteRunIns) : sizeof(kFaxBlackRunIns),
+                              bitpos);
       if (run < 0) {
         while (*bitpos < bitsize) {
           if (ccitt_next_bit(src, src_size, bitpos)) return;
@@ -420,16 +426,16 @@ static void ccitt_get_1d_line(const uint8_t *src, size_t src_size,
   }
 }
 
-static void ccitt_invert(uint8_t *buf, size_t size) {
+static void ccitt_invert(uint8_t *__counted_by(size) buf, size_t size) {
   for (size_t i = 0; i < size; ++i) {
     buf[i] = (uint8_t)~buf[i];
   }
 }
 
-int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
+__unsafe int npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size, int width,
                       int height, int k, int end_of_line,
                       int encoded_byte_align, int black_is_1,
-                      uint8_t **out_data, size_t *out_size) {
+                      uint8_t *_Nullable _Unchecked *out_data, size_t *out_size) {
   *out_data = NULL;
   *out_size = 0;
 
@@ -440,11 +446,11 @@ int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
 
   int pitch = (width + 7) / 8;
   size_t out_len = (size_t)pitch * (size_t)height;
-  uint8_t *output = (uint8_t *)malloc(out_len);
+  uint8_t *_Owned _Nullable output = (uint8_t *)malloc(out_len);
   if (!output) {
     return 0;
   }
-  memset(output, 0, out_len);
+  npdf_memset_bytes(output, 0, out_len);
 
   uint8_t *ref_buf = (uint8_t *)malloc((size_t)pitch);
   uint8_t *scanline = (uint8_t *)malloc((size_t)pitch);
@@ -454,7 +460,7 @@ int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
     free(output);
     return 0;
   }
-  memset(ref_buf, 0xff, (size_t)pitch);
+  npdf_memset_bytes(ref_buf, 0xff, (size_t)pitch);
 
   uint32_t bitpos = 0;
   int byte_align = encoded_byte_align;
@@ -465,12 +471,12 @@ int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
     ccitt_skip_eol(src_data, src_size, &bitpos);
     if (bitpos >= bitsize) break;
 
-    memset(scanline, 0xff, (size_t)pitch);
+    npdf_memset_bytes(scanline, 0xff, (size_t)pitch);
 
     if (k < 0) {
       ccitt_g4_get_row(src_data, src_size, &bitpos, scanline, (size_t)pitch,
                        ref_buf, (size_t)pitch, width);
-      memcpy(ref_buf, scanline, (size_t)pitch);
+      npdf_memcpy_bytes(ref_buf, scanline, (size_t)pitch);
     } else if (k == 0) {
       ccitt_get_1d_line(src_data, src_size, &bitpos, scanline, (size_t)pitch,
                         width);
@@ -482,7 +488,7 @@ int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
         ccitt_g4_get_row(src_data, src_size, &bitpos, scanline, (size_t)pitch,
                          ref_buf, (size_t)pitch, width);
       }
-      memcpy(ref_buf, scanline, (size_t)pitch);
+      npdf_memcpy_bytes(ref_buf, scanline, (size_t)pitch);
     }
 
     if (end_of_line) {
@@ -510,7 +516,7 @@ int npdf_ccitt_decode(const uint8_t *src_data, size_t src_size, int width,
       ccitt_invert(scanline, (size_t)pitch);
     }
 
-    memcpy(output + (size_t)row * pitch, scanline, (size_t)pitch);
+    npdf_memcpy_bytes(output + (size_t)row * pitch, scanline, (size_t)pitch);
   }
 
   free(ref_buf);

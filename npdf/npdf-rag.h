@@ -24,32 +24,32 @@ typedef enum {
   NPDF_BLOCK_TABLE
 } npdf_block_kind;
 typedef struct {
-  char* text;
+  char* _Nullable _Owned __null_terminated text;
   npdf_rect bounds;
   double quad[8], font_size;
   uint32_t font_id, source_index;
   int vertical, unmapped;
 } npdf_layout_span;
 typedef struct {
-  char* text;
+  char* _Nullable _Owned __null_terminated text;
   npdf_rect bounds;
   npdf_block_kind kind;
-  uint32_t* span_indices;
+  uint32_t* _Nullable _Owned _Unchecked span_indices;
   size_t span_count;
   int column;
   uint32_t table_index; /* UINT32_MAX for non-table blocks */
 } npdf_layout_block;
 typedef struct {
-  char* text;
+  char* _Nullable _Owned __null_terminated text;
   npdf_rect bounds;
   uint32_t row, column, row_span, column_span;
 } npdf_table_cell;
 typedef struct {
   npdf_rect bounds;
   uint32_t rows, columns, header_rows;
-  npdf_table_cell* cells;
+  npdf_table_cell* _Nullable _Owned _Unchecked __counted_by(cell_count) cells;
   size_t cell_count;
-  char* caption;
+  char* _Nullable _Owned __null_terminated caption;
   uint32_t page_index, table_index;
   int continued;
   uint32_t previous_page, previous_table;
@@ -57,23 +57,33 @@ typedef struct {
 typedef struct {
   uint32_t page_index;
   double width, height;
-  char *raw_text, *text;
-  npdf_layout_span* spans;
+  char *_Nullable _Owned __null_terminated raw_text;
+  char *_Nullable _Owned __null_terminated text;
+  npdf_layout_span* _Nullable _Owned __counted_by(span_count) spans;
   size_t span_count;
-  npdf_layout_block* blocks;
+  npdf_layout_block* _Nullable _Owned __counted_by(block_count) blocks;
   size_t block_count;
-  npdf_table* tables;
+  npdf_table* _Nullable _Owned __counted_by(table_count) tables;
   size_t table_count;
   uint32_t unmapped_characters, warnings;
 } npdf_page_layout;
 typedef struct {
-  char *title, *author, *subject, *keywords, *creator, *producer;
-  char *creation_date, *modification_date, *language, *xmp, *info_json;
-  char document_id[65];
+  char *_Nullable _Owned __null_terminated title;
+  char *_Nullable _Owned __null_terminated author;
+  char *_Nullable _Owned __null_terminated subject;
+  char *_Nullable _Owned __null_terminated keywords;
+  char *_Nullable _Owned __null_terminated creator;
+  char *_Nullable _Owned __null_terminated producer;
+  char *_Nullable _Owned __null_terminated creation_date;
+  char *_Nullable _Owned __null_terminated modification_date;
+  char *_Nullable _Owned __null_terminated language;
+  char *_Nullable _Owned __null_terminated xmp;
+  char *_Nullable _Owned __null_terminated info_json;
+  char document_id[65] __null_terminated;
   uint32_t page_count;
-  npdf_outline_item* outline;
+  npdf_outline_item* _Nullable _Owned __counted_by(outline_count) outline;
   size_t outline_count;
-  npdf_page_label* page_labels;
+  npdf_page_label* _Nullable _Owned __counted_by(page_label_count) page_labels;
   size_t page_label_count;
 } npdf_metadata;
 typedef struct {
@@ -82,36 +92,42 @@ typedef struct {
   int detect_tables, join_visible_hyphens;
 } npdf_rag_options;
 typedef struct {
-  char *id, *document_id, *text, *section;
+  char *_Nullable _Owned __null_terminated id;
+  char *_Nullable _Owned __null_terminated document_id;
+  char *_Nullable _Owned __null_terminated text;
+  char *_Nullable _Owned __null_terminated section;
   uint32_t page_index, block_index, table_index, row_start, row_end;
   npdf_rect bounds;
   int is_table, oversized;
 } npdf_chunk;
 typedef struct npdf_rag_session npdf_rag_session;
 void npdf_rag_options_init(npdf_rag_options* options);
-int npdf_document_get_metadata(npdf_document* doc, npdf_metadata** out);
-void npdf_metadata_destroy(npdf_metadata* metadata);
+int npdf_document_get_metadata(npdf_document* doc,
+                               npdf_metadata* _Owned _Nullable *out);
+void npdf_metadata_destroy(npdf_metadata* _Owned metadata);
 int npdf_document_extract_page_layout(npdf_document* doc, uint32_t page,
-                                      const npdf_rag_options* options,
-                                      npdf_page_layout** out);
-void npdf_page_layout_destroy(npdf_page_layout* page);
+                                      const npdf_rag_options* _Nullable options,
+                                      npdf_page_layout* _Owned _Nullable *out);
+void npdf_page_layout_destroy(npdf_page_layout* _Owned page);
 /* Session borrows doc; destroy it before closing doc. Pages must be visited
  * through next_page for repeated-margin and table-continuation analysis. */
-int npdf_rag_session_create(npdf_document* doc, const npdf_rag_options* options,
-                            npdf_rag_session** out);
+int npdf_rag_session_create(npdf_document* doc,
+                            const npdf_rag_options* _Nullable options,
+                            npdf_rag_session* _Owned _Nullable *out);
 /* 1 = page returned, 0 = end of document, -1 = error. */
-int npdf_rag_next_page(npdf_rag_session* session, npdf_page_layout** out);
-void npdf_rag_session_destroy(npdf_rag_session* session);
+int npdf_rag_next_page(npdf_rag_session* session,
+                       npdf_page_layout* _Owned _Nullable *out);
+void npdf_rag_session_destroy(npdf_rag_session* _Owned session);
 int npdf_page_make_chunks(const npdf_page_layout* page,
                           const npdf_metadata* metadata,
-                          const npdf_rag_options* options, npdf_chunk** out,
-                          size_t* count);
-void npdf_chunks_destroy(npdf_chunk* chunks, size_t count);
+                          const npdf_rag_options* _Nullable options,
+                          npdf_chunk* _Owned _Nullable *out, size_t* count);
+void npdf_chunks_destroy(npdf_chunk *_Unchecked _Owned chunks, size_t count);
 /* Serialized strings are malloc-owned; release with npdf_rag_free(). */
-char* npdf_metadata_to_json(const npdf_metadata* metadata);
-char* npdf_page_layout_to_json(const npdf_page_layout* page);
-char* npdf_page_layout_to_markdown(const npdf_page_layout* page);
-char* npdf_chunk_to_json(const npdf_chunk* chunk);
+char* _Nullable _Owned __null_terminated npdf_metadata_to_json(const npdf_metadata* metadata);
+char* _Nullable _Owned __null_terminated npdf_page_layout_to_json(const npdf_page_layout* page);
+char* _Nullable _Owned __null_terminated npdf_page_layout_to_markdown(const npdf_page_layout* page);
+char* _Nullable _Owned __null_terminated npdf_chunk_to_json(const npdf_chunk* chunk);
 void npdf_rag_free(void* allocation);
 #ifdef __cplusplus
 }

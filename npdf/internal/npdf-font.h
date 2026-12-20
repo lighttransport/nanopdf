@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef NPDF_FONT_H
 #define NPDF_FONT_H
+#include "npdf-safec.h"
 #include "npdf-text-util.h"
 typedef struct {
   uint32_t code;
   unsigned len;
-  char* text;
+  char *_Nullable _Owned __null_terminated text;
 } npdf_unicode_entry;
 typedef struct {
   uint32_t lo, hi;
@@ -13,7 +14,7 @@ typedef struct {
 } npdf_codespace;
 typedef struct {
   npdf_value dictionary, widths;
-  npdf_unicode_entry* map;
+  npdf_unicode_entry *_Nullable _Owned map;
   size_t map_count, map_cap;
   npdf_codespace spaces[64];
   size_t space_count;
@@ -25,11 +26,11 @@ typedef struct {
   uint16_t generation;
 } npdf_font;
 int npdf_font_load(npdf_document* doc, const npdf_value* resources,
-                   const char* name, npdf_font* font);
+                   const char* __null_terminated name, npdf_font* font);
 void npdf_font_destroy(npdf_font* font);
 /* Returns consumed source bytes; text is borrowed or placed in scratch. */
-size_t npdf_font_decode(const npdf_font* font, const uint8_t* data, size_t size,
-                        uint32_t* code, const char** text, char scratch[8],
-                        int* unmapped);
+size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s, size_t n,
+                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[8],
+                        int* unmapped, size_t *_Nullable text_len);
 double npdf_font_width(const npdf_font* font, uint32_t code);
 #endif

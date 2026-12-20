@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "internal/npdf-safec.h"
 #include "internal/npdf-object.h"
 #include "internal/npdf-document.h"
 #include "internal/npdf-render.h"
@@ -36,15 +37,21 @@ typedef enum {
   NANOPDF_LOG_TRACE = 5
 } npdf_log_level;
 
-typedef void (*npdf_log_handler)(npdf_log_level level, const char* tag,
-                                 const char* message);
+typedef void (*npdf_log_handler)(npdf_log_level level,
+                                 const char *__null_terminated tag,
+                                 const char *__null_terminated message);
 
 npdf_log_level npdf_log_get_level(void);
 void npdf_log_set_level(npdf_log_level level);
-void npdf_log_set_handler(npdf_log_handler handler);
+void npdf_log_set_handler(npdf_log_handler _Nullable handler);
 
 /* Log at the given level; returns silently if level < current. */
-void npdf_log(npdf_log_level level, const char* tag, const char* fmt, ...);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+__unsafe void npdf_log(npdf_log_level level,
+                       const char *__null_terminated tag,
+                       const char *__null_terminated fmt, ...);
 
 #define npdf_log_error(tag, ...) \
   npdf_log(NANOPDF_LOG_ERROR, tag, __VA_ARGS__)
@@ -63,24 +70,24 @@ void npdf_log(npdf_log_level level, const char* tag, const char* fmt, ...);
 
 typedef struct npdf_stream npdf_stream;
 
-npdf_stream* npdf_stream_create(const uint8_t* data, size_t length,
-                                int swap_endian);
-void npdf_stream_destroy(npdf_stream* s);
+npdf_stream *_Owned _Nullable npdf_stream_create(const uint8_t *__counted_by(length) data,
+                                                  size_t length, int swap_endian);
+void npdf_stream_destroy(npdf_stream *_Owned _Nullable s);
 
-int npdf_stream_seek_set(npdf_stream* s, size_t offset);
-int npdf_stream_seek_cur(npdf_stream* s, int64_t offset);
+int npdf_stream_seek_set(npdf_stream *s, size_t offset);
+int npdf_stream_seek_cur(npdf_stream *s, int64_t offset);
 
-size_t npdf_stream_read(npdf_stream* s, uint8_t* dst, size_t len);
-int npdf_stream_read1(npdf_stream* s, uint8_t* ret);
-int npdf_stream_read2(npdf_stream* s, uint16_t* ret);
-int npdf_stream_read4(npdf_stream* s, uint32_t* ret);
-int npdf_stream_read8(npdf_stream* s, uint64_t* ret);
-int npdf_stream_read_float(npdf_stream* s, float* ret);
-int npdf_stream_read_double(npdf_stream* s, double* ret);
+size_t npdf_stream_read(npdf_stream *s, uint8_t *__counted_by(len) dst, size_t len);
+int npdf_stream_read1(npdf_stream *s, uint8_t *ret);
+int npdf_stream_read2(npdf_stream *s, uint16_t *ret);
+int npdf_stream_read4(npdf_stream *s, uint32_t *ret);
+int npdf_stream_read8(npdf_stream *s, uint64_t *ret);
+int npdf_stream_read_float(npdf_stream *s, float *ret);
+int npdf_stream_read_double(npdf_stream *s, double *ret);
 
-size_t npdf_stream_tell(npdf_stream* s);
-int npdf_stream_eof(npdf_stream* s);
-size_t npdf_stream_size(npdf_stream* s);
+size_t npdf_stream_tell(npdf_stream *s);
+int npdf_stream_eof(npdf_stream *s);
+size_t npdf_stream_size(npdf_stream *s);
 
 #ifdef __cplusplus
 }

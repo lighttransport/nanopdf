@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,23 +25,23 @@ typedef struct {
 } npdf_imap_entry;
 
 typedef struct {
-  npdf_imap_entry *entries;
+  npdf_imap_entry *_Nullable _Owned _Unchecked entries; /* capacity entries */
   /* Keep occupancy out of the entry.  An inline flag would round the
    * 24-byte payload up to 32 bytes on wasm32 and 64-bit native targets. */
-  unsigned char *used;
+  unsigned char *_Nullable _Owned _Unchecked used; /* capacity bytes */
   size_t count;
   size_t capacity; /* power of two */
   size_t mask;
 } npdf_imap;
 
-void npdf_imap_init(npdf_imap *m);
-void npdf_imap_destroy(npdf_imap *m);
+__unsafe void npdf_imap_init(npdf_imap *m);
+__unsafe void npdf_imap_destroy(npdf_imap *m);
 
 /* Insert or overwrite (key → v0,v1). Returns 1 on success, 0 on OOM. */
-int npdf_imap_set(npdf_imap *m, uint64_t key, uint64_t v0, uint64_t v1);
+__unsafe int npdf_imap_set(npdf_imap *m, uint64_t key, uint64_t v0, uint64_t v1);
 
 /* Lookup; returns a pointer to the entry, or NULL. */
-const npdf_imap_entry *npdf_imap_get(const npdf_imap *m, uint64_t key);
+__unsafe const npdf_imap_entry *_Nullable npdf_imap_get(const npdf_imap *m, uint64_t key);
 
 int npdf_imap_contains(const npdf_imap *m, uint64_t key);
 size_t npdf_imap_count(const npdf_imap *m);
@@ -47,8 +49,8 @@ size_t npdf_imap_count(const npdf_imap *m);
 /* Iteration over all used entries. `slot` starts at 0.
  * npdf_imap_next returns 0 once no more used entries are found. */
 int npdf_imap_first(const npdf_imap *m, size_t *slot);
-int npdf_imap_next(const npdf_imap *m, size_t *slot);
-const npdf_imap_entry *npdf_imap_entry_at(const npdf_imap *m, size_t slot);
+__unsafe int npdf_imap_next(const npdf_imap *m, size_t *slot);
+__unsafe const npdf_imap_entry *_Nullable npdf_imap_entry_at(const npdf_imap *m, size_t slot);
 
 #ifdef __cplusplus
 }

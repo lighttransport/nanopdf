@@ -27,27 +27,28 @@ typedef enum {
  * is borrowed and must outlive the context. A zero budget disables retention.
  */
 typedef struct npdf_render_context npdf_render_context;
-npdf_render_context* npdf_render_context_create(npdf_document* doc,
-                                                size_t cache_bytes);
-void npdf_render_context_destroy(npdf_render_context* context);
+npdf_render_context* _Nullable _Owned npdf_render_context_create(
+    npdf_document* doc, size_t cache_bytes);
+void npdf_render_context_destroy(npdf_render_context* _Owned context);
 size_t npdf_render_context_cache_bytes(const npdf_render_context* context);
 int npdf_render_context_page(npdf_render_context* context, uint32_t page_index,
                              double scale, uint32_t max_dimension,
-                             npdf_pixel_format format, uint8_t** out,
+                             npdf_pixel_format format, uint8_t *_Owned _Nullable *out,
                              uint32_t* width, uint32_t* height, size_t* size);
 
 int npdf_render_context_into(npdf_render_context* context,
                              const npdf_value* page, double scale,
                              npdf_pixel_format format, uint8_t* storage,
-                             size_t capacity, uint8_t** out, uint32_t* width,
+                             size_t capacity, uint8_t*_Unchecked _Nullable *out, uint32_t* width,
                              uint32_t* height, size_t* size);
 
 /* Crop coordinates are displayed page points (top-left), after rotation and
  * UserUnit. The crop is intersected with the visible page before rendering. */
 int npdf_render_context_region(npdf_render_context* context,
-                               uint32_t page_index, const double crop_xywh[4],
+                               uint32_t page_index,
+                               const double* _Nullable crop_xywh,
                                double scale, uint32_t max_dimension,
-                               npdf_pixel_format format, uint8_t** out,
+                               npdf_pixel_format format, uint8_t *_Owned _Nullable *out,
                                uint32_t* width, uint32_t* height, size_t* size);
 
 /* Rasterize a page into an 8-bit RGB framebuffer (width*height*3 bytes).
@@ -55,14 +56,14 @@ int npdf_render_context_region(npdf_render_context* context,
  * (1.0 = 1 pixel per point; 1.5 gives a 150%-sized image). `out` is malloc'd
  * (free() it). */
 int npdf_page_render(npdf_document* doc, const npdf_value* page_dict,
-                     double scale, uint8_t** out, uint32_t* out_width,
+                     double scale, uint8_t *_Owned _Nullable *out, uint32_t* out_width,
                      uint32_t* out_height, size_t* out_size);
 
 /* Format-selectable renderer. RGBA output is straight-alpha with an opaque
  * white page background and is laid out exactly as HTML ImageData expects.
  * This avoids a full-frame RGB-to-RGBA conversion in WebAssembly callers. */
 int npdf_page_render_ex(npdf_document* doc, const npdf_value* page_dict,
-                        double scale, npdf_pixel_format format, uint8_t** out,
+                        double scale, npdf_pixel_format format, uint8_t *_Owned _Nullable *out,
                         uint32_t* out_width, uint32_t* out_height,
                         size_t* out_size);
 
@@ -73,7 +74,7 @@ int npdf_page_render_ex(npdf_document* doc, const npdf_value* page_dict,
 int npdf_page_render_into_ex(npdf_document* doc, const npdf_value* page_dict,
                              double scale, npdf_pixel_format format,
                              uint8_t* buffer, size_t buffer_capacity,
-                             uint8_t** out, uint32_t* out_width,
+                             uint8_t*_Unchecked _Nullable *out, uint32_t* out_width,
                              uint32_t* out_height, size_t* out_size);
 
 #ifdef __cplusplus

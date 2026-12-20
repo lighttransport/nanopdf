@@ -50,10 +50,11 @@ static int c11_count_pages(npdf_document *doc, npdf_value *node, uint32_t *count
   if (!kids || kids->kind != NPDF_VALUE_ARRAY) return 0;
   size_t n = npdf_value_array_length(kids);
   for (size_t i = 0; i < n; ++i) {
-    const npdf_value *k = npdf_value_array_get((npdf_value *)kids, i);
+    const npdf_value *k = npdf_value_array_get_const(kids, i);
     if (!k || k->kind != NPDF_VALUE_REFERENCE) continue;
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, k->as.ref.object_number, k->as.ref.generation);
+    npdf_resolved_object ro;
+    npdf_document_load_object(
+        doc, k->ref.object_number, k->ref.generation, &ro);
     if (!ro.success) { npdf_resolved_object_destroy(&ro); continue; }
     if (ro.value.kind == NPDF_VALUE_DICT) {
       c11_count_pages(doc, &ro.value, count, depth + 1);
@@ -64,10 +65,13 @@ static int c11_count_pages(npdf_document *doc, npdf_value *node, uint32_t *count
 }
 
 static int c11_run(const uint8_t *data, size_t size, uint32_t *pages) {
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(data, size, &doc)) return 0;
+  if (!npdf_document_open(data, size, &_doc_out)) return 0;
+  doc = _doc_out.doc;
   uint32_t root = npdf_document_root_object(doc);
-  npdf_resolved_object root_obj = npdf_document_load_object(doc, root, 0);
+  npdf_resolved_object root_obj;
+  npdf_document_load_object(doc, root, 0, &root_obj);
   if (!root_obj.success || root_obj.value.kind != NPDF_VALUE_DICT) {
     npdf_resolved_object_destroy(&root_obj);
     npdf_document_close(doc);
@@ -75,8 +79,8 @@ static int c11_run(const uint8_t *data, size_t size, uint32_t *pages) {
   }
   const npdf_value *pv = npdf_value_dict_get_const(&root_obj.value, "Pages");
   if (pv && pv->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object pages_obj =
-        npdf_document_load_object(doc, pv->as.ref.object_number, 0);
+    npdf_resolved_object pages_obj;
+    npdf_document_load_object(doc, pv->ref.object_number, 0, &pages_obj);
     if (pages_obj.success && pages_obj.value.kind == NPDF_VALUE_DICT) {
       *pages = 0;
       c11_count_pages(doc, &pages_obj.value, pages, 0);

@@ -22,9 +22,10 @@ typedef struct npdf_function npdf_function;
 
 /* Parse a function object (stream or dict). Returns NULL on failure.
  * The returned object is owned by the caller (npdf_function_destroy). */
-npdf_function *npdf_function_parse(npdf_document *doc, const npdf_value *fn);
+npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nullable doc,
+                                            const npdf_value *fn);
 
-void npdf_function_destroy(npdf_function *fn);
+void npdf_function_destroy(npdf_function *_Owned fn);
 
 /* Number of input / output components. */
 int npdf_function_input_count(const npdf_function *fn);

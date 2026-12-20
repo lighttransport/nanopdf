@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
 #include "npdf-object.h"
 
 #ifdef __cplusplus
@@ -49,35 +50,35 @@ struct npdf_color_space {
   double lab_range[4]; /* amin, amax, bmin, bmax */
 
   /* Indexed */
-  npdf_color_space *indexed_base; /* owned (NULL = DeviceRGB) */
+  npdf_color_space *_Nullable _Owned indexed_base; /* owned (NULL = DeviceRGB) */
   int hival;
-  uint8_t *lookup; /* owned, (hival+1)*base_n bytes */
+  uint8_t *_Nullable _Owned __counted_by(lookup_size) lookup; /* owned, (hival+1)*base_n bytes */
   size_t lookup_size;
   int base_n;
 
   /* Separation / DeviceN */
-  npdf_color_space *alt; /* owned alternate space */
-  struct npdf_function *tint; /* owned tint transform (NULL = identity) */
+  npdf_color_space *_Nullable _Owned alt; /* owned alternate space */
+  struct npdf_function *_Nullable _Owned tint; /* owned tint transform (NULL = identity) */
   int n_seps;
 
   /* ICCBased */
-  npdf_color_space *icc_alt; /* owned alternate */
+  npdf_color_space *_Nullable _Owned icc_alt; /* owned alternate */
 };
 
 /* Resolve a color space object into an owned npdf_color_space. `resources`
  * (may be NULL) is consulted for named color spaces. Returns NULL on failure.
  * The caller owns the result and must free it with npdf_color_space_destroy. */
-npdf_color_space *npdf_color_resolve(npdf_document *doc,
+npdf_color_space *_Owned _Nullable npdf_color_resolve(npdf_document *_Nullable doc,
                                      const npdf_value *cs_obj,
-                                     const npdf_value *resources);
+                                     const npdf_value *_Nullable resources);
 
 /* Convenience: resolve a standard name (DeviceGray/RGB/CMYK/Pattern). */
-npdf_color_space *npdf_color_resolve_name(npdf_document *doc, const char *name);
+npdf_color_space *_Owned _Nullable npdf_color_resolve_name(npdf_document *_Nullable doc, const char *name);
 
-void npdf_color_space_destroy(npdf_color_space *cs);
+void npdf_color_space_destroy(npdf_color_space *_Owned cs);
 
 /* Convert `n` component values in `cs` to 0..1 sRGB, written to *r,*g,*b. */
-void npdf_color_to_rgb(const npdf_color_space *cs, const double *comps, int n,
+void npdf_color_to_rgb(const npdf_color_space *cs, const double *__counted_by(n) comps, int n,
                        double *r, double *g, double *b);
 
 #ifdef __cplusplus

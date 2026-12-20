@@ -176,7 +176,7 @@ void nanopdf_jpx_header_init(nanopdf_jpx_header* header) {
   if (!header) {
     return;
   }
-  memset(header, 0, sizeof(*header));
+  npdf_memset_bytes(header, 0, sizeof(*header));
   header->cod.progression_order = NANOPDF_JPX_PROGRESSION_LRCP;
   header->cod.num_layers = 1;
   header->cod.num_decomp_levels = 5;
@@ -190,7 +190,7 @@ static void jpx_cod_params_destroy(nanopdf_context* context, nanopdf_jpx_cod_par
     return;
   }
   nanopdf__allocator_free(&context->allocator, cod->precinct_sizes);
-  memset(cod, 0, sizeof(*cod));
+  npdf_memset_bytes(cod, 0, sizeof(*cod));
 }
 
 static void jpx_qcd_params_destroy(nanopdf_context* context, nanopdf_jpx_qcd_params* qcd) {
@@ -198,7 +198,7 @@ static void jpx_qcd_params_destroy(nanopdf_context* context, nanopdf_jpx_qcd_par
     return;
   }
   nanopdf__allocator_free(&context->allocator, qcd->step_sizes);
-  memset(qcd, 0, sizeof(*qcd));
+  npdf_memset_bytes(qcd, 0, sizeof(*qcd));
 }
 
 static void jpx_indexed_data_array_destroy(
@@ -440,13 +440,13 @@ static int nanopdf_jpx_parse_siz(
       !header->component_rgn || !header->has_component_rgn) {
     return 0;
   }
-  memset(header->siz.components, 0, sizeof(nanopdf_jpx_component) * component_count);
-  memset(header->component_cod, 0, sizeof(nanopdf_jpx_cod_params) * component_count);
-  memset(header->has_component_cod, 0, component_count);
-  memset(header->component_qcd, 0, sizeof(nanopdf_jpx_qcd_params) * component_count);
-  memset(header->has_component_qcd, 0, component_count);
-  memset(header->component_rgn, 0, sizeof(nanopdf_jpx_rgn_params) * component_count);
-  memset(header->has_component_rgn, 0, component_count);
+  npdf_memset_bytes(header->siz.components, 0, sizeof(nanopdf_jpx_component) * component_count);
+  npdf_memset_bytes(header->component_cod, 0, sizeof(nanopdf_jpx_cod_params) * component_count);
+  npdf_memset_bytes(header->has_component_cod, 0, component_count);
+  npdf_memset_bytes(header->component_qcd, 0, sizeof(nanopdf_jpx_qcd_params) * component_count);
+  npdf_memset_bytes(header->has_component_qcd, 0, component_count);
+  npdf_memset_bytes(header->component_rgn, 0, sizeof(nanopdf_jpx_rgn_params) * component_count);
+  npdf_memset_bytes(header->has_component_rgn, 0, component_count);
   header->siz.num_components = component_count;
   for (i = 0; i < component_count; ++i) {
     uint8_t ssiz = (uint8_t)nanopdf_jpx_bit_reader_read_bits(reader, 8);
@@ -737,7 +737,7 @@ static int nanopdf_jpx_parse_poc(
     return 0;
   }
   header->poc_entries = entries;
-  memset(
+  npdf_memset_bytes(
       header->poc_entries + header->poc_entry_count,
       0,
       sizeof(nanopdf_jpx_poc_entry) * entry_count);
@@ -816,7 +816,7 @@ static int nanopdf_jpx_parse_com(
   }
   header->comments = comments;
   comment = &header->comments[header->comment_count];
-  memset(comment, 0, sizeof(*comment));
+  npdf_memset_bytes(comment, 0, sizeof(*comment));
   comment->registration = (uint16_t)nanopdf_jpx_bit_reader_read_bits(reader, 16);
   payload_size = (size_t)length - 4u;
   if (payload_size > 0u) {
@@ -855,7 +855,7 @@ static int nanopdf_jpx_parse_indexed_data(
   }
   *out_values = values;
   value = &(*out_values)[*out_count];
-  memset(value, 0, sizeof(*value));
+  npdf_memset_bytes(value, 0, sizeof(*value));
   value->index = (uint8_t)nanopdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 3u;
   if (payload_size > 0u) {
@@ -894,7 +894,7 @@ static int nanopdf_jpx_parse_packet_lengths(
   }
   *out_values = values;
   marker = &(*out_values)[*out_count];
-  memset(marker, 0, sizeof(*marker));
+  npdf_memset_bytes(marker, 0, sizeof(*marker));
   marker->index = (uint8_t)nanopdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 3u;
   while (consumed < payload_size) {
@@ -931,7 +931,7 @@ static int nanopdf_jpx_parse_packet_lengths(
 
 fail:
   nanopdf__allocator_free(&context->allocator, marker->lengths);
-  memset(marker, 0, sizeof(*marker));
+  npdf_memset_bytes(marker, 0, sizeof(*marker));
   return 0;
 }
 
@@ -956,7 +956,7 @@ static int nanopdf_jpx_parse_tlm(
   }
   header->tlm_markers = values;
   marker = &header->tlm_markers[header->tlm_marker_count];
-  memset(marker, 0, sizeof(*marker));
+  npdf_memset_bytes(marker, 0, sizeof(*marker));
   marker->index = (uint8_t)nanopdf_jpx_bit_reader_read_bits(reader, 8);
   marker->style = (uint8_t)nanopdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 4u;
@@ -1173,8 +1173,8 @@ void nanopdf_jpx_mq_decoder_reset(nanopdf_jpx_mq_decoder* decoder) {
   if (!decoder) {
     return;
   }
-  memset(decoder->cx_states, 0, sizeof(decoder->cx_states));
-  memset(decoder->cx_mps, 0, sizeof(decoder->cx_mps));
+  npdf_memset_bytes(decoder->cx_states, 0, sizeof(decoder->cx_states));
+  npdf_memset_bytes(decoder->cx_mps, 0, sizeof(decoder->cx_mps));
   decoder->cx_states[17] = 3;
   decoder->cx_states[18] = 46;
 }
@@ -1210,7 +1210,7 @@ void nanopdf_jpx_mq_decoder_init(
   if (!decoder) {
     return;
   }
-  memset(decoder, 0, sizeof(*decoder));
+  npdf_memset_bytes(decoder, 0, sizeof(*decoder));
   decoder->data = data;
   decoder->size = size;
   nanopdf_jpx_mq_decoder_reset(decoder);
@@ -1297,7 +1297,7 @@ void nanopdf_jpx_tag_tree_init(nanopdf_jpx_tag_tree* tree) {
   if (!tree) {
     return;
   }
-  memset(tree, 0, sizeof(*tree));
+  npdf_memset_bytes(tree, 0, sizeof(*tree));
 }
 
 void nanopdf_jpx_tag_tree_destroy(nanopdf_context* context, nanopdf_jpx_tag_tree* tree) {
@@ -1343,7 +1343,7 @@ int nanopdf_jpx_tag_tree_build(
   if (!tree->levels) {
     return 0;
   }
-  memset(tree->levels, 0, sizeof(nanopdf_jpx_tag_tree_level) * level_count);
+  npdf_memset_bytes(tree->levels, 0, sizeof(nanopdf_jpx_tag_tree_level) * level_count);
   tree->width = width;
   tree->height = height;
   tree->level_count = level_count;
@@ -1361,7 +1361,7 @@ int nanopdf_jpx_tag_tree_build(
       nanopdf_jpx_tag_tree_destroy(context, tree);
       return 0;
     }
-    memset(tree->levels[level_index].nodes, 0,
+    npdf_memset_bytes(tree->levels[level_index].nodes, 0,
            sizeof(nanopdf_jpx_tag_tree_node) * node_count);
     if (level_width == 1 && level_height == 1) {
       break;
@@ -2064,7 +2064,7 @@ void nanopdf_jpx_codeblock_init(nanopdf_jpx_codeblock* codeblock) {
   if (!codeblock) {
     return;
   }
-  memset(codeblock, 0, sizeof(*codeblock));
+  npdf_memset_bytes(codeblock, 0, sizeof(*codeblock));
   codeblock->num_len_bits = 3;
 }
 
@@ -2130,7 +2130,7 @@ static int jpx_codeblock_append_data(
   if (!storage) {
     return 0;
   }
-  memcpy(storage + codeblock->owned_data_size, data, data_size);
+  npdf_memcpy_bytes(storage + codeblock->owned_data_size, data, data_size);
   codeblock->owned_data = storage;
   codeblock->owned_data_size += data_size;
   codeblock->data = codeblock->owned_data;
@@ -2328,8 +2328,8 @@ int nanopdf_jpx_decode_codeblock(
     codeblock->coeff_count = 0;
     return 0;
   }
-  memset(codeblock->coeffs, 0, sizeof(int32_t) * coeff_count);
-  memset(state, 0, coeff_count);
+  npdf_memset_bytes(codeblock->coeffs, 0, sizeof(int32_t) * coeff_count);
+  npdf_memset_bytes(state, 0, coeff_count);
   codeblock->coeff_count = coeff_count;
 
   nanopdf_jpx_mq_decoder_init(&mq, codeblock->data, codeblock->data_size);
@@ -2369,7 +2369,7 @@ void nanopdf_jpx_tile_component_init(nanopdf_jpx_tile_component* tile_component)
   if (!tile_component) {
     return;
   }
-  memset(tile_component, 0, sizeof(*tile_component));
+  npdf_memset_bytes(tile_component, 0, sizeof(*tile_component));
 }
 
 void nanopdf_jpx_tile_component_destroy(
@@ -2470,8 +2470,8 @@ int nanopdf_jpx_build_tile_component(
     nanopdf_jpx_tile_component_destroy(context, tile_component);
     return 0;
   }
-  memset(tile_component->coeffs, 0, sizeof(int32_t) * tile_component->coeff_count);
-  memset(
+  npdf_memset_bytes(tile_component->coeffs, 0, sizeof(int32_t) * tile_component->coeff_count);
+  npdf_memset_bytes(
       tile_component->res_levels,
       0,
       sizeof(nanopdf_jpx_res_level) * tile_component->res_level_count);
@@ -2503,7 +2503,7 @@ int nanopdf_jpx_build_tile_component(
       nanopdf_jpx_tile_component_destroy(context, tile_component);
       return 0;
     }
-    memset(res->subbands, 0, sizeof(nanopdf_jpx_subband) * res->subband_count);
+    npdf_memset_bytes(res->subbands, 0, sizeof(nanopdf_jpx_subband) * res->subband_count);
     if (r == 0) {
       nanopdf_jpx_subband* sb = &res->subbands[0];
       sb->type = NANOPDF_JPX_SUBBAND_LL;
@@ -2579,7 +2579,7 @@ int nanopdf_jpx_parse_tile_part_header(
     return 0;
   }
   psot = nanopdf_jpx_read_be32_at(codestream + offset + 6u);
-  memset(out_header, 0, sizeof(*out_header));
+  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
   out_header->tile_index = nanopdf_jpx_read_be16_at(codestream + offset + 4u);
   out_header->tile_part_length = psot;
   out_header->tile_part_index = codestream[offset + 10u];

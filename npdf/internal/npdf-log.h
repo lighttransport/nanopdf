@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,16 +22,23 @@ typedef enum {
   NANOPDF_LOG_TRACE = 5
 } npdf_log_level;
 
-typedef void (*npdf_log_handler)(npdf_log_level level, const char* tag,
-                                 const char* message);
+typedef void (*npdf_log_handler)(npdf_log_level level,
+                                 const char *__null_terminated tag,
+                                 const char *__null_terminated message);
 
 npdf_log_level npdf_log_get_level(void);
 void npdf_log_set_level(npdf_log_level level);
-void npdf_log_set_handler(npdf_log_handler handler);
-npdf_log_level npdf_log_level_from_string(const char* str);
+void npdf_log_set_handler(npdf_log_handler _Nullable handler);
+npdf_log_level npdf_log_level_from_string(
+    const char *__null_terminated _Nullable str);
 
 /* Log at the given level; returns silently if level < current. */
-void npdf_log(npdf_log_level level, const char* tag, const char* fmt, ...);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+__unsafe void npdf_log(npdf_log_level level,
+                       const char *__null_terminated tag,
+                       const char *__null_terminated fmt, ...);
 
 #define npdf_log_error(tag, ...) \
   npdf_log(NANOPDF_LOG_ERROR, tag, __VA_ARGS__)

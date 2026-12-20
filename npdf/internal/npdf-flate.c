@@ -31,13 +31,13 @@
 
 struct npdf_flate_context {
 #if defined(NANOPDF_USE_LIBDEFLATE)
-  struct libdeflate_decompressor *decompressor;
+  struct libdeflate_decompressor *_Nullable decompressor;
 #else
   int unused;
 #endif
 };
 
-npdf_flate_context *npdf_flate_context_create(void) {
+npdf_flate_context *_Nullable npdf_flate_context_create(void) {
 #if defined(NANOPDF_USE_LIBDEFLATE)
   npdf_flate_context *context =
       (npdf_flate_context *)calloc(1, sizeof(npdf_flate_context));
@@ -53,7 +53,7 @@ npdf_flate_context *npdf_flate_context_create(void) {
 #endif
 }
 
-void npdf_flate_context_destroy(npdf_flate_context *context) {
+__unsafe void npdf_flate_context_destroy(npdf_flate_context *_Nullable context) {
   if (!context) return;
 #if defined(NANOPDF_USE_LIBDEFLATE)
   libdeflate_free_decompressor(context->decompressor);
@@ -61,15 +61,15 @@ void npdf_flate_context_destroy(npdf_flate_context *context) {
   free(context);
 }
 
-int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
-                                         const uint8_t *data, size_t size,
-                                         size_t expected_output_size,
-                                         uint8_t **out, size_t *out_size) {
-  if (!data || !out || !out_size) {
+__unsafe int npdf_flate_inflate_with_context_hint(npdf_flate_context *_Nullable context,
+                                                  const uint8_t *__counted_by(size) data, size_t size,
+                                                  size_t expected_output_size,
+                                                  npdf_flate_out *out) {
+  if (!data || !out) {
     return 0;
   }
-  *out = NULL;
-  *out_size = 0;
+  out->data = NULL;
+  out->size = 0;
 
   if (size == 0) {
     return 0;
@@ -77,18 +77,10 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
 
   if (size > UINT_MAX) return 0;
 
-  /* Grow a single streaming inflate operation. The former mz_uncompress loop
-   * restarted decompression from byte zero whenever its output guess was too
-   * small, which is especially costly for highly-compressed PDF streams. */
   size_t capacity;
   if (!npdf_size_mul(size, 2, &capacity)) {
     return 0;
   }
-  /* Most PDF graphics exporters emit thousands of self-contained Form
-   * streams around 90 compressed bytes / 100 decoded bytes. A 4 KiB minimum
-   * makes every one churn a needlessly large allocator bucket. Keep a small
-   * but useful floor for tiny streams; uncommon high-ratio data still follows
-   * the same bounded growth loop. */
   size_t minimum_capacity = size < 256 ? 256 : 4096;
   if (capacity < minimum_capacity) {
     capacity = minimum_capacity;
@@ -96,11 +88,6 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
   if (capacity > NPDF_FLATE_MAX_DECODED_SIZE) {
     capacity = NPDF_FLATE_MAX_DECODED_SIZE;
   }
-  /* Image dimensions and predictor parameters often describe the exact raw
-   * byte count. Starting there avoids repeatedly rebuilding DEFLATE tables for
-   * very small, highly-compressed masks. Treat it only as a bounded hint: an
-   * underestimated stream still grows normally and an oversized value is
-   * ignored rather than weakening the allocation cap. */
   if (expected_output_size > capacity &&
       expected_output_size <= NPDF_FLATE_MAX_DECODED_SIZE) {
     capacity = expected_output_size;
@@ -110,9 +97,6 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
   if (!buffer) return 0;
 
 #if defined(NANOPDF_USE_LIBDEFLATE)
-  /* Full-buffer decoding avoids the per-byte streaming state overhead on the
-   * large content and image streams that dominate browser rasterization. Keep
-   * the lenient streaming implementation below as a compatibility fallback. */
   struct libdeflate_decompressor *decompressor =
       context ? context->decompressor : libdeflate_alloc_decompressor();
   int owns_decompressor = context == NULL;
@@ -131,8 +115,8 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
           uint8_t *smaller = (uint8_t *)realloc(buffer, produced);
           if (smaller) buffer = smaller;
         }
-        *out = buffer;
-        *out_size = produced;
+        out->data = buffer;
+        out->size = produced;
         return 1;
       }
       if (rc != LIBDEFLATE_INSUFFICIENT_SPACE ||
@@ -153,7 +137,7 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
 #endif
 
   mz_stream stream;
-  memset(&stream, 0, sizeof(stream));
+  npdf_memset_bytes(&stream, 0, sizeof(stream));
   stream.next_in = (unsigned char *)data;
   stream.avail_in = (unsigned int)size;
   if (mz_inflateInit(&stream) != MZ_OK) {
@@ -166,7 +150,8 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
     mz_ulong previous_in = stream.total_in;
     mz_ulong previous_out = stream.total_out;
     size_t produced = (size_t)stream.total_out;
-    stream.next_out = buffer + produced;
+    uint8_t *bufp = NPDF_VIEW(uint8_t *, buffer, capacity);
+    stream.next_out = (unsigned char *)(bufp + produced);
     stream.avail_out = (unsigned int)(capacity - produced);
     int flush = stream.avail_in == 0 ? MZ_FINISH : MZ_NO_FLUSH;
     int rc = mz_inflate(&stream, flush);
@@ -187,8 +172,6 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
       capacity = grown;
       continue;
     }
-    /* NO_FLUSH may consume the final input bytes while retaining a small
-     * dictionary tail. One MZ_FINISH iteration drains that tail. */
     if (flush == MZ_NO_FLUSH && stream.avail_in == 0) continue;
     if (stream.total_in == previous_in && stream.total_out == previous_out) break;
   }
@@ -203,28 +186,24 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *context,
     free(buffer);
     buffer = (uint8_t *)malloc(1);
     if (!buffer) return 0;
-    capacity = 1;
   }
 
-  /* Give back a substantially overestimated tail without making failure to
-   * shrink fatal—the decoded prefix remains valid either way. */
   if (produced > 0 && capacity - produced >= 1024 * 1024) {
     uint8_t *smaller = (uint8_t *)realloc(buffer, produced);
     if (smaller) buffer = smaller;
   }
-  *out = buffer;
-  *out_size = produced;
+  out->data = buffer;
+  out->size = produced;
   return 1;
 }
 
-int npdf_flate_inflate_with_context(npdf_flate_context *context,
-                                    const uint8_t *data, size_t size,
-                                    uint8_t **out, size_t *out_size) {
-  return npdf_flate_inflate_with_context_hint(context, data, size, 0, out,
-                                               out_size);
+int npdf_flate_inflate_with_context(npdf_flate_context *_Nullable context,
+                                    const uint8_t *__counted_by(size) data, size_t size,
+                                    npdf_flate_out *out) {
+  return npdf_flate_inflate_with_context_hint(context, data, size, 0, out);
 }
 
-int npdf_flate_inflate(const uint8_t *data, size_t size, uint8_t **out,
-                       size_t *out_size) {
-  return npdf_flate_inflate_with_context(NULL, data, size, out, out_size);
+int npdf_flate_inflate(const uint8_t *__counted_by(size) data, size_t size,
+                       npdf_flate_out *out) {
+  return npdf_flate_inflate_with_context(NULL, data, size, out);
 }

@@ -97,13 +97,15 @@ static double bigram_jaccard(const char *a, const char *b) {
 /* --- C11 side --- */
 
 static char *extract_c11(const uint8_t *data, size_t size, uint32_t page) {
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(data, size, &doc)) return NULL;
+  if (!npdf_document_open(data, size, &_doc_out)) return NULL;
+  doc = _doc_out.doc;
   if (npdf_document_is_encrypted(doc)) {
     npdf_document_close(doc);
     return NULL;
   }
-  char *text = NULL;
+  char *_Owned _Nullable text = NULL;
   size_t len = 0;
   npdf_document_extract_page_text(doc, page, &text, &len);
   npdf_document_close(doc);
@@ -123,7 +125,7 @@ static char *extract_cpp(const uint8_t *data, size_t size, uint32_t page) {
     nanopdf_context_destroy(ctx);
     return NULL;
   }
-  char *text = NULL;
+  char *_Owned _Nullable text = NULL;
   if (nanopdf_page_extract_text(doc, page, &text) != NANOPDF_STATUS_OK) {
     text = NULL;
   }

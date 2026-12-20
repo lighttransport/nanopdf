@@ -4,6 +4,7 @@
  */
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "npdf-analysis.h"
@@ -12,7 +13,7 @@
 
 typedef struct {
   double ctm[6], size, spacing, word, hscale, leading, rise;
-  npdf_font* font;
+  npdf_font* _Nullable _Unchecked font;
 } text_graphics;
 typedef struct {
   npdf_font font;
@@ -22,42 +23,84 @@ typedef struct {
   char name[64];
 } font_slot;
 typedef struct {
-  npdf_document* doc;
-  npdf_text_page_data* out;
+  npdf_document* _Unchecked doc;
+  npdf_text_page_data* _Unchecked out;
   text_graphics gs, stack[64];
   unsigned stack_count;
   double tm[6], tlm[6];
-  font_slot* fonts[256];
+  font_slot* _Unchecked fonts[256];
   size_t font_count;
   uint64_t scope, next_scope;
   struct {
     size_t first;
-    char* text;
+    char* _Nullable _Unchecked text;
   } marked[64];
   size_t marked_count;
   size_t operations;
   int failed;
 } text_context;
-static int grow(void** data, size_t* cap, size_t count, size_t elem) {
-  if (count < *cap) return 1;
+/* Returns the (possibly reallocated) buffer, or NULL on failure. The caller
+ * assigns it back, which keeps the pointer typed at the call site instead of
+ * passing a void** out parameter. */
+__unsafe static void *_Nullable grow(void *_Nullable data, size_t *cap,
+                                      size_t count, size_t elem) {
+  if (count < *cap) return data;
   size_t next = *cap ? *cap * 2 : 64;
-  if (next < *cap || next > SIZE_MAX / elem) return 0;
-  void* p = realloc(*data, next * elem);
-  if (!p) return 0;
-  *data = p;
+  if (next < *cap || next > SIZE_MAX / elem) return NULL;
+  void *p = realloc(data, next * elem);
+  if (!p) return NULL;
   *cap = next;
+  return p;
+}
+
+static int npdf_tag_eq(const char *_Nullable __null_terminated opv, size_t len,
+                              const char *__null_terminated lit, size_t litlen) {
+  if (!opv || len != litlen) return 0;
+  const char *__bidi_indexable op = __null_terminated_to_indexable(opv);
+  const char *__bidi_indexable l = __null_terminated_to_indexable(lit);
+  for (size_t i = 0; i < len; ++i) if (op[i] != l[i]) return 0;
   return 1;
 }
-static npdf_font* font_for(text_context* c, const npdf_value* res,
+
+__unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
+  return NPDF_VIEW(char *, b->data, b->capacity ? b->capacity : 1);
+}
+
+__unsafe static npdf_value *__bidi_indexable npdf_array_items(npdf_value *v) {
+  return NPDF_VIEW(npdf_value *, v->array.items,
+                                       v->array.capacity ? v->array.capacity : 1);
+}
+
+__unsafe static npdf_content_element *__bidi_indexable npdf_ctok_elements(
+    npdf_content_token *t) {
+  return NPDF_VIEW(npdf_content_element *, t->elements,
+                                       t->elem_cap ? t->elem_cap : 1);
+}
+
+__unsafe static npdf_text_glyph *__bidi_indexable npdf_glyphs(
+    npdf_text_page_data *d) {
+  return NPDF_VIEW(npdf_text_glyph *, d->glyphs,
+                                       d->capacity ? d->capacity : 1);
+}
+__unsafe static npdf_rule *__bidi_indexable npdf_rules_view(npdf_rule *p,
+                                                            size_t n) {
+  return NPDF_VIEW(npdf_rule *, p, n ? n : 1);
+}
+
+__unsafe static npdf_rule *__bidi_indexable npdf_rules(npdf_text_page_data *d) {
+  return NPDF_VIEW(npdf_rule *, d->rules,
+                                       d->rule_capacity ? d->rule_capacity : 1);
+}
+__unsafe static npdf_font* font_for(text_context* c, const npdf_value* res,
                            const char* name) {
   npdf_value fs;
   npdf_value_init(&fs);
   npdf_resolve_copy(c->doc, npdf_value_dict_get_const(res, "Font"), &fs);
   const npdf_value* v = npdf_value_dict_get_const(&fs, name);
   uint32_t id =
-      v && v->kind == NPDF_VALUE_REFERENCE ? v->as.ref.object_number : 0;
+      v && v->kind == NPDF_VALUE_REFERENCE ? v->ref.object_number : 0;
   uint16_t gen =
-      v && v->kind == NPDF_VALUE_REFERENCE ? v->as.ref.generation : 0;
+      v && v->kind == NPDF_VALUE_REFERENCE ? v->ref.generation : 0;
   for (size_t i = 0; i < c->font_count; i++) {
     font_slot* s = c->fonts[i];
     if ((id && s->id == id && s->gen == gen) ||
@@ -84,15 +127,14 @@ static npdf_font* font_for(text_context* c, const npdf_value* res,
   s->id = id;
   s->gen = gen;
   s->scope = c->scope;
-  size_t name_length = strlen(name);
-  if (name_length > 63) name_length = 63;
-  memcpy(s->name, name, name_length);
-  s->name[name_length] = 0;
+  snprintf(s->name, sizeof(s->name), "%.63s", name);
   c->fonts[c->font_count++] = s;
   return &s->font;
 }
 static void shift_text(text_context* c, double distance) {
-  if (c->gs.font && c->gs.font->vertical) {
+  int vertical = 0;
+  __unsafe { vertical = c->gs.font && c->gs.font->vertical; }
+  if (vertical) {
     c->tm[4] += c->tm[2] * distance;
     c->tm[5] += c->tm[3] * distance;
   } else {
@@ -103,17 +145,18 @@ static void shift_text(text_context* c, double distance) {
 static void next_line(text_context* c, double tx, double ty) {
   c->tlm[4] += c->tlm[0] * tx + c->tlm[2] * ty;
   c->tlm[5] += c->tlm[1] * tx + c->tlm[3] * ty;
-  memcpy(c->tm, c->tlm, sizeof(c->tm));
+  npdf_memcpy_bytes(c->tm, c->tlm, sizeof(c->tm));
 }
-static int show(text_context* c, const uint8_t* s, size_t n) {
+__unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size_t n) {
   if (!c->gs.font) return 1;
   for (size_t i = 0; i < n;) {
     uint32_t code = 0;
     char scratch[8];
-    const char* text;
+    const char* _Nullable _Unchecked text = NULL;
     int unmapped = 0;
+    size_t text_len = 0;
     size_t consumed = npdf_font_decode(c->gs.font, s + i, n - i, &code, &text,
-                                       scratch, &unmapped);
+                                       scratch, &unmapped, &text_len);
     if (!consumed) return 0;
     i += consumed;
     double width = npdf_font_width(c->gs.font, code) / 1000 * c->gs.size;
@@ -122,17 +165,19 @@ static int show(text_context* c, const uint8_t* s, size_t n) {
                      c->gs.hscale;
     if (c->gs.font->vertical) advance = -c->gs.size - c->gs.spacing;
     if (c->out->count >= 4000000 ||
-        !grow((void**)&c->out->glyphs, &c->out->capacity, c->out->count,
-              sizeof(npdf_text_glyph)))
+        !(c->out->glyphs = (npdf_text_glyph *)grow(
+              c->out->glyphs, &c->out->capacity, c->out->count,
+              sizeof(npdf_text_glyph))))
       return 0;
-    npdf_text_glyph* g = &c->out->glyphs[c->out->count];
-    memset(g, 0, sizeof(*g));
-    size_t z = strlen(text);
+    npdf_text_glyph* g = &npdf_glyphs(c->out)[c->out->count];
+    npdf_memset_bytes(g, 0, sizeof(*g));
+    size_t z = text_len;
     g->text = malloc(z + 1);
     if (!g->text) return 0;
-    memcpy(g->text, text, z + 1);
+    npdf_memcpy_bytes(NPDF_VIEW(char *, g->text, z + 1),
+                      NPDF_VIEW(const char *, text, z + 1), z + 1);
     double m[6];
-    memcpy(m, c->gs.ctm, sizeof(m));
+    npdf_memcpy_bytes(m, c->gs.ctm, sizeof(m));
     npdf_matrix_concat(m, c->tm);
     npdf_matrix_point(m, 0, c->gs.rise, &g->x, &g->y);
     double asc = c->gs.font->ascent / 1000 * c->gs.size,
@@ -159,48 +204,49 @@ static int show(text_context* c, const uint8_t* s, size_t n) {
   }
   return 1;
 }
-static int add_rule(text_context* c, double x0, double y0, double x1,
+__unsafe static int add_rule(text_context* c, double x0, double y0, double x1,
                     double y1) {
   if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1))
     return 1;
   if (hypot(x1 - x0, y1 - y0) < 2) return 1;
   if (fabs(x0 - x1) > .5 && fabs(y0 - y1) > .5) return 1;
   if (c->out->rule_count >= 1000000 ||
-      !grow((void**)&c->out->rules, &c->out->rule_capacity, c->out->rule_count,
-            sizeof(npdf_rule)))
+      !(c->out->rules = (npdf_rule *)grow(
+            c->out->rules, &c->out->rule_capacity, c->out->rule_count,
+            sizeof(npdf_rule))))
     return 0;
-  c->out->rules[c->out->rule_count++] = (npdf_rule){x0, y0, x1, y1};
+  npdf_rules(c->out)[c->out->rule_count++] = (npdf_rule){x0, y0, x1, y1};
   return 1;
 }
-static void end_marked(text_context* c) {
+__unsafe static void end_marked(text_context* c) {
   if (!c->marked_count) return;
   size_t index = --c->marked_count, first = c->marked[index].first;
   char* text = c->marked[index].text;
   if (text && first < c->out->count) {
-    npdf_text_glyph* g = &c->out->glyphs[first];
+    npdf_text_glyph* g = &npdf_glyphs(c->out)[first];
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     for (size_t i = first; i < c->out->count; i++) {
       for (int k = 0; k < 4; k++) {
-        double x = c->out->glyphs[i].quad[k * 2],
-               y = c->out->glyphs[i].quad[k * 2 + 1];
+        double x = npdf_glyphs(c->out)[i].quad[k * 2],
+               y = npdf_glyphs(c->out)[i].quad[k * 2 + 1];
         x0 = fmin(x0, x);
         y0 = fmin(y0, y);
         x1 = fmax(x1, x);
         y1 = fmax(y1, y);
       }
-      free(c->out->glyphs[i].text);
+      free(npdf_glyphs(c->out)[i].text);
     }
     g->text = text;
     text = NULL;
     double q[8] = {x0, y0, x1, y0, x1, y1, x0, y1};
-    memcpy(g->quad, q, sizeof(q));
+    npdf_memcpy_bytes(g->quad, q, sizeof(q));
     c->out->count = first + 1;
   }
   free(text);
 }
 static int process(text_context*, const uint8_t*, size_t, const npdf_value*,
                    unsigned);
-static int form(text_context* c, const npdf_value* res, const char* name,
+__unsafe static int form(text_context* c, const npdf_value* res, const char* name,
                 unsigned depth) {
   if (depth >= 32) {
     c->out->warnings++;
@@ -211,27 +257,30 @@ static int form(text_context* c, const npdf_value* res, const char* name,
   npdf_value_init(&xo);
   npdf_value_init(&rs);
   int ok = 1;
+  npdf_decoded_stream d = {0};
+  text_graphics saved = c->gs;
+  uint64_t saved_scope = c->scope;
+  double tm[6], tlm[6];
+  const npdf_value *dict;
+  const npdf_value *sub;
   if (!npdf_resolve_copy(c->doc, npdf_value_dict_get_const(res, "XObject"),
                          &xs) ||
       !npdf_resolve_copy(c->doc, npdf_value_dict_get_const(&xs, name), &xo) ||
       xo.kind != NPDF_VALUE_STREAM)
     goto done;
-  const npdf_value *dict = npdf_value_stream_dict(&xo),
-                   *sub = npdf_value_dict_get_const(dict, "Subtype");
-  if (!sub || sub->kind != NPDF_VALUE_NAME || strcmp(sub->as.name, "Form"))
+  dict = npdf_value_stream_dict(&xo);
+  sub = npdf_value_dict_get_const(dict, "Subtype");
+  if (!sub || sub->kind != NPDF_VALUE_NAME || strcmp(sub->name, "Form"))
     goto done;
-  text_graphics saved = c->gs;
-  uint64_t saved_scope = c->scope;
-  double tm[6], tlm[6];
-  memcpy(tm, c->tm, sizeof(tm));
-  memcpy(tlm, c->tlm, sizeof(tlm));
+  npdf_memcpy_bytes(tm, c->tm, sizeof(tm));
+  npdf_memcpy_bytes(tlm, c->tlm, sizeof(tlm));
   unsigned stack = c->stack_count;
   size_t marked = c->marked_count;
   const npdf_value* m = npdf_value_dict_get_const(dict, "Matrix");
-  if (m && m->kind == NPDF_VALUE_ARRAY && m->as.array.count == 6) {
+  if (m && m->kind == NPDF_VALUE_ARRAY && m->array.count == 6) {
     double a[6];
     for (int j = 0; j < 6; j++)
-      a[j] = npdf_value_as_real(&m->as.array.items[j]);
+      a[j] = npdf_value_as_real(&npdf_array_items((npdf_value *)m)[j]);
     npdf_matrix_concat(c->gs.ctm, a);
   }
   const npdf_value* resources = res;
@@ -242,8 +291,7 @@ static int form(text_context* c, const npdf_value* res, const char* name,
     c->scope = xo.object_number ? xo.object_number
                                 : ((UINT64_C(1) << 32) | ++c->next_scope);
   }
-  npdf_decoded_stream d =
-      npdf_document_decode_stream(c->doc, &xo, xo.object_number, xo.generation);
+  npdf_document_decode_stream(c->doc, &xo, xo.object_number, xo.generation, &d);
   if (d.success)
     ok = process(c, d.data, d.size, resources, depth + 1);
   else
@@ -252,8 +300,8 @@ static int form(text_context* c, const npdf_value* res, const char* name,
   while (c->marked_count > marked) end_marked(c);
   c->gs = saved;
   c->scope = saved_scope;
-  memcpy(c->tm, tm, sizeof(tm));
-  memcpy(c->tlm, tlm, sizeof(tlm));
+  npdf_memcpy_bytes(c->tm, tm, sizeof(tm));
+  npdf_memcpy_bytes(c->tlm, tlm, sizeof(tlm));
   c->stack_count = stack;
 done:
   npdf_value_destroy(&xs);
@@ -261,10 +309,12 @@ done:
   npdf_value_destroy(&rs);
   return ok;
 }
-static int process(text_context* c, const uint8_t* data, size_t size,
+__unsafe static int process(text_context* c, const uint8_t* data, size_t size,
                    const npdf_value* res, unsigned depth) {
   npdf_parser p;
-  npdf_parser_init(&p, data, size);
+  const uint8_t *__bidi_indexable data_view =
+      NPDF_VIEW(const uint8_t *, data, size ? size : 1);
+  npdf_parser_init(&p, data_view, size);
   double args[8] = {0};
   size_t argc = 0;
   char name[64] = "";
@@ -295,15 +345,17 @@ static int process(text_context* c, const uint8_t* data, size_t size,
       name[63] = 0;
     } else if (t.kind == NPDF_CTOK_DICT) {
       npdf_parser q;
-      npdf_parser_init(&q, t.dict_data, t.dict_size);
+      const uint8_t *__bidi_indexable dict_view = NPDF_VIEW(
+          const uint8_t *, t.dict_data, t.dict_size ? t.dict_size : 1);
+      npdf_parser_init(&q, dict_view, t.dict_size);
       npdf_value_destroy(&props);
       npdf_parse_object(&q, &props);
     } else if (t.kind == NPDF_CTOK_STRING || t.kind == NPDF_CTOK_ARRAY) {
       npdf_content_token_destroy(&pending);
       pending = t;
-      memset(&t, 0, sizeof(t));
+      npdf_memset_bytes(&t, 0, sizeof(t));
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
-#define OP(s) (t.op_len == sizeof(s) - 1 && !memcmp(t.op, s, sizeof(s) - 1))
+#define OP(s) (t.op_len == sizeof(s) - 1 && npdf_tag_eq(t.op, sizeof(s) - 1, s, sizeof(s) - 1))
       if (OP("BT")) {
         npdf_matrix_identity(c->tm);
         npdf_matrix_identity(c->tlm);
@@ -311,8 +363,8 @@ static int process(text_context* c, const uint8_t* data, size_t size,
         c->gs.size = args[argc - 1];
         c->gs.font = font_for(c, res, name);
       } else if (OP("Tm") && argc == 6) {
-        memcpy(c->tm, args, sizeof(c->tm));
-        memcpy(c->tlm, args, sizeof(c->tlm));
+        npdf_memcpy_bytes(c->tm, args, sizeof(c->tm));
+        npdf_memcpy_bytes(c->tlm, args, sizeof(c->tlm));
       } else if ((OP("Td") || OP("TD")) && argc >= 2) {
         if (OP("TD")) c->gs.leading = -args[1];
         next_line(c, args[0], args[1]);
@@ -335,12 +387,18 @@ static int process(text_context* c, const uint8_t* data, size_t size,
         }
         if (OP("'") || OP("\"")) next_line(c, 0, -c->gs.leading);
         if (pending.kind == NPDF_CTOK_STRING)
-          ok = show(c, pending.str, pending.str_len);
+          ok = show(c,
+                    NPDF_VIEW(const uint8_t *, pending.str,
+                              pending.str_len ? pending.str_len : 1),
+                    pending.str_len);
       } else if (OP("TJ") && pending.kind == NPDF_CTOK_ARRAY) {
         for (size_t i = 0; i < pending.elem_count && ok; i++) {
-          npdf_content_element* e = &pending.elements[i];
+          npdf_content_element* e = &npdf_ctok_elements(&pending)[i];
           if (e->kind == NPDF_CTOK_STRING)
-            ok = show(c, e->str, e->str_len);
+            ok = show(c,
+                      NPDF_VIEW(const uint8_t *, e->str,
+                                e->str_len ? e->str_len : 1),
+                      e->str_len);
           else if (e->kind == NPDF_CTOK_NUMBER)
             shift_text(
                 c, -e->number / 1000 * c->gs.size *
@@ -361,7 +419,7 @@ static int process(text_context* c, const uint8_t* data, size_t size,
         if (c->marked_count == 64) {
           ok = 0;
         } else {
-          char* actual = NULL;
+          char *__null_terminated actual = NULL;
           npdf_value named, properties;
           npdf_value_init(&named);
           npdf_value_init(&properties);
@@ -375,9 +433,18 @@ static int process(text_context* c, const uint8_t* data, size_t size,
           const npdf_value* v = npdf_value_dict_get_const(
               props.kind == NPDF_VALUE_DICT ? &props : &named, "ActualText");
           if (v && v->kind == NPDF_VALUE_STRING)
-            actual = npdf_pdf_string(v->as.str.data, v->as.str.size);
+            actual = npdf_pdf_string(
+                NPDF_VIEW(const uint8_t *, v->str.data,
+                          v->str.size ? v->str.size : 1),
+                v->str.size);
           c->marked[c->marked_count].first = c->out->count;
-          c->marked[c->marked_count++].text = actual;
+          {
+            char *__single _Nullable _Unchecked _ta = NULL;
+            __unsafe {
+              _ta = actual ? __unsafe_forge_single(char *, actual) : NULL;
+            }
+            c->marked[c->marked_count++].text = _ta;
+          }
           npdf_value_destroy(&named);
           npdf_value_destroy(&properties);
         }
@@ -392,10 +459,11 @@ static int process(text_context* c, const uint8_t* data, size_t size,
         double x = sx, y = sy;
         if (OP("l")) npdf_matrix_point(c->gs.ctm, args[0], args[1], &x, &y);
         if (have_path) {
-          if (!grow((void**)&path, &path_cap, path_count, sizeof(*path)))
+          if (!(path = (npdf_rule *)grow(path, &path_cap, path_count, sizeof(npdf_rule))))
             ok = 0;
           else
-            path[path_count++] = (npdf_rule){px, py, x, y};
+            npdf_rules_view(path, path_cap)[path_count++] =
+                (npdf_rule){px, py, x, y};
         }
         px = x;
         py = y;
@@ -407,29 +475,33 @@ static int process(text_context* c, const uint8_t* data, size_t size,
           npdf_matrix_point(c->gs.ctm, x[j], y[j], &x0, &y0);
           npdf_matrix_point(c->gs.ctm, x[(j + 1) % 4], y[(j + 1) % 4], &x1,
                             &y1);
-          if (!grow((void**)&path, &path_cap, path_count, sizeof(*path))) {
+          if (!(path = (npdf_rule *)grow(path, &path_cap, path_count, sizeof(npdf_rule)))) {
             ok = 0;
             break;
           }
-          path[path_count++] = (npdf_rule){x0, y0, x1, y1};
+          npdf_rules_view(path, path_cap)[path_count++] =
+              (npdf_rule){x0, y0, x1, y1};
         }
       } else if (OP("S") || OP("s") || OP("B") || OP("B*") || OP("b") ||
                  OP("b*") || OP("f") || OP("f*") || OP("F")) {
         if (OP("f") || OP("f*") || OP("F")) {
           double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+          npdf_rule *__bidi_indexable pv = npdf_rules_view(path, path_cap);
           for (size_t j = 0; j < path_count; j++) {
-            x0 = fmin(x0, fmin(path[j].x0, path[j].x1));
-            x1 = fmax(x1, fmax(path[j].x0, path[j].x1));
-            y0 = fmin(y0, fmin(path[j].y0, path[j].y1));
-            y1 = fmax(y1, fmax(path[j].y0, path[j].y1));
+            x0 = fmin(x0, fmin(pv[j].x0, pv[j].x1));
+            x1 = fmax(x1, fmax(pv[j].x0, pv[j].x1));
+            y0 = fmin(y0, fmin(pv[j].y0, pv[j].y1));
+            y1 = fmax(y1, fmax(pv[j].y0, pv[j].y1));
           }
           if (y1 - y0 <= 3)
             ok = add_rule(c, x0, (y0 + y1) / 2, x1, (y0 + y1) / 2);
           else if (x1 - x0 <= 3)
             ok = add_rule(c, (x0 + x1) / 2, y0, (x0 + x1) / 2, y1);
-        } else
+        } else {
+          npdf_rule *__bidi_indexable pv2 = npdf_rules_view(path, path_cap);
           for (size_t j = 0; j < path_count && ok; j++)
-            ok = add_rule(c, path[j].x0, path[j].y0, path[j].x1, path[j].y1);
+            ok = add_rule(c, pv2[j].x0, pv2[j].y0, pv2[j].x1, pv2[j].y1);
+        }
         path_count = 0;
         have_path = 0;
       } else if (OP("n")) {
@@ -452,14 +524,14 @@ static int process(text_context* c, const uint8_t* data, size_t size,
   npdf_value_destroy(&props);
   return ok;
 }
-void npdf_text_page_data_destroy(npdf_text_page_data* d) {
+__unsafe void npdf_text_page_data_destroy(npdf_text_page_data* d) {
   if (!d) return;
-  for (size_t i = 0; i < d->count; i++) free(d->glyphs[i].text);
+  for (size_t i = 0; i < d->count; i++) free(npdf_glyphs(d)[i].text);
   free(d->glyphs);
   free(d->rules);
-  memset(d, 0, sizeof(*d));
+  npdf_memset_bytes(d, 0, sizeof(*d));
 }
-static int contents(text_context* c, const npdf_value* v, const npdf_value* res,
+__unsafe static int contents(text_context* c, const npdf_value* v, const npdf_value* res,
                     unsigned depth) {
   if (!v) return 1;
   if (depth > 16) {
@@ -474,11 +546,12 @@ static int contents(text_context* c, const npdf_value* v, const npdf_value* res,
   }
   int ok = 1;
   if (value.kind == NPDF_VALUE_ARRAY) {
-    for (size_t i = 0; i < value.as.array.count && ok; i++)
-      ok = contents(c, &value.as.array.items[i], res, depth + 1);
+    for (size_t i = 0; i < value.array.count && ok; i++)
+      ok = contents(c, &npdf_array_items((npdf_value *)&value)[i], res, depth + 1);
   } else if (value.kind == NPDF_VALUE_STREAM) {
-    npdf_decoded_stream d = npdf_document_decode_stream(
-        c->doc, &value, value.object_number, value.generation);
+    npdf_decoded_stream d;
+    npdf_document_decode_stream(
+        c->doc, &value, value.object_number, value.generation, &d);
     if (d.success)
       ok = process(c, d.data, d.size, res, 0);
     else
@@ -488,10 +561,10 @@ static int contents(text_context* c, const npdf_value* v, const npdf_value* res,
   npdf_value_destroy(&value);
   return ok;
 }
-int npdf_text_collect(npdf_document* doc, const npdf_value* page,
+__unsafe int npdf_text_collect(npdf_document* doc, const npdf_value* page,
                       npdf_text_page_data* out) {
   if (!out) return 0;
-  memset(out, 0, sizeof(*out));
+  npdf_memset_bytes(out, 0, sizeof(*out));
   if (!doc || !page || page->kind != NPDF_VALUE_DICT) return 0;
   text_context* c = calloc(1, sizeof(*c));
   if (!c) return 0;
@@ -516,8 +589,8 @@ int npdf_text_collect(npdf_document* doc, const npdf_value* page,
   if (!ok) npdf_text_page_data_destroy(out);
   return ok;
 }
-int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
-                           char** out, size_t* len) {
+__unsafe int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
+                           char *_Owned _Nullable *out, size_t* len) {
   if (!out || !len) return 0;
   *out = NULL;
   *len = 0;
@@ -525,9 +598,9 @@ int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
   if (!npdf_text_collect(doc, page, &d)) return 0;
   npdf_buffer b = {0};
   for (size_t i = 0; i < d.count; i++) {
-    npdf_text_glyph* g = &d.glyphs[i];
+    npdf_text_glyph* g = &npdf_glyphs(&d)[i];
     if (i) {
-      npdf_text_glyph* p = &d.glyphs[i - 1];
+      npdf_text_glyph* p = &npdf_glyphs(&d)[i - 1];
       double threshold = fmax(.5, fmin(g->size, p->size) * .35);
       double dx = g->x - p->x, dy = g->y - p->y;
       double adv = hypot(p->advance_x, p->advance_y);
@@ -541,7 +614,7 @@ int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
                          ? (dx * p->advance_x + dy * p->advance_y) / adv - adv
                          : dx;
         if (gap > fmax(.5, g->size * .12) && b.size &&
-            b.data[b.size - 1] != ' ' && g->text[0] != ' ')
+            npdf_buf_data(&b)[b.size - 1] != ' ' && g->text[0] != ' ')
           npdf_buffer_puts(&b, " ");
       }
     }
@@ -549,11 +622,11 @@ int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
   }
   npdf_text_page_data_destroy(&d);
   *len = b.size;
-  *out = npdf_buffer_take(&b);
+  *out = __null_terminated_to_indexable(npdf_buffer_take(&b));
   return *out != NULL;
 }
-int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
-                                    char** out, size_t* len) {
+__unsafe int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
+                                    char *_Owned _Nullable *out, size_t* len) {
   if (!out || !len) return 0;
   *out = NULL;
   *len = 0;
@@ -564,14 +637,14 @@ int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
   npdf_value_destroy(&p);
   return ok;
 }
-void npdf_text_run_destroy(npdf_text_run* r) {
+__unsafe void npdf_text_run_destroy(npdf_text_run* r) {
   if (r) {
     free(r->text);
-    memset(r, 0, sizeof(*r));
+    npdf_memset_bytes(r, 0, sizeof(*r));
   }
 }
-int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* page,
-                                npdf_text_run** out, uint32_t* count) {
+__unsafe int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* page,
+                                npdf_text_run* _Owned _Nullable *out, uint32_t* count) {
   if (!out || !count) return 0;
   *out = NULL;
   *count = 0;
@@ -583,12 +656,12 @@ int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* page,
     return 0;
   }
   for (size_t i = 0; i < d.count; i++) {
-    r[i].text = d.glyphs[i].text;
-    d.glyphs[i].text = NULL;
-    r[i].x = d.glyphs[i].x;
-    r[i].y = d.glyphs[i].y;
-    r[i].size = d.glyphs[i].size;
-    r[i].writing_mode = d.glyphs[i].vertical ? NPDF_TEXT_WRITING_VERTICAL
+    r[i].text = npdf_glyphs(&d)[i].text;
+    npdf_glyphs(&d)[i].text = NULL;
+    r[i].x = npdf_glyphs(&d)[i].x;
+    r[i].y = npdf_glyphs(&d)[i].y;
+    r[i].size = npdf_glyphs(&d)[i].size;
+    r[i].writing_mode = npdf_glyphs(&d)[i].vertical ? NPDF_TEXT_WRITING_VERTICAL
                                              : NPDF_TEXT_WRITING_HORIZONTAL;
   }
   *count = (uint32_t)d.count;

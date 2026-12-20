@@ -4,14 +4,16 @@
 #include "npdf-log.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static npdf_log_level global_level = NANOPDF_LOG_INFO;
+static _Thread_local npdf_log_level global_level = NANOPDF_LOG_INFO;
 
-static void default_handler(npdf_log_level level, const char* tag,
-                             const char* message) {
-  const char* level_str = "UNKNOWN";
+static void default_handler(npdf_log_level level,
+                            const char *__null_terminated tag,
+                            const char *__null_terminated message) {
+  const char *__null_terminated level_str = "UNKNOWN";
   switch (level) {
     case NANOPDF_LOG_NONE:
       level_str = "NONE"; break;
@@ -33,17 +35,28 @@ static void default_handler(npdf_log_level level, const char* tag,
   }
 }
 
-static npdf_log_handler global_handler = default_handler;
+static _Thread_local uintptr_t global_handler_bits = 0;
+
+__unsafe static npdf_log_handler npdf_log__get_handler(void) {
+  npdf_log_handler h = __unsafe_forge_single(npdf_log_handler, (void *)global_handler_bits);
+  return h ? h : default_handler;
+}
 
 npdf_log_level npdf_log_get_level(void) { return global_level; }
 
 void npdf_log_set_level(npdf_log_level level) { global_level = level; }
 
-void npdf_log_set_handler(npdf_log_handler handler) {
-  global_handler = handler ? handler : default_handler;
+void npdf_log_set_handler(npdf_log_handler _Nullable handler) {
+  if (handler) {
+    global_handler_bits = (uintptr_t)handler;
+  } else {
+    global_handler_bits = (uintptr_t)default_handler;
+  }
 }
 
-void npdf_log(npdf_log_level level, const char* tag, const char* fmt, ...) {
+__unsafe void npdf_log(npdf_log_level level,
+                       const char *__null_terminated tag,
+                       const char *__null_terminated fmt, ...) {
   if (level > global_level) return;
 
   char buffer[2048];
@@ -52,10 +65,11 @@ void npdf_log(npdf_log_level level, const char* tag, const char* fmt, ...) {
   vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
 
-  global_handler(level, tag, buffer);
+  npdf_log__get_handler()(level, tag, buffer);
 }
 
-static int str_ci_equal(const char* a, const char* b) {
+static int str_ci_equal(const char *__null_terminated a,
+                        const char *__null_terminated b) {
   while (*a && *b) {
     char ca = (*a >= 'A' && *a <= 'Z') ? (*a + 32) : *a;
     char cb = (*b >= 'A' && *b <= 'Z') ? (*b + 32) : *b;
@@ -66,7 +80,8 @@ static int str_ci_equal(const char* a, const char* b) {
   return (*a == *b);
 }
 
-npdf_log_level npdf_log_level_from_string(const char* str) {
+npdf_log_level npdf_log_level_from_string(
+    const char *__null_terminated _Nullable str) {
   if (!str) return NANOPDF_LOG_INFO;
 
   if (str_ci_equal(str, "none") || str_ci_equal(str, "0")) return NANOPDF_LOG_NONE;
