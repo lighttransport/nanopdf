@@ -43,8 +43,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot open %s\n", path);
     return 1;
   }
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  CHECK(npdf_document_open(data, size, &doc));
+  CHECK(npdf_document_open(data, size, &_doc_out));
+  doc = _doc_out.doc;
   if (!doc) { free(data); return 1; }
 
   npdf_value page;

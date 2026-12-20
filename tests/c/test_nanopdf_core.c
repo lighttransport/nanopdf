@@ -15,8 +15,8 @@
 #include "npdf-parser.h"
 #include "npdf-text.h"
 
-static int tests_run = 0;
-static int tests_failed = 0;
+static _Atomic int tests_run = 0;
+static _Atomic int tests_failed = 0;
 
 #define CHECK(cond)                                              \
   do {                                                           \
@@ -27,7 +27,8 @@ static int tests_failed = 0;
     }                                                            \
   } while (0)
 
-static int read_file(const char *path, uint8_t **out_data, size_t *out_size) {
+static int read_file(const char *path, uint8_t *_Owned _Nullable *out_data,
+                     size_t *out_size) {
   FILE *f = fopen(path, "rb");
   if (!f) {
     return 0;
@@ -49,9 +50,21 @@ static int read_file(const char *path, uint8_t **out_data, size_t *out_size) {
   }
   size_t got = fread(buf, 1, (size_t)sz, f);
   fclose(f);
+  free(_Take(*out_data));
   *out_data = buf;
   *out_size = got;
   return 1;
+}
+
+__unsafe static const uint8_t *__bidi_indexable data_view(const uint8_t *p,
+                                                            size_t n) {
+  return NPDF_VIEW(const uint8_t *, p, n ? n : 1);
+}
+
+__unsafe static int bytes_equal(const uint8_t *a, const uint8_t *b,
+                                 size_t n) {
+  return npdf_memcmp_bytes(NPDF_VIEW(const uint8_t *, a, n),
+                NPDF_VIEW(const uint8_t *, b, n), n) == 0;
 }
 
 static void test_large_dictionary_duplicate_index(void) {
@@ -90,13 +103,13 @@ static void test_large_dictionary_duplicate_index(void) {
 }
 
 static void test_number_fast_path(void) {
-  static const char *const inputs[] = {
+  static const uint8_t inputs[][32] = {
       "9223372036854775807 ", "-9223372036854775808 ",
       ".5 ", "-1.25 ", "1e2 "};
   static const int64_t integers[] = {INT64_MAX, INT64_MIN};
   for (size_t i = 0; i < 2; ++i) {
     npdf_parser parser;
-    npdf_parser_init(&parser, (const uint8_t *)inputs[i], strlen(inputs[i]));
+    npdf_parser_init(&parser, inputs[i], strlen((const char *)inputs[i]));
     npdf_value value;
     npdf_value_init(&value);
     CHECK(npdf_parse_number(&parser, &value));
@@ -107,8 +120,8 @@ static void test_number_fast_path(void) {
   static const double reals[] = {0.5, -1.25, 100.0};
   for (size_t i = 0; i < 3; ++i) {
     npdf_parser parser;
-    const char *input = inputs[i + 2];
-    npdf_parser_init(&parser, (const uint8_t *)input, strlen(input));
+    const uint8_t *input = inputs[i + 2];
+    npdf_parser_init(&parser, input, strlen((const char *)input));
     npdf_value value;
     npdf_value_init(&value);
     CHECK(npdf_parse_number(&parser, &value));
@@ -133,8 +146,13 @@ static void test_content_number_fast_path(void) {
   }
   npdf_content_token op;
   CHECK(npdf_content_next(&parser, &op));
-  CHECK(op.kind == NPDF_CTOK_OPERATOR && op.op_len == 2 &&
-        memcmp(op.op, "cm", 2) == 0);
+  CHECK(op.kind == NPDF_CTOK_OPERATOR && op.op_len == 2);
+  __unsafe {
+    CHECK(op.op != NULL);
+    if (op.op) {
+      CHECK(strncmp(op.op, "cm", 2) == 0);
+    }
+  }
   npdf_content_token_destroy(&op);
 }
 
@@ -148,14 +166,24 @@ static void test_content_name_inline_and_long_fallback(void) {
   npdf_content_token token;
   CHECK(npdf_content_next(&parser, &token));
   CHECK(token.kind == NPDF_CTOK_NAME);
-  CHECK(token.name && strcmp(token.name, "Short Name") == 0);
-  CHECK(!token.name_owned);
+  __unsafe {
+    CHECK(token.name != NULL);
+    if (token.name) {
+      CHECK(strcmp(token.name, "Short Name") == 0);
+    }
+    CHECK(!token.name_owned);
+  }
   npdf_content_token_destroy(&token);
 
   CHECK(npdf_content_next(&parser, &token));
   CHECK(token.kind == NPDF_CTOK_NAME);
-  CHECK(token.name && strlen(token.name) > sizeof(token.name_inline) - 1);
-  CHECK(token.name_owned);
+  __unsafe {
+    CHECK(token.name != NULL);
+    if (token.name) {
+      CHECK(strlen(token.name) > sizeof(token.name_inline) - 1);
+    }
+    CHECK(token.name_owned);
+  }
   npdf_content_token_destroy(&token);
 }
 
@@ -165,26 +193,26 @@ static void test_flate_fast_path_and_failure_cleanup(void) {
       0x49, 0x53, 0x48, 0xcb, 0x49, 0x2c, 0x49, 0x55,
       0x48, 0x4b, 0x2c, 0x2e, 0x51, 0x28, 0x48, 0x2c,
       0xc9, 0x00, 0x00, 0x69, 0x43, 0x08, 0xae};
-  static const char expected[] = "nanopdf flate fast path";
-  uint8_t *decoded = NULL;
-  size_t decoded_size = 0;
-  CHECK(npdf_flate_inflate(compressed, sizeof(compressed), &decoded,
-                           &decoded_size));
-  CHECK(decoded_size == sizeof(expected) - 1);
-  if (decoded_size == sizeof(expected) - 1) {
-    CHECK(memcmp(decoded, expected, decoded_size) == 0);
+  static const uint8_t expected[] = "nanopdf flate fast path";
+  npdf_flate_out fout = {0};
+  CHECK(npdf_flate_inflate(compressed, sizeof(compressed), &fout));
+  CHECK(fout.size == sizeof(expected) - 1);
+  if (fout.size == sizeof(expected) - 1) {
+    CHECK(fout.data != NULL);
+    if (fout.data) {
+      CHECK(bytes_equal(fout.data, expected, fout.size));
+    }
   }
-  free(decoded);
+  free(_Take(fout.data));
 
   uint8_t damaged[sizeof(compressed)];
-  memcpy(damaged, compressed, sizeof(damaged));
+  npdf_memcpy_bytes(damaged, compressed, sizeof(damaged));
   damaged[sizeof(damaged) - 1] ^= 0xff;
-  decoded = (uint8_t *)1;
-  decoded_size = 123;
-  CHECK(!npdf_flate_inflate(damaged, sizeof(damaged), &decoded,
-                            &decoded_size));
-  CHECK(decoded == NULL);
-  CHECK(decoded_size == 0);
+  npdf_flate_out bad = {0};
+  CHECK(!npdf_flate_inflate(damaged, sizeof(damaged), &bad));
+  CHECK(bad.data == NULL);
+  CHECK(bad.size == 0);
+  free(_Take(bad.data));
 }
 
 static void walk_pages(npdf_document *doc, npdf_value *node,
@@ -193,10 +221,12 @@ static void walk_pages(npdf_document *doc, npdf_value *node,
     return;
   }
   const npdf_value *type_v = npdf_value_dict_get_const(node, "Type");
-  if (type_v && type_v->kind == NPDF_VALUE_NAME &&
-      strcmp(npdf_value_name(type_v), "Page") == 0) {
-    (*page_count)++;
-    return;
+  if (type_v && type_v->kind == NPDF_VALUE_NAME) {
+    const char *type_name = npdf_value_name(type_v);
+    if (type_name && strcmp(type_name, "Page") == 0) {
+      (*page_count)++;
+      return;
+    }
   }
 
   const npdf_value *kids_v = npdf_value_dict_get_const(node, "Kids");
@@ -205,12 +235,13 @@ static void walk_pages(npdf_document *doc, npdf_value *node,
   }
   size_t n = npdf_value_array_length(kids_v);
   for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get((npdf_value *)kids_v, i);
+    const npdf_value *kid = npdf_value_array_get_const(kids_v, i);
     if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
       continue;
     }
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, kid->as.ref.object_number, kid->as.ref.generation);
+    npdf_resolved_object ro;
+    npdf_document_load_object(
+        doc, kid->ref.object_number, kid->ref.generation, &ro);
     if (!ro.success) {
       continue;
     }
@@ -228,10 +259,12 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
     return 0;
   }
   const npdf_value *type_v = npdf_value_dict_get_const(node, "Type");
-  if (type_v && type_v->kind == NPDF_VALUE_NAME &&
-      strcmp(npdf_value_name(type_v), "Page") == 0) {
-    npdf_value_copy(out, node);
-    return 1;
+  if (type_v && type_v->kind == NPDF_VALUE_NAME) {
+    const char *type_name = npdf_value_name(type_v);
+    if (type_name && strcmp(type_name, "Page") == 0) {
+      npdf_value_copy(out, node);
+      return 1;
+    }
   }
   const npdf_value *kids_v = npdf_value_dict_get_const(node, "Kids");
   if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) {
@@ -239,12 +272,13 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
   }
   size_t n = npdf_value_array_length(kids_v);
   for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get((npdf_value *)kids_v, i);
+    const npdf_value *kid = npdf_value_array_get_const(kids_v, i);
     if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
       continue;
     }
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, kid->as.ref.object_number, kid->as.ref.generation);
+    npdf_resolved_object ro;
+    npdf_document_load_object(
+        doc, kid->ref.object_number, kid->ref.generation, &ro);
     if (!ro.success) {
       continue;
     }
@@ -260,6 +294,17 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
   return 0;
 }
 
+__unsafe static void destroy_runs(npdf_text_run *_Owned _Nullable runs, uint32_t count) {
+  if (runs) {
+    npdf_text_run *__bidi_indexable rv = NPDF_VIEW(
+        npdf_text_run *, runs, count ? count : 1);
+    for (uint32_t i = 0; i < count; ++i) {
+      npdf_text_run_destroy(&rv[i]);
+    }
+  }
+  free(runs);
+}
+
 int main(int argc, char **argv) {
   test_large_dictionary_duplicate_index();
   test_number_fast_path();
@@ -270,16 +315,19 @@ int main(int argc, char **argv) {
       argc > 1 ? argv[1] :
       "tests/fixtures/visual/synthetic_text_search_selection.pdf";
 
-  uint8_t *data = NULL;
   size_t size = 0;
+  uint8_t *__single _Owned _Nullable data = NULL;
   CHECK(read_file(pdf_path, &data, &size));
   if (!data) {
     fprintf(stderr, "cannot open %s\n", pdf_path);
     return 1;
   }
 
-  npdf_document *doc = NULL;
-  CHECK(npdf_document_open(data, size, &doc));
+  npdf_document_out _doc_out = {0};
+  npdf_document *_Owned doc = NULL;
+  int opened = npdf_document_open(data_view(data, size), size, &_doc_out);
+  CHECK(opened);
+  doc = _Take(_doc_out.doc);
   if (!doc) {
     fprintf(stderr, "npdf_document_open failed\n");
     free(data);
@@ -316,14 +364,14 @@ int main(int argc, char **argv) {
     }
     npdf_value_destroy(&page);
 
-    char *text = NULL;
+    char *__single _Owned _Nullable text = NULL;
     size_t text_len = 0;
     int ok = npdf_document_extract_page_text(doc, 0, &text, &text_len);
     CHECK(ok);
     CHECK(text != NULL);
     free(text);
 
-    npdf_text_run *runs = NULL;
+    npdf_text_run *__single _Owned _Nullable runs = NULL;
     uint32_t run_count = 0;
     npdf_value page2;
     npdf_value_init(&page2);
@@ -331,10 +379,11 @@ int main(int argc, char **argv) {
     ok = npdf_page_extract_text_runs(doc, &page2, &runs, &run_count);
     CHECK(ok);
     CHECK(run_count == 0 || runs != NULL);
-    for (uint32_t i = 0; i < run_count; ++i) {
-      npdf_text_run_destroy(&runs[i]);
+    if (runs) {
+      destroy_runs(_Take(runs), run_count);
+    } else {
+      free(_Take(runs));
     }
-    free(runs);
     npdf_value_destroy(&page2);
   }
 
@@ -349,21 +398,26 @@ int main(int argc, char **argv) {
   }
 
   /* Resolve the catalog. */
-  npdf_resolved_object root = npdf_document_load_object(doc, root_num, 0);
+  npdf_resolved_object root;
+  npdf_document_load_object(doc, root_num, 0, &root);
   CHECK(root.success);
   CHECK(root.value.kind == NPDF_VALUE_DICT);
   if (root.success && root.value.kind == NPDF_VALUE_DICT) {
     const npdf_value *type_v = npdf_value_dict_get_const(&root.value, "Type");
     CHECK(type_v != NULL);
     if (type_v && type_v->kind == NPDF_VALUE_NAME) {
-      printf("catalog type: %s\n", npdf_value_name(type_v));
-      CHECK(strcmp(npdf_value_name(type_v), "Catalog") == 0);
+      const char *type_name = npdf_value_name(type_v);
+      if (type_name) {
+        printf("catalog type: %s\n", type_name);
+        CHECK(strcmp(type_name, "Catalog") == 0);
+      }
     }
     const npdf_value *pages_v = npdf_value_dict_get_const(&root.value, "Pages");
     CHECK(pages_v != NULL);
     if (pages_v && pages_v->kind == NPDF_VALUE_REFERENCE) {
-      npdf_resolved_object pages = npdf_document_load_object(
-          doc, pages_v->as.ref.object_number, pages_v->as.ref.generation);
+      npdf_resolved_object pages;
+      npdf_document_load_object(
+          doc, pages_v->ref.object_number, pages_v->ref.generation, &pages);
       CHECK(pages.success);
       CHECK(pages.value.kind == NPDF_VALUE_DICT);
       if (pages.success && pages.value.kind == NPDF_VALUE_DICT) {
@@ -381,9 +435,9 @@ int main(int argc, char **argv) {
           if (media_v && media_v->kind == NPDF_VALUE_ARRAY) {
             CHECK(npdf_value_array_length(media_v) == 4);
             const npdf_value *w =
-                npdf_value_array_get((npdf_value *)media_v, 2);
+                npdf_value_array_get_const(media_v, 2);
             const npdf_value *h =
-                npdf_value_array_get((npdf_value *)media_v, 3);
+                npdf_value_array_get_const(media_v, 3);
             if (w && h && w->kind == NPDF_VALUE_NUMBER &&
                 h->kind == NPDF_VALUE_NUMBER) {
               printf("page size: %.0fx%.0f\n", npdf_value_as_real(w),
@@ -394,14 +448,16 @@ int main(int argc, char **argv) {
               npdf_value_dict_get_const(&first_page, "Contents");
           CHECK(contents_v != NULL);
           if (contents_v && contents_v->kind == NPDF_VALUE_REFERENCE) {
-            npdf_resolved_object content = npdf_document_load_object(
-                doc, contents_v->as.ref.object_number,
-                contents_v->as.ref.generation);
+            npdf_resolved_object content;
+            npdf_document_load_object(
+                doc, contents_v->ref.object_number,
+                contents_v->ref.generation, &content);
             CHECK(content.success);
             if (content.success && content.value.kind == NPDF_VALUE_STREAM) {
-              npdf_decoded_stream dec = npdf_document_decode_stream(
-                  doc, &content.value, contents_v->as.ref.object_number,
-                  contents_v->as.ref.generation);
+              npdf_decoded_stream dec;
+              npdf_document_decode_stream(
+                  doc, &content.value, contents_v->ref.object_number,
+                  contents_v->ref.generation, &dec);
               CHECK(dec.success);
               printf("first content stream decoded: %zu bytes\n", dec.size);
               npdf_decoded_stream_destroy(&dec);
@@ -419,20 +475,28 @@ int main(int argc, char **argv) {
   /* Info dictionary. */
   uint32_t info_num = npdf_document_info_object(doc);
   if (info_num != 0) {
-    npdf_resolved_object info = npdf_document_load_object(doc, info_num, 0);
+    npdf_resolved_object info;
+    npdf_document_load_object(doc, info_num, 0, &info);
     CHECK(info.success);
     if (info.success && info.value.kind == NPDF_VALUE_DICT) {
       const npdf_value *title = npdf_value_dict_get_const(&info.value, "Title");
       if (title && title->kind == NPDF_VALUE_STRING) {
-        printf("info title: %.*s\n", (int)npdf_value_string_size(title),
-               (const char *)npdf_value_string_data(title));
+        const uint8_t *tdata = npdf_value_string_data(title);
+        if (tdata) {
+          printf("info title: ");
+          __unsafe {
+            fwrite((const void *)tdata, 1, npdf_value_string_size(title), stdout);
+          }
+          printf("\n");
+        }
       }
     }
     npdf_resolved_object_destroy(&info);
   }
 
   /* Load the same catalog again — must hit the object cache. */
-  npdf_resolved_object root2 = npdf_document_load_object(doc, root_num, 0);
+  npdf_resolved_object root2;
+  npdf_document_load_object(doc, root_num, 0, &root2);
   CHECK(root2.success);
   CHECK(root2.value.kind == NPDF_VALUE_DICT);
   npdf_resolved_object_destroy(&root2);

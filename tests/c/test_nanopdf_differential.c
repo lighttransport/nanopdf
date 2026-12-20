@@ -74,8 +74,8 @@ static int c11_walk(npdf_document *doc, npdf_value *node, uint32_t *count,
       const npdf_value *media = npdf_value_dict_get_const(node, "MediaBox");
       if (media && media->kind == NPDF_VALUE_ARRAY &&
           npdf_value_array_length(media) >= 4) {
-        const npdf_value *wv = npdf_value_array_get((npdf_value *)media, 2);
-        const npdf_value *hv = npdf_value_array_get((npdf_value *)media, 3);
+        const npdf_value *wv = npdf_value_array_get_const(media, 2);
+        const npdf_value *hv = npdf_value_array_get_const(media, 3);
         if (wv && hv && wv->kind == NPDF_VALUE_NUMBER &&
             hv->kind == NPDF_VALUE_NUMBER) {
           *w = npdf_value_as_real(wv);
@@ -93,12 +93,13 @@ static int c11_walk(npdf_document *doc, npdf_value *node, uint32_t *count,
   int any = 0;
   size_t n = npdf_value_array_length(kids_v);
   for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get((npdf_value *)kids_v, i);
+    const npdf_value *kid = npdf_value_array_get_const(kids_v, i);
     if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
       continue;
     }
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, kid->as.ref.object_number, kid->as.ref.generation);
+    npdf_resolved_object ro;
+    npdf_document_load_object(
+        doc, kid->ref.object_number, kid->ref.generation, &ro);
     if (!ro.success) {
       continue;
     }
@@ -124,10 +125,12 @@ typedef struct {
 
 static c11_result run_pure_c11(const uint8_t *data, size_t size) {
   c11_result r;
-  memset(&r, 0, sizeof(r));
+  npdf_memset_bytes(&r, 0, sizeof(r));
 
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(data, size, &doc)) {
+  if (!npdf_document_open(data, size, &_doc_out)) {
+  doc = _doc_out.doc;
     return r;
   }
   r.ok = 1;
@@ -147,12 +150,14 @@ static c11_result run_pure_c11(const uint8_t *data, size_t size) {
   }
 
   uint32_t root_num = npdf_document_root_object(doc);
-  npdf_resolved_object root = npdf_document_load_object(doc, root_num, 0);
+  npdf_resolved_object root;
+  npdf_document_load_object(doc, root_num, 0, &root);
   if (root.success && root.value.kind == NPDF_VALUE_DICT) {
     const npdf_value *pages_v = npdf_value_dict_get_const(&root.value, "Pages");
     if (pages_v && pages_v->kind == NPDF_VALUE_REFERENCE) {
-      npdf_resolved_object pages = npdf_document_load_object(
-          doc, pages_v->as.ref.object_number, pages_v->as.ref.generation);
+      npdf_resolved_object pages;
+      npdf_document_load_object(
+          doc, pages_v->ref.object_number, pages_v->ref.generation, &pages);
       if (pages.success && pages.value.kind == NPDF_VALUE_DICT) {
         r.walkable = c11_walk(doc, &pages.value, &r.pages, &r.w, &r.h, 0) != 0;
       }
@@ -178,7 +183,7 @@ typedef struct {
 } cpp_result;
 static cpp_result run_cpp_capi(const uint8_t *data, size_t size) {
   cpp_result r;
-  memset(&r, 0, sizeof(r));
+  npdf_memset_bytes(&r, 0, sizeof(r));
 
   nanopdf_context_options context_options;
   nanopdf_parse_options parse_options;

@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
 #include "npdf-object.h"
 
 #ifdef __cplusplus
@@ -35,26 +36,31 @@ typedef enum {
 
 /* Result of decoding a stream. `data` is owned (free() it). */
 typedef struct {
-  uint8_t *data;
+  uint8_t *_Nullable _Owned __counted_by(size) data;
   size_t size;
   int success;
-  const char *error; /* static string, only valid when success == 0 */
+  const char *_Nullable _Unchecked error; /* static string, only valid when success == 0 */
 } npdf_decoded_stream;
 
 /* Result of resolving an object. `value` is owned. */
 typedef struct {
   int success;
   npdf_value value;
-  const char *error; /* static string, only valid when success == 0 */
+  const char *_Nullable _Unchecked error; /* static string, only valid when success == 0 */
 } npdf_resolved_object;
+
+typedef struct {
+  npdf_document *_Nullable _Owned doc;
+} npdf_document_out;
 
 /**
  * Open a PDF document from a memory buffer (borrowed). Returns 1 on success.
  */
-int npdf_document_open(const uint8_t *data, size_t size, npdf_document **out);
-void npdf_document_close(npdf_document *doc);
+int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf_document_out *out);
+void npdf_document_close(npdf_document *_Owned doc);
 /* SHA-256 of the original input, hex encoded (65-byte output). */
-void npdf_document_fingerprint(const npdf_document *doc, char out[65]);
+void npdf_document_fingerprint(const npdf_document *doc,
+                               char *__null_terminated out);
 
 int npdf_document_version_major(const npdf_document *doc);
 int npdf_document_version_minor(const npdf_document *doc);
@@ -70,11 +76,11 @@ uint32_t npdf_document_info_object(const npdf_document *doc);
 uint32_t npdf_document_encrypt_object(const npdf_document *doc);
 
 /* Borrowed trailer dictionary (NULL if none). Valid for doc lifetime. */
-const npdf_value *npdf_document_trailer(const npdf_document *doc);
+const npdf_value *_Nullable npdf_document_trailer(const npdf_document *doc);
 
 /* Last error state. */
 npdf_error_kind npdf_document_last_error_kind(const npdf_document *doc);
-const char *npdf_document_last_error(const npdf_document *doc);
+char *_Nullable _Owned npdf_document_last_error(const npdf_document *doc);
 
 /* --- page tree --- */
 
@@ -89,18 +95,19 @@ int npdf_document_get_page(npdf_document *doc, uint32_t index,
 /* Resolve /Info dictionary (owned). Returns 1 if present. */
 int npdf_document_get_info(npdf_document *doc, npdf_value *out_info);
 
+
 /* --- document outline (bookmarks) --- */
 
 /* One outline item (flattened, depth-first document order). `title` is owned
  * (raw string bytes). `dest_page` is the 0-based page index or 0xFFFFFFFF. */
 typedef struct {
-  uint8_t *title;
+  uint8_t *_Nullable _Owned __null_terminated title;
   size_t title_len;
   uint32_t depth;
   uint32_t dest_page;
 } npdf_outline_item;
 
-void npdf_outline_item_destroy(npdf_outline_item *item);
+__unsafe void npdf_outline_item_destroy(npdf_outline_item *_Empties item);
 
 /* 0-based page index for a page object number, or 0xFFFFFFFF if unknown. */
 uint32_t npdf_document_page_index_of_object(npdf_document *doc,
@@ -111,7 +118,7 @@ uint32_t npdf_document_page_index_of_object(npdf_document *doc,
 /* One named destination: `name` is owned, `page_index` is 0-based or
  * 0xFFFFFFFF. */
 typedef struct {
-  char *name;
+  char *_Nullable _Owned __null_terminated name;
   uint32_t page_index;
 } npdf_named_destination;
 
@@ -134,7 +141,7 @@ typedef enum {
 
 typedef struct {
   npdf_page_label_style style;
-  char *prefix; /* owned */
+  char *_Nullable _Owned __null_terminated prefix; /* NUL-terminated */
   uint32_t start_value;
   uint32_t page_index; /* first page this label applies to */
 } npdf_page_label;
@@ -190,10 +197,10 @@ typedef enum {
 typedef struct {
   npdf_annotation_type type;
   double rect[4]; /* left, bottom, right, top */
-  char *contents; /* owned */
+  char *_Nullable _Owned __null_terminated contents; /* owned, NUL-terminated */
   uint32_t flags;
   npdf_annotation_action_type action_type;
-  char *uri; /* owned (URI actions) */
+  char *_Nullable _Owned __null_terminated uri; /* owned, NUL-terminated */
 } npdf_annotation;
 
 void npdf_annotation_destroy(npdf_annotation *a);
@@ -215,22 +222,24 @@ int npdf_document_get_outline(npdf_document *doc, uint32_t index,
  * stream). On success the caller owns result->value. Direct stream payloads
  * may borrow the document input buffer and therefore remain valid only until
  * npdf_document_close(); copying the value materializes owned stream bytes. */
-npdf_resolved_object npdf_document_load_object(npdf_document *doc,
-                                               uint32_t obj_num, uint16_t gen);
+int npdf_document_load_object(npdf_document *doc,
+                              uint32_t obj_num, uint16_t gen,
+                              npdf_resolved_object *out);
 void npdf_resolved_object_destroy(npdf_resolved_object *result);
 
 /* Decode a STREAM value through its filter chain. Returns owned bytes. */
-npdf_decoded_stream npdf_document_decode_stream(npdf_document *doc,
-                                                const npdf_value *stream_obj,
-                                                uint32_t obj_num,
-                                                uint16_t gen);
+int npdf_document_decode_stream(npdf_document *doc,
+                                const npdf_value *stream_obj,
+                                uint32_t obj_num,
+                                uint16_t gen,
+                                npdf_decoded_stream *out);
 /* As above, but permit DCTDecode to use 1/2, 1/4, or 1/8 native JPEG
  * reduction. Decoded JPEG dimensions/channels are returned when present. */
-npdf_decoded_stream npdf_document_decode_stream_reduced_dct(
+int npdf_document_decode_stream_reduced_dct(
     npdf_document *doc, const npdf_value *stream_obj, uint32_t obj_num,
     uint16_t gen, int reduction, int *decoded_width, int *decoded_height,
-    int *decoded_channels);
-void npdf_decoded_stream_destroy(npdf_decoded_stream *stream);
+    int *decoded_channels, npdf_decoded_stream *out);
+__unsafe void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream);
 
 #ifdef __cplusplus
 }

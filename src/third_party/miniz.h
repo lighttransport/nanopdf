@@ -1,3 +1,6 @@
+#ifdef __SAFE_C__
+#pragma clang safe_c legacy
+#endif
 #ifndef MINIZ_EXPORT
 #define MINIZ_EXPORT
 #endif

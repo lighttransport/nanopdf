@@ -2,7 +2,10 @@
  * Ported from src/font-unicode-map.hh. */
 #ifndef NPDF_GLYPHNAMES_H_
 #define NPDF_GLYPHNAMES_H_
-typedef struct { const char *name; uint32_t unicode; } npdf_glyph_name_entry;
+
+#include "npdf-safec.h"
+
+typedef struct { const char *_Static name; uint32_t unicode; } npdf_glyph_name_entry;
 static const npdf_glyph_name_entry npdf_glyph_name_table[] = {
   {"A", 65},
   {"AE", 198},

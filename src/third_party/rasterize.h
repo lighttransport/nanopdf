@@ -1,3 +1,6 @@
+#ifdef __SAFE_C__
+#pragma clang safe_c legacy
+#endif
 /*
  * src/fonts/rasterize.h — Glyph outline to bitmap rasterizer
  *

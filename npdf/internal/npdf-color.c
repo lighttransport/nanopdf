@@ -131,7 +131,7 @@ static void lab_to_rgb(const npdf_color_space *cs, double L, double a, double bb
 
 /* ---- resolve ---- */
 
-static npdf_color_space *alloc_cs(void) {
+static npdf_color_space *_Owned _Nullable alloc_cs(void) {
   npdf_color_space *c = (npdf_color_space *)calloc(1, sizeof(*c));
   if (c) {
     c->white_point[0] = D65_X; c->white_point[1] = D65_Y; c->white_point[2] = D65_Z;
@@ -143,38 +143,44 @@ static npdf_color_space *alloc_cs(void) {
   return c;
 }
 
-static const npdf_value *resolve_ref(npdf_document *doc, const npdf_value *v,
-                                      npdf_value *scratch) {
+/* Always returns `scratch` (filled with the resolved or copied value) so the
+ * result has a single borrow source. */
+static const npdf_value *_Nullable resolve_ref(npdf_value *scratch,
+                                               const npdf_value *_Nullable v,
+                                               npdf_document *_Nullable doc) {
   if (doc && v && v->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object ro = npdf_document_load_object(
-        doc, v->as.ref.object_number, v->as.ref.generation);
+    npdf_resolved_object ro;
+    npdf_document_load_object(
+        doc, v->ref.object_number, v->ref.generation, &ro);
     if (ro.success) {
       npdf_value_move(scratch, &ro.value);
       npdf_resolved_object_destroy(&ro);
       return scratch;
     }
   }
-  return v;
+  if (!v) return NULL;
+  if (!npdf_value_copy(scratch, v)) return NULL;
+  return scratch;
 }
 
-static int get_doubles(const npdf_value *v, double *out, int maxn) {
+static int get_doubles(const npdf_value *v, double *__counted_by(maxn) out, int maxn) {
   if (!v || v->kind != NPDF_VALUE_ARRAY) return 0;
   int n = (int)npdf_value_array_length(v);
   int k = 0;
   for (int i = 0; i < n && k < maxn; ++i) {
-    const npdf_value *e = npdf_value_array_get((npdf_value *)v, (size_t)i);
+    const npdf_value *e = npdf_value_array_get_const(v, (size_t)i);
     if (e) out[k++] = npdf_value_as_real(e);
   }
   return k;
 }
 
-static npdf_color_space *resolve_array(npdf_document *doc,
+__unsafe static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
-                                       const npdf_value *resources);
+                                       const npdf_value *_Nullable resources);
 
-static npdf_color_space *resolve_inner(npdf_document *doc,
+static npdf_color_space *_Owned _Nullable resolve_inner(npdf_document *_Nullable doc,
                                        const npdf_value *cs_obj,
-                                       const npdf_value *resources) {
+                                       const npdf_value *_Nullable resources) {
   if (!cs_obj) return NULL;
   if (cs_obj->kind == NPDF_VALUE_NAME) {
     return npdf_color_resolve_name(doc, npdf_value_name(cs_obj));
@@ -185,7 +191,7 @@ static npdf_color_space *resolve_inner(npdf_document *doc,
   if (cs_obj->kind == NPDF_VALUE_REFERENCE) {
     npdf_value scratch;
     npdf_value_init(&scratch);
-    const npdf_value *r = resolve_ref(doc, cs_obj, &scratch);
+    const npdf_value *r = resolve_ref(&scratch, cs_obj, doc);
     npdf_color_space *out = resolve_inner(doc, r, resources);
     npdf_value_destroy(&scratch);
     return out;
@@ -193,13 +199,14 @@ static npdf_color_space *resolve_inner(npdf_document *doc,
   return NULL;
 }
 
-static npdf_color_space *resolve_array(npdf_document *doc,
+__unsafe static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
-                                       const npdf_value *resources) {
+                                       const npdf_value *_Nullable resources) {
   if (npdf_value_array_length(arr) == 0) return NULL;
-  const npdf_value *name_v = npdf_value_array_get((npdf_value *)arr, 0);
+  const npdf_value *name_v = npdf_value_array_get_const(arr, 0);
   if (!name_v || name_v->kind != NPDF_VALUE_NAME) return NULL;
   const char *name = npdf_value_name(name_v);
+  if (!name) return NULL;
   npdf_color_space *c = alloc_cs();
   if (!c) return NULL;
 
@@ -211,7 +218,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
     c->kind = NPDF_CS_CMYK; c->n_comps = 4;
   } else if (strcmp(name, "CalGray") == 0) {
     c->kind = NPDF_CS_CALGRAY; c->n_comps = 1;
-    const npdf_value *wp = npdf_value_array_get((npdf_value *)arr, 1);
+    const npdf_value *wp = npdf_value_array_get_const(arr, 1);
     if (wp && wp->kind == NPDF_VALUE_DICT) {
       const npdf_value *v;
       double d[3];
@@ -219,7 +226,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
         c->white_point[0] = d[0]; c->white_point[1] = d[1]; c->white_point[2] = d[2];
       }
       if ((v = npdf_value_dict_get_const(wp, "BlackPoint")) && get_doubles(v, d, 3) == 3) {
-        memcpy(c->black_point, d, sizeof(d));
+        npdf_memcpy_bytes(c->black_point, d, sizeof(d));
       }
       if ((v = npdf_value_dict_get_const(wp, "Gamma")) && v->kind == NPDF_VALUE_NUMBER) {
         c->gamma[0] = npdf_value_as_real(v);
@@ -227,7 +234,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
     }
   } else if (strcmp(name, "CalRGB") == 0) {
     c->kind = NPDF_CS_CALRGB; c->n_comps = 3;
-    const npdf_value *wp = npdf_value_array_get((npdf_value *)arr, 1);
+    const npdf_value *wp = npdf_value_array_get_const(arr, 1);
     if (wp && wp->kind == NPDF_VALUE_DICT) {
       const npdf_value *v;
       double d[9];
@@ -235,7 +242,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
         c->white_point[0] = d[0]; c->white_point[1] = d[1]; c->white_point[2] = d[2];
       }
       if ((v = npdf_value_dict_get_const(wp, "BlackPoint")) && get_doubles(v, d, 3) == 3)
-        memcpy(c->black_point, d, 3 * sizeof(double));
+        npdf_memcpy_bytes(c->black_point, d, 3 * sizeof(double));
       if ((v = npdf_value_dict_get_const(wp, "Gamma")) && get_doubles(v, d, 3) == 3) {
         c->gamma[0] = d[0]; c->gamma[1] = d[1]; c->gamma[2] = d[2];
       }
@@ -245,7 +252,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
     }
   } else if (strcmp(name, "Lab") == 0) {
     c->kind = NPDF_CS_LAB; c->n_comps = 3;
-    const npdf_value *wp = npdf_value_array_get((npdf_value *)arr, 1);
+    const npdf_value *wp = npdf_value_array_get_const(arr, 1);
     if (wp && wp->kind == NPDF_VALUE_DICT) {
       const npdf_value *v;
       double d[3];
@@ -253,62 +260,62 @@ static npdf_color_space *resolve_array(npdf_document *doc,
         c->white_point[0] = d[0]; c->white_point[1] = d[1]; c->white_point[2] = d[2];
       }
       if ((v = npdf_value_dict_get_const(wp, "BlackPoint")) && get_doubles(v, d, 3) == 3)
-        memcpy(c->black_point, d, sizeof(d));
+        npdf_memcpy_bytes(c->black_point, d, sizeof(d));
       double range[4];
       if ((v = npdf_value_dict_get_const(wp, "Range")) && get_doubles(v, range, 4) == 4)
-        memcpy(c->lab_range, range, sizeof(range));
+        npdf_memcpy_bytes(c->lab_range, range, sizeof(range));
     }
   } else if (strcmp(name, "Indexed") == 0 || strcmp(name, "I") == 0) {
     c->kind = NPDF_CS_INDEXED; c->n_comps = 1;
-    const npdf_value *base = npdf_value_array_get((npdf_value *)arr, 1);
-    const npdf_value *hl = npdf_value_array_get((npdf_value *)arr, 2);
+    const npdf_value *base = npdf_value_array_get_const(arr, 1);
+    const npdf_value *hl = npdf_value_array_get_const(arr, 2);
     c->indexed_base = resolve_inner(doc, base, resources);
     if (!c->indexed_base) {
       c->indexed_base = npdf_color_resolve_name(doc, "DeviceRGB");
     }
     c->base_n = c->indexed_base ? c->indexed_base->n_comps : 3;
     c->hival = hl ? (int)npdf_value_as_integer(hl) : 255;
-    const npdf_value *tbl = npdf_value_array_get((npdf_value *)arr, 3);
+    const npdf_value *tbl = npdf_value_array_get_const(arr, 3);
     if (tbl) {
       npdf_value scratch;
       npdf_value_init(&scratch);
-      const npdf_value *t = resolve_ref(doc, tbl, &scratch);
+      const npdf_value *t = resolve_ref(&scratch, tbl, doc);
       size_t nbytes = 0;
       const uint8_t *td = NULL;
-      if (t->kind == NPDF_VALUE_STRING) {
+      if (!t) {
+        /* leave lookup empty */
+      } else if (t->kind == NPDF_VALUE_STRING) {
         td = npdf_value_string_data(t);
         nbytes = npdf_value_string_size(t);
       } else if (t->kind == NPDF_VALUE_STREAM) {
-        npdf_decoded_stream ds = npdf_document_decode_stream(
-            doc, (npdf_value *)t, t->object_number, t->generation);
-        if (ds.success) { td = ds.data; nbytes = ds.size; }
-        if (td && nbytes > 0) {
-          uint8_t *cp = (uint8_t *)malloc(nbytes);
-          if (cp) { memcpy(cp, td, nbytes); c->lookup = cp; c->lookup_size = nbytes; }
+        npdf_decoded_stream ds;
+        npdf_document_decode_stream(
+            doc, t, t->object_number, t->generation, &ds);
+        if (ds.success && ds.size > 0) {
+          uint8_t *cp = (uint8_t *)malloc(ds.size);
+          if (cp && ds.data) { npdf_memcpy_bytes(cp, ds.data, ds.size); c->lookup = cp; c->lookup_size = ds.size; } else { free(cp); }
         }
         npdf_decoded_stream_destroy(&ds);
-        td = NULL;
-        nbytes = 0;
       }
       if (td && nbytes > 0 && !c->lookup) {
         uint8_t *cp = (uint8_t *)malloc(nbytes);
-        if (cp) { memcpy(cp, td, nbytes); c->lookup = cp; c->lookup_size = nbytes; }
+        if (cp) { npdf_memcpy_bytes(cp, td, nbytes); c->lookup_size = nbytes; c->lookup = cp; }
       }
       npdf_value_destroy(&scratch);
     }
   } else if (strcmp(name, "Separation") == 0) {
     c->kind = NPDF_CS_SEPARATION; c->n_comps = 1;
-    const npdf_value *alt = npdf_value_array_get((npdf_value *)arr, 2);
-    const npdf_value *tint = npdf_value_array_get((npdf_value *)arr, 3);
+    const npdf_value *alt = npdf_value_array_get_const(arr, 2);
+    const npdf_value *tint = npdf_value_array_get_const(arr, 3);
     c->alt = resolve_inner(doc, alt, resources);
     if (!c->alt) c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
-    c->tint = npdf_function_parse(doc, tint);
+    if (tint) c->tint = npdf_function_parse(doc, tint);
     c->n_comps = 1;
   } else if (strcmp(name, "DeviceN") == 0) {
     c->kind = NPDF_CS_DEVICEN;
-    const npdf_value *names = npdf_value_array_get((npdf_value *)arr, 1);
-    const npdf_value *alt = npdf_value_array_get((npdf_value *)arr, 2);
-    const npdf_value *tint = npdf_value_array_get((npdf_value *)arr, 3);
+    const npdf_value *names = npdf_value_array_get_const(arr, 1);
+    const npdf_value *alt = npdf_value_array_get_const(arr, 2);
+    const npdf_value *tint = npdf_value_array_get_const(arr, 3);
     c->n_seps = names && names->kind == NPDF_VALUE_ARRAY
                     ? (int)npdf_value_array_length(names)
                     : 1;
@@ -317,20 +324,20 @@ static npdf_color_space *resolve_array(npdf_document *doc,
     c->n_comps = c->n_seps;
     c->alt = resolve_inner(doc, alt, resources);
     if (!c->alt) c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
-    c->tint = npdf_function_parse(doc, tint);
+    if (tint) c->tint = npdf_function_parse(doc, tint);
   } else if (strcmp(name, "ICCBased") == 0) {
     c->kind = NPDF_CS_ICCBASED;
-    const npdf_value *stream = npdf_value_array_get((npdf_value *)arr, 1);
+    const npdf_value *stream = npdf_value_array_get_const(arr, 1);
     npdf_value stream_owned;
     npdf_value_init(&stream_owned);
-    stream = resolve_ref(doc, stream, &stream_owned);
+    stream = resolve_ref(&stream_owned, stream, doc);
     if (stream && stream->kind == NPDF_VALUE_STREAM) {
-      npdf_value *sd = npdf_value_stream_dict((npdf_value *)stream);
-      const npdf_value *n = npdf_value_dict_get_const(sd, "N");
+      const npdf_value *sd = npdf_value_stream_dict_const(stream);
+      const npdf_value *n = sd ? npdf_value_dict_get_const(sd, "N") : NULL;
       c->n_comps = n ? (int)npdf_value_as_integer(n) : 3;
       if (c->n_comps != 1 && c->n_comps != 3 && c->n_comps != 4)
         c->n_comps = 3;
-      const npdf_value *alt = npdf_value_dict_get_const(sd, "Alternate");
+      const npdf_value *alt = sd ? npdf_value_dict_get_const(sd, "Alternate") : NULL;
       c->icc_alt = resolve_inner(doc, alt, resources);
       if (!c->icc_alt) {
         if (c->n_comps == 4) c->icc_alt = npdf_color_resolve_name(doc, "DeviceCMYK");
@@ -344,7 +351,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
     npdf_value_destroy(&stream_owned);
   } else if (strcmp(name, "Pattern") == 0) {
     c->kind = NPDF_CS_PATTERN;
-    const npdf_value *base = npdf_value_array_get((npdf_value *)arr, 1);
+    const npdf_value *base = npdf_value_array_get_const(arr, 1);
     c->alt = resolve_inner(doc, base, resources);
     c->n_comps = c->alt ? c->alt->n_comps : 0;
   } else {
@@ -353,7 +360,7 @@ static npdf_color_space *resolve_array(npdf_document *doc,
   return c;
 }
 
-npdf_color_space *npdf_color_resolve_name(npdf_document *doc,
+npdf_color_space *_Nullable npdf_color_resolve_name(npdf_document *_Nullable doc,
                                            const char *name) {
   (void)doc;
   if (!name) return NULL;
@@ -380,14 +387,15 @@ npdf_color_space *npdf_color_resolve_name(npdf_document *doc,
   return NULL;
 }
 
-npdf_color_space *npdf_color_resolve(npdf_document *doc, const npdf_value *cs_obj,
-                                     const npdf_value *resources) {
+npdf_color_space *_Nullable npdf_color_resolve(npdf_document *_Nullable doc, const npdf_value *cs_obj,
+                                     const npdf_value *_Nullable resources) {
   if (!cs_obj) return NULL;
   /* A named color space may be a resource reference */
   if (cs_obj->kind == NPDF_VALUE_NAME) {
     const char *name = npdf_value_name(cs_obj);
     /* Standard names resolve directly */
-    if (strcmp(name, "DeviceGray") == 0 || strcmp(name, "G") == 0 ||
+    if (!name) return NULL;
+  if (strcmp(name, "DeviceGray") == 0 || strcmp(name, "G") == 0 ||
         strcmp(name, "DeviceRGB") == 0 || strcmp(name, "RGB") == 0 ||
         strcmp(name, "DeviceCMYK") == 0 || strcmp(name, "CMYK") == 0 ||
         strcmp(name, "Pattern") == 0) {
@@ -398,13 +406,13 @@ npdf_color_space *npdf_color_resolve(npdf_document *doc, const npdf_value *cs_ob
       const npdf_value *csd = npdf_value_dict_get_const(resources, "ColorSpace");
       npdf_value csd_owned;
       npdf_value_init(&csd_owned);
-      csd = resolve_ref(doc, csd, &csd_owned);
+      csd = resolve_ref(&csd_owned, csd, doc);
       if (csd && csd->kind == NPDF_VALUE_DICT) {
         const npdf_value *entry = npdf_value_dict_get_const(csd, name);
         if (entry) {
           npdf_value scratch;
           npdf_value_init(&scratch);
-          const npdf_value *r = resolve_ref(doc, entry, &scratch);
+          const npdf_value *r = resolve_ref(&scratch, entry, doc);
           npdf_color_space *out = resolve_inner(doc, r, resources);
           npdf_value_destroy(&scratch);
           npdf_value_destroy(&csd_owned);
@@ -418,7 +426,7 @@ npdf_color_space *npdf_color_resolve(npdf_document *doc, const npdf_value *cs_ob
   return resolve_inner(doc, cs_obj, resources);
 }
 
-void npdf_color_space_destroy(npdf_color_space *cs) {
+__unsafe void npdf_color_space_destroy(npdf_color_space *_Owned cs) {
   if (!cs) return;
   npdf_color_space_destroy(cs->indexed_base);
   npdf_color_space_destroy(cs->alt);
@@ -430,7 +438,8 @@ void npdf_color_space_destroy(npdf_color_space *cs) {
 
 /* ---- conversion ---- */
 
-static void resolve_base_rgb(const npdf_color_space *cs, const double *comps,
+static void resolve_base_rgb(const npdf_color_space *cs,
+                            const double *__counted_by(n) comps,
                             int n, double *r, double *g, double *b) {
   switch (cs->kind) {
     case NPDF_CS_GRAY: gray_to_rgb(n > 0 ? comps[0] : 0, r, g, b); break;
@@ -460,7 +469,8 @@ static void resolve_base_rgb(const npdf_color_space *cs, const double *comps,
   }
 }
 
-void npdf_color_to_rgb(const npdf_color_space *cs, const double *comps, int n,
+void npdf_color_to_rgb(const npdf_color_space *cs,
+                       const double *__counted_by(n) comps, int n,
                        double *r, double *g, double *b) {
   if (!cs) { gray_to_rgb(0, r, g, b); return; }
   switch (cs->kind) {

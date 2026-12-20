@@ -13,9 +13,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct npdf_document npdf_document;
 
 typedef enum {
   NPDF_ENC_NONE = 0,
@@ -69,14 +73,16 @@ typedef struct {
 
 /* Parse /Encrypt and authenticate with the empty password. Returns 1 when the
  * document is unencrypted or authentication succeeded. */
-int npdf_security_init(npdf_security *sec, void *document);
+int npdf_security_init(npdf_security *sec, npdf_document *doc);
 
 /* Decrypt a stream's bytes for obj_num/gen with the given crypt filter name
  * ("" uses the default StmF algorithm). Allocates *out (free() it). Returns 1
  * on success, 0 on failure (caller should use the raw bytes). */
-int npdf_security_decrypt_stream(const npdf_security *sec, const uint8_t *data,
+int npdf_security_decrypt_stream(const npdf_security *sec,
+                                 const uint8_t *__counted_by(size) data,
                                  size_t size, uint32_t obj_num, uint16_t gen,
-                                 const char *crypt_filter_name, uint8_t **out,
+                                 const char *__null_terminated crypt_filter_name,
+                                 uint8_t *_Owned _Nullable *out,
                                  size_t *out_size);
 
 /* Whether a given named crypt filter uses the Identity algorithm. */

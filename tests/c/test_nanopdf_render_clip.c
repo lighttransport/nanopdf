@@ -36,8 +36,10 @@ static int render_content(const char *content, double width, double height,
     return 0;
   }
   npdf_writer_destroy(w);
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &doc)) {
+  if (!npdf_document_open(pdf, sz, &_doc_out)) {
+  doc = _doc_out.doc;
     free(pdf);
     return 0;
   }
@@ -223,8 +225,10 @@ static const size_t blend_pdf_size = 559;
 
 static int render_pdf_data(const uint8_t *pdf, size_t sz, uint8_t **out_px,
                            uint32_t *out_w, uint32_t *out_h) {
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &doc)) return 0;
+  if (!npdf_document_open(pdf, sz, &_doc_out)) return 0;
+  doc = _doc_out.doc;
   npdf_value page;
   npdf_value_init(&page);
   npdf_document_get_page(doc, 0, &page);
@@ -277,7 +281,7 @@ static int pdf_appendf(uint8_t *buf, size_t cap, size_t *len,
 static int pdf_append_bytes(uint8_t *buf, size_t cap, size_t *len,
                             const uint8_t *bytes, size_t count) {
   if (!buf || !len || !bytes || count > cap - *len) return 0;
-  memcpy(buf + *len, bytes, count);
+  npdf_memcpy_bytes(buf + *len, bytes, count);
   *len += count;
   return 1;
 }

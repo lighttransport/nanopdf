@@ -10,6 +10,8 @@
  */
 #include <stdint.h>
 #include <stdlib.h>
+
+#include "npdf-safec.h"
 #include <string.h>
 
 #include "npdf-cff.h"
@@ -26,20 +28,29 @@
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-static uint16_t rd_u16(const uint8_t *p) {
+__unsafe static npdf_cff_str *__bidi_indexable npdf_cff_charset(npdf_cff_info *info) {
+  return NPDF_VIEW(npdf_cff_str *, info->charset,
+                                       info->charset_cap ? (size_t)info->charset_cap : 1);
+}
+__unsafe static npdf_cff_str *__bidi_indexable npdf_cff_strings(npdf_cff_info *info) {
+  return NPDF_VIEW(npdf_cff_str *, info->strings,
+                                       info->string_count ? (size_t)info->string_count : 1);
+}
+
+static uint16_t rd_u16(const uint8_t *__counted_by(2) p) {
   return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
-static uint32_t rd_u24(const uint8_t *p) {
+static uint32_t rd_u24(const uint8_t *__counted_by(3) p) {
   return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
 }
 
-static uint32_t rd_u32(const uint8_t *p) {
+static uint32_t rd_u32(const uint8_t *__counted_by(4) p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
          ((uint32_t)p[2] << 8) | p[3];
 }
 
-static uint32_t rd_off(const uint8_t *p, int off_size) {
+static uint32_t rd_off(const uint8_t *__counted_by(4) p, int off_size) {
   switch (off_size) {
     case 1: return p[0];
     case 2: return rd_u16(p);
@@ -49,13 +60,13 @@ static uint32_t rd_off(const uint8_t *p, int off_size) {
   }
 }
 
-int npdf_cff_is_raw_cff(const uint8_t *data, size_t size) {
+int npdf_cff_is_raw_cff(const uint8_t *__counted_by(size) data, size_t size) {
   if (!data || size < 4) return 0;
   return data[0] == 1 && data[1] == 0;
 }
 
 /* Skip a CFF INDEX structure, returning the offset past it, or 0 on error. */
-static size_t cff_skip_index(const uint8_t *data, size_t size, size_t pos) {
+static size_t cff_skip_index(const uint8_t *__counted_by(size) data, size_t size, size_t pos) {
   if (pos + 2 > size) return 0;
   uint16_t count = rd_u16(data + pos);
   pos += 2;
@@ -76,8 +87,8 @@ static size_t cff_skip_index(const uint8_t *data, size_t size, size_t pos) {
 
 /* Parse a DICT, collecting operands into `out` (max 32). Returns the offset
  * just past the DICT. `out_count` receives the number of operands. */
-static size_t cff_parse_dict(const uint8_t *data, size_t size, size_t pos,
-                             double *out, int *out_count) {
+static size_t cff_parse_dict(const uint8_t *__counted_by(size) data, size_t size, size_t pos,
+                             double *__counted_by(32) out, int *out_count) {
   int n = 0;
   while (pos < size) {
     uint8_t b0 = data[pos];
@@ -155,11 +166,12 @@ static size_t cff_parse_dict(const uint8_t *data, size_t size, size_t pos,
 
 /* Parse the Top DICT INDEX to extract charset/encoding/charstrings offsets,
  * FontMatrix, FontBBox and CID-ness. */
-static void cff_parse_top_dict(const uint8_t *data, size_t size, size_t pos,
-                               npdf_cff_info *info, size_t *charstrings_off,
-                               size_t *string_index_off,
-                               const uint8_t **string_data, size_t *string_size,
-                               int *string_count) {
+__unsafe static void cff_parse_top_dict(const uint8_t *__counted_by(size) data, size_t size, size_t pos,
+                               npdf_cff_info *info, size_t *_Unchecked charstrings_off,
+                               size_t *_Unchecked string_index_off,
+                               const uint8_t *_Unchecked _Nullable *string_data,
+                               size_t *_Unchecked string_size,
+                               int *_Unchecked string_count) {
   if (pos + 2 > size) return;
   uint16_t count = rd_u16(data + pos);
   if (count == 0) return;
@@ -232,7 +244,7 @@ static void cff_parse_top_dict(const uint8_t *data, size_t size, size_t pos,
 }
 
 /* Standard string lookup (SID < 391). Returns pointer into static table. */
-static const char *cff_std_string(int sid) {
+static const char *_Nullable cff_std_string(int sid) {
   if (sid >= 0 && sid < npdf_cff_std_strings_count)
     return npdf_cff_std_strings[sid];
   return NULL;
@@ -240,12 +252,12 @@ static const char *cff_std_string(int sid) {
 
 /* Look up a string by SID, consulting the static table and (if present) the
  * parsed String INDEX carried in `info`. */
-static const char *cff_sid_string(npdf_cff_info *info, int sid) {
+__unsafe static const char *_Nullable cff_sid_string(npdf_cff_info *info, int sid) {
   const char *s = cff_std_string(sid);
   if (s) return s;
   int idx = sid - npdf_cff_std_strings_count;
   if (idx >= 0 && info && info->string_count > idx && info->strings) {
-    return info->strings[idx].ptr;
+    return npdf_cff_strings((npdf_cff_info *)info)[idx].ptr;
   }
   return "";
 }
@@ -254,24 +266,24 @@ static const char *cff_sid_string(npdf_cff_info *info, int sid) {
 /* public API                                                          */
 /* ------------------------------------------------------------------ */
 
-void npdf_cff_info_init(npdf_cff_info *info) {
-  memset(info, 0, sizeof(*info));
+__unsafe void npdf_cff_info_init(npdf_cff_info *info) {
+  npdf_memset_bytes(info, 0, sizeof(*info));
 }
 
-void npdf_cff_info_destroy(npdf_cff_info *info) {
+__unsafe void npdf_cff_info_destroy(npdf_cff_info *info) {
   if (!info) return;
   for (int i = 0; i < info->charset_count; ++i) {
-    if (info->charset[i].own) free((void *)info->charset[i].ptr);
+    if (npdf_cff_charset((npdf_cff_info *)info)[i].own) free((void *)npdf_cff_charset((npdf_cff_info *)info)[i].ptr);
   }
   free(info->charset);
   for (int i = 0; i < info->string_count; ++i) {
-    if (info->strings[i].own) free((void *)info->strings[i].ptr);
+    if (npdf_cff_strings((npdf_cff_info *)info)[i].own) free((void *)npdf_cff_strings((npdf_cff_info *)info)[i].ptr);
   }
   free(info->strings);
-  memset(info, 0, sizeof(*info));
+  npdf_memset_bytes(info, 0, sizeof(*info));
 }
 
-static void charset_push(npdf_cff_info *info, const char *s, int own) {
+__unsafe static void charset_push(npdf_cff_info *info, const char *s, int own) {
   if (info->charset_count >= info->charset_cap) {
     size_t nc = info->charset_cap ? info->charset_cap * 2 : 64;
     npdf_cff_str *tmp = (npdf_cff_str *)realloc(info->charset, nc * sizeof(*tmp));
@@ -279,17 +291,17 @@ static void charset_push(npdf_cff_info *info, const char *s, int own) {
     info->charset = tmp;
     info->charset_cap = nc;
   }
-  info->charset[info->charset_count].ptr = s;
-  info->charset[info->charset_count].own = own;
+  npdf_cff_charset((npdf_cff_info *)info)[info->charset_count].ptr = s;
+  npdf_cff_charset((npdf_cff_info *)info)[info->charset_count].own = own;
   info->charset_count++;
 }
 
-static void charset_push_sid(npdf_cff_info *info, int sid) {
+__unsafe static void charset_push_sid(npdf_cff_info *info, int sid) {
   const char *s = cff_sid_string(info, sid);
   charset_push(info, s, 0);
 }
 
-int npdf_cff_parse(const uint8_t *data, size_t size, npdf_cff_info *info) {
+__unsafe int npdf_cff_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cff_info *info) {
   if (!npdf_cff_is_raw_cff(data, size)) return 0;
   if (data[2] < 4) return 0;
   size_t pos = data[2]; /* header size */
@@ -300,13 +312,18 @@ int npdf_cff_parse(const uint8_t *data, size_t size, npdf_cff_info *info) {
 
   /* Top DICT INDEX */
   size_t top_dict_pos = pos;
-  size_t charstrings_off = 0;
-  size_t string_index_off = 0;
-  const uint8_t *string_data = NULL;
-  size_t string_size = 0;
-  int string_count = 0;
-  cff_parse_top_dict(data, size, pos, info, &charstrings_off, &string_index_off,
-                     &string_data, &string_size, &string_count);
+  size_t cs_off_slot[1] = {0};
+  size_t si_off_slot[1] = {0};
+  const uint8_t *_Nullable sd_slot[1] = {NULL};
+  size_t ss_slot[1] = {0};
+  int sc_slot[1] = {0};
+  cff_parse_top_dict(data, size, pos, info, cs_off_slot, si_off_slot,
+                     sd_slot, ss_slot, sc_slot);
+  size_t charstrings_off = cs_off_slot[0];
+  size_t string_index_off = si_off_slot[0];
+  const uint8_t *_Nullable string_data = sd_slot[0];
+  size_t string_size = ss_slot[0];
+  int string_count = sc_slot[0];
   (void)string_index_off;
   (void)string_data;
   (void)string_size;
@@ -345,10 +362,10 @@ int npdf_cff_parse(const uint8_t *data, size_t size, npdf_cff_info *info) {
                     size_t sl = ob2 - oa;
                     char *cp = (char *)malloc(sl + 1);
                     if (cp) {
-                      memcpy(cp, data + st, sl);
+                      npdf_memcpy_bytes(cp, data + st, sl);
                       cp[sl] = 0;
-                      info->strings[i].ptr = cp;
-                      info->strings[i].own = 1;
+                      npdf_cff_strings((npdf_cff_info *)info)[i].ptr = cp;
+                      npdf_cff_strings((npdf_cff_info *)info)[i].own = 1;
                     }
                   }
                 }
@@ -414,8 +431,9 @@ int npdf_cff_parse(const uint8_t *data, size_t size, npdf_cff_info *info) {
 /* glyph name -> Unicode                                               */
 /* ------------------------------------------------------------------ */
 
-uint32_t npdf_cff_glyph_name_to_unicode(const char *name) {
-  if (!name || !name[0]) return 0;
+uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated name) {
+  const char *__bidi_indexable namev = __null_terminated_to_indexable(name);
+  if (!name || !namev[0]) return 0;
   size_t len = strlen(name);
   int lo = 0, hi = (int)npdf_glyph_name_table_count - 1;
   while (lo <= hi) {
@@ -426,11 +444,11 @@ uint32_t npdf_cff_glyph_name_to_unicode(const char *name) {
     else lo = mid + 1;
   }
   /* uniXXXX */
-  if (len == 7 && name[0] == 'u' && name[1] == 'n' && name[2] == 'i') {
+  if (len == 7 && namev[0] == 'u' && namev[1] == 'n' && namev[2] == 'i') {
     uint32_t cp = 0;
     int ok = 1;
     for (int j = 3; j < 7; ++j) {
-      char c = name[j];
+      char c = namev[j];
       cp <<= 4;
       if (c >= '0' && c <= '9') cp |= (uint32_t)(c - '0');
       else if (c >= 'a' && c <= 'f') cp |= (uint32_t)(c - 'a' + 10);
@@ -440,11 +458,11 @@ uint32_t npdf_cff_glyph_name_to_unicode(const char *name) {
     if (ok && cp) return cp;
   }
   /* G<hex> / g<hex> subset convention */
-  if ((len == 3 || len == 5) && (name[0] == 'G' || name[0] == 'g')) {
+  if ((len == 3 || len == 5) && (namev[0] == 'G' || namev[0] == 'g')) {
     uint32_t cp = 0;
     int ok = 1;
     for (size_t j = 1; j < len; ++j) {
-      char c = name[j];
+      char c = namev[j];
       cp <<= 4;
       if (c >= '0' && c <= '9') cp |= (uint32_t)(c - '0');
       else if (c >= 'a' && c <= 'f') cp |= (uint32_t)(c - 'a' + 10);
@@ -460,12 +478,12 @@ uint32_t npdf_cff_glyph_name_to_unicode(const char *name) {
 /* OpenType wrapper synthesis                                          */
 /* ------------------------------------------------------------------ */
 
-static void put16(uint8_t *p, uint16_t x) {
+static void put16(uint8_t *__counted_by(2) p, uint16_t x) {
   p[0] = (uint8_t)(x >> 8);
   p[1] = (uint8_t)(x & 0xff);
 }
 
-static void put32(uint8_t *p, uint32_t x) {
+static void put32(uint8_t *__counted_by(4) p, uint32_t x) {
   p[0] = (uint8_t)(x >> 24);
   p[1] = (uint8_t)((x >> 16) & 0xff);
   p[2] = (uint8_t)((x >> 8) & 0xff);
@@ -474,10 +492,11 @@ static void put32(uint8_t *p, uint32_t x) {
 
 /* Minimal OTF wrapper: offset table + 1 table record ("CFF ") + CFF data.
  * Used when we cannot synthesize a loadable sfnt (e.g. no mappable names). */
-uint8_t *npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
+__unsafe uint8_t *_Nullable _Unchecked npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
                                 size_t *out_size) {
   size_t header_size = 12 + 16;
-  uint8_t *otf = (uint8_t *)calloc(header_size + cff_size, 1);
+  uint8_t *_Owned _Nullable otf =
+      (uint8_t *)calloc(header_size + cff_size, 1);
   if (!otf) return NULL;
   otf[0] = 'O'; otf[1] = 'T'; otf[2] = 'T'; otf[3] = 'O';
   otf[4] = 0; otf[5] = 1; /* numTables */
@@ -487,7 +506,7 @@ uint8_t *npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
   otf[12] = 'C'; otf[13] = 'F'; otf[14] = 'F'; otf[15] = ' ';
   put32(otf + 20, (uint32_t)header_size);
   put32(otf + 24, (uint32_t)cff_size);
-  memcpy(otf + header_size, cff_data, cff_size);
+  npdf_memcpy_bytes(otf + header_size, cff_data, cff_size);
   if (out_size) *out_size = header_size + cff_size;
   return otf;
 }
@@ -495,7 +514,7 @@ uint8_t *npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
 /* Build a fully loadable OpenType-CFF sfnt for a simple (non-CID) CFF font.
  * `uni_to_gid` maps Unicode code points to glyph indices; it becomes a
  * format-12 cmap so stb_truetype's normal code->GID path resolves. */
-uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
+__unsafe uint8_t *_Nullable _Unchecked npdf_cff_build_simple_opentype(const uint8_t *cff_data,
                                         size_t cff_size,
                                         const npdf_uni_gid *uni_to_gid,
                                         size_t uni_count, uint16_t num_glyphs,
@@ -510,7 +529,7 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
   if (!npdf_size_mul(uni_count, sizeof(npdf_uni_gid), &sorted_bytes)) return NULL;
   npdf_uni_gid *sorted = (npdf_uni_gid *)malloc(sorted_bytes);
   if (!sorted) return NULL;
-  memcpy(sorted, uni_to_gid, sorted_bytes);
+  npdf_memcpy_bytes(sorted, uni_to_gid, sorted_bytes);
   /* insertion sort (uni_count is small; glyph tables are modest) */
   for (size_t i = 1; i < uni_count; ++i) {
     npdf_uni_gid k = sorted[i];
@@ -571,7 +590,7 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
 
   /* ---- head (54 bytes) ---- */
   uint8_t head[54];
-  memset(head, 0, sizeof(head));
+  npdf_memset_bytes(head, 0, sizeof(head));
   head[1] = 1;                    /* version 1.0 */
   head[12] = 0x5F; head[13] = 0x0F; head[14] = 0x3C; head[15] = 0xF5;
   put16(head + 18, units_per_em);
@@ -580,13 +599,13 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
 
   /* ---- maxp (version 0.5 for CFF, 6 bytes) ---- */
   uint8_t maxp[6];
-  memset(maxp, 0, sizeof(maxp));
+  npdf_memset_bytes(maxp, 0, sizeof(maxp));
   maxp[2] = 0x50;
   put16(maxp + 4, num_glyphs);
 
   /* ---- hhea (36 bytes) ---- */
   uint8_t hhea[36];
-  memset(hhea, 0, sizeof(hhea));
+  npdf_memset_bytes(hhea, 0, sizeof(hhea));
   hhea[1] = 1;
   put16(hhea + 4, 800);  /* ascent */
   put16(hhea + 6, (uint16_t)(-200));  /* descent */
@@ -600,7 +619,7 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
   }
 
   /* ---- assemble sfnt (tables in ascending tag order) ---- */
-  struct tbl { const char *tag; const uint8_t *data; size_t len; };
+  struct tbl { const char *_Static tag; const uint8_t *_Unchecked data; size_t len; };
   struct tbl tbls[6];
   tbls[0].tag = "CFF "; tbls[0].data = cff_data; tbls[0].len = cff_size;
   tbls[1].tag = "cmap"; tbls[1].data = cmap; tbls[1].len = cmap_len;
@@ -617,7 +636,7 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
     lens[i] = tbls[i].len;
     pos += (lens[i] + 3) & ~(size_t)3;
   }
-  uint8_t *otf = (uint8_t *)calloc(pos, 1);
+  uint8_t *_Owned _Nullable otf = (uint8_t *)calloc(pos, 1);
   if (!otf) { free(hmtx); free(cmap); free(groups); free(sorted); return NULL; }
   otf[0] = 'O'; otf[1] = 'T'; otf[2] = 'T'; otf[3] = 'O';
   put16(otf + 4, (uint16_t)nt);
@@ -628,14 +647,15 @@ uint8_t *npdf_cff_build_simple_opentype(const uint8_t *cff_data,
   put16(otf + 10, (uint16_t)(nt * 16 - sr));
   for (int i = 0; i < nt; ++i) {
     size_t rec = 12 + (size_t)i * 16;
-    otf[rec] = (uint8_t)tbls[i].tag[0];
-    otf[rec + 1] = (uint8_t)tbls[i].tag[1];
-    otf[rec + 2] = (uint8_t)tbls[i].tag[2];
-    otf[rec + 3] = (uint8_t)tbls[i].tag[3];
+    const char *__bidi_indexable tagv = __null_terminated_to_indexable(tbls[i].tag);
+    otf[rec] = (uint8_t)tagv[0];
+    otf[rec + 1] = (uint8_t)tagv[1];
+    otf[rec + 2] = (uint8_t)tagv[2];
+    otf[rec + 3] = (uint8_t)tagv[3];
     put32(otf + rec + 4, 0); /* checksum (unverified) */
     put32(otf + rec + 8, (uint32_t)offs[i]);
     put32(otf + rec + 12, (uint32_t)lens[i]);
-    memcpy(otf + offs[i], tbls[i].data, lens[i]);
+    npdf_memcpy_bytes(otf + offs[i], tbls[i].data, lens[i]);
   }
   free(hmtx);
   free(cmap);

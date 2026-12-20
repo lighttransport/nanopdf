@@ -130,14 +130,14 @@ void npdf_md5_init(struct npdf_md5* ctx) {
   ctx->state[2] = 0x89badcfe;
   ctx->state[3] = 0x10325426;
   ctx->count = 0;
-  memset(ctx->buffer, 0, sizeof(ctx->buffer));
+  npdf_memset_bytes(ctx->buffer, 0, sizeof(ctx->buffer));
 }
 
 void npdf_md5_update(struct npdf_md5* ctx, const uint8_t* data, size_t len) {
   size_t rem = ctx->count & 63;
   size_t to_fill = 64 - rem;
   if (to_fill <= len) {
-    memcpy(ctx->buffer + rem, data, to_fill);
+    npdf_memcpy_bytes(ctx->buffer + rem, data, to_fill);
     md5_transform(ctx->state, ctx->buffer);
     ctx->count += to_fill;
     data += to_fill;
@@ -151,7 +151,7 @@ void npdf_md5_update(struct npdf_md5* ctx, const uint8_t* data, size_t len) {
     len -= 64;
   }
   if (len > 0) {
-    memcpy(ctx->buffer + rem, data, len);
+    npdf_memcpy_bytes(ctx->buffer + rem, data, len);
     ctx->count += len;
   }
 }
@@ -161,16 +161,16 @@ static void npdf_md5_final_internal(struct npdf_md5* ctx, uint8_t out[16]) {
   ctx->buffer[rem] = 0x80;
   rem++;
   if (rem < 56) {
-    memset(ctx->buffer + rem, 0, 56 - rem);
+    npdf_memset_bytes(ctx->buffer + rem, 0, 56 - rem);
     md5_transform(ctx->state, ctx->buffer);
   } else {
-    memset(ctx->buffer + rem, 0, 64 - rem);
+    npdf_memset_bytes(ctx->buffer + rem, 0, 64 - rem);
     md5_transform(ctx->state, ctx->buffer);
-    memset(ctx->buffer, 0, 56);
+    npdf_memset_bytes(ctx->buffer, 0, 56);
     md5_transform(ctx->state, ctx->buffer);
   }
   uint64_t bits = ctx->count * 8;
-  memcpy(ctx->buffer + 56, &bits, 8);
+  npdf_memcpy_bytes(ctx->buffer + 56, &bits, 8);
   md5_transform(ctx->state, ctx->buffer);
   for (int i = 0; i < 4; i++) {
     uint32_t s = ctx->state[i];
@@ -183,7 +183,7 @@ static void npdf_md5_final_internal(struct npdf_md5* ctx, uint8_t out[16]) {
 
 void npdf_md5_final(struct npdf_md5* ctx, uint8_t out[16]) {
   struct npdf_md5 copy;
-  memcpy(&copy, ctx, sizeof(copy));
+  npdf_memcpy_bytes(&copy, ctx, sizeof(copy));
   npdf_md5_final_internal(&copy, out);
 }
 

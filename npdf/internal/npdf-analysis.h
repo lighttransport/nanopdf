@@ -3,7 +3,7 @@
 #define NPDF_ANALYSIS_H
 #include "npdf-text.h"
 typedef struct {
-  char* text;
+  char* _Nullable _Owned text;
   double quad[8], x, y, advance_x, advance_y, size;
   uint32_t font_id, source_index;
   int vertical, unmapped;
@@ -12,9 +12,9 @@ typedef struct {
   double x0, y0, x1, y1;
 } npdf_rule;
 typedef struct {
-  npdf_text_glyph* glyphs;
+  npdf_text_glyph* _Nullable _Owned glyphs;
   size_t count, capacity;
-  npdf_rule* rules;
+  npdf_rule* _Nullable _Owned rules;
   size_t rule_count, rule_capacity;
   uint32_t unmapped, warnings;
 } npdf_text_page_data;

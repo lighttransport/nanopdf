@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
 #include "npdf-parser.h"
 
 #ifdef __cplusplus
@@ -31,7 +32,7 @@ typedef enum {
 typedef struct {
   npdf_ctok_kind kind;
   double number;
-  uint8_t *str;
+  uint8_t *_Nullable _Unchecked str;
   size_t str_len;
 } npdf_content_element;
 
@@ -40,18 +41,18 @@ typedef struct {
   double number;
   int is_integer;
   int64_t integer;
-  char *name; /* NAME; normally points to the inline buffer below */
+  char *_Nullable _Unchecked __null_terminated name; /* NAME; normally points to the inline buffer below */
   char name_inline[64];
   int name_owned;
-  uint8_t *str; /* STRING raw bytes (owned) */
+  uint8_t *_Nullable _Unchecked str; /* STRING raw bytes (owned) */
   size_t str_len;
   /* ARRAY elements (owned; string payloads are owned individually). */
-  npdf_content_element *elements;
+  npdf_content_element *_Nullable _Unchecked elements;
   size_t elem_count;
   size_t elem_cap;
-  const char *op; /* OPERATOR text, NUL-terminated view into the input */
+  const char *_Nullable _Unchecked op; /* OPERATOR text, NUL-terminated view into the input */
   size_t op_len;
-  const uint8_t *dict_data; /* borrowed, includes << >> */
+  const uint8_t *_Nullable _Unchecked dict_data; /* borrowed, includes << >> */
   size_t dict_size;
 } npdf_content_token;
 

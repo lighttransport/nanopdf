@@ -16,7 +16,7 @@ static uint64_t npdf_imap_hash(uint64_t key) {
   return key;
 }
 
-static int npdf_imap_grow(npdf_imap *m) {
+__unsafe static int npdf_imap_grow(npdf_imap *m) {
   size_t new_capacity = m->capacity ? m->capacity * 2 : 16;
   if (new_capacity < m->capacity) {
     /* capacity doubling wrapped; map cannot grow further */
@@ -33,67 +33,85 @@ static int npdf_imap_grow(npdf_imap *m) {
     return 0;
   }
   size_t new_mask = new_capacity - 1;
-  for (size_t i = 0; i < m->capacity; ++i) {
-    const npdf_imap_entry *e = &m->entries[i];
-    if (!m->used[i]) {
-      continue;
+  __unsafe {
+    npdf_imap_entry *old_entries =
+        NPDF_VIEW(npdf_imap_entry *, m->entries, m->capacity);
+    unsigned char *old_used =
+        NPDF_VIEW(unsigned char *, m->used, m->capacity);
+    for (size_t i = 0; i < m->capacity; ++i) {
+      const npdf_imap_entry *e = &old_entries[i];
+      if (!old_used[i]) {
+        continue;
+      }
+      size_t slot = (size_t)npdf_imap_hash(e->key) & new_mask;
+      while (new_used[slot]) {
+        slot = (slot + 1) & new_mask;
+      }
+      new_entries[slot] = *e;
+      new_used[slot] = 1;
     }
-    size_t slot = (size_t)npdf_imap_hash(e->key) & new_mask;
-    while (new_used[slot]) {
-      slot = (slot + 1) & new_mask;
-    }
-    new_entries[slot] = *e;
-    new_used[slot] = 1;
+    free(m->entries);
+    free(m->used);
+    m->entries = new_entries;
+    m->used = new_used;
   }
-  free(m->entries);
-  free(m->used);
-  m->entries = new_entries;
-  m->used = new_used;
   m->capacity = new_capacity;
   m->mask = new_mask;
   return 1;
 }
 
-void npdf_imap_init(npdf_imap *m) {
-  memset(m, 0, sizeof(*m));
+__unsafe void npdf_imap_init(npdf_imap *m) {
+  npdf_memset_bytes(m, 0, sizeof(*m));
 }
 
-void npdf_imap_destroy(npdf_imap *m) {
+__unsafe void npdf_imap_destroy(npdf_imap *m) {
   free(m->entries);
   free(m->used);
-  memset(m, 0, sizeof(*m));
+  npdf_memset_bytes(m, 0, sizeof(*m));
 }
 
-int npdf_imap_set(npdf_imap *m, uint64_t key, uint64_t v0, uint64_t v1) {
+__unsafe int npdf_imap_set(npdf_imap *m, uint64_t key, uint64_t v0, uint64_t v1) {
   if ((m->count + 1) * 4 >= m->capacity * 3) {
     if (!npdf_imap_grow(m)) {
       return 0;
     }
   }
   size_t slot = (size_t)npdf_imap_hash(key) & m->mask;
-  while (m->used[slot] && m->entries[slot].key != key) {
-    slot = (slot + 1) & m->mask;
+  __unsafe {
+    npdf_imap_entry *entries =
+        NPDF_VIEW(npdf_imap_entry *, m->entries, m->capacity);
+    unsigned char *used =
+        NPDF_VIEW(unsigned char *, m->used, m->capacity);
+    while (used[slot] && entries[slot].key != key) {
+      slot = (slot + 1) & m->mask;
+    }
+    if (!used[slot]) {
+      used[slot] = 1;
+      entries[slot].key = key;
+      m->count++;
+    }
+    entries[slot].v0 = v0;
+    entries[slot].v1 = v1;
   }
-  if (!m->used[slot]) {
-    m->used[slot] = 1;
-    m->entries[slot].key = key;
-    m->count++;
-  }
-  m->entries[slot].v0 = v0;
-  m->entries[slot].v1 = v1;
   return 1;
 }
 
-const npdf_imap_entry *npdf_imap_get(const npdf_imap *m, uint64_t key) {
+__unsafe const npdf_imap_entry *_Nullable npdf_imap_get(const npdf_imap *m, uint64_t key) {
   if (m->capacity == 0) {
     return NULL;
   }
   size_t slot = (size_t)npdf_imap_hash(key) & m->mask;
-  while (m->used[slot]) {
-    if (m->entries[slot].key == key) {
-      return &m->entries[slot];
+  __unsafe {
+    const npdf_imap_entry *entries =
+        NPDF_VIEW(const npdf_imap_entry *, m->entries, m->capacity);
+    const unsigned char *used =
+        NPDF_VIEW(const unsigned char *, m->used, m->capacity);
+    while (used[slot]) {
+      if (entries[slot].key == key) {
+        return &entries[slot];
+      }
+      slot = (slot + 1) & m->mask;
     }
-    slot = (slot + 1) & m->mask;
   }
   return NULL;
 }
@@ -109,16 +127,24 @@ int npdf_imap_first(const npdf_imap *m, size_t *slot) {
   return npdf_imap_next(m, slot);
 }
 
-int npdf_imap_next(const npdf_imap *m, size_t *slot) {
+__unsafe int npdf_imap_next(const npdf_imap *m, size_t *slot) {
   while (*slot < m->capacity) {
-    if (m->used[*slot]) {
-      return 1;
+    __unsafe {
+      const unsigned char *used =
+          NPDF_VIEW(const unsigned char *, m->used, m->capacity);
+      if (used[*slot]) {
+        return 1;
+      }
     }
     (*slot)++;
   }
   return 0;
 }
 
-const npdf_imap_entry *npdf_imap_entry_at(const npdf_imap *m, size_t slot) {
-  return &m->entries[slot];
+__unsafe const npdf_imap_entry *_Nullable npdf_imap_entry_at(const npdf_imap *m, size_t slot) {
+  __unsafe {
+    const npdf_imap_entry *entries =
+        NPDF_VIEW(const npdf_imap_entry *, m->entries, m->capacity);
+    return &entries[slot];
+  }
 }

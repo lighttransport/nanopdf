@@ -23,8 +23,10 @@ static int failures = 0;
 
 static int render_pdf(const uint8_t *pdf, size_t sz, uint8_t **out_px,
                       uint32_t *out_w, uint32_t *out_h) {
+  npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &doc)) return 0;
+  if (!npdf_document_open(pdf, sz, &_doc_out)) return 0;
+  doc = _doc_out.doc;
   npdf_value page;
   npdf_value_init(&page);
   npdf_document_get_page(doc, 0, &page);

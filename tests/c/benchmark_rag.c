@@ -44,9 +44,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   fclose(f);
-  npdf_document* doc = NULL;
+  npdf_document_out _doc_out = {0};
+  npdf_document *doc = NULL;
   int result = 1;
-  if (!npdf_document_open(bytes, (size_t)n, &doc)) {
+  if (!npdf_document_open(bytes, (size_t)n, &_doc_out)) {
+  doc = _doc_out.doc;
     free(bytes);
     return 1;
   }
@@ -76,7 +78,7 @@ int main(int argc, char** argv) {
       size_t an = 0, bn = 0;
       verified = render(cached, pages[i], &a, &aw, &ah, &an) &&
                  render(uncached, pages[i], &b, &bw, &bh, &bn) && aw == bw &&
-                 ah == bh && an == bn && !memcmp(a, b, an);
+                 ah == bh && an == bn && !npdf_memcmp_bytes(a, b, an);
       free(a);
       free(b);
     }

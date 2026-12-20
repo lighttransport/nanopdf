@@ -2,9 +2,19 @@ include(${PROJECT_SOURCE_DIR}/cmake/npdf-sources.cmake)
 option(NANOPDF_BUILD_WASM "Build standalone WASM modules" ${EMSCRIPTEN})
 option(NANOPDF_BUILD_TESTS "Build C11 tests" ${BUILD_TESTING})
 option(NANOPDF_SYNC_WASM_DEMO "Copy built WASM artifacts into the demo" OFF)
+option(NANOPDF_SAFE_C "Build the pure-C library with Safe-C (safecc) checks" OFF)
+set(NPDF_HOST_C_COMPILER "" CACHE FILEPATH
+  "Host C compiler for vendored third-party TUs when NANOPDF_SAFE_C=ON (safecc forces safe-c)")
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+
+# Auto-detect safe-c compiler.
+set(NPDF_IS_SAFE_C FALSE)
+if(CMAKE_C_COMPILER MATCHES "safecc" OR NANOPDF_SAFE_C)
+  set(NPDF_IS_SAFE_C TRUE)
+endif()
+
 function(npdf_configure_c target)
   target_include_directories(${target} PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/npdf>
@@ -13,7 +23,7 @@ function(npdf_configure_c target)
   if(NOT MSVC)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(${target} PUBLIC m)
-    if(NOT EMSCRIPTEN)
+    if(NOT EMSCRIPTEN AND NOT NPDF_IS_SAFE_C)
       find_package(OpenMP QUIET)
       if(OpenMP_C_FOUND)
         target_compile_options(${target} PRIVATE -fopenmp)
@@ -35,15 +45,71 @@ function(npdf_configure_c target)
     target_link_options(${target} PUBLIC -flto -sUSE_ZLIB=1)
   endif()
 endfunction()
-add_library(nanopdf-extract-core STATIC ${NPDF_READER_SOURCES})
+
+# When building with Safe-C (safecc), vendored third-party C sources are not
+# ported to Safe-C annotations. safecc forces safe-c checks, so compile those
+# TUs with a host C compiler and link the resulting objects.
+set(NPDF_VENDORED_LINK_LIBS "")
+if(NPDF_IS_SAFE_C)
+  if(NOT NPDF_HOST_C_COMPILER)
+    find_program(NPDF_HOST_C_COMPILER NAMES cc clang gcc)
+  endif()
+  if(NOT NPDF_HOST_C_COMPILER)
+    find_program(NPDF_HOST_C_COMPILER NAMES cc clang gcc PATHS /usr/bin /bin /usr/local/bin NO_DEFAULT_PATH)
+  endif()
+  if(NOT NPDF_HOST_C_COMPILER)
+    message(FATAL_ERROR "NANOPDF_SAFE_C=ON requires a host C compiler for vendored TUs (set NPDF_HOST_C_COMPILER)")
+  endif()
+  message(STATUS "Safe-C build: using ${CMAKE_C_COMPILER} for nanopdf-owned C, ${NPDF_HOST_C_COMPILER} for vendored TUs")
+  set(_npdf_vendored_objs "")
+  set(_npdf_vendored_srcs ${NPDF_READER_SOURCES_VENDORED} ${NPDF_RASTER_SOURCES_VENDORED})
+  foreach(_src ${_npdf_vendored_srcs})
+    get_filename_component(_name ${_src} NAME_WE)
+    get_filename_component(_abs ${PROJECT_SOURCE_DIR}/${_src} ABSOLUTE)
+    set(_obj ${CMAKE_CURRENT_BINARY_DIR}/npdf_vendored_${_name}.o)
+    add_custom_command(OUTPUT ${_obj}
+      COMMAND ${NPDF_HOST_C_COMPILER} -O2 -fPIC -std=c11
+        -DNANOPDF_PURE_C=1
+        -I${PROJECT_SOURCE_DIR}/npdf
+        -I${PROJECT_SOURCE_DIR}/npdf/internal
+        -I${PROJECT_SOURCE_DIR}/ncrypto/include
+        -I${PROJECT_SOURCE_DIR}/src/third_party
+        -c ${_abs} -o ${_obj}
+      DEPENDS ${_abs}
+      COMMENT "Host-CC (vendored, safe-c build) ${_src}"
+      VERBATIM)
+    list(APPEND _npdf_vendored_objs ${_obj})
+  endforeach()
+  add_library(npdf-vendored-objects STATIC ${_npdf_vendored_objs})
+  set_target_properties(npdf-vendored-objects PROPERTIES LINKER_LANGUAGE C)
+  # npdf_configure_c adds -lm; vendored code may need it too.
+  if(NOT MSVC)
+    target_link_libraries(npdf-vendored-objects PUBLIC m)
+  endif()
+  set(NPDF_VENDORED_LINK_LIBS npdf-vendored-objects)
+  set(NPDF_READER_SOURCES_EFFECTIVE ${NPDF_READER_SOURCES_OWNED})
+  set(NPDF_RASTER_SOURCES_EFFECTIVE ${NPDF_RASTER_SOURCES_OWNED})
+else()
+  set(NPDF_READER_SOURCES_EFFECTIVE ${NPDF_READER_SOURCES})
+  set(NPDF_RASTER_SOURCES_EFFECTIVE ${NPDF_RASTER_SOURCES})
+endif()
+
+add_library(nanopdf-extract-core STATIC ${NPDF_READER_SOURCES_EFFECTIVE})
 target_compile_definitions(nanopdf-extract-core PRIVATE NPDF_NO_IMAGES=1)
 npdf_configure_c(nanopdf-extract-core)
-add_library(nanopdf-c STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} npdf/internal/npdf-writer.c)
+if(NPDF_VENDORED_LINK_LIBS)
+  target_link_libraries(nanopdf-extract-core PUBLIC ${NPDF_VENDORED_LINK_LIBS})
+endif()
+
+add_library(nanopdf-c STATIC ${NPDF_READER_SOURCES_EFFECTIVE} ${NPDF_RASTER_SOURCES_EFFECTIVE} npdf/internal/npdf-writer.c)
 npdf_configure_c(nanopdf-c)
+if(NPDF_VENDORED_LINK_LIBS)
+  target_link_libraries(nanopdf-c PUBLIC ${NPDF_VENDORED_LINK_LIBS})
+endif()
 if(EMSCRIPTEN)
   # Keep the pixel loops optimized for throughput without forcing the reader
   # and Unicode/layout code to carry the O2/O3 size cost.
-  set_source_files_properties(${NPDF_RASTER_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+  set_source_files_properties(${NPDF_RASTER_SOURCES_EFFECTIVE} PROPERTIES COMPILE_OPTIONS "-O2")
   foreach(profile IN ITEMS c extract)
     add_executable(nanopdf-${profile}-wasm npdf/wasm/npdf-wasm-api.c)
     if(profile STREQUAL "extract")

@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
       CHECK(my_size == cpp_size, "%s: size mismatch (my=%zu cpp=%zu)",
             argv[a], my_size, cpp_size);
       if (my_size == cpp_size) {
-        CHECK(memcmp(my_pixels, cpp_pixels, my_size) == 0,
+        CHECK(npdf_memcmp_bytes(my_pixels, cpp_pixels, my_size) == 0,
               "%s: decoded pixels differ", argv[a]);
       }
       CHECK(my_size == (size_t)w1 * h1 * c1, "%s: size != w*h*c", argv[a]);

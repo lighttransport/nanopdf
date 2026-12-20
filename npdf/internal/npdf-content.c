@@ -8,6 +8,10 @@
 
 #include "npdf-safemath.h"
 
+__unsafe static npdf_content_element *__bidi_indexable npdf_ctok_elements(npdf_content_token *t) {
+  return NPDF_VIEW(npdf_content_element *, t->elements, t->elem_cap);
+}
+
 static int npdf_ctok_is_ws(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
 }
@@ -17,7 +21,7 @@ static int npdf_ctok_is_delim(uint8_t c) {
          c == '{' || c == '}' || c == '/' || c == '%';
 }
 
-void npdf_content_token_destroy(npdf_content_token *t) {
+__unsafe void npdf_content_token_destroy(npdf_content_token *t) {
   if (!t) {
     return;
   }
@@ -26,8 +30,9 @@ void npdf_content_token_destroy(npdf_content_token *t) {
   } else if (t->kind == NPDF_CTOK_STRING) {
     free(t->str);
   } else if (t->kind == NPDF_CTOK_ARRAY) {
+    npdf_content_element *elems = npdf_ctok_elements(t);
     for (size_t i = 0; i < t->elem_count; ++i) {
-      free(t->elements[i].str);
+      free(elems[i].str);
     }
     free(t->elements);
   }
@@ -37,8 +42,8 @@ void npdf_content_token_destroy(npdf_content_token *t) {
   t->kind = NPDF_CTOK_EOF;
 }
 
-static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
-                                double num, uint8_t *str, size_t str_len) {
+__unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
+                                double num, uint8_t *_Nullable str, size_t str_len) {
   if (t->elem_count >= t->elem_cap) {
     size_t new_cap = t->elem_cap ? t->elem_cap * 2 : 8;
     size_t bytes;
@@ -47,21 +52,26 @@ static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
       return 0;
     }
     npdf_content_element *grown =
-        (npdf_content_element *)realloc(t->elements, bytes);
+        (npdf_content_element *)calloc(new_cap, sizeof(npdf_content_element));
     if (!grown) return 0;
+    if (t->elements && t->elem_count > 0) {
+      npdf_memcpy_bytes(grown, t->elements, t->elem_count * sizeof(npdf_content_element));
+    }
+    free(t->elements);
     t->elements = grown;
     t->elem_cap = new_cap;
   }
+  npdf_content_element *elems = npdf_ctok_elements(t);
   size_t i = t->elem_count++;
-  t->elements[i].kind = kind;
-  t->elements[i].number = num;
-  t->elements[i].str = str;
-  t->elements[i].str_len = str_len;
+  elems[i].kind = kind;
+  elems[i].number = num;
+  elems[i].str = str;
+  elems[i].str_len = str_len;
   return 1;
 }
 
 /* Read a name token starting at '/'. */
-static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
+__unsafe static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
   t->name_owned = 0;
   size_t cap = sizeof(t->name_inline);
   size_t len = 0;
@@ -102,7 +112,7 @@ static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
           if (t->name_owned) free(buf);
           return 0;
         }
-        memcpy(tmp, buf, len);
+        npdf_memcpy_bytes(tmp, buf, len);
         if (t->name_owned) free(buf);
         buf = tmp;
         cap = new_cap;
@@ -122,7 +132,7 @@ static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
         if (t->name_owned) free(buf);
         return 0;
       }
-      memcpy(tmp, buf, len);
+      npdf_memcpy_bytes(tmp, buf, len);
       if (t->name_owned) free(buf);
       buf = tmp;
       cap = new_cap;
@@ -137,7 +147,7 @@ static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
 }
 
 /* Read a string token starting at '(' (literal) or '<' (hex). */
-static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
+__unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
   uint8_t first;
   if (!npdf_parser_read(p, &first)) {
     return 0;
@@ -322,7 +332,7 @@ static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
  * overwhelmingly common short integer/fixed-point form on a single-pass path;
  * the general object parser also tracks exact int64 overflow and therefore
  * does substantially more work per coordinate. */
-static int npdf_ctok_number(npdf_parser *p, double *out_value,
+__unsafe static int npdf_ctok_number(npdf_parser *p, double *out_value,
                             int *out_is_integer, int64_t *out_integer) {
   size_t start = p->pos;
   size_t len = 0;
@@ -335,7 +345,8 @@ static int npdf_ctok_number(npdf_parser *p, double *out_value,
   int simple = 1;
 
   while (p->pos < p->size) {
-    uint8_t c = p->data[p->pos];
+    const uint8_t *pd = NPDF_VIEW(const uint8_t *, p->data, p->size);
+    uint8_t c = pd[p->pos];
     if (npdf_ctok_is_ws(c) || npdf_ctok_is_delim(c)) break;
     ++p->pos;
     size_t index = len++;
@@ -376,7 +387,7 @@ static int npdf_ctok_number(npdf_parser *p, double *out_value,
   return npdf_parse_number_scalar(p, out_value, out_is_integer, out_integer);
 }
 
-static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
+__unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
   t->kind = NPDF_CTOK_ARRAY;
   t->elements = NULL;
   t->elem_count = 0;
@@ -412,7 +423,7 @@ static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
     if (ch == '(' || ch == '<') {
       npdf_parser_unread(p, 1);
       npdf_content_token sub;
-      memset(&sub, 0, sizeof(sub));
+      npdf_memset_bytes(&sub, 0, sizeof(sub));
       if (!npdf_ctok_string(p, &sub)) {
         npdf_content_token_destroy(&sub);
         return 0;
@@ -441,7 +452,7 @@ static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
     /* Unknown element: skip to keep the array well-formed. */
     npdf_parser_unread(p, 1);
     npdf_content_token skip;
-    memset(&skip, 0, sizeof(skip));
+    npdf_memset_bytes(&skip, 0, sizeof(skip));
     if (!npdf_content_next(p, &skip)) {
       npdf_content_token_destroy(&skip);
       return 1;
@@ -453,7 +464,7 @@ static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
   }
 }
 
-int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
+__unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
   out->kind = NPDF_CTOK_EOF;
 
   /* skip whitespace and comments */
@@ -523,7 +534,8 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
         }
       }
       out->kind = NPDF_CTOK_DICT;
-      out->dict_data = p->data + dict_start;
+      const uint8_t *pd2 = NPDF_VIEW(const uint8_t *, p->data, p->size);
+      out->dict_data = pd2 + dict_start;
       out->dict_size = p->pos - dict_start;
       return depth == 0;
     }
@@ -559,7 +571,8 @@ int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
     len++;
   }
   out->kind = NPDF_CTOK_OPERATOR;
-  out->op = (const char *)(p->data + start);
+  const uint8_t *pd3 = NPDF_VIEW(const uint8_t *, p->data, p->size);
+  out->op = (const char *)(pd3 + start);
   out->op_len = len;
   return 1;
 }

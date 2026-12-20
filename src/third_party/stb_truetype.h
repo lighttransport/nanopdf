@@ -1,3 +1,9 @@
+#ifndef __counted_by
+#define __counted_by(N)
+#endif
+#ifdef __SAFE_C__
+#pragma clang safe_c legacy
+#endif
 // stb_truetype.h - v1.26 - public domain
 // authored from 2009-2021 by Sean Barrett / RAD Game Tools
 //
@@ -512,7 +518,7 @@ extern "C" {
 // private structure
 typedef struct
 {
-   unsigned char *data;
+   unsigned char *__counted_by(size) data;
    int cursor;
    int size;
 } stbtt__buf;
