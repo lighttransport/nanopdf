@@ -10,12 +10,13 @@
 #include "npdf.h"
 #define TRIALS 7
 static double seconds(void) { return (double)clock() / CLOCKS_PER_SEC; }
-static int number_order(const void* a, const void* b) {
+__unsafe static int number_order(const void* a, const void* b) {
   double x = *(const double*)a, y = *(const double*)b;
   return x < y ? -1 : x > y;
 }
-static int render(npdf_render_context* ctx, uint32_t page, uint8_t** pixels,
-                  uint32_t* w, uint32_t* h, size_t* size) {
+static int render(npdf_render_context* ctx, uint32_t page,
+                  uint8_t *_Owned _Nullable *pixels, uint32_t* w,
+                  uint32_t* h, size_t* size) {
   return npdf_render_context_page(ctx, page, 1.5, 1536, NPDF_PIXEL_FORMAT_RGB,
                                   pixels, w, h, size);
 }
@@ -45,45 +46,76 @@ int main(int argc, char** argv) {
   }
   fclose(f);
   npdf_document_out _doc_out = {0};
-  npdf_document *doc = NULL;
+  npdf_document *__single _Owned _Nullable doc = NULL;
   int result = 1;
   if (!npdf_document_open(bytes, (size_t)n, &_doc_out)) {
-  doc = _doc_out.doc;
+    npdf_document *_Owned _Nullable stale = _Take(_doc_out.doc);
+    if (stale) npdf_document_close(stale);
+    free(bytes);
+    return 1;
+  }
+  doc = _Take(_doc_out.doc);
+  if (!doc) {
     free(bytes);
     return 1;
   }
   uint32_t* pages = calloc((size_t)argc - 2, sizeof(*pages));
   if (!pages) goto done;
   for (int i = 2; i < argc; i++) {
-    char* end;
-    unsigned long value = strtoul(argv[i], &end, 10);
-    if (!argv[i][0] || *end || value < 1 ||
-        value > npdf_document_page_count(doc))
-      goto done;
+    const char *arg = argv[i];
+    if (!arg) goto done;
+    size_t alen = strlen(arg);
+    if (alen == 0) goto done;
+    const char *__bidi_indexable av = __null_terminated_to_indexable(arg);
+    unsigned long value = 0;
+    for (size_t k = 0; k < alen; k++) {
+      char c = av[k];
+      if (c < '0' || c > '9') goto done;
+      if (value > 100000000ul) goto done;
+      value = value * 10ul + (unsigned long)(c - '0');
+    }
+    if (value < 1 || value > npdf_document_page_count(doc)) goto done;
     pages[i - 2] = (uint32_t)value - 1;
   }
-  npdf_render_context *cached =
-                          npdf_render_context_create(doc, 32u * 1024u * 1024u),
-                      *uncached = npdf_render_context_create(doc, 0);
+  npdf_render_context *__single _Owned _Nullable cached =
+      npdf_render_context_create(doc, 32u * 1024u * 1024u);
+  npdf_render_context *__single _Owned _Nullable uncached =
+      npdf_render_context_create(doc, 0);
   if (!cached || !uncached) {
-    npdf_render_context_destroy(cached);
-    npdf_render_context_destroy(uncached);
+    if (cached) npdf_render_context_destroy(cached);
+    if (uncached) npdf_render_context_destroy(uncached);
     goto done;
   }
   int verified = 1;
   for (int repeat = 0; repeat < 2 && verified; repeat++)
     for (int i = 0; i < argc - 2 && verified; i++) {
-      uint8_t *a = NULL, *b = NULL;
+      uint8_t *__single _Owned _Nullable a = NULL;
+      uint8_t *__single _Owned _Nullable b = NULL;
       uint32_t aw = 0, ah = 0, bw = 0, bh = 0;
       size_t an = 0, bn = 0;
-      verified = render(cached, pages[i], &a, &aw, &ah, &an) &&
-                 render(uncached, pages[i], &b, &bw, &bh, &bn) && aw == bw &&
-                 ah == bh && an == bn && !npdf_memcmp_bytes(a, b, an);
-      free(a);
-      free(b);
+      int ra = render(cached, pages[i], &a, &aw, &ah, &an);
+      int rb = render(uncached, pages[i], &b, &bw, &bh, &bn);
+      if (a) {
+        if (b) {
+          verified = ra && rb && aw == bw && ah == bh && an == bn &&
+                     !npdf_memcmp_bytes(a, b, an);
+        } else {
+          verified = 0;
+        }
+      } else {
+        verified = 0;
+      }
+      if (a) free(_Take(a));
+      if (b) free(_Take(b));
     }
-  npdf_render_context_destroy(cached);
-  npdf_render_context_destroy(uncached);
+  if (cached) {
+    npdf_render_context_destroy(cached);
+    cached = NULL;
+  }
+  if (uncached) {
+    npdf_render_context_destroy(uncached);
+    uncached = NULL;
+  }
   if (!verified) {
     fprintf(stderr, "cache pixel mismatch or render failure\n");
     goto done;
@@ -93,22 +125,23 @@ int main(int argc, char** argv) {
   for (int trial = 0; trial < TRIALS; trial++)
     for (int order = 0; order < 2; order++) {
       int mode = (trial + order) % 2;
-      npdf_render_context* ctx =
+      npdf_render_context* __single _Owned _Nullable ctx =
           npdf_render_context_create(doc, mode ? 32u * 1024u * 1024u : 0);
       if (!ctx) goto done;
       double start = seconds();
       int ok = 1;
       for (int repeat = 0; repeat < 3 && ok; repeat++)
         for (int i = 0; i < argc - 2 && ok; i++) {
-          uint8_t* pixels = NULL;
-          uint32_t w, h;
-          size_t size;
+          uint8_t* __single _Owned _Nullable pixels = NULL;
+          uint32_t w = 0, h = 0;
+          size_t size = 0;
           ok = render(ctx, pages[i], &pixels, &w, &h, &size);
-          free(pixels);
+          if (pixels) free(_Take(pixels));
         }
       times[mode][trial] = seconds() - start;
       retained[mode] = npdf_render_context_cache_bytes(ctx);
       npdf_render_context_destroy(ctx);
+      ctx = NULL;
       if (!ok) goto done;
     }
   for (int mode = 0; mode < 2; mode++) {
@@ -122,7 +155,7 @@ int main(int argc, char** argv) {
   result = 0;
 done:
   free(pages);
-  npdf_document_close(doc);
+  if (doc) npdf_document_close(doc);
   free(bytes);
   return result;
 }

@@ -14,7 +14,7 @@
 #include "npdf-render.h"
 #include "npdf-writer.h"
 
-static int failures = 0;
+static _Atomic int failures = 0;
 #define CHECK(cond, ...)                                            \
   do {                                                              \
     if (!(cond)) {                                                  \
@@ -23,50 +23,72 @@ static int failures = 0;
     }                                                               \
   } while (0)
 
-static int render_content(const char *content, double width, double height,
-                          uint8_t **out_px, uint32_t *out_w, uint32_t *out_h) {
-  npdf_writer *w = npdf_writer_create();
+static int render_content(const char *__null_terminated content, double width,
+                          double height, uint8_t *_Owned _Nullable *out_px,
+                          uint32_t *out_w, uint32_t *out_h) {
+  npdf_writer *__single _Owned _Nullable w = npdf_writer_create();
   if (!w) return 0;
-  npdf_writer_add_page(w, width, height, (const uint8_t *)content,
-                       strlen(content));
-  uint8_t *pdf = NULL;
+  size_t clen = strlen(content);
+  const char *__bidi_indexable cv_char =
+      __null_terminated_to_indexable(content);
+  const uint8_t *__bidi_indexable cv =
+      npdf_bytes_view(cv_char, clen);
+  npdf_writer_add_page(w, width, height, cv, clen);
+  uint8_t *__single _Owned _Nullable pdf = NULL;
   size_t sz = 0;
   if (!npdf_writer_write(w, &pdf, &sz)) {
+    if (pdf) free(_Take(pdf));
     npdf_writer_destroy(w);
     return 0;
   }
   npdf_writer_destroy(w);
   npdf_document_out _doc_out = {0};
-  npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &_doc_out)) {
-  doc = _doc_out.doc;
-    free(pdf);
+  npdf_document *__single _Owned _Nullable doc = NULL;
+  if (!pdf) return 0;
+  const uint8_t *pview = npdf_bytes_view(pdf, sz);
+  if (!npdf_document_open(pview, sz, &_doc_out)) {
+    npdf_document *_Owned _Nullable stale = _Take(_doc_out.doc);
+    if (stale) npdf_document_close(stale);
+    free(_Take(pdf));
+    return 0;
+  }
+  doc = _Take(_doc_out.doc);
+  if (!doc) {
+    free(_Take(pdf));
     return 0;
   }
   npdf_value page;
   npdf_value_init(&page);
   npdf_document_get_page(doc, 0, &page);
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t pw = 0, ph = 0;
   size_t psz = 0;
   if (!npdf_page_render(doc, &page, 1.0, &px, &pw, &ph, &psz)) {
+    if (px) free(_Take(px));
     npdf_value_destroy(&page);
     npdf_document_close(doc);
-    free(pdf);
+    free(_Take(pdf));
     return 0;
   }
   npdf_value_destroy(&page);
   npdf_document_close(doc);
-  free(pdf);
-  *out_px = px;
-  *out_w = pw;
-  *out_h = ph;
-  return 1;
+  free(_Take(pdf));
+  if (px) {
+    if (*out_px) free(_Take(*out_px));
+    *out_px = _Take(px);
+    *out_w = pw;
+    *out_h = ph;
+    return 1;
+  }
+  return 0;
 }
 
-static uint32_t pixel(const uint8_t *px, uint32_t w, uint32_t x, uint32_t y) {
+__unsafe static uint32_t pixel(const uint8_t *px, uint32_t w, uint32_t x,
+                               uint32_t y) {
   size_t off = ((size_t)y * w + x) * 3;
-  return ((uint32_t)px[off] << 16) | ((uint32_t)px[off + 1] << 8) | px[off + 2];
+  const uint8_t *__bidi_indexable v =
+      NPDF_VIEW(const uint8_t *, px, off + 3);
+  return ((uint32_t)v[off] << 16) | ((uint32_t)v[off + 1] << 8) | v[off + 2];
 }
 
 static int rgb_near(uint32_t c, int r, int g, int b, int tol) {
@@ -78,8 +100,8 @@ static int rgb_near(uint32_t c, int r, int g, int b, int tol) {
 static void test_clip_rect(void) {
   /* 500x500 page. Clip to left half (0,0,250,500) with W, then fill the whole
    * page black. Only x < 250 should be black; x >= 250 stays white. */
-  const char *content = "0 0 0 rg 0 0 250 500 re W n 0 0 500 500 re f\n";
-  uint8_t *px = NULL;
+  const char *__null_terminated content = "0 0 0 rg 0 0 250 500 re W n 0 0 500 500 re f\n";
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   CHECK(render_content(content, 500, 500, &px, &w, &h));
   CHECK(px && w == 500 && h == 500, "clip render size");
@@ -92,16 +114,16 @@ static void test_clip_rect(void) {
     CHECK(rgb_near(pixel(px, w, 249, 250), 0, 0, 0, 5), "clip edge left");
     CHECK(rgb_near(pixel(px, w, 251, 250), 255, 255, 255, 5), "clip edge right");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
 static void test_clip_intersect(void) {
   /* Two nested clips: left half (0..250) then bottom half (0..250 in user y,
    * which is the top half in framebuffer y). Intersection is the bottom-left
    * quadrant; fill whole page black only colors that quadrant. */
-  const char *content =
+  const char *__null_terminated content =
       "0 0 0 rg 0 0 250 500 re W n 0 0 500 250 re W n 0 0 500 500 re f\n";
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   CHECK(render_content(content, 500, 500, &px, &w, &h));
   CHECK(px && w == 500 && h == 500, "clip intersect render size");
@@ -116,18 +138,18 @@ static void test_clip_intersect(void) {
     CHECK(rgb_near(out_left, 255, 255, 255, 5), "right of clip white");
     CHECK(rgb_near(out_bottom, 255, 255, 255, 5), "above clip white");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
 static void test_clip_q_restore(void) {
   /* The child clip intersects the parent's left-half clip with the lower
    * half. Q must restore the shared parent snapshot before the red upper-half
    * fill; right-half pixels remain outside both scopes. */
-  const char *content =
+  const char *__null_terminated content =
       "0 0 250 500 re W n "
       "q 0 0 500 250 re W n 0 g 0 0 500 500 re f Q "
       "1 0 0 rg 0 250 500 250 re f\n";
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   CHECK(render_content(content, 500, 500, &px, &w, &h));
   CHECK(px && w == 500 && h == 500, "q/Q clip render size");
@@ -139,7 +161,7 @@ static void test_clip_q_restore(void) {
     CHECK(rgb_near(pixel(px, w, 400, 100), 255, 255, 255, 5),
           "restored parent clip still excludes right half");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
 static void test_clip_wstar(void) {
@@ -147,9 +169,9 @@ static void test_clip_wstar(void) {
    * overlap in the middle; even-odd clip keeps the union except the overlap.
    * Draw two 200x200 rects overlapping 100px. Clip region = union minus
    * overlap. Then fill whole page red. */
-  const char *content =
+  const char *__null_terminated content =
       "1 0 0 rg 0 0 200 200 re 100 0 200 200 re W* n 0 0 500 500 re f\n";
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   CHECK(render_content(content, 500, 500, &px, &w, &h));
   CHECK(px && w == 500 && h == 500, "W* render size");
@@ -163,7 +185,7 @@ static void test_clip_wstar(void) {
     CHECK(rgb_near(pixel(px, w, 450, 450), 255, 255, 255, 5),
           "W* outside white");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
 /* A minimal PDF with /GS1 { /Type /ExtGState /BM /Multiply } in the page
@@ -223,37 +245,50 @@ static const unsigned char blend_pdf[] = {
 };
 static const size_t blend_pdf_size = 559;
 
-static int render_pdf_data(const uint8_t *pdf, size_t sz, uint8_t **out_px,
-                           uint32_t *out_w, uint32_t *out_h) {
+static int render_pdf_data(const uint8_t *__counted_by(sz) pdf, size_t sz,
+                           uint8_t *_Owned _Nullable *out_px, uint32_t *out_w,
+                           uint32_t *out_h) {
   npdf_document_out _doc_out = {0};
-  npdf_document *doc = NULL;
-  if (!npdf_document_open(pdf, sz, &_doc_out)) return 0;
-  doc = _doc_out.doc;
+  npdf_document *__single _Owned _Nullable doc = NULL;
+  if (!npdf_document_open(pdf, sz, &_doc_out)) {
+    npdf_document *_Owned _Nullable stale = _Take(_doc_out.doc);
+    if (stale) npdf_document_close(stale);
+    return 0;
+  }
+  doc = _Take(_doc_out.doc);
+  if (!doc) return 0;
   npdf_value page;
   npdf_value_init(&page);
   npdf_document_get_page(doc, 0, &page);
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
   size_t psz = 0;
   if (!npdf_page_render(doc, &page, 1.0, &px, &w, &h, &psz)) {
+    if (px) free(_Take(px));
     npdf_value_destroy(&page);
     npdf_document_close(doc);
     return 0;
   }
   npdf_value_destroy(&page);
   npdf_document_close(doc);
-  *out_px = px;
-  *out_w = w;
-  *out_h = h;
-  return 1;
+  if (px) {
+    if (*out_px) free(_Take(*out_px));
+    *out_px = _Take(px);
+    *out_w = w;
+    *out_h = h;
+    return 1;
+  }
+  return 0;
 }
 
 static void test_blend_multiply(void) {
   /* Gray rect (127) in 0..100, then red (255,0,0) in 50..150 with /Multiply.
    * Overlap -> (127,0,0). User (75,75) -> fb x=75, y=200-75=125. */
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
-  CHECK(render_pdf_data(blend_pdf, blend_pdf_size, &px, &w, &h));
+  const uint8_t *__bidi_indexable blend_v =
+      npdf_bytes_view(blend_pdf, blend_pdf_size);
+  CHECK(render_pdf_data(blend_v, blend_pdf_size, &px, &w, &h));
   CHECK(px && w == 200 && h == 200, "blend render size");
   if (px && w == 200 && h == 200) {
     uint32_t overlap = pixel(px, w, 75, 125);
@@ -263,11 +298,14 @@ static void test_blend_multiply(void) {
     uint32_t red_only = pixel(px, w, 125, 75);
     CHECK(rgb_near(red_only, 255, 0, 0, 6), "red-only unchanged");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
-static int pdf_appendf(uint8_t *buf, size_t cap, size_t *len,
-                       const char *format, ...) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 4, 5)))
+#endif
+__unsafe static int pdf_appendf(uint8_t *__counted_by(cap) buf, size_t cap,
+                                size_t *len, const char *format, ...) {
   if (!buf || !len || *len >= cap) return 0;
   va_list args;
   va_start(args, format);
@@ -278,16 +316,18 @@ static int pdf_appendf(uint8_t *buf, size_t cap, size_t *len,
   return 1;
 }
 
-static int pdf_append_bytes(uint8_t *buf, size_t cap, size_t *len,
-                            const uint8_t *bytes, size_t count) {
+static int pdf_append_bytes(uint8_t *__counted_by(cap) buf,
+                                     size_t cap, size_t *len,
+                                     const uint8_t *bytes, size_t count) {
   if (!buf || !len || !bytes || count > cap - *len) return 0;
   npdf_memcpy_bytes(buf + *len, bytes, count);
   *len += count;
   return 1;
 }
 
-static size_t build_affine_image_pdf(uint8_t *pdf, size_t capacity) {
-  static const char content[] = "q 40 20 -20 40 40 20 cm /Im1 Do Q\n";
+static size_t build_affine_image_pdf(
+    uint8_t *__counted_by(capacity) pdf, size_t capacity) {
+  const char content[] = "q 40 20 -20 40 40 20 cm /Im1 Do Q\n";
   static const uint8_t image[] = {
       255, 0,   0,   0,   255, 0, /* red, green */
       0,   0,   255, 255, 255, 255 /* blue, white */
@@ -313,9 +353,11 @@ static size_t build_affine_image_pdf(uint8_t *pdf, size_t capacity) {
     return 0;
   offset[4] = len;
   if (!pdf_appendf(pdf, capacity, &len,
-                   "4 0 obj\n<< /Length %zu >>\nstream\n%s"
-                   "endstream\nendobj\n",
-                   strlen(content), content))
+                   "4 0 obj\n<< /Length %zu >>\nstream\n",
+                   strlen(content)) ||
+      !pdf_append_bytes(pdf, capacity, &len,
+                        (const uint8_t *)content, strlen(content)) ||
+      !pdf_appendf(pdf, capacity, &len, "endstream\nendobj\n"))
     return 0;
   offset[5] = len;
   if (!pdf_appendf(pdf, capacity, &len,
@@ -352,9 +394,10 @@ static void test_affine_image(void) {
   CHECK(pdf_size > 0, "build affine image PDF");
   if (pdf_size == 0) return;
 
-  uint8_t *px = NULL;
+  uint8_t *__single _Owned _Nullable px = NULL;
   uint32_t w = 0, h = 0;
-  CHECK(render_pdf_data(pdf, pdf_size, &px, &w, &h));
+  const uint8_t *__bidi_indexable pdf_v = npdf_bytes_view(pdf, pdf_size);
+  CHECK(render_pdf_data(pdf_v, pdf_size, &px, &w, &h));
   CHECK(px && w == 100 && h == 100, "affine image render size");
   if (px && w == 100 && h == 100) {
     CHECK(rgb_near(pixel(px, w, 35, 45), 255, 0, 0, 5),
@@ -368,7 +411,7 @@ static void test_affine_image(void) {
     CHECK(rgb_near(pixel(px, w, 10, 10), 255, 255, 255, 5),
           "outside affine image stays white");
   }
-  free(px);
+  if (px) free(_Take(px));
 }
 
 int main(void) {
@@ -379,8 +422,10 @@ int main(void) {
   test_blend_multiply();
   test_affine_image();
 
-  printf(failures == 0 ? "render clip smoke: OK\n"
-                       : "render clip smoke: %d failure(s)\n",
-         failures);
+  if (failures == 0) {
+    printf("render clip smoke: OK\n");
+  } else {
+    printf("render clip smoke: %d failure(s)\n", failures);
+  }
   return failures == 0 ? 0 : 1;
 }
