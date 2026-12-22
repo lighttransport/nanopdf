@@ -33,6 +33,11 @@ A clean Safe-C build takes a few seconds and produces no errors and no
 warnings. The tests run slower than in the normal build because Safe-C's
 runtime bounds checks stay on.
 
+Without a `CMAKE_BUILD_TYPE`, pure-C builds default to `RelWithDebInfo`. CMake
+does not know safecc and leaves its per-build-type flags empty, so
+`cmake/npdf-pure.cmake` adds `-O2` for the library itself (except in `Debug`).
+Bounds checks still trap at `-O2`.
+
 In Safe-C mode, `cmake/npdf-pure.cmake` adds
 `-Wno-c23-extensions -Wno-nullability-extension`. Without them, `-Wpedantic`
 reports every Safe-C keyword (`_Owned`, `_Nullable`, `[[...]]` annotations) as
