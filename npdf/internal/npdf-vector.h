@@ -110,9 +110,10 @@ uint32_t npdf_vector_glyph(npdf_vector *v, const npdf_buffer *d);
 int npdf_vector_run_add(npdf_vector_run *run, uint32_t glyph, const double m[6]);
 void npdf_vector_run_flush(npdf_vector *v, npdf_vector_run *run, const uint8_t rgb[3]);
 
-/* An image file; its pixels lie at (0,0) to (width,height). */
+/* An image file; its pixels lie at (0,0) to (width,height). `mask`, if not 0, is
+ * a gray image whose brightness is this one's opacity, stretched to its size. */
 uint32_t npdf_vector_image(npdf_vector *v, const uint8_t *__counted_by(size) data, size_t size,
-                           int jpeg, uint32_t width, uint32_t height);
+                           int jpeg, uint32_t width, uint32_t height, uint32_t mask);
 /* `blocks`: show enlarged pixels as they are, not smoothed. */
 void npdf_vector_draw_image(npdf_vector *v, uint32_t image, uint32_t width, uint32_t height,
                             const double m[6], int blocks);
@@ -120,8 +121,12 @@ void npdf_vector_draw_image(npdf_vector *v, uint32_t image, uint32_t width, uint
 int npdf_vector_recall(const npdf_vector *v, uint32_t object, uint32_t color,
                        npdf_vector_picture *out);
 void npdf_vector_remember(npdf_vector *v, uint32_t object, const npdf_vector_picture *picture);
+/* The PNG file for rows that have been filtered and compressed already. */
+int npdf_vector_png_wrap(const uint8_t *__counted_by(size) packed, size_t size, uint32_t width,
+                         uint32_t height, int channels, const uint8_t rgb[3],
+                         npdf_flate_out *out);
 /* channels 0: one bit per pixel, rows of whole bytes, 1 painted in rgb; else
- * 3 (RGB) or 4 (RGBA) bytes per pixel. */
+ * 1 (gray), 3 (RGB) or 4 (RGBA) bytes per pixel. */
 int npdf_vector_png(const uint8_t *__counted_by(size) pixels, size_t size, uint32_t width,
                     uint32_t height, int channels, const uint8_t rgb[3], npdf_flate_out *out);
 

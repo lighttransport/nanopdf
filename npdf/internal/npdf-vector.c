@@ -639,25 +639,49 @@ void npdf_vector_run_flush(npdf_vector *v, npdf_vector_run *run, const uint8_t r
 
 /* --- images --- */
 
+static void put_extent(npdf_buffer *b, uint32_t width, uint32_t height) {
+  put(b, " width=\"");
+  put_uint(b, width);
+  put(b, "\" height=\"");
+  put_uint(b, height);
+  put(b, "\"");
+}
+
 uint32_t npdf_vector_image(npdf_vector *v, const uint8_t *__counted_by(size) data, size_t size,
-                           int jpeg, uint32_t width, uint32_t height) {
+                           int jpeg, uint32_t width, uint32_t height, uint32_t mask) {
   if (size / 3 > v->max_size / 4) {
     v->failed = 1;
     return 0;
   }
   npdf_buffer rest = {0};
   if (is_svg(v)) {
-    put(&rest, "\" width=\"");
-    put_uint(&rest, width);
-    put(&rest, "\" height=\"");
-    put_uint(&rest, height);
-    put(&rest, "\" preserveAspectRatio=\"none\" href=\"");
+    uint32_t veil = 0;
+    if (mask) {
+      put(&rest, "\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\"");
+      put_extent(&rest, width, height);
+      put(&rest, " style=\"mask-type:luminance\"><use href=\"#");
+      put_id(&rest, v->prefix, mask);
+      put(&rest, "\"/></mask>\n");
+      veil = define(v, "<mask id=\"", &rest);
+      buffer_free(&rest);
+    }
+    put(&rest, "\"");
+    put_extent(&rest, width, height);
+    if (veil) put_url(&rest, v->prefix, "mask", veil);
+    put(&rest, " preserveAspectRatio=\"none\" href=\"");
   } else {
     put(&rest, ",\"");
   }
   put(&rest, jpeg ? "data:image/jpeg;base64," : "data:image/png;base64,");
   put_base64(&rest, data, size);
-  put(&rest, is_svg(v) ? "\"/>\n" : "\");\n");
+  put(&rest, is_svg(v) ? "\"/>\n" : "\"");
+  if (!is_svg(v)) {
+    if (mask) {
+      put(&rest, ",");
+      put_uint(&rest, mask);
+    }
+    put(&rest, ");\n");
+  }
   uint32_t id = define(v, is_svg(v) ? "<image id=\"" : "I(", &rest);
   buffer_free(&rest);
   return id;
@@ -755,46 +779,52 @@ __unsafe static int buffer_to_out(npdf_buffer *b, npdf_flate_out *out) {
   return 1;
 }
 
-int npdf_vector_png(const uint8_t *__counted_by(size) pixels, size_t size, uint32_t width,
-                    uint32_t height, int channels, const uint8_t rgb[3], npdf_flate_out *out) {
+int npdf_vector_png_wrap(const uint8_t *__counted_by(size) packed, size_t size, uint32_t width,
+                         uint32_t height, int channels, const uint8_t rgb[3],
+                         npdf_flate_out *out) {
   static const uint8_t ihdr[4] = {'I', 'H', 'D', 'R'}, plte[4] = {'P', 'L', 'T', 'E'},
                        trns[4] = {'t', 'R', 'N', 'S'}, idat[4] = {'I', 'D', 'A', 'T'},
                        iend[4] = {'I', 'E', 'N', 'D'};
   static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  if (!width || !height || size >= INT32_MAX) return 0;
+  npdf_buffer b = {0};
+  uint8_t header[13] = {0};
+  for (size_t i = 0; i < 4; ++i) {
+    header[i] = (uint8_t)(width >> (24 - 8 * i));
+    header[4 + i] = (uint8_t)(height >> (24 - 8 * i));
+  }
+  header[8] = 8;
+  header[9] = channels == 4 ? 6 : channels == 1 ? 0 : 2;
+  const uint8_t palette[6] = {rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]};
+  const uint8_t clear[1] = {0};
+  if (!channels) {
+    header[8] = 1;
+    header[9] = 3;
+  }
+  npdf_buffer_append(&b, signature, 8);
+  png_chunk(&b, ihdr, header, 13);
+  if (!channels) {
+    png_chunk(&b, plte, palette, 6);
+    png_chunk(&b, trns, clear, 1);
+  }
+  png_chunk(&b, idat, packed, size);
+  png_chunk(&b, iend, clear, 0);
+  return buffer_to_out(&b, out);
+}
+
+int npdf_vector_png(const uint8_t *__counted_by(size) pixels, size_t size, uint32_t width,
+                    uint32_t height, int channels, const uint8_t rgb[3], npdf_flate_out *out) {
   const size_t row = channels ? (size_t)width * (size_t)channels : ((size_t)width + 7) / 8;
   if (!width || !height || size / row < height) return 0;
   npdf_flate_out rows = {0}, packed = {0};
-  npdf_buffer b = {0};
   const uint8_t *__bidi_indexable all = pixels;
-  int ok = npdf_png_filter(all, row, height, channels ? (size_t)channels : 1, &rows) && rows.data &&
-           npdf_flate_deflate_level(rows.data, rows.size, 4, &packed) && packed.data &&
-           packed.size < INT32_MAX;
-  if (ok && packed.data) {
-    uint8_t header[13] = {0};
-    for (size_t i = 0; i < 4; ++i) {
-      header[i] = (uint8_t)(width >> (24 - 8 * i));
-      header[4 + i] = (uint8_t)(height >> (24 - 8 * i));
-    }
-    header[8] = 8;
-    header[9] = channels == 4 ? 6 : 2;
-    const uint8_t palette[6] = {rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]};
-    const uint8_t clear[1] = {0};
-    if (!channels) {
-      header[8] = 1;
-      header[9] = 3;
-    }
-    npdf_buffer_append(&b, signature, 8);
-    png_chunk(&b, ihdr, header, 13);
-    if (!channels) {
-      png_chunk(&b, plte, palette, 6);
-      png_chunk(&b, trns, clear, 1);
-    }
-    png_chunk(&b, idat, packed.data, packed.size);
-    png_chunk(&b, iend, clear, 0);
-  }
+  const int ok = npdf_png_filter(all, row, height, channels ? (size_t)channels : 1, &rows) &&
+                 rows.data && npdf_flate_deflate_level(rows.data, rows.size, 4, &packed) &&
+                 packed.data &&
+                 npdf_vector_png_wrap(packed.data, packed.size, width, height, channels, rgb, out);
   free(_Take(rows.data));
   free(_Take(packed.data));
-  return ok && buffer_to_out(&b, out);
+  return ok;
 }
 
 /* --- gradients and patterns --- */
@@ -1168,6 +1198,7 @@ void npdf_vector_destroy(npdf_vector *v) {
  *   b  start an object: clip, opacity, blending, and on a surface of its own if
  *      it is a group or has a mask; e ends that. The surface is as large as the
  *      boxes among the clips, at `at` on the page of W by H pixels
+ *   I  an image, maybe with a gray one for its opacity (K: those to combine)
  * Upright boxes take whole pixels, like in the renderer, so that those that
  * touch show no seam. */
 static void put_script(npdf_vector *v, npdf_buffer *b) {
@@ -1177,9 +1208,9 @@ static void put_script(npdf_vector *v, npdf_buffer *b) {
   put_num(b, v->width, COORD);
   put(b, ",H=");
   put_num(b, v->height, COORD);
-  put(b, ",D=[],J=[],Z=[];let L;\n"
+  put(b, ",D=[],J=[],K=[],Z=[];let L;\n"
       "const P=(i,d)=>{D[i]=new Path2D(d)};\n"
-      "const I=(i,s)=>{J.push(new Promise((ok,no)=>{const e=new Image();"
+      "const I=(i,s,m)=>{if(m)K.push([i,m]);J.push(new Promise((ok,no)=>{const e=new Image();"
       "e.onload=()=>{D[i]=e;ok()};e.onerror=()=>no(new Error(\"image \"+i));e.src=s}))};\n");
   put(b,
       "const home=()=>L.x.setTransform(...L.B);\n"
@@ -1240,6 +1271,11 @@ static void put_script(npdf_vector *v, npdf_buffer *b) {
       "x.putImageData(g,0,0)};\n");
   put_buffer(b, &v->defs);
   put(b, "await Promise.all(J);\n"
+      "for(const[i,m]of K){const w=Math.max(D[i].width,D[m].width),"
+      "h=Math.max(D[i].height,D[m].height),f=e=>{const c=document.createElement(\"canvas\");"
+      "c.width=w;c.height=h;const x=c.getContext(\"2d\");x.drawImage(e,0,0,w,h);"
+      "return[c,x,x.getImageData(0,0,w,h)]},[c,x,p]=f(D[i]),q=f(D[m])[2].data;"
+      "for(let k=0;k<q.length;k+=4)p.data[k+3]=q[k];x.putImageData(p,0,0);D[i]=c}\n"
       "canvas.width=Math.ceil(W*scale);canvas.height=Math.ceil(H*scale);\n"
       "on(canvas,[scale,0,0,scale,0,0],W,H);\n"
       "L.x.fillStyle=\"#fff\";L.x.fillRect(0,0,W+1,H+1);\n");

@@ -427,7 +427,7 @@ most radial shadings, groups, blend modes and soft masks stay vectors; mesh, fun
 and the other radial shadings become pictures. Glyphs are outlines defined once, so no
 fonts are needed; SVG also gets invisible text to select and search (`no_text` leaves
 it out). JPEGs are kept as they are where a browser shows them the same, other images
-become PNGs. Output stops at `max_size`. Not covered: links, several pages in one
+become PNGs. A photo with a soft mask stays a JPEG, next to a gray PNG. Output stops at `max_size`. Not covered: links, several pages in one
 file, text selection on canvas. Test `nanopdf_c11_export`, fuzzer `fuzz_export`.
 
 Rendering changed along with it: `v` and `y` curves used wrong control points, tiling

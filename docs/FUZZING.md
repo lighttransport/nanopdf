@@ -94,4 +94,6 @@ When a crash, leak or timeout is found:
 | `document/regress-stroke-huge-coords.pdf` | stroking a segment with device coordinates outside the range of `int` converted them with `(int)floor(...)` (float-to-int UB, UBSan) | clamp the bounding box to the framebuffer in `double` first (`npdf_stroke_path`) |
 | `document/regress-image-decode-range.pdf` | exporting an image whose `/Decode` leads outside 0..1 converted out-of-range colors to bytes (float-to-int UB, UBSan) | clamp decoded components (`npdf_unit` in `npdf-image.c`) |
 | `document/regress-dash-count.pdf` | a pen 1e9 units wide made a fine dash pattern visible for 1e8 units: 48 s spent on dashes, most of them off the page | limit dashes per path, then draw solid (`NPDF_OUTLINE_MAX_DASHES`) |
+| `document/regress-font-no-name.pdf` | cutting down a font without a `/BaseFont` followed a null pointer | check that the entry is there |
+| `document/regress-mesh-overpaint.pdf` | damaged coordinates made thousands of page-sized triangles in a mesh gradient: 30 s | visit only pixels in the triangle, and limit the pixels a mesh may paint |
 | Safe-C replay (seed PDFs) | zero-length buffers converted to single-element pointers: empty password, empty filter output, empty page text, empty content stream, empty stream data, empty parser input | targeted fixes in security, document, text, object and parser |
