@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-cff.h"
+#include "npdf-encodings.h"
 #include "npdf-sfnt-internal.h"
 
 #define TAG_CFF 0x43464620u
@@ -13,12 +15,14 @@
 #define TAG_CMAP 0x636d6170u
 #define TAG_CVT 0x63767420u
 #define TAG_FPGM 0x6670676du
+#define TAG_GASP 0x67617370u
 #define TAG_GLYF 0x676c7966u
 #define TAG_HEAD 0x68656164u
 #define TAG_HHEA 0x68686561u
 #define TAG_HMTX 0x686d7478u
 #define TAG_LOCA 0x6c6f6361u
 #define TAG_MAXP 0x6d617870u
+#define TAG_NAME 0x6e616d65u
 #define TAG_POST 0x706f7374u
 #define TAG_PREP 0x70726570u
 
@@ -264,6 +268,21 @@ static void tt_cmap(out_buf *b, const uint16_t *__counted_by(count) chars,
   }
 }
 
+/* The font directory with room for `tables` entries. */
+static void tt_directory(out_buf *b, uint32_t tables) {
+  uint32_t power = 1, log = 0;
+  while (power * 2 <= tables) {
+    power *= 2;
+    ++log;
+  }
+  out_int(b, 0x00010000u, 4);
+  out_int(b, tables, 2);
+  out_int(b, power * 16, 2);
+  out_int(b, log, 2);
+  out_int(b, (tables - power) * 16, 2);
+  for (uint32_t i = 0; i < tables * 4; ++i) out_int(b, 0, 4);
+}
+
 static int tt_subset(const uint8_t *__counted_by(size) data, size_t size,
                      const uint16_t *__counted_by(count) glyphs,
                      const uint16_t *_Nullable __counted_by_or_null(count) chars,
@@ -299,20 +318,11 @@ static int tt_subset(const uint8_t *__counted_by(size) data, size_t size,
   out_int(loca, (uint32_t)glyf->size, 4);
 
   static const uint32_t hinting[3] = {TAG_CVT, TAG_FPGM, TAG_PREP};
-  uint32_t tables = 6, power = 1, log = 0;
+  uint32_t tables = 6;
   if (chars) ++tables;
   for (size_t i = 0; i < 3; ++i)
     if (table_span(data, size, hinting[i]).len) ++tables;
-  while (power * 2 <= tables) {
-    power *= 2;
-    ++log;
-  }
-  out_int(b, 0x00010000u, 4);
-  out_int(b, tables, 2);
-  out_int(b, power * 16, 2);
-  out_int(b, log, 2);
-  out_int(b, (tables - power) * 16, 2);
-  for (uint32_t i = 0; i < tables * 4; ++i) out_int(b, 0, 4);
+  tt_directory(b, tables);
 
   /* tables in the order of their tags */
   size_t entry = 12, start = b->size;
@@ -362,6 +372,156 @@ static int tt_subset(const uint8_t *__counted_by(size) data, size_t size,
   }
   out_patch(b, head_at + 8, 0xb1b0afbau - checksum(b, 0, b->size), 4);
   return !b->failed;
+}
+
+/* Mark the parts of marked composite glyphs too. */
+static int tt_close(const uint8_t *__counted_by(size) data, size_t size,
+                    const tt_source *t, uint8_t *__counted_by(NPDF_FONT_MARKS) keep) {
+  /* Parts may come before the glyph that uses them. */
+  for (int more = 1, pass = 0; more; ++pass) {
+    more = 0;
+    if (pass > 16) return 0;
+    for (uint32_t g = 0; g < t->glyphs; ++g) {
+      npdf_sfnt_span o;
+      if (keep[g] != 1) continue;
+      keep[g] = 2; /* looked at */
+      if (!tt_glyph(data, size, t, g, &o)) return 0;
+      if (o.len < 10 || get16s(data + o.at) >= 0) continue;
+      const uint8_t *__bidi_indexable p = data + o.at;
+      uint32_t flags;
+      size_t at = 10;
+      do {
+        if (at + 4 > o.len) return 0;
+        flags = get16(p + at);
+        uint32_t part = get16(p + at + 2);
+        if (part < t->glyphs && !keep[part]) {
+          keep[part] = 1;
+          more = 1;
+        }
+        at += 4 + (flags & 1 ? 4u : 2u) +
+              (flags & 8 ? 2u : flags & 0x40 ? 4u : flags & 0x80 ? 8u : 0u);
+      } while (flags & 0x20);
+    }
+  }
+  return 1;
+}
+
+/* Whether all tables are inside the data and none share any of it. Readers
+ * make different things of fonts where that is not so. */
+static int sound_directory(const uint8_t *__counted_by(size) data, size_t size) {
+  if (size < 12) return 0;
+  size_t tables = get16(data + 4), end = 12 + tables * 16;
+  if (!tables || tables > 256 || end > size) return 0;
+  for (size_t i = 0; i < tables; ++i) {
+    const uint8_t *__bidi_indexable a = data + 12 + i * 16;
+    size_t at = get32(a + 8), len = get32(a + 12);
+    if (!len) continue;
+    if (at < end || at > size || len > size - at) return 0;
+    for (size_t k = 0; k < i; ++k) {
+      const uint8_t *__bidi_indexable b = data + 12 + k * 16;
+      size_t from = get32(b + 8), n = get32(b + 12);
+      if (n && at < from + n && from < at + len) return 0;
+    }
+  }
+  return 1;
+}
+
+static int tt_trim(const uint8_t *__counted_by(size) data, size_t size,
+                   uint8_t *__counted_by(NPDF_FONT_MARKS) keep, int cmap,
+                   out_buf *glyf, out_buf *loca, out_buf *b) {
+  /* in the order of their tags */
+  static const uint32_t tags[] = {TAG_OS2,  TAG_CMAP, TAG_CVT,  TAG_FPGM, TAG_GASP,
+                                  TAG_GLYF, TAG_HEAD, TAG_HHEA, TAG_HMTX, TAG_LOCA,
+                                  TAG_MAXP, TAG_NAME, TAG_POST, TAG_PREP};
+  const size_t tag_count = sizeof(tags) / sizeof(tags[0]);
+  npdf_sfnt_span head = table_span(data, size, TAG_HEAD);
+  npdf_sfnt_span hhea = table_span(data, size, TAG_HHEA);
+  npdf_sfnt_span maxp = table_span(data, size, TAG_MAXP);
+  tt_source t = {table_span(data, size, TAG_GLYF),
+                 table_span(data, size, TAG_LOCA), 0, 0};
+  if (head.len < 54 || hhea.len < 36 || maxp.len < 6 || !t.glyf.len ||
+      !t.loca.len)
+    return 0;
+  t.glyphs = get16(data + maxp.at + 4);
+  t.long_loca = get16(data + head.at + 50);
+  const uint32_t longs = get16(data + hhea.at + 34);
+  if (!sound_directory(data, size) || !t.glyphs || !tt_close(data, size, &t, keep)) return 0;
+  for (uint32_t g = 0; g < t.glyphs; ++g) {
+    npdf_sfnt_span outline = {0, 0};
+    if (keep[g] && !tt_glyph(data, size, &t, g, &outline)) return 0;
+    out_int(loca, (uint32_t)glyf->size, 4);
+    if (outline.len) out_add(glyf, data + outline.at, outline.len);
+    while (glyf->size & 3 && !glyf->failed) out_int(glyf, 0, 1);
+  }
+  out_int(loca, (uint32_t)glyf->size, 4);
+  /* A font may not be without outlines. */
+  if (!glyf->size) out_int(glyf, 0, 4);
+
+  uint32_t tables = 0;
+  for (size_t i = 0; i < tag_count; ++i)
+    if (table_span(data, size, tags[i]).len &&
+        (cmap || (tags[i] != TAG_CMAP && tags[i] != TAG_POST)))
+      ++tables;
+  tt_directory(b, tables);
+  size_t entry = 12, head_at = 0;
+  for (size_t i = 0; i < tag_count; ++i) {
+    const uint32_t tag = tags[i];
+    npdf_sfnt_span s = table_span(data, size, tag);
+    if (!s.len || (!cmap && (tag == TAG_CMAP || tag == TAG_POST))) continue;
+    size_t start = b->size;
+    if (tag == TAG_GLYF) {
+      out_append(b, glyf);
+    } else if (tag == TAG_LOCA) {
+      out_append(b, loca);
+    } else {
+      out_add(b, data + s.at, s.len);
+    }
+    if (tag == TAG_HEAD) {
+      head_at = start;
+      out_patch(b, start + 8, 0, 4); /* checksum adjustment, set below */
+      out_patch(b, start + 50, 1, 2);
+    }
+    /* Metrics of emptied glyphs, but the last long one serves others too. */
+    for (uint32_t g = 0; tag == TAG_HMTX && g < t.glyphs; ++g) {
+      const size_t at = g < longs ? (size_t)g * 4
+                                  : (size_t)longs * 4 + (size_t)(g - longs) * 2;
+      if (keep[g] || g + 1 == longs || at + (g < longs ? 4 : 2) > s.len) continue;
+      out_patch(b, start + at, 0, g < longs ? 4 : 2);
+    }
+    tt_table(b, &entry, tag, start);
+  }
+  out_patch(b, head_at + 8, 0xb1b0afbau - checksum(b, 0, b->size), 4);
+  return !b->failed;
+}
+
+size_t npdf_font_mark_code(const uint8_t *__counted_by(size) data, size_t size,
+                           uint32_t code, uint32_t unicode,
+                           uint8_t *__counted_by(NPDF_FONT_MARKS) used) {
+  npdf_sfnt_span s = table_span(data, size, TAG_CMAP);
+  size_t found = 0;
+  if (s.len < 4) return 0;
+  const uint8_t *__bidi_indexable t = data + s.at;
+  const uint32_t codes[] = {code, 0xf000 + code, 0xf100 + code, 0xf200 + code, unicode};
+  size_t tables = get16(t + 2);
+  for (size_t i = 0; i < tables && 4 + (i + 1) * 8 <= s.len; ++i) {
+    size_t off = get32(t + 8 + i * 8);
+    if (off >= s.len) continue;
+    for (size_t k = 0; k < sizeof(codes) / sizeof(codes[0]) + 128; ++k) {
+      uint32_t c;
+      if (k < sizeof(codes) / sizeof(codes[0])) {
+        c = codes[k];
+      } else { /* the character in the Mac OS Roman encoding */
+        const size_t high = k - sizeof(codes) / sizeof(codes[0]);
+        if (npdf_enc_mac_roman_high[high] != unicode) continue;
+        c = 128 + (uint32_t)high;
+      }
+      uint32_t gid = npdf_sfnt_cmap_lookup(t + off, s.len - off, c);
+      if (!gid || gid >= NPDF_FONT_MARKS) continue;
+      used[gid] = 1;
+      ++found;
+    }
+  }
+  return found;
 }
 
 /* ---- CFF ---- */
@@ -451,8 +611,12 @@ static void write_subrs(out_buf *b, const uint8_t *__counted_by(n) c, size_t n,
   write_index(b, c, n, pieces, count);
 }
 
+/* With `used`, only marked glyphs keep their outline. With `cids`, those are
+ * the CIDs of the glyphs and the font stays in its character collection. */
 static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
                       const uint16_t *__counted_by(count) glyphs, size_t count,
+                      const uint8_t *_Nullable __counted_by_or_null(NPDF_FONT_MARKS) used,
+                      const uint16_t *_Nullable __counted_by_or_null(count) cids,
                       uint8_t *__counted_by(NPDF_SFNT_MARKS) marks,
                       npdf_sfnt_span *__counted_by(65536) pieces,
                       out_buf *dicts, out_buf *b) {
@@ -469,6 +633,7 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   }
   npdf_memset_bytes(marks, 0, NPDF_SFNT_MARKS);
   for (size_t i = 0; i < count; ++i) {
+    if (used && !used[glyphs[i]]) continue;
     int fd = f.fdselect ? npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) : 0;
     if (fd < 0 || fd > 255 ||
         !npdf_sfnt_cff_walk(c, n, glyphs[i], marks, NPDF_SFNT_MARKS))
@@ -493,10 +658,17 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   size_t top_end = b->size;
   out_int(b, 0, 2);
   size_t top = b->size;
-  out_add(b, ros, sizeof(ros));
+  uint32_t cid_count = (uint32_t)count;
+  if (cids) {
+    copy_operator(b, c, n, f.top, 0x11e);
+    for (size_t i = 0; i < count; ++i)
+      if (cids[i] >= cid_count) cid_count = (uint32_t)cids[i] + 1;
+  } else {
+    out_add(b, ros, sizeof(ros));
+  }
   copy_operator(b, c, n, f.top, 0x107); /* FontMatrix */
   copy_operator(b, c, n, f.top, 5);     /* FontBBox */
-  dict_int(b, (uint32_t)count);
+  dict_int(b, cid_count);
   out_int(b, 0x0c22, 2); /* CIDCount */
   size_t charset = dict_int(b, 0);
   out_int(b, 15, 1);
@@ -508,12 +680,26 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   out_int(b, 0x0c24, 2);
   if (b->size - top + 1 > 0xffff) return 0;
   out_patch(b, top_end, (uint32_t)(b->size - top + 1), 2);
-  out_add(b, strings, sizeof(strings));
+  if (cids) {
+    npdf_sfnt_span own;
+    if (!npdf_sfnt_cff_index(c, n, f.top.at + f.top.len, &own)) return 0;
+    out_add(b, c + own.at, own.len);
+  } else {
+    out_add(b, strings, sizeof(strings));
+  }
   write_subrs(b, c, n, f.gsubrs, marks, pieces);
 
   /* CID = glyph number */
   out_patch(b, charset, (uint32_t)b->size, 4);
-  if (count > 1) {
+  if (count > 1 && cids) {
+    out_int(b, 2, 1);
+    for (size_t i = 1, next; i < count; i = next) {
+      next = i + 1;
+      while (next < count && cids[next] == cids[i] + (next - i)) ++next;
+      out_int(b, cids[i], 2);
+      out_int(b, (uint32_t)(next - i - 1), 2);
+    }
+  } else if (count > 1) {
     out_int(b, 2, 1);
     out_int(b, 1, 2);
     out_int(b, (uint32_t)count - 2, 2);
@@ -527,8 +713,9 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   int last = -1;
   out_int(b, 0, 2);
   for (size_t i = 0; i < count; ++i) {
+    if (used && !used[glyphs[i]] && i) continue;
     int fd = f.fdselect ? npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) : 0;
-    if (fd < 0 || fd > 255) return 0;
+    if (fd < 0 || fd > 255 || fd_number[fd] < 0) return 0;
     if (fd_number[fd] == last) continue;
     last = fd_number[fd];
     out_int(b, (uint32_t)i, 2);
@@ -539,8 +726,13 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   out_patch(b, ranges_at, (uint32_t)ranges, 2);
 
   out_patch(b, charstrings, (uint32_t)b->size, 4);
+  npdf_sfnt_span empty = {0, 1}; /* any byte that says endchar */
+  while (used && empty.at < n && c[empty.at] != 14) ++empty.at;
+  if (empty.at >= n) return 0;
   for (size_t i = 0; i < count; ++i)
-    pieces[i] = npdf_sfnt_cff_element(c, n, f.charstrings, glyphs[i]);
+    pieces[i] = used && !used[glyphs[i]]
+                    ? empty
+                    : npdf_sfnt_cff_element(c, n, f.charstrings, glyphs[i]);
   write_index(b, c, n, pieces, count);
 
   /* Private DICTs with their subroutines, and the Font DICTs */
@@ -567,6 +759,7 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
       out_int(b, 19, 1);
       npdf_memset_bytes(marks + 65536, 0, 65536);
       for (size_t i = 0; i < count; ++i) {
+        if (used && !used[glyphs[i]]) continue;
         if (f.fdselect &&
             npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) != fd_used[k])
           continue;
@@ -639,10 +832,93 @@ int npdf_font_subset(const uint8_t *__counted_by(size) data, size_t size,
     npdf_sfnt_span *pieces =
         (npdf_sfnt_span *)malloc(65536 * sizeof(npdf_sfnt_span));
     if (cff.len && marks && pieces)
-      ok = cff_subset(data + cff.at, cff.len, glyphs, count, marks, pieces, &x, &b);
+      ok = cff_subset(data + cff.at, cff.len, glyphs, count, NULL, NULL, marks, pieces, &x, &b);
     free(marks);
     free(pieces);
   }
+  free(_Take(x.data));
+  free(_Take(y.data));
+  if (ok && b.data) {
+    uint8_t *_Owned _Nullable done = _Take(b.data);
+    out->size = b.size;
+    out->data = done;
+    return 1;
+  }
+  free(_Take(b.data));
+  return 0;
+}
+
+/* The CID of each glyph of a CID-keyed font. */
+static int cff_cids(const uint8_t *__counted_by(n) c, size_t n,
+                    const npdf_cff_info *info,
+                    uint16_t *__counted_by(count) cids, size_t count) {
+  size_t size = npdf_cff_cid_to_gid(c, n, info, NULL, 0);
+  if (!size) return 0;
+  uint8_t *map = (uint8_t *)malloc(size);
+  if (!map) return 0;
+  int ok = npdf_cff_cid_to_gid(c, n, info, map, size) == size;
+  size_t found = 0;
+  for (size_t cid = 1; ok && cid * 2 + 2 <= size; ++cid) {
+    uint32_t gid = get16(map + cid * 2);
+    if (!gid || gid >= count) continue;
+    cids[gid] = (uint16_t)cid;
+    ++found;
+  }
+  free(map);
+  return ok && found + 1 == count; /* each has one of its own */
+}
+
+static int cff_trim(const uint8_t *__counted_by(size) data, size_t size,
+                    const uint8_t *__counted_by(NPDF_FONT_MARKS) keep,
+                    out_buf *dicts, out_buf *b) {
+  int ok = 0;
+  npdf_sfnt_span cff = {0, size};
+  if (!npdf_cff_is_raw_cff(data, size)) cff = table_span(data, size, TAG_CFF);
+  npdf_sfnt_cff f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+  const uint8_t *__bidi_indexable c = data + cff.at;
+  npdf_cff_info info;
+  npdf_cff_info_init(&info);
+  if (cff.len && npdf_sfnt_cff_open(c, cff.len, &f) &&
+      npdf_cff_parse(c, cff.len, &info)) {
+    size_t count = npdf_sfnt_cff_count(c, cff.len, f.charstrings);
+    uint8_t *marks = (uint8_t *)malloc(NPDF_SFNT_MARKS);
+    npdf_sfnt_span *pieces =
+        (npdf_sfnt_span *)malloc(65536 * sizeof(npdf_sfnt_span));
+    uint16_t *glyphs = (uint16_t *)calloc(count, sizeof(uint16_t));
+    uint16_t *cids = (uint16_t *)calloc(count, sizeof(uint16_t));
+    ok = marks && pieces && glyphs && cids && count <= 65535 &&
+         (!info.is_cid == !f.fdselect);
+    for (size_t i = 0; ok && i < count; ++i) glyphs[i] = (uint16_t)i;
+    if (ok && info.is_cid) ok = cff_cids(c, cff.len, &info, cids, count);
+    if (ok && marks && pieces && glyphs)
+      ok = cff_subset(c, cff.len, glyphs, count, keep, info.is_cid ? cids : NULL,
+                      marks, pieces, dicts, b);
+    free(marks);
+    free(pieces);
+    free(glyphs);
+    free(cids);
+  }
+  npdf_cff_info_destroy(&info);
+  return ok;
+}
+
+int npdf_font_trim(const uint8_t *__counted_by(size) data, size_t size,
+                   const uint8_t *__counted_by(NPDF_FONT_MARKS) used, int cmap,
+                   npdf_sfnt_blob *out) {
+  free(_Take(out->data));
+  out->size = 0;
+  out->data = NULL;
+  uint8_t *keep = (uint8_t *)malloc(NPDF_FONT_MARKS);
+  if (!keep) return 0;
+  for (size_t i = 0; i < NPDF_FONT_MARKS; ++i) keep[i] = i == 0 || used[i];
+  out_buf b = {0}, x = {0}, y = {0};
+  int ok = 0;
+  if (npdf_sfnt_table(data, size, TAG_GLYF)) {
+    ok = tt_trim(data, size, keep, cmap, &x, &y, &b);
+  } else {
+    ok = cff_trim(data, size, keep, &x, &b);
+  }
+  free(keep);
   free(_Take(x.data));
   free(_Take(y.data));
   if (ok && b.data) {

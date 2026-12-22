@@ -20,6 +20,11 @@ typedef struct {
 size_t npdf_sfnt_table(const uint8_t *__counted_by(size) data, size_t size,
                        uint32_t tag);
 
+/* Look a code up in a format 0, 4, 6, 12 or 13 cmap subtable; `n` is what
+ * remains of the data from the subtable on. Returns 0 if it is not there. */
+uint32_t npdf_sfnt_cmap_lookup(const uint8_t *__counted_by(n) t, size_t n,
+                               uint32_t code);
+
 /* CFF access; `n` is the length of the data from the CFF table on. */
 int npdf_sfnt_cff_index(const uint8_t *__counted_by(n) c, size_t n, size_t at,
                         npdf_sfnt_span *out);

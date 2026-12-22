@@ -270,7 +270,7 @@ __unsafe void npdf_cff_info_init(npdf_cff_info *info) {
   npdf_memset_bytes(info, 0, sizeof(*info));
 }
 
-__unsafe void npdf_cff_info_destroy(npdf_cff_info *info) {
+__unsafe void npdf_cff_info_destroy(npdf_cff_info *_Empties info) {
   if (!info) return;
   for (int i = 0; i < info->charset_count; ++i) {
     if (npdf_cff_charset((npdf_cff_info *)info)[i].own) free((void *)npdf_cff_charset((npdf_cff_info *)info)[i].ptr);
