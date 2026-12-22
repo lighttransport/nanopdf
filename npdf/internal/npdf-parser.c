@@ -40,6 +40,7 @@ void npdf_parser_init(npdf_parser *p, const uint8_t *__counted_by(size) data, si
   p->pos = 0;
   p->depth = 0;
   p->borrow_stream_data = 0;
+  p->stream_start = 0;
 }
 
 int npdf_parser_read(npdf_parser *p, uint8_t *ch) {
@@ -873,12 +874,18 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
     const char *endstream_kw = "endstream";
     const size_t endstream_len = 9;
     const size_t max_scan = (remaining < (64u << 20)) ? remaining : (64u << 20);
+    int found = 0;
 
     for (size_t i = 0; i + endstream_len <= max_scan; ++i) {
       if (npdf_memcmp_bytes(npdf_parser_data(p) + stream_start + i, endstream_kw, endstream_len) == 0) {
+        if (i == 0) {
+          found = 1; /* an empty stream */
+          break;
+        }
         if (i > 0) {
           uint8_t before = npdf_parser_data(p)[stream_start + i - 1];
           if (before == '\n' || before == '\r') {
+            found = 1;
             length = i - 1;
             if (length > 0 &&
                 npdf_parser_data(p)[stream_start + length - 1] == '\r' && before == '\n') {
@@ -889,7 +896,7 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
         }
       }
     }
-    if (length == 0) {
+    if (!found) {
       return 0;
     }
   } else {
@@ -905,6 +912,7 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
     npdf_value_destroy(&dict_val);
     return 0;
   }
+  p->stream_start = p->pos;
   uint8_t *data;
   if (p->borrow_stream_data) {
     __unsafe { data = NPDF_VIEW(uint8_t *, (const uint8_t *)(npdf_parser_data(p) + p->pos), length > 0 ? length : 1); }

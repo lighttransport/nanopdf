@@ -44,9 +44,23 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *_Nullable context,
 int npdf_flate_inflate(const uint8_t *__counted_by(size) data, size_t size,
                        npdf_flate_out *out);
 
-/* Compress to zlib (FlateDecode) data. Returns 1 on success. */
+/* Compress to zlib (FlateDecode) data. `level` is 1 (fast) to 9 (small); the
+ * first form uses 6. Returns 1 on success. */
+#if defined(NPDF_USE_SYSTEM_ZLIB)
+#define NPDF_FLATE_SMALLEST 9
+#else
+#define NPDF_FLATE_SMALLEST 10 /* miniz has one more */
+#endif
+int npdf_flate_deflate_level(const uint8_t *__counted_by(size) data, size_t size, int level,
+                             npdf_flate_out *out);
 int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
                        npdf_flate_out *out);
+
+/* Store each row as differences to its neighbors, the way PNG does and
+ * /Predictor 15 undoes: photos and gradients compress better. `step` is the
+ * bytes per pixel, at least 1. */
+int npdf_png_filter(const uint8_t *__counted_by(row * rows) pixels, size_t row, size_t rows,
+                    size_t step, npdf_flate_out *out);
 
 #ifdef __cplusplus
 }

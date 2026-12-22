@@ -397,6 +397,20 @@ a generated sRGB profile (`npdf-icc.{h,c}`); content must use added fonts and no
 CMYK. Not ported: PDF/A-4, output intents other than sRGB. Test
 `nanopdf_c11_pdfa`, fuzzers `fuzz_pdfa` and `fuzz_xmp`.
 
+**Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
+mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal
+streams, fonts and color spaces, packs streams again (with PNG prediction where that
+helps images) and writes object streams, or a classic file for PDF/A-1 and on request.
+That is lossless. With `image_dpi`, images are also averaged down to the resolution
+pages show them at, and photos stored without loss become JPEGs
+(`npdf-jpeg-write.{h,c}`, a baseline encoder); images drawn by patterns, annotations,
+soft masks or Type 3 glyphs, and CMYK, indexed, 1-bit, JPEG 2000 and color-key masked
+ones are left alone. Encrypted and signed files and files with unreadable objects are
+refused. Not ported: flattening pages to images, and cutting down embedded fonts.
+The loader now honors an indirect `/Length`, so stream data that ends in a line break
+or contains `endstream` is no longer cut. Test `nanopdf_c11_shrink`, fuzzer
+`fuzz_shrink`.
+
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.
 - Rename the C core to the canonical library; `npdf.h` becomes the single public header.

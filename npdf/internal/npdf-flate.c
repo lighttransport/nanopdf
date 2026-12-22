@@ -220,8 +220,8 @@ int npdf_flate_inflate(const uint8_t *__counted_by(size) data, size_t size,
   return npdf_flate_inflate_with_context(NULL, data, size, out);
 }
 
-__unsafe int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
-                                npdf_flate_out *out) {
+__unsafe int npdf_flate_deflate_level(const uint8_t *__counted_by(size) data, size_t size,
+                                      int level, npdf_flate_out *out) {
   free(_Take(out->data));
   out->size = 0;
   out->data = NULL;
@@ -229,11 +229,70 @@ __unsafe int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t s
   mz_ulong bound = mz_compressBound((mz_ulong)size), produced = bound;
   uint8_t *buffer = (uint8_t *)malloc(bound ? bound : 1);
   if (!buffer) return 0;
-  if (mz_compress2(buffer, &produced, data, (mz_ulong)size, 6) != MZ_OK) {
+  if (mz_compress2(buffer, &produced, data, (mz_ulong)size, level) != MZ_OK) {
     free(buffer);
     return 0;
   }
   out->size = produced;
   out->data = buffer;
+  return 1;
+}
+
+int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
+                       npdf_flate_out *out) {
+  return npdf_flate_deflate_level(data, size, 6, out);
+}
+
+static int abs_byte(uint8_t v) { return v < 128 ? v : 256 - v; }
+
+static uint8_t png_predict(int type, int left, int up, int corner) {
+  switch (type) {
+    case 1: return (uint8_t)left;
+    case 2: return (uint8_t)up;
+    case 3: return (uint8_t)((left + up) / 2);
+    case 4: {
+      int p = left + up - corner;
+      int a = abs(p - left), b = abs(p - up), c = abs(p - corner);
+      return (uint8_t)(a <= b && a <= c ? left : b <= c ? up : corner);
+    }
+    default: return 0;
+  }
+}
+
+/* Store each row as differences to its neighbors, which photos and gradients
+ * compress better with. */
+int npdf_png_filter(const uint8_t *__counted_by(row * rows) pixels, size_t row, size_t rows,
+                      size_t step, npdf_flate_out *out) {
+  size_t total = (row + 1) * rows;
+  uint8_t *buf = (uint8_t *)malloc(total);
+  if (!buf) return 0;
+  uint8_t *__bidi_indexable to = npdf_mut_bytes_view(buf, total);
+  const uint8_t *__bidi_indexable from = pixels;
+  for (size_t y = 0; y < rows; ++y) {
+    const uint8_t *__bidi_indexable p = from + y * row;
+    int best = 0;
+    uint64_t best_cost = UINT64_MAX;
+    for (int type = 0; type <= 5; ++type) {
+      int t = type == 5 ? best : type;
+      uint64_t cost = 0;
+      to[y * (row + 1)] = (uint8_t)t;
+      for (size_t x = 0; x < row; ++x) {
+        int left = x >= step ? p[x - step] : 0;
+        int up = y ? from[(y - 1) * row + x] : 0;
+        int corner = y && x >= step ? from[(y - 1) * row + x - step] : 0;
+        uint8_t v = (uint8_t)(p[x] - png_predict(t, left, up, corner));
+        to[y * (row + 1) + 1 + x] = v;
+        cost += (uint64_t)abs_byte(v);
+        if (cost >= best_cost && type < 5) break; /* not better */
+      }
+      if (type < 5 && cost < best_cost) {
+        best_cost = cost;
+        best = type;
+      }
+    }
+  }
+  free(_Take(out->data));
+  out->size = total;
+  out->data = buf;
   return 1;
 }

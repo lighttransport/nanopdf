@@ -57,7 +57,28 @@ __unsafe static void ser_string(npdf_buffer *b, const npdf_value *v) {
   npdf_buffer_puts(b, ">");
 }
 
-static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
+/* As bytes in parentheses, which takes less space than hex. */
+__unsafe static void ser_string_literal(npdf_buffer *b, const npdf_value *v) {
+  size_t n = npdf_value_string_size(v);
+  npdf_buffer_puts(b, "(");
+  if (n) {
+    const uint8_t *__bidi_indexable d = NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+    for (size_t i = 0; i < n; i++) {
+      if (d[i] == '\r') {
+        npdf_buffer_puts(b, "\\r");
+        continue;
+      }
+      if (d[i] == '(' || d[i] == ')' || d[i] == '\\') npdf_buffer_puts(b, "\\");
+      npdf_buffer_append(b, d + i, 1);
+    }
+  }
+  npdf_buffer_puts(b, ")");
+}
+
+/* `numbers`, if given, maps references (number << 32 | generation) to new
+ * object numbers; those it does not have become null. */
+static int ser_value(const npdf_value *v, npdf_buffer *b, int depth,
+                     const npdf_imap *_Nullable numbers) {
   if (depth > NPDF_SERIALIZE_MAX_DEPTH) return 0;
   switch (v->kind) {
     case NPDF_VALUE_NULL:
@@ -74,7 +95,8 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
         /* Fixed notation (PDF has no exponents), trailing zeros trimmed. */
         double d = v->real;
         if (!(d == d) || d > 1e15 || d < -1e15) d = 0;
-        snprintf(num, sizeof(num), "%.6f", d);
+        /* as many decimals as a double is good for */
+        snprintf(num, sizeof(num), "%.*f", d < 1e4 && d > -1e4 ? 11 : 6, d);
         size_t len = strlen(num);
         while (len > 1 && num[len - 1] == '0') num[--len] = '\0';
         if (len > 1 && num[len - 1] == '.') num[--len] = '\0';
@@ -83,7 +105,10 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
       return 1;
     }
     case NPDF_VALUE_STRING:
-      ser_string(b, v);
+      if (numbers)
+        ser_string_literal(b, v);
+      else
+        ser_string(b, v);
       return 1;
     case NPDF_VALUE_NAME: {
       const char *_Nullable __null_terminated n = npdf_value_name(v);
@@ -100,7 +125,7 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
         const npdf_value *item = npdf_value_array_get_const(v, i);
         if (!item) return 0;
         if (i) npdf_buffer_puts(b, " ");
-        if (!ser_value(item, b, depth + 1)) return 0;
+        if (!ser_value(item, b, depth + 1, numbers)) return 0;
       }
       npdf_buffer_puts(b, "]");
       return 1;
@@ -112,18 +137,30 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
       for (size_t i = 0; i < n && e; i++) {
         const char *_Nullable __null_terminated key = NULL;
         __unsafe { key = e[i].key; }
-        if (!key) continue;
+        if (!key || (numbers && e[i].value.kind == NPDF_VALUE_NULL)) continue;
         if (i) npdf_buffer_puts(b, " ");
         ser_name(b, key);
         npdf_buffer_puts(b, " ");
-        if (!ser_value(&e[i].value, b, depth + 1)) return 0;
+        if (!ser_value(&e[i].value, b, depth + 1, numbers)) return 0;
       }
       npdf_buffer_puts(b, ">>");
       return 1;
     }
     case NPDF_VALUE_REFERENCE: {
       char ref[48];
-      snprintf(ref, sizeof(ref), "%u %u R", v->ref.object_number, (unsigned)v->ref.generation);
+      uint32_t number = v->ref.object_number;
+      unsigned generation = v->ref.generation;
+      if (numbers) {
+        uint64_t key = (uint64_t)number << 32 | generation;
+        const npdf_imap_entry *found = npdf_imap_get(numbers, key);
+        number = found ? (uint32_t)found->v0 : 0;
+        generation = 0;
+        if (!number) {
+          npdf_buffer_puts(b, "null");
+          return 1;
+        }
+      }
+      snprintf(ref, sizeof(ref), "%u %u R", number, generation);
       npdf_buffer_puts(b, ref);
       return 1;
     }
@@ -134,7 +171,12 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth) {
 
 int npdf_value_serialize(const npdf_value *v, npdf_buffer *out) {
   if (!v || !out) return 0;
-  return ser_value(v, out, 0) && !out->failed;
+  return ser_value(v, out, 0, NULL) && !out->failed;
+}
+
+int npdf_value_serialize_renumbered(const npdf_value *v, const npdf_imap *numbers,
+                                    npdf_buffer *out) {
+  return ser_value(v, out, 0, numbers) && !out->failed;
 }
 
 /* ------------------------------------------------------------------ */
@@ -709,7 +751,7 @@ static void form_export(npdf_document *doc, const npdf_value *node,
   npdf_value_set_dict(&entry);
   if (form_plain_value(doc, v, &plain) && npdf_dict_set_text(&entry, "T", name) &&
       npdf_value_dict_set(&entry, "V", &plain)) {
-    ser_value(&entry, out, 0);
+    ser_value(&entry, out, 0, NULL);
     npdf_buffer_puts(out, "\n");
   }
   npdf_value_destroy(&entry);
@@ -729,7 +771,7 @@ char *_Nullable _Owned __null_terminated npdf_document_export_fdf(
   if (pdf_name && npdf_dict_set_text(&head, "F", pdf_name)) {
     const npdf_value *f = npdf_value_dict_get_const(&head, "F");
     npdf_buffer_puts(&w.fdf, "<</F ");
-    if (f) ser_value(f, &w.fdf, 0);
+    if (f) ser_value(f, &w.fdf, 0, NULL);
   } else {
     npdf_buffer_puts(&w.fdf, "<<");
   }

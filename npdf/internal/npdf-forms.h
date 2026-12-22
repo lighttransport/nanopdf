@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "npdf-document.h"
+#include "npdf-imap.h"
 #include "npdf-safec.h"
 #include "npdf-text-util.h"
 #include "npdf-writer.h"
@@ -26,6 +27,11 @@ extern "C" {
 /* Serialize `v` as PDF syntax (strings as hex, names #-escaped). Streams are
  * not supported (returns 0). Returns 1 on success. */
 int npdf_value_serialize(const npdf_value *v, npdf_buffer *out);
+/* The same with references replaced: `numbers` maps object number << 32 |
+ * generation to new object numbers (generation 0). Others become null.
+ * Meant for compact files: strings are written as bytes, null entries left out. */
+int npdf_value_serialize_renumbered(const npdf_value *v, const npdf_imap *numbers,
+                                    npdf_buffer *out);
 
 /* Set dict[key] to a PDF text string: ASCII as is, otherwise UTF-16BE with a
  * BOM (surrogate pairs above U+FFFF). Returns 1 on success. */
