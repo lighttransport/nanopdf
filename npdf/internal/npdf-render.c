@@ -620,12 +620,18 @@ static int npdf_edge_bounds(
   return 1;
 }
 
+typedef struct {
+  uint32_t x0, y0, x1, y1; /* half-open, in framebuffer pixels */
+} npdf_pixel_rect;
+
 /* Fill a coverage mask (1 byte per pixel) for the path, using nonzero or
- * even-odd winding. */
+ * even-odd winding. Pixels outside `touched` are not written. */
 static void npdf_fill_mask(uint8_t* __counted_by(mask_size) mask,
                                     size_t mask_size,
                                     uint32_t mw, uint32_t mh,
-                                    npdf_path* path, int even_odd) {
+                                    npdf_path* path, int even_odd,
+                                    npdf_pixel_rect* touched) {
+  *touched = (npdf_pixel_rect){0, 0, 0, 0};
   if (mask_size < (size_t)mw * mh) return;
   size_t edge_count = 0;
   if (!npdf_collect_edges(path, &edge_count)) return;
@@ -639,6 +645,8 @@ static void npdf_fill_mask(uint8_t* __counted_by(mask_size) mask,
   if (!npdf_edge_bounds(edges, edge_count, mw, mh, &x0, &y0, &x1, &y1)) {
     return;
   }
+  *touched = (npdf_pixel_rect){(uint32_t)x0, (uint32_t)y0, (uint32_t)x1,
+                               (uint32_t)y1};
   if (!npdf_path_prepare_scan(path, edge_count + 1)) {
     return;
   }
@@ -847,34 +855,19 @@ static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask,
       double x1 = pts[i + 1].x, y1 = pts[i + 1].y;
       double dx = x1 - x0, dy = y1 - y0;
       double len = sqrt(dx * dx + dy * dy);
-      if (len < 1e-6) continue;
-      double nx = -dy / len, ny = dx / len;
-      /* draw a filled quad (the line as a rectangle) */
-      int xa = (int)floor(x0 + nx * hw);
-      int ya = (int)floor(y0 + ny * hw);
-      int xb = (int)floor(x0 - nx * hw);
-      int yb = (int)floor(y0 - ny * hw);
-      int xc = (int)floor(x1 + nx * hw);
-      int yc = (int)floor(y1 + ny * hw);
-      int xd = (int)floor(x1 - nx * hw);
-      int yd = (int)floor(y1 - ny * hw);
-      /* bounding box */
-      int minx = xa < xb ? xa : xb;
-      int maxx = xa > xb ? xa : xb;
-      int miny = ya < yb ? ya : yb;
-      int maxy = ya > yb ? ya : yb;
-      if (minx > xc) minx = xc;
-      if (minx > xd) minx = xd;
-      if (maxx < xc) maxx = xc;
-      if (maxx < xd) maxx = xd;
-      if (miny > yc) miny = yc;
-      if (miny > yd) miny = yd;
-      if (maxy < yc) maxy = yc;
-      if (maxy < yd) maxy = yd;
-      if (minx < 0) minx = 0;
-      if (miny < 0) miny = 0;
-      if (maxx >= (int)fb->w) maxx = fb->w - 1;
-      if (maxy >= (int)fb->h) maxy = fb->h - 1;
+      if (!isfinite(len) || len < 1e-6) continue;
+      double nx = -dy / len * hw, ny = dx / len * hw;
+      /* bounding box of the segment's quad, clamped before converting: device
+       * coordinates can be far outside the range of int */
+      double bx0 = fmin(fmin(x0 + nx, x0 - nx), fmin(x1 + nx, x1 - nx));
+      double bx1 = fmax(fmax(x0 + nx, x0 - nx), fmax(x1 + nx, x1 - nx));
+      double by0 = fmin(fmin(y0 + ny, y0 - ny), fmin(y1 + ny, y1 - ny));
+      double by1 = fmax(fmax(y0 + ny, y0 - ny), fmax(y1 + ny, y1 - ny));
+      double wmax = (double)fb->w, hmax = (double)fb->h;
+      if (!(bx1 >= 0 && by1 >= 0 && bx0 < wmax && by0 < hmax)) continue;
+      int minx = (int)floor(fmax(bx0, 0.0)), miny = (int)floor(fmax(by0, 0.0));
+      int maxx = (int)floor(fmin(bx1, wmax - 1));
+      int maxy = (int)floor(fmin(by1, hmax - 1));
       /* point-in-quad test for each pixel in the bbox */
       for (int py = miny; py <= maxy; ++py) {
         for (int px = minx; px <= maxx; ++px) {
@@ -3420,6 +3413,68 @@ static void npdf_render_resolve_font(npdf_renderer*, const npdf_value*,
 __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name,
                                      const npdf_value* resources, int depth);
 
+/* Pixels a form XObject can touch: its /BBox (always clipped to when drawn)
+ * in device space, limited to the framebuffer and the current clip. Returns 0
+ * when that is empty. */
+static int npdf_render_form_rect(npdf_renderer* r, const npdf_value* dict,
+                                 npdf_pixel_rect* out) {
+  npdf_pixel_rect rc = {0, 0, r->fb.w, r->fb.h};
+  double box[4], m[6] = {1, 0, 0, 1, 0, 0};
+  const npdf_value* bbox = npdf_value_dict_get_const(dict, "BBox");
+  const npdf_value* matrix = npdf_value_dict_get_const(dict, "Matrix");
+  if (matrix && matrix->kind == NPDF_VALUE_ARRAY &&
+      npdf_value_array_length(matrix) == 6) {
+    for (size_t j = 0; j < 6; j++) {
+      const npdf_value* v = npdf_value_array_get_const(matrix, j);
+      m[j] = v ? npdf_value_as_real(v) : 0.0;
+    }
+  }
+  if (bbox && bbox->kind == NPDF_VALUE_ARRAY &&
+      npdf_value_array_length(bbox) == 4) {
+    double minx = INFINITY, miny = INFINITY, maxx = -INFINITY, maxy = -INFINITY;
+    int finite = 1;
+    for (size_t j = 0; j < 4; j++) {
+      const npdf_value* v = npdf_value_array_get_const(bbox, j);
+      box[j] = v ? npdf_value_as_real(v) : 0.0;
+    }
+    for (int j = 0; j < 4; j++) {
+      double bx = (j & 1) ? box[2] : box[0], by = (j & 2) ? box[3] : box[1];
+      double x, y;
+      npdf_ud(r, m[0] * bx + m[2] * by + m[4], m[1] * bx + m[3] * by + m[5], &x,
+              &y);
+      if (!isfinite(x) || !isfinite(y)) finite = 0;
+      minx = fmin(minx, x);
+      maxx = fmax(maxx, x);
+      miny = fmin(miny, y);
+      maxy = fmax(maxy, y);
+    }
+    if (finite) { /* one pixel of slack for rounding */
+      double w = r->fb.w, h = r->fb.h;
+      rc.x0 = (uint32_t)fmin(w, fmax(0.0, floor(minx) - 1));
+      rc.y0 = (uint32_t)fmin(h, fmax(0.0, floor(miny) - 1));
+      rc.x1 = (uint32_t)fmin(w, fmax(0.0, ceil(maxx) + 1));
+      rc.y1 = (uint32_t)fmin(h, fmax(0.0, ceil(maxy) + 1));
+    }
+  }
+  const uint8_t* _Nullable __bidi_indexable clip = npdf_clip_pixels(r->clip_mask);
+  if (clip) {
+    npdf_pixel_rect in = {rc.x1, rc.y1, rc.x0, rc.y0};
+    for (uint32_t y = rc.y0; y < rc.y1; y++) {
+      size_t row = (size_t)y * r->fb.w;
+      for (uint32_t x = rc.x0; x < rc.x1; x++) {
+        if (!clip[row + x]) continue;
+        if (x < in.x0) in.x0 = x;
+        if (x >= in.x1) in.x1 = x + 1;
+        if (y < in.y0) in.y0 = y;
+        if (y >= in.y1) in.y1 = y + 1;
+      }
+    }
+    rc = in;
+  }
+  *out = rc;
+  return rc.x0 < rc.x1 && rc.y0 < rc.y1;
+}
+
 /* Transparency group XObject (11.4, 11.6.6) composited as a unit. The RGB
  * framebuffer has no alpha, so the group is drawn twice offscreen with
  * Normal blending at full opacity, over white and over black; per pixel
@@ -3428,6 +3483,8 @@ __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name
  * C = Cb (1 - aA) + aA B(Cb, Cg). This makes group opacity correct where
  * the group's contents overlap, applies the group's blend mode once, and
  * keeps an isolated group's contents from blending with the page.
+ * The buffers use page coordinates, but only the rectangle the group can
+ * touch is cleared and composited; the rest stays uninitialized and unused.
  * Not handled: knockout groups (/K true), and blend modes used inside an
  * isolated group blend against white/black instead of transparency.
  * Returns 1 when the group was drawn here, 0 to draw it inline. */
@@ -3455,20 +3512,27 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
   double alpha = r->gs.fill_opacity * r->gs.group_opacity;
   int mode = r->gs.blend_mode;
   /* Inline drawing is exact for an opaque, Normal, non-isolated group. Each
-   * level costs two full-frame passes, so nesting is capped. */
+   * level draws its contents twice, so nesting is capped. */
   if (!transparency || (alpha >= 1.0 && mode == 0 && !isolated) ||
       r->group_offscreen_depth >= 3 || !r->fb.pixels || r->fb.channels != 3)
     return 0;
   size_t n = (size_t)r->fb.w * r->fb.h * 3u;
   if (n == 0) return 0;
+  npdf_pixel_rect rc;
+  if (!npdf_render_form_rect(r, dict, &rc)) return 1; /* nothing visible */
+  size_t row_bytes = (size_t)(rc.x1 - rc.x0) * 3u;
   uint8_t* white = (uint8_t*)malloc(n);
-  uint8_t* black = (uint8_t*)calloc(n, 1);
+  uint8_t* black = (uint8_t*)malloc(n);
   if (!white || !black) {
     free(white);
     free(black);
     return 0;
   }
-  npdf_memset_bytes(white, 255, n);
+  for (uint32_t y = rc.y0; y < rc.y1; y++) {
+    size_t off = ((size_t)y * r->fb.w + rc.x0) * 3u;
+    npdf_memset_bytes(white + off, 255, row_bytes);
+    npdf_memset_bytes(black + off, 0, row_bytes);
+  }
   size_t page_size = r->fb.size;
   uint8_t* __bidi_indexable page = r->fb.pixels;
   double saved_fill = r->gs.fill_opacity, saved_stroke = r->gs.stroke_opacity;
@@ -3497,23 +3561,26 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
   uint8_t* fbp = npdf_fb_pixels(&r->fb);
   const uint8_t* _Unchecked wv = white;
   const uint8_t* _Unchecked kv = black;
-  for (size_t i = 0; i < n; i += 3) {
-    int dw = (int)wv[i] - kv[i] + (int)wv[i + 1] - kv[i + 1] + (int)wv[i + 2] - kv[i + 2];
-    double cov = 1.0 - (double)dw / (3.0 * 255.0);
-    if (cov <= 1.0 / 512.0) continue;
-    if (cov > 1.0) cov = 1.0;
-    uint8_t cg[3];
-    for (int k = 0; k < 3; k++) {
-      double v = kv[i + (size_t)k] / cov;
-      cg[k] = (uint8_t)(v > 255.0 ? 255 : v + 0.5);
+  for (uint32_t y = rc.y0; y < rc.y1; y++) {
+    size_t first = ((size_t)y * r->fb.w + rc.x0) * 3u;
+    for (size_t i = first; i < first + row_bytes; i += 3) {
+      int dw = (int)wv[i] - kv[i] + (int)wv[i + 1] - kv[i + 1] + (int)wv[i + 2] - kv[i + 2];
+      if (dw >= 764) continue; /* coverage below 1/512 */
+      double cov = 1.0 - (double)dw / (3.0 * 255.0);
+      if (cov > 1.0) cov = 1.0;
+      uint8_t cg[3];
+      for (int k = 0; k < 3; k++) {
+        double v = kv[i + (size_t)k] / cov;
+        cg[k] = (uint8_t)(v > 255.0 ? 255 : v + 0.5);
+      }
+      uint8_t br = cg[0], bg = cg[1], bb = cg[2];
+      if (mode != 0)
+        npdf_blend_rgb(cg[0], cg[1], cg[2], fbp[i], fbp[i + 1], fbp[i + 2], mode, &br, &bg, &bb);
+      double a = alpha * cov;
+      fbp[i] = (uint8_t)(fbp[i] * (1.0 - a) + br * a + 0.5);
+      fbp[i + 1] = (uint8_t)(fbp[i + 1] * (1.0 - a) + bg * a + 0.5);
+      fbp[i + 2] = (uint8_t)(fbp[i + 2] * (1.0 - a) + bb * a + 0.5);
     }
-    uint8_t br = cg[0], bg = cg[1], bb = cg[2];
-    if (mode != 0)
-      npdf_blend_rgb(cg[0], cg[1], cg[2], fbp[i], fbp[i + 1], fbp[i + 2], mode, &br, &bg, &bb);
-    double a = alpha * cov;
-    fbp[i] = (uint8_t)(fbp[i] * (1.0 - a) + br * a + 0.5);
-    fbp[i + 1] = (uint8_t)(fbp[i + 1] * (1.0 - a) + bg * a + 0.5);
-    fbp[i + 2] = (uint8_t)(fbp[i + 2] * (1.0 - a) + bb * a + 0.5);
   }
   free(white);
   free(black);
@@ -4356,10 +4423,16 @@ __unsafe static void npdf_render_apply_clip(npdf_renderer* r, int even_odd) {
   if (!npdf_size_mul((size_t)r->fb.w, (size_t)r->fb.h, &pixel_count)) return;
   npdf_clip_mask* next = npdf_clip_create(pixel_count);
   if (!next) return;
-  npdf_fill_mask(next->pixels, next->pixel_count, r->fb.w, r->fb.h, &r->path, even_odd);
-  if (r->clip_mask) {
-    for (size_t i = 0; i < pixel_count; ++i) {
-      next->pixels[i] = (uint8_t)(r->clip_mask->pixels[i] & next->pixels[i]);
+  npdf_pixel_rect rc;
+  npdf_fill_mask(next->pixels, next->pixel_count, r->fb.w, r->fb.h, &r->path,
+                 even_odd, &rc);
+  /* The new mask is zero outside `rc`, so only that part can differ. */
+  const uint8_t* _Nullable __bidi_indexable prev = npdf_clip_pixels(r->clip_mask);
+  if (prev) {
+    uint8_t* __bidi_indexable mask = next->pixels;
+    for (uint32_t y = rc.y0; y < rc.y1; ++y) {
+      size_t row = (size_t)y * r->fb.w;
+      for (size_t i = row + rc.x0; i < row + rc.x1; ++i) mask[i] &= prev[i];
     }
   }
   npdf_clip_release(r->clip_mask);

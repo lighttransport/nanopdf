@@ -5,6 +5,12 @@ option(NANOPDF_SYNC_WASM_DEMO "Copy built WASM artifacts into the demo" OFF)
 option(NANOPDF_SAFE_C "Build the pure-C library with Safe-C (safecc) checks" OFF)
 set(NPDF_HOST_C_COMPILER "" CACHE FILEPATH
   "Host C compiler for vendored third-party TUs when NANOPDF_SAFE_C=ON (safecc forces safe-c)")
+# Without a build type CMake compiles with no optimization at all, which makes
+# rendering about 5x slower. WASM targets set their own size flags.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES AND NOT EMSCRIPTEN)
+  message(STATUS "No CMAKE_BUILD_TYPE given: using RelWithDebInfo")
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -26,6 +32,9 @@ function(npdf_configure_c target)
       # Safe-C keywords (_Owned, _Nullable, [[...]] annotations) are reported as
       # dialect extensions under -Wpedantic; that is noise, not a safety signal.
       target_compile_options(${target} PRIVATE -Wno-c23-extensions -Wno-nullability-extension)
+      # CMake does not know safecc, so its per-build-type flags are empty.
+      # Bounds checks stay on at -O2.
+      target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O2>)
     endif()
     target_link_libraries(${target} PUBLIC m)
     if(NOT EMSCRIPTEN AND NOT NPDF_IS_SAFE_C)

@@ -24,8 +24,9 @@ static int read_file(const char *path, uint8_t *_Owned _Nullable *out,
   rewind(f);
   uint8_t *b = malloc(s ? (size_t)s : 1);
   if (!b) { fclose(f); return 0; }
-  fread(b, 1, (size_t)s, f);
+  size_t got = fread(b, 1, (size_t)s, f);
   fclose(f);
+  if (got != (size_t)s) { free(b); return 0; }
   free(_Take(*out));
   *out = b;
   *sz = (size_t)s;
