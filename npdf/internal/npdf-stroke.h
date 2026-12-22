@@ -2,7 +2,7 @@
  * npdf-stroke.h — stroke outlines and antialiased coverage
  *
  * An outline is a set of polygons in device space (y down, one unit per
- * pixel), filled by the nonzero rule. Strokes add one small polygon per
+ * pixel), filled by the nonzero or the even-odd rule. Strokes add one small polygon per
  * segment, join and cap, all wound the same way, so that their union is what
  * gets painted: overlaps count once.
  */
@@ -31,6 +31,8 @@ typedef struct {
   /* User space vector to device: x' = m0 x + m2 y, y' = m1 x + m3 y. */
   double m[4];
   double width; /* user space, like the dashes; at least a pixel is painted */
+  int unsnapped; /* do not move rules and boxes to whole pixels */
+  int hairline;  /* may be thinner than a pixel, and fainter */
   int cap, join;
   double miter_limit;
   double dash[NPDF_DASH_MAX]; /* on, off, on, ...; an even number */
@@ -52,6 +54,7 @@ typedef struct {
 /* Zero it, and set the size. */
 typedef struct {
   double w, h; /* the visible area; nothing outside is kept */
+  int even_odd; /* for fills; strokes need the nonzero rule */
   size_t cap;
   npdf_outline_edge *_Owned _Nullable __counted_by_or_null(cap) edges;
   size_t count;
@@ -64,6 +67,7 @@ typedef struct {
   size_t active_count;
   size_t coverage_cap;
   double *_Owned _Nullable __counted_by_or_null(coverage_cap) coverage;
+  int dirty0, dirty1; /* what the last row wrote */
 } npdf_outline;
 
 void npdf_outline_destroy(npdf_outline *_Empties o);
@@ -72,6 +76,10 @@ void npdf_outline_destroy(npdf_outline *_Empties o);
  * cannot be drawn (negative, all zero, too long) make the line solid. */
 void npdf_pen_set_dash(npdf_pen *pen, const double *__counted_by(n) lengths,
                        size_t n, double phase);
+
+/* Add the inside of one polygon as it is; it is closed if need be. */
+void npdf_outline_fill(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
+                       size_t n);
 
 /* Add the stroke of one polyline. */
 void npdf_outline_stroke(npdf_outline *o, const npdf_pt *__counted_by(n) pts,

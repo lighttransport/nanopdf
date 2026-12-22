@@ -54,6 +54,33 @@ static int npdf_outline_reserve(npdf_outline *o, size_t more) {
   return 1;
 }
 
+/* Add the sides of a polygon; `sign` -1 turns it around. */
+static void npdf_outline_edges(npdf_outline *o,
+                               const npdf_pt *__counted_by(n) pts, size_t n,
+                               int sign) {
+  if (!npdf_outline_reserve(o, n)) return;
+  npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
+  if (!edges) return;
+  for (size_t i = 0; i < n; ++i) {
+    npdf_pt a = pts[i], b = pts[i + 1 < n ? i + 1 : 0];
+    int dir = sign;
+    if (a.y == b.y) continue;
+    if (a.y > b.y) {
+      npdf_pt t = a;
+      a = b;
+      b = t;
+      dir = -dir;
+    }
+    if (b.y <= 0 || a.y >= o->h) continue;
+    npdf_outline_edge *e = &edges[o->count++];
+    e->y0 = a.y;
+    e->y1 = b.y;
+    e->x0 = a.x;
+    e->slope = (b.x - a.x) / (b.y - a.y);
+    e->dir = dir;
+  }
+}
+
 /* Add a convex polygon, turned so that all of them wind alike. */
 static void npdf_outline_polygon(npdf_outline *o,
                                  const npdf_pt *__counted_by(n) pts, size_t n) {
@@ -71,27 +98,22 @@ static void npdf_outline_polygon(npdf_outline *o,
             (b.x - pts[0].x) * (a.y - pts[0].y);
   }
   if (area == 0 || x1 <= 0 || y1 <= 0 || x0 >= o->w || y0 >= o->h) return;
-  if (!npdf_outline_reserve(o, n)) return;
-  npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
-  if (!edges) return;
+  npdf_outline_edges(o, pts, n, area > 0 ? 1 : -1);
+}
+
+void npdf_outline_fill(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
+                       size_t n) {
+  if (n < 3) return;
+  double x0 = INFINITY, y0 = INFINITY, y1 = -INFINITY;
   for (size_t i = 0; i < n; ++i) {
-    npdf_pt a = pts[i], b = pts[i + 1 < n ? i + 1 : 0];
-    int dir = area > 0 ? 1 : -1;
-    if (a.y == b.y) continue;
-    if (a.y > b.y) {
-      npdf_pt t = a;
-      a = b;
-      b = t;
-      dir = -dir;
-    }
-    if (b.y <= 0 || a.y >= o->h) continue;
-    npdf_outline_edge *e = &edges[o->count++];
-    e->y0 = a.y;
-    e->y1 = b.y;
-    e->x0 = a.x;
-    e->slope = (b.x - a.x) / (b.y - a.y);
-    e->dir = dir;
+    if (!(fabs(pts[i].x) < NPDF_COORD_MAX && fabs(pts[i].y) < NPDF_COORD_MAX))
+      return;
+    x0 = fmin(x0, pts[i].x);
+    y0 = fmin(y0, pts[i].y);
+    y1 = fmax(y1, pts[i].y);
   }
+  if (x0 >= o->w || y0 >= o->h || y1 <= 0) return;
+  npdf_outline_edges(o, pts, n, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -128,8 +150,9 @@ static int npdf_nib_init(npdf_nib *nib, const npdf_pen *pen) {
   double xx = a * a + c * c, xy = a * b + c * d, yy = b * b + d * d;
   double angle = 0.5 * atan2(2 * xy, xx - yy);
   double mid = 0.5 * (xx + yy), spread = hypot(0.5 * (xx - yy), xy);
-  double major = fmax(1.0, sqrt(mid + spread));
-  double minor = fmax(1.0, sqrt(fmax(0.0, mid - spread)));
+  const double least = pen->hairline ? 0.01 : 1.0;
+  double major = fmax(least, sqrt(mid + spread));
+  double minor = fmax(least, sqrt(fmax(0.0, mid - spread)));
   if (!(major < NPDF_COORD_MAX)) return 0;
   double cs = cos(angle), sn = sin(angle);
   nib->p[0] = cs * major;
@@ -433,7 +456,7 @@ static int npdf_stroke_adjust(const npdf_pt *__counted_by(n) pts, size_t n,
                               npdf_pen *snapped, npdf_polyline *out) {
   double sx, sy;
   const double eps = 1e-3;
-  if (n < 2 || n > 64) return 0;
+  if (pen->unsnapped || n < 2 || n > 64) return 0;
   double big = fabs(pen->m[0]) + fabs(pen->m[1]) + fabs(pen->m[2]) + fabs(pen->m[3]);
   if (fabs(pen->m[1]) + fabs(pen->m[2]) < 1e-6 * big) {
     sx = fabs(pen->m[0]);
@@ -566,6 +589,7 @@ int npdf_outline_begin(npdf_outline *o, int *y0, int *y1) {
     free(_Take(o->coverage));
     o->coverage_cap = width;
     o->coverage = coverage;
+    o->dirty0 = o->dirty1 = 0;
   }
   if (o->active_cap < o->count) {
     npdf_crossing *_Owned _Nullable active =
@@ -597,7 +621,8 @@ int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
     return 0;
   const int width = (int)o->w;
   int lo = width, hi = 0;
-  for (int k = 0; k < width + 2; ++k) sum[k] = 0;
+  for (int k = o->dirty0; k < o->dirty1; ++k) sum[k] = 0;
+  o->dirty0 = o->dirty1 = 0;
   for (int sub = 0; sub < NPDF_SUBROWS; ++sub) {
     double at = y + (sub + 0.5) / NPDF_SUBROWS;
     size_t n = 0;
@@ -616,7 +641,10 @@ int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
     double from = 0;
     for (size_t i = 0; i < n; ++i) {
       int was = winding;
-      winding += edges[active[i].edge].dir;
+      if (o->even_odd)
+        winding ^= 1;
+      else
+        winding += edges[active[i].edge].dir;
       if (was == 0) from = active[i].x;
       if (winding != 0 || was == 0 || !(active[i].x > from)) continue;
       /* sum[] holds differences: what is right of `from`, less what is right
@@ -630,6 +658,10 @@ int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
       if (a < lo) lo = a;
       if (b + 1 > hi) hi = b + 1;
     }
+  }
+  if (lo < hi) {
+    o->dirty0 = lo;
+    o->dirty1 = hi + 1;
   }
   if (hi > width) hi = width;
   double level = 0;

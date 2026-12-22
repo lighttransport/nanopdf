@@ -299,8 +299,15 @@ passes `qpdf --check`. The document fuzz harness fills the first field.
 **Stroking (done):** `npdf/internal/npdf-stroke.{h,c}` turns lines into polygons
 (dashes, caps, joins, miter limit, pens under uneven matrices), gives rules and
 boxes whole pixels, and computes antialiased coverage by the nonzero rule. Lines
-are at least one pixel wide. Not yet: patterns as a stroke's color. Fills and
-clips still use the older, not antialiased, filler.
+are at least one pixel wide.
+
+**Smooth fills, clips and text modes (done):** fills and clips use the coverage
+code of `npdf-stroke`; clips hold 0 to 255 per pixel. Upright rectangles take
+whole pixels, so touching tiles show no seams. `W` takes effect after the path
+is painted. Text rendering modes 1 to 7, text and lines in pattern colors, huge
+glyphs and negative font sizes are drawn from glyph outlines. Fixture:
+`scripts/gen-smooth-text-fixture.py`. Not yet: patterns for image masks and
+Type 3 glyphs.
 
 **Soft masks and optional content (done):** `/SMask` in graphics state
 dictionaries (alpha and luminosity, `/BC`, `/TR`) is rendered into a per-pixel

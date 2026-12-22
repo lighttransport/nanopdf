@@ -128,7 +128,7 @@ typedef struct {
   npdf_pen pen; /* its matrix is set when stroking */
   double font_size, text_spacing, text_word, text_hscale, text_leading,
       text_rise;
-  int text_render; /* Tr; only the invisible modes 3 and 7 are honored */
+  int text_render; /* Tr, 0 to 7 */
   const npdf_value* _Nullable _Unchecked text_resources;
   char text_font_name[64];
   /* blend mode: 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken,
@@ -353,10 +353,6 @@ static npdf_pt *_Nullable __bidi_indexable npdf_subpath_pts(const npdf_subpath *
   return sp->pts;
 }
 
-typedef struct {
-  double x0, y0, x1, y1;
-} npdf_edge;
-
 /* A set of subpaths being built. */
 typedef struct {
   size_t cap;
@@ -364,24 +360,7 @@ typedef struct {
   size_t count;
   npdf_pt cur; /* current point (device space) */
   int has_cur;
-  size_t edge_cap;
-  npdf_edge* _Owned _Nullable __counted_by_or_null(edge_cap) edge_scratch;
-  size_t scan_cap; /* both scan buffers hold at least scan_cap entries */
-  size_t inter_cap;
-  double* _Owned _Nullable __counted_by_or_null(inter_cap) intersection_scratch;
-  size_t dir_cap;
-  int* _Owned _Nullable __counted_by_or_null(dir_cap) direction_scratch;
 } npdf_path;
-
-static npdf_edge *_Nullable __bidi_indexable npdf_path_edges(const npdf_path *pa) {
-  return pa->edge_scratch;
-}
-static double *_Nullable __bidi_indexable npdf_path_xs(const npdf_path *pa) {
-  return pa->intersection_scratch;
-}
-static int *_Nullable __bidi_indexable npdf_path_xdir(const npdf_path *pa) {
-  return pa->direction_scratch;
-}
 
 static npdf_subpath *_Nullable __bidi_indexable npdf_path_items(const npdf_path *pa) {
   return pa->items;
@@ -405,9 +384,6 @@ __unsafe static void npdf_path_destroy(npdf_path* p) {
     free(npdf_path_items(p)[i].pts);
   }
   free(p->items);
-  free(p->edge_scratch);
-  free(p->intersection_scratch);
-  free(p->direction_scratch);
   npdf_memset_bytes(p, 0, sizeof(*p));
 }
 
@@ -469,10 +445,6 @@ static int npdf_subpath_add(npdf_subpath* sp, double x, double y) {
   return 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* scanline fill (nonzero winding)                                     */
-/* ------------------------------------------------------------------ */
-
 /* Distance from point (px,py) to the infinite line through (x0,y0)-(x1,y1). */
 static double npdf_pt_line_dist(double px, double py, double x0, double y0,
                                 double x1, double y1) {
@@ -495,213 +467,50 @@ static double npdf_pt_line_dist(double px, double py, double x0, double y0,
 /* Flatness threshold (device px) for Bézier subdivision. */
 #define NPDF_FLATNESS 0.25
 
-/* Grow the path's edge scratch to `cap` entries, keeping the first `keep`. */
-__unsafe static int npdf_path_grow_edges(npdf_path* path, size_t cap, size_t keep) {
-  if (cap > SIZE_MAX / sizeof(npdf_edge)) return 0;
-  npdf_edge* grown = (npdf_edge*)calloc(cap, sizeof(npdf_edge));
-  if (!grown) return 0;
-  if (path->edge_scratch && keep > 0)
-    npdf_memcpy_bytes(grown, path->edge_scratch,
-                      (keep < path->edge_cap ? keep : path->edge_cap) * sizeof(npdf_edge));
-  free(path->edge_scratch);
-  path->edge_cap = cap;
-  path->edge_scratch = grown;
-  return 1;
-}
-
-/* Build the edge list for a path (device space, y down) in the path's edge
- * scratch (read it with npdf_path_edges). Returns 0 on OOM. */
-static int npdf_collect_edges(npdf_path* path, size_t* out_count) {
-  *out_count = 0;
-  size_t total = 0;
-  {
-    npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
-    if (!items) return 1;
-    for (size_t si = 0; si < path->count; ++si) {
-      size_t c = items[si].count;
-      if (c < 2) continue;
-      total += c - 1;
-      if (c > 2 && items[si].closed) total++;
-    }
-  }
-  if (total > path->edge_cap) {
-    size_t cap = path->edge_cap > 64 ? path->edge_cap : 64;
-    while (cap < total) {
-      if (cap > SIZE_MAX / 2 / sizeof(npdf_edge)) return 0;
-      cap *= 2;
-    }
-    if (!npdf_path_grow_edges(path, cap, 0)) return 0;
-  } else if (path->edge_cap < 64 && !npdf_path_grow_edges(path, 64, 0)) {
-    return 0;
-  }
-  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
-  npdf_edge *_Nullable __bidi_indexable ev = npdf_path_edges(path);
-  if (!items || !ev) return 0;
-  size_t n = 0;
-  for (size_t si = 0; si < path->count; ++si) {
-    const npdf_subpath* sp = &items[si];
-    if (sp->count < 2) continue;
-    npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
-    if (!pts) continue;
-    for (size_t i = 0; i + 1 < sp->count; ++i, ++n) {
-      ev[n].x0 = pts[i].x;
-      ev[n].y0 = pts[i].y;
-      ev[n].x1 = pts[i + 1].x;
-      ev[n].y1 = pts[i + 1].y;
-    }
-    if (sp->count > 2 && sp->closed) {
-      ev[n].x0 = pts[sp->count - 1].x;
-      ev[n].y0 = pts[sp->count - 1].y;
-      ev[n].x1 = pts[0].x;
-      ev[n].y1 = pts[0].y;
-      n++;
-    }
-  }
-  *out_count = n;
-  return 1;
-}
-
-static int npdf_path_prepare_scan(npdf_path* path, size_t count) {
-  if (count <= path->scan_cap) return 1;
-  size_t cap = path->scan_cap ? path->scan_cap : 64;
-  while (cap < count) {
-    if (cap > SIZE_MAX / 2) return 0;
-    cap *= 2;
-  }
-  if (cap > SIZE_MAX / sizeof(double) || cap > SIZE_MAX / sizeof(int)) return 0;
-  /* Scan buffers are rebuilt per row, so nothing needs to be kept. */
-  free(_Take(path->intersection_scratch));
-  path->inter_cap = 0;
-  path->intersection_scratch = NULL;
-  free(_Take(path->direction_scratch));
-  path->dir_cap = 0;
-  path->direction_scratch = NULL;
-  path->scan_cap = 0;
-  double* _Owned _Nullable xs = (double*)calloc(cap, sizeof(double));
-  if (!xs) return 0;
-  path->inter_cap = cap;
-  path->intersection_scratch = xs;
-  int* _Owned _Nullable dirs = (int*)calloc(cap, sizeof(int));
-  if (!dirs) return 0;
-  path->dir_cap = cap;
-  path->direction_scratch = dirs;
-  path->scan_cap = cap;
-  return 1;
-}
-
-static int npdf_edge_bounds(
-    const npdf_edge* _Nullable __bidi_indexable edges, size_t edge_count,
-    uint32_t width, uint32_t height, int* out_x0,
-    int* out_y0, int* out_x1, int* out_y1) {
-  if (!edges || edge_count == 0 || width == 0 || height == 0) return 0;
-  const npdf_edge* __bidi_indexable ev = edges;
-  double min_x = ev[0].x0, max_x = ev[0].x0;
-  double min_y = ev[0].y0, max_y = ev[0].y0;
-  for (size_t i = 0; i < edge_count; ++i) {
-    const double xs[2] = {ev[i].x0, ev[i].x1};
-    const double ys[2] = {ev[i].y0, ev[i].y1};
-    for (int j = 0; j < 2; ++j) {
-      if (!isfinite(xs[j]) || !isfinite(ys[j])) return 0;
-      if (xs[j] < min_x) min_x = xs[j];
-      if (xs[j] > max_x) max_x = xs[j];
-      if (ys[j] < min_y) min_y = ys[j];
-      if (ys[j] > max_y) max_y = ys[j];
-    }
-  }
-  if (max_x <= 0.0 || max_y <= 0.0 || min_x >= (double)width ||
-      min_y >= (double)height)
-    return 0;
-  int x0 = min_x <= 0.0 ? 0 : (int)floor(min_x);
-  int y0 = min_y <= 0.0 ? 0 : (int)floor(min_y);
-  int x1 = max_x >= (double)width ? (int)width : (int)ceil(max_x);
-  int y1 = max_y >= (double)height ? (int)height : (int)ceil(max_y);
-  if (x0 >= x1 || y0 >= y1) return 0;
-  *out_x0 = x0;
-  *out_y0 = y0;
-  *out_x1 = x1;
-  *out_y1 = y1;
-  return 1;
-}
-
 typedef struct {
   uint32_t x0, y0, x1, y1; /* half-open, in framebuffer pixels */
 } npdf_pixel_rect;
 
-/* Fill a coverage mask (1 byte per pixel) for the path, using nonzero or
- * even-odd winding. Pixels outside `touched` are not written. */
-static void npdf_fill_mask(uint8_t* __counted_by(mask_size) mask,
-                                    size_t mask_size,
-                                    uint32_t mw, uint32_t mh,
-                                    npdf_path* path, int even_odd,
-                                    npdf_pixel_rect* touched) {
-  *touched = (npdf_pixel_rect){0, 0, 0, 0};
-  if (mask_size < (size_t)mw * mh) return;
-  size_t edge_count = 0;
-  if (!npdf_collect_edges(path, &edge_count)) return;
-  npdf_edge* _Nullable __bidi_indexable edges = npdf_path_edges(path);
-  if (!edges) return;
-  uint8_t* __bidi_indexable mv = mask;
-  int x0, y0, x1, y1;
-  /* `edges` is the path's cached edge_scratch (owned by the path, freed in
-   * npdf_path_destroy); freeing it here left the path pointing at freed
-   * memory for the next clip or fill. */
-  if (!npdf_edge_bounds(edges, edge_count, mw, mh, &x0, &y0, &x1, &y1)) {
-    return;
+/* Whether the path is one rectangle with upright sides; `box` gets its left,
+ * top, right and bottom. */
+static int npdf_path_box(const npdf_path* path, double box[4]) {
+  const npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
+  int found = 0;
+  for (size_t i = 0; items && i < path->count; ++i) {
+    const npdf_pt *_Nullable __bidi_indexable p = npdf_subpath_pts(&items[i]);
+    size_t n = items[i].count;
+    if (n < 2) continue;
+    if (found++ || !p) return 0;
+    if (n == 5 && fabs(p[4].x - p[0].x) < 1e-8 && fabs(p[4].y - p[0].y) < 1e-8)
+      n = 4;
+    if (n != 4) return 0;
+    int across = fabs(p[0].y - p[1].y) < 1e-8;
+    for (size_t k = 0; k < 4; ++k) {
+      const npdf_pt a = p[k], b = p[(k + 1) % 4];
+      int flat = (k % 2 == 0) == across;
+      if (!(fabs(flat ? a.y - b.y : a.x - b.x) < 1e-8)) return 0;
+    }
+    box[0] = fmin(p[0].x, p[2].x);
+    box[1] = fmin(p[0].y, p[2].y);
+    box[2] = fmax(p[0].x, p[2].x);
+    box[3] = fmax(p[0].y, p[2].y);
   }
-  *touched = (npdf_pixel_rect){(uint32_t)x0, (uint32_t)y0, (uint32_t)x1,
-                               (uint32_t)y1};
-  if (!npdf_path_prepare_scan(path, edge_count + 1)) {
-    return;
-  }
-  npdf_edge* _Nullable __bidi_indexable ev = npdf_path_edges(path);
-  if (!ev) return;
-  double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
-  int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
-  if (!xs || !xdir) return;
-  for (int y = y0; y < y1; ++y) {
-    double ys = (double)y + 0.5;
-    size_t n = 0;
-    for (size_t i = 0; i < edge_count; ++i) {
-      double e0 = ev[i].y0 < ev[i].y1 ? ev[i].y0 : ev[i].y1;
-      double e1 = ev[i].y0 > ev[i].y1 ? ev[i].y0 : ev[i].y1;
-      if (ys >= e0 && ys < e1) {
-        double t = (ys - ev[i].y0) / (ev[i].y1 - ev[i].y0);
-        xs[n] = ev[i].x0 + t * (ev[i].x1 - ev[i].x0);
-        xdir[n] = (ev[i].y0 < ev[i].y1) ? 1 : -1;
-        n++;
-      }
-    }
-    if (n == 0) continue;
-    for (size_t i = 1; i < n; ++i) {
-      double k = xs[i];
-      int kd = xdir[i];
-      size_t j = i;
-      while (j > 0 && xs[j - 1] > k) {
-        xs[j] = xs[j - 1];
-        xdir[j] = xdir[j - 1];
-        j--;
-      }
-      xs[j] = k;
-      xdir[j] = kd;
-    }
-    int winding = 0, cross = 0;
-    size_t ci = 0;
-    for (int x = x0; x < x1; ++x) {
-      double xc = (double)x + 0.5;
-      while (ci < n && xs[ci] <= xc) {
-        winding += xdir[ci];
-        cross++;
-        ci++;
-      }
-      int inside = even_odd ? (cross & 1) : (winding != 0);
-      if (inside) mv[(size_t)y * mw + x] = 1;
-    }
+  return found == 1;
+}
+
+/* Add the inside of a path to an outline. */
+static void npdf_outline_path(npdf_outline* o, const npdf_path* path) {
+  const npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
+  for (size_t i = 0; items && i < path->count; ++i) {
+    const npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(&items[i]);
+    if (pts) npdf_outline_fill(o, pts, items[i].count);
   }
 }
 
 typedef struct npdf_clip_mask npdf_clip_mask;
 struct npdf_clip_mask {
   size_t refs;
+  int graded; /* some pixels are neither 0 nor 255 */
   size_t pixel_count;
   uint8_t pixels[] __counted_by(pixel_count);
 };
@@ -712,133 +521,6 @@ static const uint8_t *_Nullable __bidi_indexable npdf_clip_pixels(
   return clip->pixels;
 }
 
-/* `soft`: a soft mask, 255 where everything shows. */
-static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask,
-                          const npdf_clip_mask* _Nullable soft, npdf_path* path,
-                          uint8_t fr, uint8_t fg, uint8_t fb_, int mode,
-                          int even_odd, double opacity) {
-  const uint8_t *_Nullable __bidi_indexable _clip = npdf_clip_pixels(clip_mask);
-  const uint8_t *_Nullable __bidi_indexable veil = npdf_clip_pixels(soft);
-  const double full_opacity = opacity;
-  uint8_t *_Nullable __bidi_indexable fbp = npdf_fb_pixels(fb);
-  if (!fbp) return 0;
-  size_t edge_count = 0;
-  if (!npdf_collect_edges(path, &edge_count)) return 0;
-  if (edge_count == 0) return 1;
-  npdf_edge* _Nullable __bidi_indexable edges = npdf_path_edges(path);
-  if (!edges) return 0;
-  npdf_edge *__bidi_indexable edges_v = edges;
-  int x0, y0, x1, y1;
-  if (!npdf_edge_bounds(edges, edge_count, fb->w, fb->h, &x0, &y0, &x1, &y1)) {
-    return 1;
-  }
-  if (path->count == 1 && edge_count >= 4 && edge_count <= 5) {
-    double left = INFINITY, top = INFINITY, right = -INFINITY,
-           bottom = -INFINITY;
-    int rectangle = 1;
-    for (size_t i = 0; i < edge_count; i++) {
-      if (fabs(edges_v[i].x0 - edges_v[i].x1) > 1e-8 &&
-          fabs(edges_v[i].y0 - edges_v[i].y1) > 1e-8)
-        rectangle = 0;
-      left = fmin(left, fmin(edges_v[i].x0, edges_v[i].x1));
-      right = fmax(right, fmax(edges_v[i].x0, edges_v[i].x1));
-      top = fmin(top, fmin(edges_v[i].y0, edges_v[i].y1));
-      bottom = fmax(bottom, fmax(edges_v[i].y0, edges_v[i].y1));
-    }
-    if (rectangle) {
-      uint8_t colors[3] = {fr, fg, fb_};
-      for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) {
-          size_t pixel = (size_t)y * fb->w + x;
-          if (_clip && !_clip[pixel]) continue;
-          double coverage = fmax(0, fmin(x + 1., right) - fmax((double)x, left)) *
-                           fmax(0, fmin(y + 1., bottom) - fmax((double)y, top));
-          double alpha = coverage * opacity;
-          if (veil) alpha *= veil[pixel] / 255.0;
-          size_t base = pixel * fb->channels;
-          uint8_t blended[3];
-          npdf_blend_rgb(colors[0], colors[1], colors[2], fbp[base],
-                         fbp[base + 1], fbp[base + 2], mode,
-                         &blended[0], &blended[1], &blended[2]);
-          for (int k = 0; k < 3; k++) {
-            size_t off = base + k;
-            uint8_t v = blended[k];
-            fbp[off] =
-                (uint8_t)(alpha * v + (1 - alpha) * fbp[off] + .5);
-          }
-        }
-      return 1;
-    }
-  }
-  if (!npdf_path_prepare_scan(path, edge_count + 1)) return 0;
-  edges = npdf_path_edges(path);
-  if (!edges) return 0;
-  edges_v = edges;
-  double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
-  int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
-  if (!xs || !xdir) return 0;
-  for (int y = y0; y < y1; ++y) {
-    double ys = (double)y + 0.5;
-    size_t n = 0;
-    for (size_t i = 0; i < edge_count; ++i) {
-      double e0 = edges_v[i].y0 < edges_v[i].y1 ? edges_v[i].y0 : edges_v[i].y1;
-      double e1 = edges_v[i].y0 > edges_v[i].y1 ? edges_v[i].y0 : edges_v[i].y1;
-      if (ys >= e0 && ys < e1) {
-        double t = (ys - edges_v[i].y0) / (edges_v[i].y1 - edges_v[i].y0);
-        xs[n] = edges_v[i].x0 + t * (edges_v[i].x1 - edges_v[i].x0);
-        xdir[n] = (edges_v[i].y0 < edges_v[i].y1) ? 1 : -1;
-        n++;
-      }
-    }
-    if (n == 0) continue;
-    for (size_t i = 1; i < n; ++i) {
-      double k = xs[i];
-      int kd = xdir[i];
-      size_t j = i;
-      while (j > 0 && xs[j - 1] > k) {
-        xs[j] = xs[j - 1];
-        xdir[j] = xdir[j - 1];
-        j--;
-      }
-      xs[j] = k;
-      xdir[j] = kd;
-    }
-    int winding = 0, cross = 0;
-    size_t ci = 0;
-    for (int x = x0; x < x1; ++x) {
-      double xc = (double)x + 0.5;
-      while (ci < n && xs[ci] <= xc) {
-        winding += xdir[ci];
-        cross++;
-        ci++;
-      }
-      int inside = even_odd ? (cross & 1) : (winding != 0);
-      if (!inside) continue;
-      size_t mi = (size_t)y * fb->w + (size_t)x;
-      if (_clip && !_clip[mi]) continue;
-      if (veil) opacity = full_opacity * veil[mi] / 255.0;
-      size_t off = mi * fb->channels;
-      if (opacity >= 1.0) {
-        npdf_blend_rgb(fr, fg, fb_, fbp[off],
-                       fbp[off + 1], fbp[off + 2], mode,
-                       &fbp[off], &fbp[off + 1],
-                       &fbp[off + 2]);
-      } else {
-        uint8_t v0, v1, v2;
-        npdf_blend_rgb(fr, fg, fb_, fbp[off],
-                       fbp[off + 1], fbp[off + 2], mode,
-                       &v0, &v1, &v2);
-        fbp[off] =
-            (uint8_t)(opacity * v0 + (1 - opacity) * fbp[off] + .5);
-        fbp[off + 1] =
-            (uint8_t)(opacity * v1 + (1 - opacity) * fbp[off + 1] + .5);
-        fbp[off + 2] =
-            (uint8_t)(opacity * v2 + (1 - opacity) * fbp[off + 2] + .5);
-      }
-    }
-  }
-  return 1;
-}
 
 /* ------------------------------------------------------------------ */
 /* content interpretation                                              */
@@ -1071,6 +753,8 @@ typedef struct {
   int last_soft_luminosity;
   double last_soft_ctm[6];
   int soft_mask_depth;
+  npdf_path text_clip; /* glyphs shown in modes 4 to 7 since BT */
+  int pending_clip; /* after W (1) or W* (2), until the path is painted */
   /* Optional content: nesting of marked content, and the level at which it
    * became hidden (0: visible). */
   const npdf_layers* _Nullable _Unchecked layers;
@@ -1152,6 +836,7 @@ __unsafe static npdf_color_space* npdf_cs_register(npdf_renderer* r,
  * framebuffer is borrowed and stays with the caller. */
 __unsafe static void npdf_renderer_release(npdf_renderer* r) {
   npdf_path_destroy(&r->path);
+  npdf_path_destroy(&r->text_clip);
   npdf_render_text_clear_all_fonts(r);
   for (int i = 0; i < MAX_GSTATE; ++i) {
     npdf_clip_release(r->clip_stack[i]);
@@ -1195,7 +880,9 @@ static void npdf_apply_color(npdf_renderer* r, int is_fill,
     r->gs.fill_r = rr;
     r->gs.fill_g = gg;
     r->gs.fill_b = bb;
+    r->gs.fill_pattern_valid = 0;
   } else {
+    r->gs.stroke_pattern_valid = 0;
     r->gs.stroke_r = rr;
     r->gs.stroke_g = gg;
     r->gs.stroke_b = bb;
@@ -1798,18 +1485,25 @@ typedef struct {
   double u, v, du_dx, dv_dx, du_dy, dv_dy;
 } npdf_image_placement;
 
-/* How much of a pixel the soft mask lets through, 0 to 1. */
-static double npdf_render_veil(const npdf_renderer* r, size_t pixel) {
-  const uint8_t* _Nullable __bidi_indexable soft = npdf_clip_pixels(r->soft_mask);
-  return soft ? soft[pixel] / 255.0 : 1.0;
+/* How much of a pixel a mask lets through, 0 to 1. */
+static double npdf_mask_level(const npdf_clip_mask* _Nullable mask, size_t pixel) {
+  const uint8_t* _Nullable __bidi_indexable m = npdf_clip_pixels(mask);
+  return m ? m[pixel] / 255.0 : 1.0;
 }
 
-/* Paint one framebuffer pixel, honoring blend mode, opacity and soft mask. */
+/* The same for the clip and the soft mask together. */
+static double npdf_render_veil(const npdf_renderer* r, size_t pixel) {
+  return npdf_mask_level(r->clip_mask, pixel) * npdf_mask_level(r->soft_mask, pixel);
+}
+
+/* Paint one framebuffer pixel, honoring blend mode, opacity, clip and
+ * soft mask. */
 static void npdf_render_put(npdf_renderer* r, size_t pixel,
                             const uint8_t rgb[3], double alpha) {
   uint8_t* _Nullable __bidi_indexable fb = npdf_fb_pixels(&r->fb);
   if (!fb) return;
   alpha *= npdf_render_veil(r, pixel);
+  if (!(alpha > 0)) return;
   size_t at = pixel * r->fb.channels;
   uint8_t c[3] = {rgb[0], rgb[1], rgb[2]};
   if (r->gs.blend_mode != 0)
@@ -2244,7 +1938,9 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
         {
           double opacity = r->gs.fill_opacity * r->gs.group_opacity;
           /* An image's own soft mask replaces the current one (11.6.5.3). */
-          if (!have_smask || smask_stencil) opacity *= npdf_render_veil(r, fbi);
+          opacity *= !have_smask || smask_stencil
+                         ? npdf_render_veil(r, fbi)
+                         : npdf_mask_level(r->clip_mask, fbi);
           if (opacity < 1.0) {
             dr = (uint8_t)(opacity * dr + (1.0 - opacity) * npdf_fb_pixels(&r->fb)[dst] + 0.5);
             dg = (uint8_t)(opacity * dg + (1.0 - opacity) * npdf_fb_pixels(&r->fb)[dst + 1] + 0.5);
@@ -2834,13 +2530,15 @@ __unsafe static void npdf_render_draw_mesh(npdf_renderer* r, const npdf_value* s
 }
 
 __unsafe static void npdf_render_draw_shading(npdf_renderer* r, const char* name,
-                                     const npdf_value* resources) {
+                                     const npdf_value* resources,
+                                     int pattern) {
   npdf_shading_job job;
   if (!r || r->hidden_from || !name || !name[0] || !resources ||
       resources->kind != NPDF_VALUE_DICT)
     return;
-  const npdf_value* shadings = npdf_value_dict_get_const(resources, "Shading");
-  if (!shadings) return;
+  const npdf_value* shadings =
+      pattern ? NULL : npdf_value_dict_get_const(resources, "Shading");
+  if (!pattern && !shadings) return;
   npdf_value resolved_shadings;
   npdf_value_init(&resolved_shadings);
   const npdf_value* shading_entry = NULL;
@@ -2857,9 +2555,9 @@ __unsafe static void npdf_render_draw_shading(npdf_renderer* r, const char* name
   int use_pattern_ctm = 0;
   double pattern_ctm[6] = {1, 0, 0, 1, 0, 0};
   double saved_ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f};
-  if (shadings->kind == NPDF_VALUE_DICT) {
+  if (shadings && shadings->kind == NPDF_VALUE_DICT) {
     shading_entry = npdf_value_dict_get_const(shadings, name);
-  } else if (shadings->kind == NPDF_VALUE_REFERENCE) {
+  } else if (shadings && shadings->kind == NPDF_VALUE_REFERENCE) {
     npdf_resolved_object ro;
     npdf_document_load_object(
         r->doc, shadings->ref.object_number, shadings->ref.generation, &ro);
@@ -2869,8 +2567,8 @@ __unsafe static void npdf_render_draw_shading(npdf_renderer* r, const char* name
     }
     npdf_resolved_object_destroy(&ro);
   }
-  if (!shading_entry) {
-    /* Try a shading Pattern (PatternType 2) referenced by name. */
+  if (pattern) {
+    /* A shading Pattern (PatternType 2) referenced by name. */
     const npdf_value* patterns = npdf_value_dict_get_const(resources, "Pattern");
     npdf_value patterns_owned;
     npdf_value_init(&patterns_owned);
@@ -3500,7 +3198,89 @@ __unsafe static const npdf_value* npdf_render_xobject_dict_get(npdf_renderer* r,
 
 static void npdf_render_apply_clip(npdf_renderer* r, int even_odd);
 /* Stroke the current path, and leave it in place. */
-static void npdf_render_stroke(npdf_renderer* r) {
+/* Store a row of coverage in a mask that starts out empty. */
+static void npdf_outline_to_mask(const npdf_outline* o,
+                                 uint8_t* __bidi_indexable mask,
+                                 const uint8_t* _Nullable __bidi_indexable prev,
+                                 int x0, int x1) {
+  const double *_Nullable __bidi_indexable coverage = o->coverage;
+  for (int x = x0; coverage && x < x1; ++x)
+    mask[x] = (uint8_t)(coverage[x] * (prev ? prev[x] : 255) + 0.5);
+}
+
+static void npdf_render_paint_outline(npdf_renderer* r, npdf_outline* outline,
+                                      const uint8_t color[3], double opacity) {
+  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+  if (!npdf_outline_begin(outline, &y0, &y1)) return;
+  for (int y = y0; y < y1; ++y) {
+    if (!npdf_outline_row(outline, y, &x0, &x1)) continue;
+    const double *_Nullable __bidi_indexable coverage = outline->coverage;
+    for (int x = x0; coverage && x < x1; ++x) {
+      size_t pixel = (size_t)y * r->fb.w + (size_t)x;
+      npdf_render_put(r, pixel, color, opacity * coverage[x]);
+    }
+  }
+}
+
+/* Paint the current path's inside in the fill color. */
+static void npdf_render_fill_plain(npdf_renderer* r, int even_odd) {
+  const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255),
+                            (uint8_t)(clamp01(r->gs.fill_g) * 255),
+                            (uint8_t)(clamp01(r->gs.fill_b) * 255)};
+  const double opacity = r->gs.fill_opacity * r->gs.group_opacity;
+  double box[4];
+  if (npdf_path_box(&r->path, box)) {
+    const double w = r->fb.w, h = r->fb.h;
+    /* Whole pixels, at least one: tiles that touch must not show seams, and
+     * thin rules must not fade. */
+    double left = floor(box[0] + 0.5), top = floor(box[1] + 0.5);
+    double right = floor(box[2] + 0.5), bottom = floor(box[3] + 0.5);
+    if (right <= left) {
+      left = floor(box[0]);
+      right = left + 1;
+    }
+    if (bottom <= top) {
+      top = floor(box[1]);
+      bottom = top + 1;
+    }
+    size_t x0 = (size_t)fmin(w, fmax(0, left)), x1 = (size_t)fmin(w, fmax(0, right));
+    size_t y0 = (size_t)fmin(h, fmax(0, top)), y1 = (size_t)fmin(h, fmax(0, bottom));
+    for (size_t y = y0; y < y1; ++y)
+      for (size_t x = x0; x < x1; ++x)
+        npdf_render_put(r, y * r->fb.w + x, color, opacity);
+    return;
+  }
+  npdf_outline outline = {0};
+  outline.w = r->fb.w;
+  outline.h = r->fb.h;
+  outline.even_odd = even_odd;
+  npdf_outline_path(&outline, &r->path);
+  npdf_render_paint_outline(r, &outline, color, opacity);
+  npdf_outline_destroy(&outline);
+}
+
+/* Replace the clip by its overlap with an outline; the caller restores it. */
+__unsafe static void npdf_render_clip_outline(npdf_renderer* r,
+                                              npdf_outline* outline) {
+  size_t pixel_count = (size_t)r->fb.w * r->fb.h;
+  npdf_clip_mask* next = npdf_clip_create(pixel_count);
+  if (!next) return;
+  const uint8_t* _Nullable __bidi_indexable prev = npdf_clip_pixels(r->clip_mask);
+  uint8_t* __bidi_indexable mask = next->pixels;
+  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+  next->graded = 1;
+  if (npdf_outline_begin(outline, &y0, &y1)) {
+    for (int y = y0; y < y1; ++y)
+      if (npdf_outline_row(outline, y, &x0, &x1))
+        npdf_outline_to_mask(outline, mask + (size_t)y * r->fb.w,
+                             prev ? prev + (size_t)y * r->fb.w : NULL, x0, x1);
+  }
+  npdf_clip_release(r->clip_mask);
+  r->clip_mask = next;
+}
+
+__unsafe static void npdf_render_stroke(npdf_renderer* r,
+                               const npdf_value* _Nullable resources) {
   if (r->hidden_from) return;
   npdf_outline outline = {0};
   npdf_pen pen = r->gs.pen;
@@ -3517,23 +3297,22 @@ static void npdf_render_stroke(npdf_renderer* r) {
     const npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
     if (pts) npdf_outline_stroke(&outline, pts, sp->count, sp->closed, &pen);
   }
-  const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.stroke_r) * 255),
-                            (uint8_t)(clamp01(r->gs.stroke_g) * 255),
-                            (uint8_t)(clamp01(r->gs.stroke_b) * 255)};
-  const double opacity = r->gs.stroke_opacity * r->gs.group_opacity;
-  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
-  if (npdf_outline_begin(&outline, &y0, &y1)) {
-    for (int y = y0; y < y1; ++y) {
-      if (!npdf_outline_row(&outline, y, &x0, &x1)) continue;
-      for (int x = x0; x < x1; ++x) {
-        const double *_Nullable __bidi_indexable coverage = outline.coverage;
-        const uint8_t *_Nullable __bidi_indexable clip =
-            npdf_clip_pixels(r->clip_mask);
-        size_t pixel = (size_t)y * r->fb.w + (size_t)x;
-        if (!coverage || coverage[x] <= 0 || (clip && !clip[pixel])) continue;
-        npdf_render_put(r, pixel, color, opacity * coverage[x]);
-      }
-    }
+  if (r->gs.stroke_pattern_valid && resources) {
+    npdf_clip_mask* saved_clip = npdf_clip_retain(r->clip_mask);
+    const double fill_opacity = r->gs.fill_opacity;
+    npdf_render_clip_outline(r, &outline);
+    r->gs.fill_opacity = r->gs.stroke_opacity;
+    npdf_render_draw_tiling_pattern(r, r->gs.stroke_pattern, resources);
+    npdf_render_draw_shading(r, r->gs.stroke_pattern, resources, 1);
+    r->gs.fill_opacity = fill_opacity;
+    npdf_clip_release(r->clip_mask);
+    r->clip_mask = saved_clip;
+  } else {
+    const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.stroke_r) * 255),
+                              (uint8_t)(clamp01(r->gs.stroke_g) * 255),
+                              (uint8_t)(clamp01(r->gs.stroke_b) * 255)};
+    npdf_render_paint_outline(r, &outline, color,
+                              r->gs.stroke_opacity * r->gs.group_opacity);
   }
   npdf_outline_destroy(&outline);
 }
@@ -3710,7 +3489,7 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
       uint8_t br = cg[0], bg = cg[1], bb = cg[2];
       if (mode != 0)
         npdf_blend_rgb(cg[0], cg[1], cg[2], fbp[i], fbp[i + 1], fbp[i + 2], mode, &br, &bg, &bb);
-      double a = alpha * cov * npdf_render_veil(r, i / 3);
+      double a = alpha * cov * npdf_mask_level(r->soft_mask, i / 3);
       fbp[i] = (uint8_t)(fbp[i] * (1.0 - a) + br * a + 0.5);
       fbp[i + 1] = (uint8_t)(fbp[i + 1] * (1.0 - a) + bg * a + 0.5);
       fbp[i + 2] = (uint8_t)(fbp[i + 2] * (1.0 - a) + bb * a + 0.5);
@@ -4746,6 +4525,151 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
   npdf_memcpy_bytes(r->font_name, name, sizeof(r->font_name));
 }
 
+__unsafe static void npdf_render_fill(npdf_renderer* r, int even_odd,
+                                      const npdf_value* resources);
+static void npdf_render_end_path(npdf_renderer* r);
+
+/* Curve from the subpath's last point, in device space. */
+static int npdf_glyph_curve(npdf_subpath* sp, npdf_pt p1, npdf_pt p2, npdf_pt p3) {
+  const npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
+  if (!pts || sp->count == 0) return 0;
+  const npdf_pt p0 = pts[sp->count - 1];
+  double bend = fmax(hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y),
+                     hypot(p1.x - 2 * p2.x + p3.x, p1.y - 2 * p2.y + p3.y));
+  /* Within a tenth of a pixel */
+  int n = (int)fmin(64, fmax(1, ceil(sqrt(7.5 * bend))));
+  for (int i = 1; i <= n; ++i) {
+    double t = (double)i / n, u = 1 - t;
+    double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+    if (!npdf_subpath_add(sp, w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
+                          w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y))
+      return 0;
+  }
+  return 1;
+}
+
+static npdf_pt npdf_glyph_point(const double m[6], double x, double y) {
+  npdf_pt p = {m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]};
+  return p;
+}
+
+/* Outlines collected per string or text object stop here. */
+#define NPDF_GLYPH_CONTOURS_MAX ((size_t)200000)
+
+/* Append a glyph's outline; `m` takes font units to device space. */
+__unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
+                                            int glyph, int code,
+                                            const double m[6]) {
+  if (out->count > NPDF_GLYPH_CONTOURS_MAX) return;
+  if (r->font_is_type1) {
+    npdf_t1_outline g;
+    if (npdf_type1_glyph_outline_for_code(r->type1, code, &g) != 0) return;
+    int start = 0;
+    for (int c = 0; g.pts && g.contour_ends && c < g.num_contours; ++c) {
+      const npdf_t1_point* __bidi_indexable pts =
+          NPDF_VIEW(const npdf_t1_point*, g.pts, (size_t)g.num_pts);
+      const int* __bidi_indexable ends =
+          NPDF_VIEW(const int*, g.contour_ends, (size_t)g.num_contours);
+      int end = ends[c];
+      if (end >= g.num_pts) break;
+      if (end > start && npdf_path_new_subpath(out)) {
+        npdf_subpath* sp = &npdf_path_items(out)[out->count - 1];
+        npdf_pt first = npdf_glyph_point(m, pts[start].x, pts[start].y);
+        npdf_pt ctl[2] = {first, first};
+        int held = 0;
+        sp->closed = 1;
+        npdf_subpath_add(sp, first.x, first.y);
+        for (int k = start + 1; k <= end + 1; ++k) {
+          npdf_pt p = k <= end ? npdf_glyph_point(m, pts[k].x, pts[k].y) : first;
+          if (k <= end && pts[k].on_curve != 1) {
+            if (held > 0) ctl[0] = ctl[1];
+            ctl[1] = p;
+            if (held++ == 0) ctl[0] = p;
+          } else if (held > 0) {
+            npdf_glyph_curve(sp, ctl[0], ctl[1], p);
+            held = 0;
+          } else if (k <= end) {
+            npdf_subpath_add(sp, p.x, p.y);
+          }
+        }
+      }
+      start = end + 1;
+    }
+    npdf_t1_outline_free(&g);
+    return;
+  }
+  if (!npdf_sfnt_glyph_ok(npdf_bytes_view(r->font_data, r->font_data_size),
+                          r->font_data_size, glyph))
+    return;
+  stbtt_vertex* __single shape = NULL;
+  int n = stbtt_GetGlyphShape(&r->font_info, glyph, &shape);
+  npdf_subpath* sp = NULL;
+  npdf_pt last = {0, 0};
+  for (int i = 0; shape && i < n; ++i) {
+    const stbtt_vertex v = NPDF_VIEW(const stbtt_vertex*, shape, (size_t)n)[i];
+    npdf_pt p = npdf_glyph_point(m, v.x, v.y);
+    npdf_pt q = npdf_glyph_point(m, v.cx, v.cy);
+    if (v.type == STBTT_vmove) {
+      sp = npdf_path_new_subpath(out) ? &npdf_path_items(out)[out->count - 1] : NULL;
+      if (sp) {
+        sp->closed = 1;
+        npdf_subpath_add(sp, p.x, p.y);
+      }
+    } else if (sp && v.type == STBTT_vline) {
+      npdf_subpath_add(sp, p.x, p.y);
+    } else if (sp && v.type == STBTT_vcurve) {
+      npdf_pt c1 = {(last.x + 2 * q.x) / 3, (last.y + 2 * q.y) / 3};
+      npdf_pt c2 = {(p.x + 2 * q.x) / 3, (p.y + 2 * q.y) / 3};
+      npdf_glyph_curve(sp, c1, c2, p);
+    } else if (sp && v.type == STBTT_vcubic) {
+      npdf_glyph_curve(sp, q, npdf_glyph_point(m, v.cx1, v.cy1), p);
+    }
+    last = p;
+  }
+  stbtt_FreeShape(&r->font_info, shape);
+}
+
+/* Paint the outlines of a string as its rendering mode says (9.3.6), and keep
+ * them if they are to clip. */
+__unsafe static void npdf_render_text_run(npdf_renderer* r, npdf_path* run) {
+  const int mode = r->gs.text_render;
+  if (run->count == 0) return;
+  npdf_path saved = r->path;
+  r->path = *run;
+  if (mode % 4 == 0 || mode % 4 == 2) npdf_render_fill(r, 0, r->resources);
+  if (mode % 4 == 1 || mode % 4 == 2) {
+    /* A thin line around filled glyphs makes them bold; keep it thin. */
+    r->gs.pen.unsnapped = 1;
+    r->gs.pen.hairline = mode % 4 == 2;
+    npdf_render_stroke(r, r->resources);
+    r->gs.pen.unsnapped = r->gs.pen.hairline = 0;
+  }
+  *run = r->path;
+  r->path = saved;
+  if (mode < 4) return;
+  for (size_t i = 0; i < run->count; ++i) {
+    const npdf_subpath* from = &npdf_path_items(run)[i];
+    const npdf_pt* _Nullable __bidi_indexable pts = npdf_subpath_pts(from);
+    if (r->text_clip.count > NPDF_GLYPH_CONTOURS_MAX) return;
+    if (!pts || !npdf_path_new_subpath(&r->text_clip)) continue;
+    npdf_subpath* to = &npdf_path_items(&r->text_clip)[r->text_clip.count - 1];
+    to->closed = 1;
+    for (size_t k = 0; k < from->count; ++k)
+      npdf_subpath_add(to, pts[k].x, pts[k].y);
+  }
+}
+
+/* ET: the glyphs shown in modes 4 to 7, if any, become part of the clip. */
+__unsafe static void npdf_render_clip_text(npdf_renderer* r) {
+  if (r->text_clip.count == 0) return;
+  npdf_path saved = r->path;
+  r->path = r->text_clip;
+  npdf_render_apply_clip(r, 0);
+  r->text_clip = r->path;
+  r->path = saved;
+  npdf_path_clear(&r->text_clip);
+}
+
 __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __counted_by(len) str,
                                   size_t len, double* pen_x, double* pen_y) {
   if (!r->font_valid || !r->semantic || !len) return;
@@ -4762,12 +4686,14 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
   double norm =
       fmax(hypot(ctm[0] * r->gs.text_hscale, ctm[1] * r->gs.text_hscale),
            hypot(ctm[2], ctm[3]));
-  if (!isfinite(norm) || norm < 1e-12 || r->gs.font_size <= 0) return;
+  if (!isfinite(norm) || norm < 1e-12 || r->gs.font_size == 0) return;
   double upem = r->font_is_type1 ? 1.0 / npdf_type1_font_scale(r->type1)
                                  : 1.0 / stbtt_ScaleForMappingEmToPixels(
                                              &r->font_info, 1.0f);
   if (!isfinite(upem) || upem <= 0) return;
-  double scale = r->gs.font_size * norm * r->view.scale / upem;
+  /* A negative size turns glyphs around. */
+  const double turn = r->gs.font_size < 0 ? -1 : 1;
+  double scale = fabs(r->gs.font_size) * norm * r->view.scale / upem;
   if (!isfinite(scale) || scale <= 0 || scale > 1000) return;
   if (fabs(r->t1_cache_scale - scale) > 1e-12) {
     for (int j = 0; j < 256; j++) {
@@ -4776,6 +4702,12 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     }
     r->t1_cache_scale = scale;
   }
+  /* Most text is painted from bitmaps. The other modes, patterns and huge
+   * glyphs need outlines, which are collected for the whole string. */
+  const int mode = r->gs.text_render;
+  const int outlined = mode != 0 || r->gs.fill_pattern_valid;
+  npdf_path run;
+  npdf_path_init(&run);
   for (size_t i = 0; i < len;) {
     uint32_t code;
     const char* unicode;
@@ -4879,15 +4811,13 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     double tx = r->gs.a * ux + r->gs.c * uy + r->gs.e,
            ty = r->gs.b * ux + r->gs.d * uy + r->gs.f, dx, dy;
     npdf_view_map(&r->view, tx, ty, &dx, &dy);
-    double a = ctm[0] * r->gs.text_hscale / norm,
-           b = -ctm[1] * r->gs.text_hscale / norm, c = -ctm[2] / norm,
-           d = ctm[3] / norm, det = a * d - b * c;
+    double a = turn * ctm[0] * r->gs.text_hscale / norm,
+           b = -turn * ctm[1] * r->gs.text_hscale / norm,
+           c = -turn * ctm[2] / norm, d = turn * ctm[3] / norm, det = a * d - b * c;
     const uint8_t* _Nullable __bidi_indexable gpix = cg->pixels;
-    /* Tr 3 and 7 paint nothing (OCR layers); a substitute's .notdef box would
-     * only be noise. */
-    if (r->hidden_from || r->gs.text_render == 3 || r->gs.text_render == 7 ||
-        (r->font_is_fallback && glyph == 0))
-      gpix = NULL;
+    /* A substitute's .notdef box would only be noise. */
+    const int blank = mode == 3 || (r->font_is_fallback && glyph == 0);
+    if (r->hidden_from || blank || outlined) gpix = NULL;
     if (r->font_is_fallback && !r->semantic->composite &&
         r->semantic->has_widths && cg->advance > 0) {
       /* Squeeze a substitute that is wider than the font it stands in for. */
@@ -4899,6 +4829,11 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         b *= fit;
         det *= fit;
       }
+    }
+    if (!blank && fabs(det) > 1e-12 &&
+        (outlined || (!cg->pixels && cg->w > 0 && cg->h > 0))) {
+      const double place[6] = {a * scale, b * scale, -c * scale, -d * scale, dx, dy};
+      npdf_render_glyph_path(r, &run, glyph, (int)code, place);
     }
     if (gpix && fabs(det) > 1e-12) {
       double minx = INFINITY, miny = INFINITY, maxx = -INFINITY,
@@ -4971,6 +4906,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
       *pen_y += r->text_matrix[1] * advance;
     }
   }
+  npdf_render_text_run(r, &run);
+  npdf_path_destroy(&run);
 }
 
 /* Fill then stroke the current path (used by B/b operators). `even_odd`
@@ -4985,44 +4922,60 @@ __unsafe static void npdf_render_fill(npdf_renderer* r, int even_odd,
     npdf_clip_mask* saved_clip = npdf_clip_retain(r->clip_mask);
     npdf_render_apply_clip(r, even_odd);
     npdf_render_draw_tiling_pattern(r, r->gs.fill_pattern, resources);
-    npdf_render_draw_shading(r, r->gs.fill_pattern, resources);
+    npdf_render_draw_shading(r, r->gs.fill_pattern, resources, 1);
     npdf_clip_release(r->clip_mask);
     r->clip_mask = saved_clip;
     return;
   }
-  npdf_fill_path(&r->fb, r->clip_mask, r->soft_mask, &r->path,
-                 (uint8_t)(clamp01(r->gs.fill_r) * 255),
-                 (uint8_t)(clamp01(r->gs.fill_g) * 255),
-                 (uint8_t)(clamp01(r->gs.fill_b) * 255), r->gs.blend_mode,
-                 even_odd, r->gs.fill_opacity * r->gs.group_opacity);
+  npdf_render_fill_plain(r, even_odd);
 }
 
 static void npdf_fill_and_stroke(npdf_renderer* r, int even_odd,
                                           const npdf_value* resources) {
   npdf_render_fill(r, even_odd, resources);
-  npdf_render_stroke(r);
-  npdf_path_clear(&r->path);
+  npdf_render_stroke(r, resources);
+  npdf_render_end_path(r);
 }
 
 __unsafe static void npdf_render_apply_clip(npdf_renderer* r, int even_odd) {
+  double box[4];
+  if (!npdf_path_box(&r->path, box)) {
+    npdf_outline outline = {0};
+    outline.w = r->fb.w;
+    outline.h = r->fb.h;
+    outline.even_odd = even_odd;
+    npdf_outline_path(&outline, &r->path);
+    npdf_render_clip_outline(r, &outline);
+    npdf_outline_destroy(&outline);
+    return;
+  }
+  /* Upright rectangles take whole pixels, those whose center is inside:
+   * pictures cut into tiles must not show their seams. */
   size_t pixel_count = 0;
   if (!npdf_size_mul((size_t)r->fb.w, (size_t)r->fb.h, &pixel_count)) return;
   npdf_clip_mask* next = npdf_clip_create(pixel_count);
   if (!next) return;
-  npdf_pixel_rect rc;
-  npdf_fill_mask(next->pixels, next->pixel_count, r->fb.w, r->fb.h, &r->path,
-                 even_odd, &rc);
-  /* The new mask is zero outside `rc`, so only that part can differ. */
   const uint8_t* _Nullable __bidi_indexable prev = npdf_clip_pixels(r->clip_mask);
-  if (prev) {
-    uint8_t* __bidi_indexable mask = next->pixels;
-    for (uint32_t y = rc.y0; y < rc.y1; ++y) {
-      size_t row = (size_t)y * r->fb.w;
-      for (size_t i = row + rc.x0; i < row + rc.x1; ++i) mask[i] &= prev[i];
-    }
-  }
+  uint8_t* __bidi_indexable mask = next->pixels;
+  next->graded = r->clip_mask && r->clip_mask->graded;
+  const double w = r->fb.w, h = r->fb.h;
+  size_t x0 = (size_t)fmin(w, fmax(0, ceil(box[0] - 0.5)));
+  size_t y0 = (size_t)fmin(h, fmax(0, ceil(box[1] - 0.5)));
+  size_t x1 = (size_t)fmin(w, fmax(0, ceil(box[2] - 0.5)));
+  size_t y1 = (size_t)fmin(h, fmax(0, ceil(box[3] - 0.5)));
+  for (size_t y = y0; y < y1; ++y)
+    for (size_t i = y * r->fb.w + x0; i < y * r->fb.w + x1; ++i)
+      mask[i] = prev ? prev[i] : 255;
   npdf_clip_release(r->clip_mask);
   r->clip_mask = next;
+}
+
+/* The current path has been painted: clip to it if W asked for that. */
+static void npdf_render_end_path(npdf_renderer* r) {
+  if (r->pending_clip && r->path.count > 0)
+    npdf_render_apply_clip(r, r->pending_clip == 2);
+  r->pending_clip = 0;
+  npdf_path_clear(&r->path);
 }
 
 /* Operand of J and j, 0 to 2. */
@@ -5146,6 +5099,17 @@ __unsafe static void npdf_soft_draw(npdf_renderer* r, const npdf_value* group_re
   npdf_value_destroy(&resources);
 }
 
+/* A clip with every pixel that shows at all shown fully. */
+__unsafe static npdf_clip_mask* npdf_clip_whole(npdf_clip_mask* clip) {
+  if (!clip || !clip->graded) return npdf_clip_retain(clip);
+  npdf_clip_mask* out = npdf_clip_create(clip->pixel_count);
+  if (!out) return npdf_clip_retain(clip);
+  const uint8_t* __bidi_indexable from = clip->pixels;
+  uint8_t* __bidi_indexable to = out->pixels;
+  for (size_t i = 0; i < clip->pixel_count; ++i) to[i] = from[i] ? 255 : 0;
+  return out;
+}
+
 /* Render the mask in the current coordinate system (11.6.5.2). Only the part
  * inside the current clip is valid: Q restores both together, and until then
  * the clip can only shrink. */
@@ -5173,7 +5137,7 @@ __unsafe static npdf_clip_mask* npdf_soft_make(npdf_renderer* r,
   npdf_clip_mask* saved_soft = r->soft_mask;
   int saved_type3 = r->in_type3, saved_hidden = r->hidden_from;
   int saved_offscreen = r->group_offscreen_depth;
-  r->clip_mask = npdf_clip_retain(saved_clip);
+  r->clip_mask = npdf_clip_whole(saved_clip);
   r->soft_mask = NULL;
   r->in_type3 = 0;
   r->hidden_from = 0;
@@ -5452,8 +5416,10 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
         tlm_x = 0;
         tlm_y = 0;
         npdf_matrix_identity(r->text_matrix);
+        npdf_path_clear(&r->text_clip);
       } else if (ol == 2 && npdf_tok_op_eq(&tok, "ET", 2)) {
         in_text = 0;
+        npdf_render_clip_text(r);
       } else if (ol == 2 && npdf_tok_op_eq(&tok, "Tf", 2)) {
         if (arg_count >= 1) {
           r->gs.font_size = args[arg_count - 1];
@@ -5592,22 +5558,22 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
           case 'f':
           case 'F':
             npdf_render_fill(r, 0, resources);
-            npdf_path_clear(&r->path);
+            npdf_render_end_path(r);
             break;
           case 'n':
-            npdf_path_clear(&r->path);
+            npdf_render_end_path(r);
             break;
           case 'S':
             if (r->path.count > 0) {
-              npdf_render_stroke(r);
-              npdf_path_clear(&r->path);
+              npdf_render_stroke(r, resources);
+              npdf_render_end_path(r);
             }
             break;
           case 's':
             if (r->path.count > 0 && r->path.has_cur) {
               npdf_path_items(&r->path)[r->path.count - 1].closed = 1;
-              npdf_render_stroke(r);
-              npdf_path_clear(&r->path);
+              npdf_render_stroke(r, resources);
+              npdf_render_end_path(r);
             }
             break;
           case 'B':
@@ -5620,10 +5586,7 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             npdf_fill_and_stroke(r, 0, resources);
             break;
           case 'W':
-            if (r->path.count > 0) {
-              npdf_render_apply_clip(r, 0);
-              npdf_path_clear(&r->path);
-            }
+            r->pending_clip = 1;
             break;
           case 'g':
             if (arg_count >= 1 && r->cs_gray) {
@@ -5691,16 +5654,13 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
           r->gs.e = ne;
           r->gs.f = nf;
         } else if (npdf_tok_op_eq(&tok, "W*", 2)) {
-          if (r->path.count > 0) {
-            npdf_render_apply_clip(r, 1);
-            npdf_path_clear(&r->path);
-          }
+          r->pending_clip = 2;
         } else if (npdf_tok_op_eq(&tok, "f*", 2)) {
           npdf_render_fill(r, 1, resources);
-          npdf_path_clear(&r->path);
+          npdf_render_end_path(r);
         } else if (npdf_tok_op_eq(&tok, "sh", 2)) {
           if (pending_xobj[0])
-            npdf_render_draw_shading(r, pending_xobj, resources);
+            npdf_render_draw_shading(r, pending_xobj, resources, 0);
         } else if (npdf_tok_op_eq(&tok, "B*", 2)) {
           npdf_fill_and_stroke(r, 1, resources);
         } else if (npdf_tok_op_eq(&tok, "b*", 2)) {
@@ -5788,8 +5748,6 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             }
             pending_xobj[0] = 0;
           } else if (cs && arg_count >= cs->n_comps) {
-            if (is_fill) r->gs.fill_pattern_valid = 0;
-            else r->gs.stroke_pattern_valid = 0;
             npdf_apply_color(r, is_fill, cs, args, (int)cs->n_comps);
           }
         } else if (npdf_tok_op_eq(&tok, "gs", 2) && pending_xobj[0] &&
