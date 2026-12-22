@@ -940,8 +940,13 @@ static void npdf_cached_font_clear(npdf_cached_font* f);
 struct npdf_render_context {
   npdf_document* _Unchecked doc;
   size_t budget, bytes;
-  npdf_cached_font* _Owned _Nullable fonts;
+  npdf_cached_font* _Owned _Nullable
+      __counted_by_or_null(NPDF_FONT_CACHE_CAP) fonts;
 };
+static npdf_cached_font *_Nullable __bidi_indexable npdf_context_fonts(
+    npdf_render_context *c) {
+  return c->fonts;
+}
 npdf_render_context* _Nullable _Owned npdf_render_context_create(
     npdf_document* doc, size_t budget) {
   if (!doc) return NULL;
@@ -954,10 +959,8 @@ npdf_render_context* _Nullable _Owned npdf_render_context_create(
 }
 __unsafe void npdf_render_context_destroy(npdf_render_context* _Owned c) {
   if (!c) return;
-  if (c->fonts) {
-    npdf_cached_font* _Unchecked farr =
-        NPDF_VIEW(npdf_cached_font*, c->fonts,
-                                      NPDF_FONT_CACHE_CAP);
+  npdf_cached_font *_Nullable __bidi_indexable farr = npdf_context_fonts(c);
+  if (farr) {
     for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++)
       npdf_cached_font_clear(&farr[i]);
   }
@@ -1074,7 +1077,8 @@ typedef struct {
   double t1_cache_scale;
   double text_matrix[6];
   char font_name[64];
-  npdf_cached_font* _Owned _Nullable font_cache;
+  npdf_cached_font* _Owned _Nullable
+      __counted_by_or_null(NPDF_FONT_CACHE_CAP) font_cache;
   /* clipping: 1 byte per pixel (1 = visible) */
   npdf_clip_mask* _Owned _Nullable clip_mask;
   /* Immutable, reference-counted snapshots make q/Q constant-space unless a
@@ -1112,6 +1116,11 @@ typedef struct {
   int group_offscreen_depth;
   int group_inline_once;
 } npdf_renderer;
+
+static npdf_cached_font *_Nullable __bidi_indexable npdf_cached_fonts(
+    npdf_renderer *r) {
+  return r->font_cache;
+}
 
 __unsafe static npdf_color_space *npdf_cs_pool_get(npdf_renderer *r,
                                                   int idx) {
@@ -1436,10 +1445,9 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
   if (context &&
       context->budget >= NPDF_FONT_CACHE_CAP * sizeof(npdf_cached_font)) {
     npdf_render_stash_current_font(&r);
-    if (r.font_cache) {
+    npdf_cached_font *_Nullable __bidi_indexable fcv = npdf_cached_fonts(&r);
+    if (fcv) {
       size_t retained = NPDF_FONT_CACHE_CAP * sizeof(npdf_cached_font);
-      npdf_cached_font *__bidi_indexable fcv = NPDF_VIEW(
-          npdf_cached_font *, r.font_cache, NPDF_FONT_CACHE_CAP);
       for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++) {
         npdf_cached_font* f = &fcv[i];
         size_t bytes = font_bytes(f);
@@ -3658,9 +3666,8 @@ __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name
       /* Direct fonts belong to the temporary form resource dictionary. */
       if (r->font_name[0] && r->font_name[0] != '#')
         npdf_render_text_clear_font(r);
-      if (r->font_cache) {
-        npdf_cached_font *__bidi_indexable fcv2 = NPDF_VIEW(
-            npdf_cached_font *, r->font_cache, NPDF_FONT_CACHE_CAP);
+      npdf_cached_font *_Nullable __bidi_indexable fcv2 = npdf_cached_fonts(r);
+      if (fcv2) {
         for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++)
           if (fcv2[i].font_name[0] != '#')
             npdf_cached_font_clear(&fcv2[i]);
@@ -3726,12 +3733,10 @@ __unsafe static void npdf_cached_font_clear(npdf_cached_font* f) {
 
 __unsafe static void npdf_render_text_clear_all_fonts(npdf_renderer* r) {
   npdf_render_text_clear_font(r);
-  for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; ++i)
-    if (r->font_cache) {
-      npdf_cached_font *__bidi_indexable fcv3 = NPDF_VIEW(
-          npdf_cached_font *, r->font_cache, NPDF_FONT_CACHE_CAP);
+  npdf_cached_font *_Nullable __bidi_indexable fcv3 = npdf_cached_fonts(r);
+  if (fcv3)
+    for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; ++i)
       npdf_cached_font_clear(&fcv3[i]);
-    }
   free(r->font_cache);
   r->font_cache = NULL;
 }
@@ -3744,14 +3749,12 @@ __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
   if (!r->font_cache)
     r->font_cache = (npdf_cached_font*)calloc(NPDF_FONT_CACHE_CAP,
                                               sizeof(npdf_cached_font));
-  if (!r->font_cache) {
+  npdf_cached_font *_Nullable __bidi_indexable fcache = npdf_cached_fonts(r);
+  if (!fcache) {
     npdf_render_text_clear_font(r);
     return;
   }
   for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; ++i) {
-    npdf_cached_font* _Unchecked fcache =
-        NPDF_VIEW(npdf_cached_font*, r->font_cache,
-                                      NPDF_FONT_CACHE_CAP);
     npdf_cached_font* dst = &fcache[i];
     if (dst->font_valid) continue;
     dst->semantic = r->semantic;
@@ -3784,21 +3787,16 @@ __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
   }
   /* Evict the least recently used font, not the current one: retaining
    * unrelated fonts must never cause a reload for every text operator. */
-  __unsafe {
-    npdf_cached_font* _Unchecked fc = NPDF_VIEW(
-        npdf_cached_font*, r->font_cache, NPDF_FONT_CACHE_CAP);
-    npdf_cached_font_clear(&fc[0]);
-    npdf_memmove_bytes(fc, fc + 1, (NPDF_FONT_CACHE_CAP - 1) * sizeof(*fc));
-    npdf_memset_bytes(&fc[NPDF_FONT_CACHE_CAP - 1], 0, sizeof(*fc));
-  }
+  npdf_cached_font_clear(&fcache[0]);
+  npdf_memmove_bytes(fcache, fcache + 1,
+                     (NPDF_FONT_CACHE_CAP - 1) * sizeof(*fcache));
+  npdf_memset_bytes(&fcache[NPDF_FONT_CACHE_CAP - 1], 0, sizeof(*fcache));
   npdf_render_stash_current_font(r);
 }
 
 __unsafe static int npdf_render_restore_cached_font(npdf_renderer* r, const char* name) {
-  if (!r->font_cache) return 0;
-  __unsafe {
-  npdf_cached_font* _Unchecked fcv = NPDF_VIEW(
-      npdf_cached_font*, r->font_cache, NPDF_FONT_CACHE_CAP);
+  npdf_cached_font *_Nullable __bidi_indexable fcv = npdf_cached_fonts(r);
+  if (!fcv) return 0;
   for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; ++i) {
     npdf_cached_font* src = &fcv[i];
     if (!src->font_valid || strcmp(src->font_name, name) != 0) continue;
@@ -3817,13 +3815,14 @@ __unsafe static int npdf_render_restore_cached_font(npdf_renderer* r, const char
     npdf_memcpy_bytes(r->t1_cache, src->t1_cache, sizeof(r->t1_cache));
     r->t1_cache_scale = src->t1_cache_scale;
     npdf_memcpy_bytes(r->font_name, src->font_name, sizeof(r->font_name));
-    npdf_memmove_bytes(src, src + 1, (NPDF_FONT_CACHE_CAP - i - 1) * sizeof(*src));
-    npdf_memset_bytes(&fcv[NPDF_FONT_CACHE_CAP - 1], 0, sizeof(*src));
+    if (i + 1 < NPDF_FONT_CACHE_CAP)
+      npdf_memmove_bytes(&fcv[i], &fcv[i + 1],
+                         (NPDF_FONT_CACHE_CAP - i - 1) * sizeof(*fcv));
+    npdf_memset_bytes(&fcv[NPDF_FONT_CACHE_CAP - 1], 0, sizeof(*fcv));
     return 1;
   }
-  }
   return 0;
-  } /* __unsafe restore */
+}
 
 __unsafe static void npdf_render_apply_type1_encoding(npdf_renderer* r,
                                              const npdf_value* font_dict) {
