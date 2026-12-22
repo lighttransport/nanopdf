@@ -14,8 +14,8 @@ typedef struct {
 } npdf_codespace;
 typedef struct {
   npdf_value dictionary, widths;
-  npdf_unicode_entry *_Nullable _Owned map;
   size_t map_count, map_cap;
+  npdf_unicode_entry *_Nullable _Owned __counted_by_or_null(map_cap) map;
   npdf_codespace spaces[64];
   size_t space_count;
   uint32_t encoding[256];
