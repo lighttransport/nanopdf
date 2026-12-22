@@ -1094,9 +1094,10 @@ typedef struct {
    * nested scope actually changes the clip. */
   npdf_clip_mask* _Owned _Nullable clip_stack[MAX_GSTATE];
   /* Pool of resolved color spaces allocated during a render (freed at end). */
-  npdf_color_space *_Owned *_Nullable _Owned cs_pool;
-  int cs_pool_count;
-  int cs_pool_cap;
+  size_t cs_pool_count;
+  size_t cs_pool_cap;
+  npdf_color_space *_Owned _Nullable *_Owned _Nullable
+      __counted_by_or_null(cs_pool_cap) cs_pool;
   /* Cached standard device color spaces (DeviceGray/RGB/CMYK). */
   npdf_color_space* _Owned _Nullable cs_gray;
   npdf_color_space* _Owned _Nullable cs_rgb;
@@ -1111,8 +1112,9 @@ typedef struct {
    * object model intentionally keeps dictionaries compact and linear; this
    * render-local accelerator avoids rescanning dozens of names per /Do. */
   const npdf_value* _Nullable _Unchecked xobject_index_dict;
-  uint32_t* _Owned _Nullable xobject_index_slots; /* entry index + 1; zero empty */
   size_t xobject_index_capacity;
+  uint32_t* _Owned _Nullable __counted_by_or_null(xobject_index_capacity)
+      xobject_index_slots; /* entry index + 1; zero empty */
   size_t xobject_index_count;
   /* Pattern space base (8.7.2): the CTM that maps the default space of the
    * page, or of the form XObject being drawn, to device. Unset (zeroed
@@ -1131,22 +1133,8 @@ static npdf_cached_font *_Nullable __bidi_indexable npdf_cached_fonts(
   return r->font_cache;
 }
 
-__unsafe static npdf_color_space *npdf_cs_pool_get(npdf_renderer *r,
-                                                  int idx) {
-  npdf_color_space **_Unchecked pool = NPDF_VIEW(
-      npdf_color_space **, r->cs_pool,
-      r->cs_pool_cap > 0 ? (size_t)r->cs_pool_cap : 1);
-  return pool[idx];
-}
-__unsafe static void npdf_cs_pool_store(npdf_renderer *r, int idx,
-                                        npdf_color_space *cs) {
-  npdf_color_space **_Unchecked pool = NPDF_VIEW(
-      npdf_color_space **, r->cs_pool,
-      r->cs_pool_cap > 0 ? (size_t)r->cs_pool_cap : 1);
-  pool[idx] = cs;
-}
-
 static void npdf_render_clear_image_cache(npdf_renderer* r);
+static void npdf_render_clear_xobject_index(npdf_renderer* r);
 
 static int npdf_render_process(npdf_renderer* r, const uint8_t* content,
                                size_t content_size, const npdf_value* resources,
@@ -1159,18 +1147,44 @@ __unsafe static npdf_color_space* npdf_cs_register(npdf_renderer* r,
                                           npdf_color_space* cs) {
   if (!cs) return NULL;
   if (r->cs_pool_count >= r->cs_pool_cap) {
-    int nc = r->cs_pool_cap ? r->cs_pool_cap * 2 : 8;
-    npdf_color_space** tmp =
-        (npdf_color_space**)realloc(r->cs_pool, (size_t)nc * sizeof(*tmp));
-    if (!tmp) {
+    size_t cap = r->cs_pool_cap ? r->cs_pool_cap * 2 : 8;
+    npdf_color_space** grown =
+        (npdf_color_space**)calloc(cap, sizeof(*grown));
+    if (!grown) {
       npdf_color_space_destroy(cs);
       return NULL;
     }
-    r->cs_pool = tmp;
-    r->cs_pool_cap = nc;
+    for (size_t i = 0; r->cs_pool && i < r->cs_pool_count; ++i)
+      grown[i] = r->cs_pool[i];
+    free(r->cs_pool);
+    r->cs_pool_cap = cap;
+    r->cs_pool = grown;
   }
-  npdf_cs_pool_store(r, r->cs_pool_count++, cs);
+  if (!r->cs_pool) return NULL;
+  r->cs_pool[r->cs_pool_count++] = cs;
   return cs;
+}
+
+/* Free everything a renderer owns, for pages and pattern tiles alike. The
+ * framebuffer is borrowed and stays with the caller. */
+__unsafe static void npdf_renderer_release(npdf_renderer* r) {
+  npdf_path_destroy(&r->path);
+  npdf_render_text_clear_all_fonts(r);
+  for (int i = 0; i < MAX_GSTATE; ++i) {
+    npdf_clip_release(r->clip_stack[i]);
+    r->clip_stack[i] = NULL;
+  }
+  npdf_clip_release(r->clip_mask);
+  r->clip_mask = NULL;
+  for (size_t i = 0; r->cs_pool && i < r->cs_pool_count; ++i)
+    npdf_color_space_destroy(r->cs_pool[i]);
+  free(r->cs_pool);
+  r->cs_pool_count = 0;
+  r->cs_pool_cap = 0;
+  r->cs_pool = NULL;
+  npdf_value_destroy(&r->pending_cs_obj);
+  npdf_render_clear_image_cache(r);
+  npdf_render_clear_xobject_index(r);
 }
 
 /* Resolve components in the given space and store into the gstate fill/stroke
@@ -1371,22 +1385,14 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
       !npdf_double_to_uint32(ceil((mb[3] - mb[1]) * scale), &r.view.fh) ||
       r.view.fw == 0 || r.view.fh == 0 || r.view.fw > NPDF_FB_MAX_DIM ||
       r.view.fh > NPDF_FB_MAX_DIM) {
-    npdf_path_destroy(&r.path);
-    for (int i = 0; i < r.cs_pool_count; ++i)
-      npdf_color_space_destroy(npdf_cs_pool_get(&r, i));
-    free(r.cs_pool);
-    npdf_value_destroy(&r.pending_cs_obj);
+    npdf_renderer_release(&r);
     if (res_owned_used) npdf_value_destroy(&res_owned);
     return 0;
   }
 
   if (!npdf_fb_prepare(&r.fb, r.view.fw, r.view.fh, (uint32_t)format, storage,
                        storage_capacity)) {
-    npdf_path_destroy(&r.path);
-    for (int i = 0; i < r.cs_pool_count; ++i)
-      npdf_color_space_destroy(npdf_cs_pool_get(&r, i));
-    free(r.cs_pool);
-    npdf_value_destroy(&r.pending_cs_obj);
+    npdf_renderer_release(&r);
     if (res_owned_used) npdf_value_destroy(&res_owned);
     return 0;
   }
@@ -1450,7 +1456,6 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     out_bytes = 0;
   }
   *out_size = out_bytes;
-  npdf_path_destroy(&r.path);
   if (context &&
       context->budget >= NPDF_FONT_CACHE_CAP * sizeof(npdf_cached_font)) {
     npdf_render_stash_current_font(&r);
@@ -1469,18 +1474,7 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
       context->bytes = retained;
     }
   }
-  npdf_render_text_clear_all_fonts(&r);
-  for (int i = 0; i < MAX_GSTATE; ++i) {
-    npdf_clip_release(r.clip_stack[i]);
-  }
-  for (int i = 0; i < r.cs_pool_count; ++i) {
-    npdf_color_space_destroy(npdf_cs_pool_get(&r, i));
-  }
-  free(r.cs_pool);
-  npdf_value_destroy(&r.pending_cs_obj);
-  npdf_clip_release(r.clip_mask);
-  npdf_render_clear_image_cache(&r);
-  free(r.xobject_index_slots);
+  npdf_renderer_release(&r);
   if (res_owned_used) npdf_value_destroy(&res_owned);
   return 1;
 }
@@ -3260,11 +3254,7 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
   npdf_matrix_identity(tr.text_matrix);
   tr.gs.text_hscale = 1;
   npdf_render_process(&tr, dec.data, dec.size, tr.resources, 0);
-  npdf_path_destroy(&tr.path);
-  for (int i = 0; i < tr.cs_pool_count; i++) npdf_color_space_destroy(npdf_cs_pool_get(&tr, i));
-  free(tr.cs_pool);
-  npdf_value_destroy(&tr.pending_cs_obj);
-  npdf_render_text_clear_all_fonts(&tr);
+  npdf_renderer_release(&tr);
 
   /* stamp tile across clip/page region */
   double detm = matrix[0] * matrix[3] - matrix[1] * matrix[2];
@@ -3353,9 +3343,9 @@ static uint32_t npdf_render_name_hash(const char* name) {
 
 __unsafe static void npdf_render_clear_xobject_index(npdf_renderer* r) {
   free(r->xobject_index_slots);
+  r->xobject_index_capacity = 0;
   r->xobject_index_slots = NULL;
   r->xobject_index_dict = NULL;
-  r->xobject_index_capacity = 0;
   r->xobject_index_count = 0;
 }
 
@@ -3388,31 +3378,27 @@ __unsafe static const npdf_value* npdf_render_xobject_dict_get(npdf_renderer* r,
       slots[slot] = (uint32_t)i + 1u;
     }
     r->xobject_index_dict = dict;
-    r->xobject_index_slots = slots;
     r->xobject_index_capacity = capacity;
+    r->xobject_index_slots = slots;
     r->xobject_index_count = count;
   }
 
-  if (r->xobject_index_slots) {
-    const npdf_dict_entry* entries = npdf_value_dict_entries(dict);
-    uint32_t hash = npdf_render_name_hash(name);
-    size_t slot = (size_t)hash & (r->xobject_index_capacity - 1);
-    __unsafe {
-    uint32_t* _Unchecked slots = NPDF_VIEW(
-        uint32_t*, r->xobject_index_slots, r->xobject_index_capacity);
-    for (size_t probes = 0; probes < r->xobject_index_capacity; ++probes) {
-      uint32_t indexed = slots[slot];
-      if (!indexed) return NULL;
-      const npdf_dict_entry* entry = &entries[indexed - 1u];
-      if (entry->key_hash == hash && strcmp(entry->key, name) == 0) {
-        return &entry->value;
-      }
-      slot = (slot + 1) & (r->xobject_index_capacity - 1);
+  const uint32_t* _Nullable __bidi_indexable slots = r->xobject_index_slots;
+  if (!slots) return npdf_value_dict_get_const(dict, name);
+  const npdf_dict_entry* entries = npdf_value_dict_entries(dict);
+  uint32_t hash = npdf_render_name_hash(name);
+  size_t mask = r->xobject_index_capacity - 1;
+  size_t slot = (size_t)hash & mask;
+  for (size_t probes = 0; probes <= mask; ++probes) {
+    uint32_t indexed = slots[slot];
+    if (!indexed) return NULL;
+    const npdf_dict_entry* entry = &entries[indexed - 1u];
+    if (entry->key_hash == hash && strcmp(entry->key, name) == 0) {
+      return &entry->value;
     }
+    slot = (slot + 1) & mask;
   }
   return NULL;
-  } /* __unsafe xobj lookup */
-  return npdf_value_dict_get_const(dict, name);
 }
 
 static void npdf_render_apply_clip(npdf_renderer* r, int even_odd);
