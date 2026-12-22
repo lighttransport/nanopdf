@@ -1432,7 +1432,8 @@ __unsafe static int npdf_document_decode_stream_impl(
 
   /* Decrypt the stream bytes before decompression (skip xref streams and
    * Identity crypt filters). */
-  if (doc->security.authenticated && doc->security.file_key_len > 0) {
+  if (doc->security.authenticated && doc->security.file_key_len > 0 &&
+      obj_num) { /* inline images were decrypted with their content stream */
     const npdf_value *type_v = npdf_value_dict_get_const(dict, "Type");
     int is_xref = type_v && type_v->kind == NPDF_VALUE_NAME &&
                   strcmp(npdf_name_cstr(type_v), "XRef") == 0;

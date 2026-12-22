@@ -296,6 +296,12 @@ and FDF import/export is not ported. Test `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
 
+**Inline images and Type 3 fonts on rendered pages (done):**
+`npdf_content_inline_image` (`npdf-content.c`) turns `BI`..`EI` into an image
+stream; `npdf-render.c` runs Type 3 glyphs as content streams. Image masks,
+color-key and stencil `/Mask` entries and padded sample rows follow the spec.
+Not yet: inline images in the image list API, patterns as a stencil's color.
+
 **Annotations and form fields on rendered pages (done):** `npdf-render.c` draws
 appearance streams; `npdf-annot-appearance.{h,c}` makes a drawing for fields and
 markup annotations that have none, and for text fields under /NeedAppearances.

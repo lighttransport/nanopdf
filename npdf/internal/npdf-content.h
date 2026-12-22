@@ -63,6 +63,12 @@ void npdf_content_token_destroy(npdf_content_token *_Empties t);
  * On EOF the token kind is NPDF_CTOK_EOF. */
 int npdf_content_next(npdf_parser *p, npdf_content_token *out);
 
+/* Read an inline image, after its BI operator, up to and including EI. On
+ * success `out` is a stream value like an image XObject's, with abbreviated
+ * keys, filters and color spaces spelled out. On failure `out` is empty; `p`
+ * has still moved past the image as far as it could be recognized. */
+int npdf_content_inline_image(npdf_parser *p, npdf_value *out);
+
 #ifdef __cplusplus
 }
 #endif

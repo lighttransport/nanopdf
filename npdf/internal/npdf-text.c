@@ -357,7 +357,11 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
       npdf_memset_bytes(&t, 0, sizeof(t));
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
 #define OP(s) (t.op_len == sizeof(s) - 1 && npdf_tag_eq(t.op, sizeof(s) - 1, s, sizeof(s) - 1))
-      if (OP("BT")) {
+      if (OP("BI")) { /* step over the data */
+        npdf_value skipped;
+        npdf_content_inline_image(&p, &skipped);
+        npdf_value_destroy(&skipped);
+      } else if (OP("BT")) {
         npdf_matrix_identity(c->tm);
         npdf_matrix_identity(c->tlm);
       } else if (OP("Tf") && argc) {

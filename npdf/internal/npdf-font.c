@@ -2,6 +2,7 @@
 #include "npdf-font.h"
 #include "npdf-encodings.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -392,6 +393,22 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     npdf_value w;
     npdf_value_init(&w);
     npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "Widths"), &w);
+    /* Type 3 widths are in the font's own glyph space (9.6.5): convert them to
+     * thousandths of text space like all others. */
+    double unit = 1.0;
+    int type3 = sub && sub->kind == NPDF_VALUE_NAME && !strcmp(sub->name, "Type3");
+    if (type3) {
+      npdf_value m;
+      npdf_value_init(&m);
+      npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "FontMatrix"), &m);
+      const npdf_value* xx =
+          m.kind == NPDF_VALUE_ARRAY ? npdf_value_array_get_const(&m, 0) : NULL;
+      if (xx && xx->kind == NPDF_VALUE_NUMBER)
+        unit = npdf_value_as_real(xx) * 1000.0;
+      if (!isfinite(unit)) unit = 1.0;
+      npdf_value_destroy(&m);
+      for (int i = 0; i < 256; i++) f->simple_widths[i] = 0;
+    }
     double first_value = npdf_dict_number(metrics, "FirstChar", 0);
     int first = first_value >= 0 && first_value <= 255 ? (int)first_value : 0;
     if (w.kind == NPDF_VALUE_ARRAY) {
@@ -399,7 +416,7 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
       for (size_t i = 0; i < w.array.count && i < 256; i++) {
         int code = first + (int)i;
         if (code >= 0 && code < 256)
-          f->simple_widths[code] = npdf_value_as_real(&npdf_array_items((npdf_value *)&w)[i]);
+          f->simple_widths[code] = npdf_value_as_real(&npdf_array_items((npdf_value *)&w)[i]) * unit;
       }
     }
     npdf_value_destroy(&w);
