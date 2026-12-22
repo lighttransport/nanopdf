@@ -1,0 +1,445 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Making PDFs smaller: what goes, what stays, and what is refused.
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "npdf-document.h"
+#include "npdf-jpeg-write.h"
+#include "npdf-jpeg.h"
+#include "npdf-render.h"
+#include "npdf-shrink.h"
+#include "npdf-text-util.h"
+
+static _Atomic int failures = 0;
+#define CHECK(x)                                      \
+  do {                                                \
+    if (!(x)) {                                       \
+      fprintf(stderr, "line %d: %s\n", __LINE__, #x); \
+      ++failures;                                     \
+    }                                                 \
+  } while (0)
+
+/* --- a small PDF, built by hand --- */
+
+#define MAX_OBJECTS 32
+typedef struct {
+  npdf_buffer b;
+  size_t offsets[MAX_OBJECTS];
+  int count;
+} file;
+
+static void text(file *f, const char *__null_terminated _Noescape s) { npdf_buffer_puts(&f->b, s); }
+
+static void number(file *f, long n) {
+  char s[24];
+  snprintf(s, sizeof(s), "%ld", n);
+  npdf_buffer_puts(&f->b, s);
+}
+
+static void begin(file *f) {
+  if (f->count == 0) text(f, "%PDF-1.4\n");
+  f->offsets[f->count++] = f->b.size;
+  number(f, f->count);
+  text(f, " 0 obj\n");
+}
+
+static void object(file *f, const char *__null_terminated _Noescape body) {
+  begin(f);
+  text(f, body);
+  text(f, "\nendobj\n");
+}
+
+/* `dict` without the brackets and /Length */
+static void stream(file *f, const char *__null_terminated _Noescape dict,
+                   const uint8_t *__counted_by(n) data, size_t n) {
+  begin(f);
+  text(f, "<<");
+  text(f, dict);
+  text(f, "/Length ");
+  number(f, (long)n);
+  text(f, ">>\nstream\n");
+  npdf_buffer_append(&f->b, data, n);
+  text(f, "\nendstream\nendobj\n");
+}
+
+static void content(file *f, const char *__null_terminated s) {
+  size_t n = strlen(s);
+  stream(f, "", npdf_bytes_view(__null_terminated_to_indexable(s), n), n);
+}
+
+static void finish(file *f, const char *__null_terminated _Noescape trailer) {
+  size_t at = f->b.size;
+  text(f, "xref\n0 ");
+  number(f, f->count + 1);
+  text(f, "\n0000000000 65535 f \n");
+  for (int i = 0; i < f->count; ++i) {
+    char line[32];
+    snprintf(line, sizeof(line), "%010zu 00000 n \n", f->offsets[i]);
+    text(f, line);
+  }
+  text(f, "trailer\n<</Size ");
+  number(f, f->count + 1);
+  text(f, trailer);
+  text(f, ">>\nstartxref\n");
+  number(f, (long)at);
+  text(f, "\n%%EOF\n");
+}
+
+typedef struct {
+  size_t size;
+  uint8_t *_Nullable _Owned __counted_by_or_null(size) data;
+  npdf_shrink_report report;
+  int ok;
+} result;
+
+__unsafe static void shrink_bytes(const void *_Nullable data, size_t size,
+                                  const npdf_shrink_options *_Nullable opt, result *r) {
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t n = 0;
+  npdf_memset_bytes(r, 0, sizeof(*r));
+  r->ok = npdf_shrink(npdf_bytes_view(data, size), size, opt, &out, &n, &r->report);
+  r->size = n;
+  r->data = NPDF_VIEW(uint8_t *, out, n);
+}
+
+__unsafe static void release(result *r) {
+  free(r->data);
+  r->size = 0;
+  r->data = NULL;
+}
+
+__unsafe static void release_file(file *f) { free(f->b.data); }
+
+__unsafe static int contains(const void *_Nullable data, size_t size,
+                             const char *__null_terminated _Noescape s) {
+  size_t n = strlen(s);
+  const uint8_t *__bidi_indexable d = npdf_bytes_view(data, size);
+  for (size_t i = 0; i + n <= size; ++i)
+    if (memcmp(d + i, NPDF_VIEW(const char *, s, n), n) == 0) return 1;
+  return 0;
+}
+
+__unsafe static uint64_t page_hash(const void *_Nullable data, size_t size) {
+  npdf_document_out d = {0};
+  uint64_t hash = 0;
+  if (!npdf_document_open(npdf_bytes_view(data, size), size, &d) || !d.doc) return 0;
+  uint8_t *__single _Owned _Nullable pixels = NULL;
+  uint32_t w = 0, h = 0;
+  size_t n = 0;
+  npdf_render_context *_Owned _Nullable c = npdf_render_context_create(d.doc, 1u << 20);
+  if (c && npdf_render_context_page(c, 0, 1.0, 0, NPDF_PIXEL_FORMAT_RGB, &pixels, &w, &h, &n)) {
+    hash = 14695981039346656037ull;
+    const uint8_t *__bidi_indexable p = npdf_bytes_view(pixels, n);
+    for (size_t i = 0; i < n; ++i) hash = (hash ^ p[i]) * 1099511628211ull;
+  }
+  free(pixels);
+  if (c) npdf_render_context_destroy(c);
+  npdf_document_close(d.doc);
+  return hash;
+}
+
+/* The width of the only image of page 1, and whether it is a JPEG. */
+__unsafe static int image_width(const result *r, int *jpeg) {
+  npdf_document_out d = {0};
+  int width = 0;
+  *jpeg = 0;
+  if (!npdf_document_open(npdf_bytes_view(r->data, r->size), r->size, &d) || !d.doc) return 0;
+  npdf_object_list list = {0};
+  npdf_document_objects(d.doc, &list);
+  for (size_t i = 0; i < list.count; ++i) {
+    npdf_resolved_object o;
+    if (npdf_document_load_object(d.doc, (uint32_t)(list.keys[i] >> 32), 0, &o) &&
+        o.value.kind == NPDF_VALUE_STREAM) {
+      const npdf_value *dict = npdf_value_stream_dict_const(&o.value);
+      const npdf_value *w = npdf_value_dict_get_const(dict, "Width");
+      const npdf_value *filter = npdf_value_dict_get_const(dict, "Filter");
+      if (w) {
+        width = (int)npdf_value_as_integer(w);
+        *jpeg = filter && npdf_value_name(filter) &&
+                strcmp(npdf_value_name(filter), "DCTDecode") == 0;
+      }
+    }
+    npdf_resolved_object_destroy(&o);
+  }
+  free(list.keys);
+  npdf_document_close(d.doc);
+  return width;
+}
+
+/* --- lossless --- */
+
+#define PAGE                                                                        \
+  "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<<"      \
+  "/XObject<</A 5 0 R/B 6 0 R>>/ExtGState<</G 9 0 R/H 10 0 R>>>>>>"
+
+__unsafe static void check_lossless(void) {
+  uint8_t pixels[40 * 40 * 3];
+  for (int i = 0; i < 40 * 40 * 3; ++i) pixels[i] = (uint8_t)(i / 7 + i % 3 * 50);
+  static const char kImage[] =
+      "/Type/XObject/Subtype/Image/Width 40/Height 40/BitsPerComponent 8/ColorSpace/DeviceRGB";
+  file f = {0};
+  object(&f, "<</Type/Catalog/Pages 2 0 R/Metadata 8 0 R/Gone 99 0 R>>");
+  object(&f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+  object(&f, PAGE);
+  content(&f, "q 40 0 0 40 5 5 cm /A Do Q /G gs q 40 0 0 40 50 50 cm /B Do Q /H gs 0 0 9 9 re f");
+  stream(&f, kImage, pixels, sizeof(pixels));
+  stream(&f, kImage, pixels, sizeof(pixels)); /* the same again */
+  object(&f, "(not used by anything)");
+  content(&f, "<x:xmpmeta readable='yes'/>");
+  object(&f, "<</Type/ExtGState/ca .5>>");
+  object(&f, "<</Type/ExtGState/ca .5>>");
+  object(&f, "<</Title(a \\(b\\) \\\\ \\r c)/X 0.123456789/Y -.5>>");
+  finish(&f, "/Root 1 0 R/Info 11 0 R/ID[(first)(second)]");
+  uint64_t before = page_hash(f.b.data, f.b.size);
+  CHECK(before != 0);
+
+  for (int classic = 0; classic < 2; ++classic) {
+    npdf_shrink_options opt = {0};
+    opt.classic = classic;
+    result r;
+    shrink_bytes(f.b.data, f.b.size, &opt, &r);
+    CHECK(r.ok && !r.report.error && !r.report.unchanged);
+    CHECK(r.size * 4 < f.b.size);
+    CHECK(r.report.objects_in == 11);
+    CHECK(r.report.merged == 2);
+    CHECK(r.report.objects_out == 8);
+    CHECK(page_hash(r.data, r.size) == before);
+    CHECK(contains(r.data, r.size, "/ObjStm") == !classic);
+    CHECK(contains(r.data, r.size, classic ? "%PDF-1.4" : "%PDF-1.5"));
+    CHECK(contains(r.data, r.size, "readable='yes'"));
+    CHECK(contains(r.data, r.size, "/ID[(first)("));
+    CHECK(!contains(r.data, r.size, "(second)"));
+    CHECK(!contains(r.data, r.size, "not used"));
+
+    npdf_document_out d = {0};
+    npdf_value info;
+    npdf_value_init(&info);
+    CHECK(npdf_document_open(npdf_bytes_view(r.data, r.size), r.size, &d) && d.doc);
+    if (d.doc && npdf_document_get_info(d.doc, &info)) {
+      const npdf_value *title = npdf_value_dict_get_const(&info, "Title");
+      CHECK(title && npdf_value_string_size(title) == 11 &&
+            memcmp(npdf_bytes_view(npdf_value_string_data(title), 11), "a (b) \\ \r c", 11) == 0);
+      CHECK(npdf_dict_number(&info, "X", 0) == 0.123456789);
+      CHECK(npdf_dict_number(&info, "Y", 0) == -0.5);
+    } else {
+      CHECK(!"no /Info");
+    }
+    npdf_value_destroy(&info);
+    if (d.doc) npdf_document_close(d.doc);
+
+    /* a second time there is nothing left to do */
+    result again;
+    shrink_bytes(r.data, r.size, &opt, &again);
+    CHECK(again.ok && again.size <= r.size && again.report.merged == 0);
+    release(&again);
+    release(&r);
+  }
+  release_file(&f);
+}
+
+/* Streams with nothing in them, packed and not. */
+__unsafe static void check_empty(void) {
+  static const uint8_t kNothing[] = {0x78, 0x9C, 0x03, 0, 0, 0, 0, 1};
+  file f = {0};
+  object(&f, "<</Type/Catalog/Pages 2 0 R/A 5 0 R/B 6 0 R>>");
+  object(&f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+  object(&f, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>");
+  stream(&f, "/Filter/FlateDecode", kNothing, sizeof(kNothing));
+  stream(&f, "/Subtype/Form/Filter/ASCIIHexDecode", npdf_bytes_view(">", 1), 1);
+  stream(&f, "", kNothing, 0);
+  finish(&f, "/Root 1 0 R");
+  for (int dpi = 0; dpi < 2; ++dpi) {
+    npdf_shrink_options opt = {0};
+    opt.image_dpi = dpi;
+    result r;
+    shrink_bytes(f.b.data, f.b.size, &opt, &r);
+    CHECK(r.ok && r.report.objects_out == 6);
+    CHECK(page_hash(r.data, r.size) == page_hash(f.b.data, f.b.size));
+    release(&r);
+  }
+  release_file(&f);
+}
+
+/* --- images --- */
+
+/* A square image that a form draws at `drawn` points. A photo has smooth colors
+ * with a little noise; otherwise it is a sharp pattern. An annotation, if asked
+ * for, draws the image too. */
+static void image_file(file *f, int side, int photo, int drawn, int annotation,
+                                const char *__null_terminated _Noescape extra) {
+  size_t n = (size_t)side * (size_t)side * 3;
+  uint8_t *data = (uint8_t *)malloc(n);
+  if (!data) return;
+  uint8_t *__bidi_indexable p = npdf_mut_bytes_view(data, n);
+  uint32_t seed = 1;
+  for (int y = 0; y < side; ++y)
+    for (int x = 0; x < side; ++x)
+      for (int c = 0; c < 3; ++c) {
+        seed = seed * 1103515245u + 12345u;
+        double v = photo ? 128 + 90 * sin(x * 0.02 + c) * cos(y * 0.03) + (double)(seed >> 28)
+                         : (x / 16 + y / 16) % 2 * 255;
+        p[((size_t)y * (size_t)side + (size_t)x) * 3 + (size_t)c] = (uint8_t)v;
+      }
+  char line[400];
+  object(f, "<</Type/Catalog/Pages 2 0 R>>");
+  object(f, "<</Type/Pages/Kids[3 0 R]/Count 1/Resources<</XObject<</Fm 6 0 R>>>>>>");
+  object(f, annotation ? "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Annots["
+                         "<</Type/Annot/Subtype/Stamp/Rect[0 0 9 9]/AP<</N 7 0 R>>>>]>>"
+                       : "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R>>");
+  content(f, "q 1 0 0 1 5 5 cm q 9 0 0 9 0 0 cm Q /Fm Do Q");
+  snprintf(line, sizeof(line),
+           "/Type/XObject/Subtype/Image/Width %d/Height %d/BitsPerComponent 8/ColorSpace/DeviceRGB",
+           side, side);
+  begin(f);
+  text(f, "<<");
+  text(f, line);
+  text(f, extra);
+  text(f, "/Length ");
+  number(f, (long)n);
+  text(f, ">>\nstream\n");
+  npdf_buffer_append(&f->b, p, n);
+  text(f, "\nendstream\nendobj\n");
+  /* the form's matrix doubles the size */
+  begin(f);
+  snprintf(line, sizeof(line), "%3d 0 0 %3d 0 0 cm /Im Do", drawn / 2, drawn / 2);
+  text(f, "<</Type/XObject/Subtype/Form/BBox[0 0 99 99]/Matrix[2 0 0 2 0 0]"
+          "/Resources<</XObject<</Im 5 0 R>>>>/Length ");
+  number(f, (long)strlen(line));
+  text(f, ">>\nstream\n");
+  text(f, line);
+  text(f, "\nendstream\nendobj\n");
+  static const char kDraw[] = "9 0 0 9 0 0 cm /Im Do";
+  stream(f, "/Type/XObject/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</Im 5 0 R>>>>",
+         npdf_bytes_view(kDraw, sizeof(kDraw) - 1), sizeof(kDraw) - 1);
+  finish(f, "/Root 1 0 R");
+  free(data);
+}
+
+/* The image's width after shrinking to 144 dpi, that is 2 pixels per point. */
+__unsafe static int width_after(int side, int photo, int drawn, int annotation,
+                                const char *__null_terminated _Noescape extra, int *jpeg) {
+  file f = {0};
+  result r;
+  npdf_shrink_options opt = {0};
+  opt.image_dpi = 144;
+  image_file(&f, side, photo, drawn, annotation, extra);
+  shrink_bytes(f.b.data, f.b.size, &opt, &r);
+  CHECK(r.ok);
+  int width = image_width(&r, jpeg);
+  CHECK(r.report.images_reduced == (size_t)(width != side || *jpeg));
+  CHECK(page_hash(r.data, r.size) != 0);
+  release(&r);
+  release_file(&f);
+  return width;
+}
+
+__unsafe static void check_images(void) {
+  int jpeg = 0;
+  /* drawn at 50 points: 100 pixels are enough */
+  CHECK(width_after(300, 1, 50, 0, "", &jpeg) == 100 && jpeg);
+  /* sharp patterns stay free of JPEG's artifacts */
+  CHECK(width_after(320, 0, 80, 0, "", &jpeg) == 160 && !jpeg);
+  /* no more pixels than needed, but a photo */
+  CHECK(width_after(100, 1, 50, 0, "", &jpeg) == 100 && jpeg);
+  /* only a little more than needed */
+  CHECK(width_after(120, 0, 50, 0, "", &jpeg) == 120 && !jpeg);
+  /* drawn by an annotation as well, at a size not looked into */
+  CHECK(width_after(300, 1, 50, 1, "", &jpeg) == 300 && !jpeg);
+  /* a range of colors is transparent */
+  CHECK(width_after(300, 1, 50, 0, "/Mask[0 9 0 9 0 9]", &jpeg) == 300 && !jpeg);
+  CHECK(width_after(300, 1, 50, 0, "/Decode[1 0 1 0 1 0]", &jpeg) == 300 && !jpeg);
+
+  /* the encoder on its own: sizes that do not fill the last block */
+  static uint8_t pixels[37 * 21 * 3];
+  for (int channels = 1; channels <= 3; channels += 2)
+    for (int half = 0; half < 2; ++half) {
+      size_t n = (size_t)(37 * 21 * channels), size = 0;
+      for (size_t i = 0; i < n; ++i) pixels[i] = (uint8_t)(i / (size_t)channels % 37 * 5 + i / 111);
+      npdf_flate_out out = {0};
+      CHECK(npdf_jpeg_encode(pixels, n, 37, 21, channels, 95, half, &out));
+      int w = 0, h = 0, c = 0;
+      uint8_t *__single _Owned _Nullable back =
+          npdf_jpeg_decode(npdf_bytes_view(out.data, out.size), out.size, 1, &size, &w, &h, &c);
+      CHECK(back && w == 37 && h == 21 && c == channels && size == n);
+      const uint8_t *__bidi_indexable b = npdf_bytes_view(back, size);
+      int worst = 0;
+      for (size_t i = 0; back && i < n; ++i) worst = abs(b[i] - pixels[i]) > worst ? abs(b[i] - pixels[i]) : worst;
+      CHECK(worst < 24);
+      free(back);
+      free(out.data);
+      npdf_flate_out bad = {0};
+      CHECK(!npdf_jpeg_encode(pixels, n - 1, 37, 21, channels, 95, half, &bad));
+    }
+}
+
+/* --- what is refused, and data that is easy to damage --- */
+
+__unsafe static void check_refused(const char *__null_terminated _Noescape body,
+                                   const char *__null_terminated _Noescape trailer,
+                                   const char *__null_terminated _Noescape reason) {
+  file f = {0};
+  result r;
+  object(&f, "<</Type/Catalog/Pages 2 0 R/Extra 5 0 R>>");
+  object(&f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+  object(&f, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>");
+  content(&f, "0 0 5 5 re f");
+  object(&f, body);
+  finish(&f, trailer);
+  shrink_bytes(f.b.data, f.b.size, NULL, &r);
+  CHECK(!r.ok && !r.data && r.report.error && strcmp(r.report.error, reason) == 0);
+  release(&r);
+  release_file(&f);
+}
+
+__unsafe static void check_edges(void) {
+  check_refused("<</Type/Sig/ByteRange[0 1 2 3]>>", "/Root 1 0 R", "the file is signed");
+  check_refused("<</Open", "/Root 1 0 R", "an object cannot be read");
+  check_refused("null", "/Root 1 0 R/Encrypt<</Filter/Standard/V 9>>", "the file is encrypted");
+  result r;
+  shrink_bytes("nothing", 7, NULL, &r);
+  CHECK(!r.ok && r.report.error);
+  release(&r);
+
+  /* Streams with an indirect /Length: data ending in a line break, data with
+   * the keyword in it, no data. */
+  static const char *const kData[] = {"abc\r", "abc\n", "a\nendstream\nb", "", "abc"};
+  static const char *const kLength[] = {"4", "4", "13", "0", "2000"};
+  for (int i = 0; i < 5; ++i) {
+    file f = {0};
+    begin(&f);
+    text(&f, "<</Length 2 0 R>>\nstream\n");
+    text(&f, kData[i]);
+    text(&f, "\nendstream\nendobj\n");
+    object(&f, kLength[i]);
+    object(&f, "<</Type/Catalog/Pages 4 0 R/Data 1 0 R>>");
+    object(&f, "<</Type/Pages/Kids[5 0 R]/Count 1>>");
+    object(&f, "<</Type/Page/Parent 4 0 R/MediaBox[0 0 9 9]>>");
+    finish(&f, "/Root 3 0 R");
+    npdf_document_out d = {0};
+    npdf_resolved_object o;
+    CHECK(npdf_document_open(npdf_bytes_view(f.b.data, f.b.size), f.b.size, &d) && d.doc);
+    if (d.doc) {
+      CHECK(npdf_document_load_object(d.doc, 1, 0, &o));
+      size_t n = strlen(kData[i]);
+      CHECK(npdf_value_stream_size(&o.value) == n);
+      if (n && npdf_value_stream_size(&o.value) == n)
+        CHECK(memcmp(npdf_bytes_view(npdf_value_stream_data(&o.value), n),
+                     NPDF_VIEW(const char *, kData[i], n), n) == 0);
+      npdf_resolved_object_destroy(&o);
+      npdf_document_close(d.doc);
+    }
+    release_file(&f);
+  }
+}
+
+int main(void) {
+  check_lossless();
+  check_empty();
+  check_images();
+  check_edges();
+  if (failures) fprintf(stderr, "%d failure(s)\n", failures);
+  return failures ? 1 : 0;
+}

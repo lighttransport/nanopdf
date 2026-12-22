@@ -26,6 +26,7 @@ typedef struct {
   unsigned depth;
   /* Stream payloads may borrow `data` when its owner outlives parsed values. */
   int borrow_stream_data;
+  size_t stream_start; /* where the data of the last stream parsed begins */
 } npdf_parser;
 
 #define NPDF_MAX_PARSE_DEPTH 64

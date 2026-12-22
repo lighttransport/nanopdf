@@ -2061,6 +2061,37 @@ __unsafe static int npdf_load_object_from_stream(npdf_document *doc,
   return 1;
 }
 
+/* The parser finds the end of a stream with an indirect /Length by its
+ * keyword and so cannot tell a line break before it from data that ends in
+ * one, or "endstream" within the data. Use the real length if the keyword
+ * follows there, and return the position after it; else 0. */
+__unsafe static size_t npdf_use_indirect_length(npdf_document *doc, npdf_value *v,
+                                              size_t start) {
+  const npdf_value *dict = npdf_value_stream_dict_const(v);
+  const npdf_value *length = dict ? npdf_value_dict_get_const(dict, "Length") : NULL;
+  if (!length || length->kind != NPDF_VALUE_REFERENCE ||
+      doc->resolve_depth >= NPDF_MAX_RESOLVE_DEPTH)
+    return 0;
+  npdf_resolved_object r;
+  doc->resolve_depth++;
+  int ok = npdf_document_load_object(doc, length->ref.object_number,
+                                     length->ref.generation, &r);
+  doc->resolve_depth--;
+  int64_t n = ok && r.value.kind == NPDF_VALUE_NUMBER ? npdf_value_as_integer(&r.value) : -1;
+  npdf_resolved_object_destroy(&r);
+  if (n < 0 || (uint64_t)n > doc->data_size - start || (size_t)n == v->stream.size) return 0;
+  npdf_parser p;
+  npdf_parser_init(&p, npdf_doc_data(doc), doc->data_size);
+  p.pos = start + (size_t)n;
+  uint8_t c = 0;
+  while (npdf_parser_peek(&p, &c) && (c == '\r' || c == '\n' || c == ' ')) p.pos++;
+  if (!npdf_parser_consume_keyword(&p, "endstream")) return 0;
+  v->stream.data = NPDF_VIEW(uint8_t *, (uint8_t *)(uintptr_t)(npdf_doc_data(doc) + start),
+                             n > 0 ? (size_t)n : 1);
+  v->stream.size = (size_t)n;
+  return p.pos;
+}
+
 int npdf_document_load_object(npdf_document *doc,
                               uint32_t obj_num, uint16_t gen,
                               npdf_resolved_object *out) {
@@ -2157,6 +2188,10 @@ int npdf_document_load_object(npdf_document *doc,
     npdf_value_init(&result->value);
     result->error = "Failed to parse object";
     return result->success;
+  }
+  if (result->value.kind == NPDF_VALUE_STREAM) {
+    size_t end = npdf_use_indirect_length(doc, &result->value, p.stream_start);
+    if (end) p.pos = end;
   }
   if (!npdf_parser_skip_whitespace(&p)) {
     npdf_value_destroy(&result->value);
