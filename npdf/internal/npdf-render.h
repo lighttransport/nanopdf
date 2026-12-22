@@ -4,6 +4,8 @@
  * Interprets page content streams and rasterizes vector graphics (paths,
  * fills, strokes, colors, transforms, graphics-state stack) into an 8-bit
  * RGB/RGBA framebuffer, including embedded fonts, images and clipping.
+ * Annotations and form fields are drawn on top (npdf-annot-appearance.h),
+ * except hidden ones and pop-ups.
  */
 #ifndef NANOPDF_RENDER_H_
 #define NANOPDF_RENDER_H_

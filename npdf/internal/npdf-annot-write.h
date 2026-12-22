@@ -5,8 +5,8 @@
  * New annotations carry /Type /Annot, /Subtype, /Rect, /P, /F 4 (print), an
  * optional /C colour and /Contents, plus what their subtype needs:
  * /QuadPoints from the rect for text-markup subtypes, /Name /Note for Text,
- * /DA for FreeText. No /AP streams are synthesized (viewers draw these
- * subtypes from their properties).
+ * /DA for FreeText. No /AP streams are written: viewers, npdf-render
+ * included, draw these subtypes from their properties.
  */
 #ifndef NPDF_INTERNAL_ANNOT_WRITE_H_
 #define NPDF_INTERNAL_ANNOT_WRITE_H_

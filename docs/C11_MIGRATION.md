@@ -296,6 +296,10 @@ and FDF import/export is not ported. Test `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
 
+**Annotations and form fields on rendered pages (done):** `npdf-render.c` draws
+appearance streams; `npdf-annot-appearance.{h,c}` makes a drawing for fields and
+markup annotations that have none, and for text fields under /NeedAppearances.
+
 **Annotations (done):** `npdf/internal/npdf-annot-write.{h,c}`:
 `npdf_writer_add_annotation` (Text, Square, Circle, Highlight, Underline,
 StrikeOut, Squiggly, FreeText; normalized /Rect, /P, /F 4, optional /C and UTF-8

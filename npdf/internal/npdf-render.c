@@ -19,6 +19,7 @@
 #include "npdf-content.h"
 #include "npdf-font.h"
 #include "npdf-function.h"
+#include "npdf-annot-appearance.h"
 #include "npdf-safemath.h"
 #include "npdf-sfnt.h"
 #include "npdf-type1.h"
@@ -1268,6 +1269,9 @@ static void npdf_path_curve(npdf_renderer* r, double ax, double ay, double bx,
 }
 
 static void npdf_render_stash_current_font(npdf_renderer* r);
+static void npdf_render_annotations(npdf_renderer* r, npdf_document* doc,
+                                    const npdf_value* page,
+                                    const npdf_gstate* initial);
 __unsafe static int npdf_page_render_impl(npdf_render_context* context,
                                  npdf_document* doc,
                                  const npdf_value* page_dict, double scale,
@@ -1402,6 +1406,7 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     r.font_cache = _Take(context->fonts);
     context->bytes = 0;
   }
+  const npdf_gstate initial_gs = r.gs;
   const npdf_value* contents = npdf_value_dict_get_const(page_dict, "Contents");
   if (contents) {
     if (contents->kind == NPDF_VALUE_STREAM) {
@@ -1448,6 +1453,8 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
       }
     }
   }
+
+  npdf_render_annotations(&r, doc, page_dict, &initial_gs);
 
   *out = r.fb.pixels;
   *out_width = r.fb.w;
@@ -3596,6 +3603,17 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
   return 1;
 }
 
+/* Direct fonts belong to the resource dictionary they were found in: drop them
+ * before it goes away. */
+static void npdf_render_forget_direct_fonts(npdf_renderer* r) {
+  if (r->font_name[0] && r->font_name[0] != '#')
+    npdf_render_text_clear_font(r);
+  npdf_cached_font *_Nullable __bidi_indexable fonts = npdf_cached_fonts(r);
+  if (!fonts) return;
+  for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++)
+    if (fonts[i].font_name[0] != '#') npdf_cached_font_clear(&fonts[i]);
+}
+
 __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name,
                                      const npdf_value* resources, int depth) {
   if (depth > 8 || !name || !name[0] || !resources ||
@@ -3740,15 +3758,7 @@ __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name
       npdf_clip_release(r->clip_mask);
       r->clip_mask = saved_clip;
       r->resources = saved_resources;
-      /* Direct fonts belong to the temporary form resource dictionary. */
-      if (r->font_name[0] && r->font_name[0] != '#')
-        npdf_render_text_clear_font(r);
-      npdf_cached_font *_Nullable __bidi_indexable fcv2 = npdf_cached_fonts(r);
-      if (fcv2) {
-        for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++)
-          if (fcv2[i].font_name[0] != '#')
-            npdf_cached_font_clear(&fcv2[i]);
-      }
+      npdf_render_forget_direct_fonts(r);
       if (r->gs.text_resources)
         npdf_render_resolve_font(r, r->gs.text_resources, r->gs.text_font_name);
       /* Do not discard the parent's large index when the child used only a
@@ -4445,6 +4455,12 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
             NPDF_VIEW(const uint8_t*, unicode, text_len ? text_len : 1),
             text_len, unmapped);
         glyph = cp ? npdf_render_glyph_index(r, (uint32_t)cp) : 0;
+        /* Heavy check marks and crosses of forms: the bundled symbol font has
+         * only the light check mark and the multiplication sign. */
+        if (!glyph && cp == 0x2714)
+          glyph = npdf_render_glyph_index(r, 0x2713);
+        if (!glyph && cp >= 0x2715 && cp <= 0x2718)
+          glyph = npdf_render_glyph_index(r, 0xd7);
       } else if (r->font_is_cid) {
         size_t off = (size_t)code * 2;
         if (r->cid_to_gid && r->font_is_cid == 2) glyph = 0;
@@ -5188,4 +5204,238 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
      * and arrays are released in their dedicated branches above. */
   }
   return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* annotations                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Back to the state a page starts with. */
+__unsafe static void npdf_render_restart(npdf_renderer* r, const npdf_gstate* initial) {
+  while (r->depth > 0) {
+    r->depth--;
+    npdf_clip_release(r->clip_stack[r->depth]);
+    r->clip_stack[r->depth] = NULL;
+  }
+  npdf_clip_release(r->clip_mask);
+  r->clip_mask = NULL;
+  npdf_path_clear(&r->path);
+  npdf_matrix_identity(r->text_matrix);
+  r->gs = *initial;
+}
+
+__unsafe static double npdf_render_measure_code(
+    void* renderer, const npdf_value* resources,
+    const char* __null_terminated font, uint8_t code) {
+  npdf_renderer* r = (npdf_renderer*)renderer;
+  double size = r->gs.font_size, hscale = r->gs.text_hscale;
+  int mode = r->gs.text_render;
+  double pen_x = 0, pen_y = 0;
+  npdf_matrix_identity(r->text_matrix);
+  npdf_render_resolve_font(r, resources, font);
+  /* Invisible, at a size of 1: the pen moves by the advance in ems. */
+  r->gs.text_render = 3;
+  r->gs.font_size = 1;
+  r->gs.text_hscale = 1;
+  npdf_render_show_text(r, &code, 1, &pen_x, &pen_y);
+  r->gs.text_render = mode;
+  r->gs.font_size = size;
+  r->gs.text_hscale = hscale;
+  return pen_x;
+}
+
+/* The normal appearance: /AP /N, or its entry for the state /AS. Returns 1 and
+ * a reference to the stream if there is one. */
+static int npdf_render_find_appearance(npdf_document* doc, const npdf_value* annot,
+                                       npdf_value* out, npdf_resolved_object* ro) {
+  npdf_value ap, entry, states;
+  npdf_value_init(&ap);
+  npdf_value_init(&entry);
+  npdf_value_init(&states);
+  npdf_value_init(out);
+  int found = 0;
+  const npdf_value* v = npdf_value_dict_get_const(annot, "AP");
+  if (v && npdf_resolve_copy(doc, v, &ap) && ap.kind == NPDF_VALUE_DICT) {
+    const npdf_value* normal = npdf_value_dict_get_const(&ap, "N");
+    if (normal) npdf_value_copy(&entry, normal);
+  }
+  for (int level = 0; level < 2 && !found; ++level) {
+    if (entry.kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object_destroy(ro);
+      npdf_document_load_object(doc, entry.ref.object_number,
+                                entry.ref.generation, ro);
+      if (!ro->success) break;
+      if (ro->value.kind == NPDF_VALUE_STREAM) {
+        npdf_value_move(out, &entry);
+        found = 1;
+        break;
+      }
+    }
+    if (level > 0 || !npdf_resolve_copy(doc, &entry, &states) ||
+        states.kind != NPDF_VALUE_DICT)
+      break;
+    const npdf_value* as = npdf_value_dict_get_const(annot, "AS");
+    const char* _Nullable __null_terminated state =
+        as && as->kind == NPDF_VALUE_NAME ? npdf_value_name(as) : NULL;
+    const npdf_value* next =
+        npdf_value_dict_get_const(&states, state ? state : "Off");
+    npdf_value_destroy(&entry);
+    npdf_value_init(&entry);
+    if (next)
+      npdf_value_copy(&entry, next);
+    else
+      found = -1; /* this state has no drawing */
+  }
+  npdf_value_destroy(&states);
+  npdf_value_destroy(&entry);
+  npdf_value_destroy(&ap);
+  return found;
+}
+
+/* Draw an appearance stream: its /BBox, turned by its /Matrix, is fitted to the
+ * annotation's /Rect. */
+static void npdf_render_appearance(npdf_renderer* r, npdf_document* doc, const npdf_value* annot,
+                                   npdf_value* stream_ref,
+                                   const npdf_value* stream) {
+  const npdf_value* dict = npdf_value_stream_dict_const(stream);
+  double rect[4], bbox[4], m[6] = {1, 0, 0, 1, 0, 0};
+  if (!dict || npdf_annot_numbers(doc, annot, "Rect", rect, 4) != 4 ||
+      npdf_annot_numbers(doc, dict, "BBox", bbox, 4) != 4)
+    return;
+  if (npdf_annot_numbers(doc, dict, "Matrix", m, 6) != 6)
+    npdf_matrix_identity(m);
+  double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+  for (int i = 0; i < 4; i++) {
+    double x, y;
+    npdf_matrix_point(m, i & 1 ? bbox[2] : bbox[0], i & 2 ? bbox[3] : bbox[1],
+                      &x, &y);
+    x0 = fmin(x0, x);
+    x1 = fmax(x1, x);
+    y0 = fmin(y0, y);
+    y1 = fmax(y1, y);
+  }
+  if (!(x1 > x0) || !(y1 > y0)) return;
+  double fit[6] = {fabs(rect[2] - rect[0]) / (x1 - x0), 0, 0,
+                   fabs(rect[3] - rect[1]) / (y1 - y0), 0, 0};
+  fit[4] = fmin(rect[0], rect[2]) - x0 * fit[0];
+  fit[5] = fmin(rect[1], rect[3]) - y0 * fit[3];
+  double ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f};
+  npdf_matrix_concat(ctm, fit);
+  r->gs.a = ctm[0];
+  r->gs.b = ctm[1];
+  r->gs.c = ctm[2];
+  r->gs.d = ctm[3];
+  r->gs.e = ctm[4];
+  r->gs.f = ctm[5];
+  npdf_value xobjects, resources;
+  npdf_value_init(&xobjects);
+  npdf_value_init(&resources);
+  npdf_value_set_dict(&xobjects);
+  npdf_value_set_dict(&resources);
+  if (npdf_value_dict_set(&xobjects, "A", stream_ref) &&
+      npdf_value_dict_set(&resources, "XObject", &xobjects)) {
+    __unsafe {
+      r->resources = &resources;
+      npdf_render_draw_xobject(r, "A", &resources, 0);
+      r->resources = NULL;
+    }
+  }
+  npdf_render_clear_xobject_index(r);
+  npdf_render_forget_direct_fonts(r);
+  npdf_value_destroy(&xobjects);
+  npdf_value_destroy(&resources);
+}
+
+/* Draw an annotation from its properties. */
+__unsafe static void npdf_render_generated(npdf_renderer* r, npdf_document* doc,
+                                           const npdf_value* annot,
+                                           const npdf_value* acroform,
+                                           const npdf_gstate* initial) {
+  npdf_buffer content = {0};
+  npdf_value resources;
+  int drawn = npdf_annot_appearance(doc, annot, acroform,
+                                    npdf_render_measure_code, r, &content,
+                                    &resources);
+  if (drawn && !content.failed && content.data) {
+    npdf_render_restart(r, initial);
+    r->resources = &resources;
+    npdf_render_process(r, npdf_bytes_view(content.data, content.size),
+                        content.size, &resources, 1);
+    r->resources = NULL;
+  }
+  npdf_render_restart(r, initial);
+  npdf_render_clear_xobject_index(r);
+  npdf_render_forget_direct_fonts(r);
+  npdf_value_destroy(&resources);
+  free(content.data);
+}
+
+static void npdf_render_annotations(npdf_renderer* r, npdf_document* doc,
+                                    const npdf_value* page,
+                                    const npdf_gstate* initial) {
+  const npdf_value* entry = npdf_value_dict_get_const(page, "Annots");
+  if (!entry) return;
+  npdf_value annots, acroform;
+  npdf_value_init(&annots);
+  npdf_value_init(&acroform);
+  int have_form = 0, redraw = 0;
+  size_t count = 0;
+  if (npdf_resolve_copy(doc, entry, &annots) &&
+      annots.kind == NPDF_VALUE_ARRAY)
+    count = npdf_value_array_length(&annots);
+  r->resources = NULL; /* the page is done */
+  npdf_render_clear_xobject_index(r);
+  npdf_render_forget_direct_fonts(r);
+  for (size_t i = 0; i < count; i++) {
+    const npdf_value* item = npdf_value_array_get_const(&annots, i);
+    npdf_value annot;
+    npdf_value_init(&annot);
+    if (!item || !npdf_resolve_copy(doc, item, &annot) ||
+        annot.kind != NPDF_VALUE_DICT) {
+      npdf_value_destroy(&annot);
+      continue;
+    }
+    double flags = npdf_dict_number(&annot, "F", 0);
+    uint32_t f = flags >= 0 && flags <= 4294967295.0 ? (uint32_t)flags : 0;
+    const npdf_value* sub = npdf_value_dict_get_const(&annot, "Subtype");
+    const char* _Nullable __null_terminated type =
+        sub && sub->kind == NPDF_VALUE_NAME ? npdf_value_name(sub) : NULL;
+    /* Hidden and NoView annotations; pop-ups belong to the viewer. */
+    if (!type || (f & (2u | 32u)) || strcmp(type, "Popup") == 0) {
+      npdf_value_destroy(&annot);
+      continue;
+    }
+    int widget = strcmp(type, "Widget") == 0;
+    if (widget && !have_form) {
+      have_form = 1;
+      npdf_value_destroy(&acroform);
+      npdf_annot_acroform(doc, &acroform);
+      const npdf_value* need =
+          acroform.kind == NPDF_VALUE_DICT
+              ? npdf_value_dict_get_const(&acroform, "NeedAppearances")
+              : NULL;
+      redraw = need && need->kind == NPDF_VALUE_BOOL && need->boolean;
+    }
+    char field[8] = {0};
+    int stale = widget && redraw && npdf_annot_field_type(doc, &annot, field) &&
+                (npdf_memcmp_bytes(field, "Tx", 3) == 0 ||
+                 npdf_memcmp_bytes(field, "Ch", 3) == 0);
+    npdf_render_restart(r, initial);
+    npdf_value stream_ref;
+    npdf_value_init(&stream_ref);
+    npdf_resolved_object stream = {0};
+    int found = stale ? 0
+                      : npdf_render_find_appearance(doc, &annot, &stream_ref, &stream);
+    if (found > 0) {
+      npdf_render_appearance(r, doc, &annot, &stream_ref, &stream.value);
+    } else if (found == 0) {
+      npdf_render_generated(r, doc, &annot, &acroform, initial);
+    }
+    npdf_resolved_object_destroy(&stream);
+    npdf_value_destroy(&stream_ref);
+    npdf_value_destroy(&annot);
+  }
+  npdf_render_restart(r, initial);
+  npdf_value_destroy(&acroform);
+  npdf_value_destroy(&annots);
 }
