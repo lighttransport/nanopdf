@@ -9,6 +9,7 @@
 #include "npdf-encodings.h"
 
 #define TAG_CMAP 0x636d6170u
+#define TAG_CFF 0x43464620u
 
 typedef struct {
   uint32_t code, gid;
@@ -205,6 +206,257 @@ static size_t unicode_subtable(const uint8_t *__counted_by(size) data,
   return found < size ? found : 0;
 }
 
+/* ---- CFF ----
+ * stb_truetype takes a CFF table to be 512 MB long. The functions below follow
+ * its parser step by step, with the real length `n` of the data at `c`, and
+ * refuse whatever would leave the data or fail one of its assertions. */
+
+typedef struct {
+  size_t at, len;
+} cff_span;
+
+typedef struct {
+  cff_span charstrings, gsubrs, subrs, fontdicts;
+  size_t fdselect; /* 0 = not a CID font */
+} cff_font;
+
+static uint32_t cff_uint(const uint8_t *__counted_by(size) p, size_t size) {
+  uint32_t v = 0;
+  for (size_t i = 0; i < size; ++i) v = v << 8 | p[i];
+  return v;
+}
+
+/* The INDEX at `at`. */
+static int cff_index(const uint8_t *__counted_by(n) c, size_t n, size_t at,
+                     cff_span *out) {
+  if (at > n || n - at < 2) return 0;
+  size_t count = get16(c + at);
+  out->at = at;
+  out->len = 2;
+  if (!count) return 1;
+  if (n - at < 3) return 0;
+  size_t width = c[at + 2];
+  if (width < 1 || width > 4) return 0;
+  size_t last = at + 3 + count * width;
+  if (last > n || n - last < width) return 0;
+  size_t bytes = cff_uint(c + last, width);
+  if (!bytes || bytes - 1 > n - last - width) return 0;
+  out->len = last + width + bytes - 1 - at;
+  return 1;
+}
+
+static size_t cff_count(const uint8_t *__counted_by(n) c, size_t n,
+                        cff_span index) {
+  return index.len >= 2 && index.at + 2 <= n ? get16(c + index.at) : 0;
+}
+
+/* Element i of an INDEX that cff_index accepted; empty if it is damaged. The
+ * 32-bit wraparound is stb_truetype's. */
+static cff_span cff_element(const uint8_t *__counted_by(n) c, size_t n,
+                            cff_span index, size_t i) {
+  cff_span none = {0, 0}, found;
+  size_t count = cff_count(c, n, index);
+  if (i >= count) return none;
+  size_t width = c[index.at + 2], entry = index.at + 3 + i * width;
+  uint32_t start = cff_uint(c + entry, width);
+  uint32_t len = cff_uint(c + entry + width, width) - start;
+  uint32_t at = (uint32_t)(2 + (count + 1) * width) + start;
+  if (at > index.len || len > index.len - at) return none;
+  found.at = index.at + at;
+  found.len = len;
+  return found;
+}
+
+/* Read up to `count` integer operands of a DICT operator; the others keep their
+ * value. Returns 0 on data stb_truetype asserts on. */
+static int cff_dict_ints(const uint8_t *__counted_by(n) c, size_t n,
+                         cff_span dict, uint32_t key, size_t count,
+                         uint32_t *__counted_by(count) out) {
+  size_t p = dict.at, end = dict.at + dict.len;
+  if (end > n) return 0;
+  while (p < end) {
+    size_t start = p;
+    while (p < end && c[p] >= 28) {
+      uint32_t b = c[p];
+      if (b == 31 || b == 255) return 0;
+      if (b == 30) { /* real number: nibbles up to 0xf */
+        for (++p; p < end;) {
+          uint32_t v = c[p++];
+          if ((v & 15) == 15 || v >> 4 == 15) break;
+        }
+      } else {
+        size_t size = b == 28 ? 3 : b == 29 ? 5 : b < 247 ? 1 : 2;
+        p = size < end - p ? p + size : end;
+      }
+    }
+    size_t stop = p;
+    uint32_t op = p < end ? c[p++] : 0;
+    if (op == 12) op = 0x100 | (p < end ? c[p++] : 0u);
+    if (op != key) continue;
+    p = start;
+    for (size_t i = 0; i < count && p < stop; ++i) {
+      uint32_t b = c[p++], v = 0;
+      if (b == 30) return 0;
+      size_t more = b == 28 ? 2 : b == 29 ? 4 : b < 247 ? 0 : 1;
+      for (size_t k = 0; k < more; ++k) v = v << 8 | (p < stop ? c[p++] : 0u);
+      if (b >= 32 && b <= 246) v = b - 139;
+      if (b >= 247 && b <= 250) v = (b - 247) * 256 + v + 108;
+      if (b >= 251) v = 0u - (b - 251) * 256 - v - 108;
+      out[i] = v;
+    }
+    return 1;
+  }
+  return 1;
+}
+
+/* The local subroutines a Top or Font DICT leads to; empty if none. */
+static int cff_subrs(const uint8_t *__counted_by(n) c, size_t n, cff_span dict,
+                     cff_span *out) {
+  uint32_t loc[2] = {0, 0}, offset[1] = {0};
+  out->at = out->len = 0;
+  if (!cff_dict_ints(c, n, dict, 18, 2, loc)) return 0;
+  if (!loc[0] || !loc[1]) return 1;
+  if (loc[1] > n || loc[0] > n - loc[1]) return 0;
+  cff_span private_dict = {loc[1], loc[0]};
+  if (!cff_dict_ints(c, n, private_dict, 19, 1, offset)) return 0;
+  return !offset[0] || cff_index(c, n, (uint32_t)(loc[1] + offset[0]), out);
+}
+
+static int cff_open(const uint8_t *__counted_by(n) c, size_t n, cff_font *f) {
+  cff_span names, tops, strings;
+  if (n < 4 || !cff_index(c, n, c[2], &names) ||
+      !cff_index(c, n, names.at + names.len, &tops) || !cff_count(c, n, tops) ||
+      !cff_index(c, n, tops.at + tops.len, &strings) ||
+      !cff_index(c, n, strings.at + strings.len, &f->gsubrs))
+    return 0;
+  cff_span top = cff_element(c, n, tops, 0);
+  uint32_t charstrings[1] = {0}, type[1] = {2}, fdarray[1] = {0};
+  uint32_t fdselect[1] = {0};
+  if (!cff_dict_ints(c, n, top, 17, 1, charstrings) ||
+      !cff_dict_ints(c, n, top, 0x106, 1, type) ||
+      !cff_dict_ints(c, n, top, 0x124, 1, fdarray) ||
+      !cff_dict_ints(c, n, top, 0x125, 1, fdselect) ||
+      !cff_subrs(c, n, top, &f->subrs) || type[0] != 2 || !charstrings[0])
+    return 0;
+  f->fdselect = 0;
+  f->fontdicts.at = f->fontdicts.len = 0;
+  if (fdarray[0]) {
+    if (!fdselect[0] || fdselect[0] >= n ||
+        !cff_index(c, n, fdarray[0], &f->fontdicts))
+      return 0;
+    f->fdselect = fdselect[0];
+  }
+  return cff_index(c, n, charstrings[0], &f->charstrings) &&
+         cff_count(c, n, f->charstrings) > 0;
+}
+
+/* The Font DICT number of a glyph of a CID font, -1 if it has none. */
+static int cff_fd(const uint8_t *__counted_by(n) c, size_t n, size_t at,
+                  uint32_t glyph) {
+  if (at >= n) return -1;
+  uint32_t format = c[at++];
+  if (format == 0) return n - at > glyph ? c[at + glyph] : -1;
+  if (format != 3 || n - at < 4) return -1;
+  uint32_t ranges = get16(c + at), start = get16(c + at + 2);
+  at += 4;
+  for (uint32_t i = 0; i < ranges && n - at >= 3; ++i, at += 3) {
+    uint32_t end = get16(c + at + 1);
+    if (glyph >= start && glyph < end) return c[at];
+    start = end;
+  }
+  return -1;
+}
+
+/* Run a charstring without drawing. Where stb_truetype gives up by itself, the
+ * glyph is fine. The operator limit stops subroutines that multiply. */
+static int cff_glyph_ok(const uint8_t *__counted_by(n) c, size_t n,
+                        uint32_t glyph) {
+  cff_font f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+  if (!cff_open(c, n, &f) || glyph >= cff_count(c, n, f.charstrings)) return 0;
+  if (f.fdselect) {
+    int fd = cff_fd(c, n, f.fdselect, glyph);
+    if (fd < 0 || (size_t)fd >= cff_count(c, n, f.fontdicts) ||
+        !cff_subrs(c, n, cff_element(c, n, f.fontdicts, (size_t)fd), &f.subrs))
+      return 0;
+  }
+  float stack[48];
+  size_t sp = 0, hints = 0, depth = 0, return_at[10], return_end[10];
+  int in_header = 1;
+  cff_span code = cff_element(c, n, f.charstrings, glyph);
+  size_t p = code.at, end = code.at + code.len;
+  for (int budget = 200000; p < end; --budget) {
+    if (budget == 0) return 0;
+    uint32_t op = c[p++];
+    if (op == 28 || op >= 32) {
+      size_t more = op == 28 ? 2 : op < 247 ? 0 : op < 255 ? 1 : 4;
+      uint32_t v = 0;
+      for (size_t k = 0; k < more; ++k) v = v << 8 | (p < end ? c[p++] : 0u);
+      if (sp >= 48) return 1;
+      if (op == 255)
+        stack[sp++] = (float)(int32_t)v / 65536.0f;
+      else if (op == 28)
+        stack[sp++] = (float)(int16_t)v;
+      else if (op < 247)
+        stack[sp++] = (float)((int)op - 139);
+      else if (op < 251)
+        stack[sp++] = (float)((int)(op - 247) * 256 + (int)v + 108);
+      else
+        stack[sp++] = (float)(-(int)(op - 251) * 256 - (int)v - 108);
+      continue;
+    }
+    switch (op) {
+      case 0x13: /* hintmask, cntrmask */
+      case 0x14:
+        if (in_header) hints += sp / 2;
+        in_header = 0;
+        if ((hints + 7) / 8 > end - p) return 0;
+        p += (hints + 7) / 8;
+        break;
+      case 0x01: /* hstem, vstem, hstemhm, vstemhm */
+      case 0x03:
+      case 0x12:
+      case 0x17:
+        hints += sp / 2;
+        break;
+      case 0x04: /* vmoveto, rmoveto, hmoveto */
+      case 0x15:
+      case 0x16:
+        in_header = 0;
+        break;
+      case 0x0a: /* callsubr, callgsubr */
+      case 0x1d: {
+        if (sp < 1 || depth >= 10) return 1;
+        cff_span index = op == 0x0a ? f.subrs : f.gsubrs;
+        size_t count = cff_count(c, n, index);
+        int number = (int)stack[--sp] +
+                     (count >= 33900 ? 32768 : count >= 1240 ? 1131 : 107);
+        if (number < 0 || (size_t)number >= count) return 1;
+        return_at[depth] = p;
+        return_end[depth++] = end;
+        code = cff_element(c, n, index, (size_t)number);
+        p = code.at;
+        end = code.at + code.len;
+        if (p == end) return 1;
+        continue;
+      }
+      case 0x0b: /* return */
+        if (!depth) return 1;
+        p = return_at[--depth];
+        end = return_end[depth];
+        continue;
+      case 0x0e: /* endchar */
+        return 1;
+      case 0x0c: /* flex operators */
+        if (p < end) ++p;
+        break;
+      default:
+        break; /* path operators */
+    }
+    sp = 0;
+  }
+  return 1;
+}
+
 int npdf_sfnt_prepare(uint8_t *__counted_by(size) data, size_t size) {
   if (size < 12 || size > 0x7fffffffu) return 0;
   uint32_t version = get32(data);
@@ -229,6 +481,12 @@ int npdf_sfnt_prepare(uint8_t *__counted_by(size) data, size_t size) {
     size_t entries = (size - loca) / (format ? 4 : 2);
     if (entries < 2) return 0;
     if (glyphs > entries - 1) glyphs = entries - 1;
+  } else {
+    size_t cff = find_table(data, size, TAG_CFF);
+    cff_font f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+    if (!cff || cff >= size || !cff_open(data + cff, size - cff, &f)) return 0;
+    size_t count = cff_count(data + cff, size - cff, f.charstrings);
+    if (glyphs > count) glyphs = count;
   }
   /* A glyph past the long metrics has only a 2-byte side bearing. */
   size_t room = size - hmtx, metrics = get16(data + hhea + 34);
@@ -329,7 +587,11 @@ int npdf_sfnt_glyph_ok(const uint8_t *__counted_by(size) data, size_t size,
   w.loca = find_table(data, size, 0x6c6f6361u);
   w.glyf = find_table(data, size, 0x676c7966u);
   if (glyph < 0) return 0;
-  if (!w.glyf) return 1; /* CFF outlines */
+  if (!w.glyf) {
+    size_t cff = find_table(data, size, TAG_CFF);
+    return cff && cff < size &&
+           cff_glyph_ok(data + cff, size - cff, (uint32_t)glyph);
+  }
   w.format = get16(data + head + 50);
   w.glyphs = get16(data + maxp + 4);
   return outline_ok(data, size, &w, (uint32_t)glyph, 0);

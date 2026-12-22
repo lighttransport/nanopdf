@@ -10,7 +10,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_jbig2.c` | the JBIG2 codec directly; input = `[u16 BE globals_len][globals][page stream]` |
 | `fuzz_jpeg.c` | the owned JPEG (DCTDecode) decoder at full, 1/2 and 1/8 size; seeds in `fuzz/corpus/jpeg/` are small generated variants (baseline/progressive, subsampling, gray/RGB/CMYK, restart markers) |
 | `fuzz_jpx.c` | the JPX (JPEG 2000) codec directly; input = a JP2 file or raw J2K codestream. Seeds in `fuzz/corpus/jpx/` come from `scripts/gen-jpx-fixtures.sh` |
-| `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType font, loaded and drawn as the renderer does. CFF outlines are not covered |
+| `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType or OpenType-CFF font, loaded and drawn as the renderer does |
 
 ## Replay (always on, every build)
 
@@ -62,6 +62,8 @@ When a crash, leak or timeout is found:
 | `document/regress-imap-iter-hang-{1,2}.pdf` | xref repair: `while (npdf_imap_first(...))` re-started the iteration every pass, so the catalog search and the object-count loop never terminated (more than 2 minutes on a 1.6 KB file) | proper `first`/`++slot`/`next` iteration (`npdf-document.c`) |
 | `document/regress-sfnt-{table,glyph}-bounds.pdf` | stb_truetype follows table offsets and glyph data without checking them, so a damaged embedded font read past its buffer | `npdf_sfnt_prepare` before loading, `npdf_sfnt_glyph_ok` before drawing (`npdf-sfnt.c`) |
 | `sfnt/regress-off-curve-last-contour` | stb_truetype reads the point after a contour that starts off-curve, also when it is the glyph's last point | such glyphs are not drawn |
+| `sfnt/regress-cff-bounds-{1,2,3}` | stb_truetype takes every CFF table to be 512 MB long, so damaged offsets read anywhere behind the font | `npdf-sfnt.c` follows its CFF parser with the real length first, and limits charstring length |
+| `sfnt/regress-cff-subr-bomb` | nested CFF subroutines multiply into hundreds of millions of operators (hand-made, not found by fuzzing) | `npdf_sfnt_glyph_ok` stops after 200,000 |
 | `jbig2/regress-mq-marker-16m-rows` | MQ arithmetic decoder kept decoding fill bits at the end-of-data marker: a 16M-row region from 90 bytes took 40 s | stop after 2^22 decisions past the marker, 8× what a valid stream can need (`npdf-jbig2.c`) |
 | `jbig2/regress-compose-int32-truncation` | region composition clipped a 64-bit page offset through `int32_t`, so the origin wrapped and the loop crawled over the whole out-of-page span (11 s) | 64-bit clipping in `npdf_jbig2_image_compose_from` |
 | `jpx/regress-bitdepth-shift` | SIZ bit depth above 31 reached a 32-bit shift in sample conversion (UB) | reject components deeper than 16 bits at SIZ (coefficients are int32 in 24.8 fixed point); shifts guarded (`npdf-jpx.c`) |
