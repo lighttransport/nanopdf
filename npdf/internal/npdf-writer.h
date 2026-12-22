@@ -27,11 +27,34 @@ void npdf_writer_destroy(npdf_writer *_Owned w);
 int npdf_writer_add_page(npdf_writer *w, double width, double height,
                          const uint8_t *__counted_by(content_len) content, size_t content_len);
 
-/* Register an embedded TrueType font program; pages may reference it as
- * /F1, /F2, ... in their content. `name` is the /BaseFont name. Returns the
- * font resource number (1-based) or 0 on failure. */
+/* Add a font for text in WinAnsi encoding: pages show it as /F1, /F2, ... with
+ * one-byte strings. `name` is the /BaseFont name. A TrueType font is cut down to
+ * the 224 WinAnsi characters; an OpenType font with CFF outlines is embedded
+ * whole. Font collections (.ttc) are not supported. Whether a font may be
+ * embedded is up to its license; this is not checked. Returns the font number
+ * (1-based), 0 if the font is damaged. */
 int npdf_writer_add_font(npdf_writer *w, const char *__null_terminated name,
                          const uint8_t *__counted_by(font_size) font_data, size_t font_size);
+
+/* Add a TrueType or OpenType font for any text it has glyphs for. Only the
+ * characters passed to npdf_writer_font_text are embedded, and the text stays
+ * searchable. Font numbers are shared with npdf_writer_add_font. */
+int npdf_writer_add_unicode_font(npdf_writer *w, const char *__null_terminated name,
+                                 const uint8_t *__counted_by(font_size) font_data,
+                                 size_t font_size);
+
+/* The string operand that shows UTF-8 text in a font from
+ * npdf_writer_add_unicode_font, e.g. "<00010002>" for "<00010002> Tj". There is
+ * no line breaking or shaping. Characters without a glyph show the font's
+ * .notdef box; `missing`, if given, receives their number. Caller frees. */
+char *_Nullable _Owned __null_terminated npdf_writer_font_text(
+    npdf_writer *w, int font, const char *__null_terminated utf8,
+    size_t *_Nullable missing);
+
+/* Width of UTF-8 text in either kind of font at size 1; multiply by the font
+ * size. Returns 0 for an unknown font. */
+double npdf_writer_font_text_width(npdf_writer *w, int font,
+                                   const char *__null_terminated utf8);
 
 /* Set the document title (Info /Title). */
 void npdf_writer_set_title(npdf_writer *w, const char *__null_terminated _Nullable title);

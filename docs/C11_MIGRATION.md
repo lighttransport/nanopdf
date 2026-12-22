@@ -301,6 +301,14 @@ passes `qpdf --check`. The document fuzz harness fills the first field.
 boxes whole pixels, and computes antialiased coverage by the nonzero rule. Lines
 are at least one pixel wide.
 
+**Font embedding in the writer (done):** `npdf_writer_add_unicode_font` takes any
+TrueType or OpenType/CFF font and `npdf_writer_font_text` turns UTF-8 into the
+string for `Tj`; only the characters used are embedded (`npdf-font-subset`), with
+a ToUnicode map. `npdf_writer_add_font` (WinAnsi) cuts TrueType fonts down too and
+refuses damaged ones. Glyphs are renumbered; CFF subsets are CID-keyed. Not yet:
+shaping, vertical text, font collections, subsets of CFF fonts for WinAnsi text,
+use of these fonts for form fields and annotations.
+
 **Smooth fills, clips and text modes (done):** fills and clips use the coverage
 code of `npdf-stroke`; clips hold 0 to 255 per pixel. Upright rectangles take
 whole pixels, so touching tiles show no seams. `W` takes effect after the path
