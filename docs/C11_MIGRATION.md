@@ -302,6 +302,19 @@ boxes whole pixels, and computes antialiased coverage by the nonzero rule. Lines
 are at least one pixel wide. Not yet: patterns as a stroke's color. Fills and
 clips still use the older, not antialiased, filler.
 
+**Soft masks and optional content (done):** `/SMask` in graphics state
+dictionaries (alpha and luminosity, `/BC`, `/TR`) is rendered into a per-pixel
+mask that q/Q save with the clip; every painter and transparency group applies
+it. `npdf/internal/npdf-layers.{h,c}` evaluates `/OC` on marked content, forms,
+images and annotations against the default configuration (`/BaseState`, `/ON`,
+`/OFF`, membership policies and `/VE` expressions). Not evaluated: usage
+application (`/AS`), and there is no API to switch layers. Fixtures:
+`scripts/gen-softmask-layers-fixture.py`.
+
+**Split page contents (done):** `npdf_page_decode_contents` joins the streams of
+a `/Contents` array before rendering, text extraction and image listing, since
+a split may fall between operands and their operator.
+
 **Inline images and Type 3 fonts on rendered pages (done):**
 `npdf_content_inline_image` (`npdf-content.c`) turns `BI`..`EI` into an image
 stream; `npdf-render.c` runs Type 3 glyphs as content streams. Image masks,

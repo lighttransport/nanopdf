@@ -690,66 +690,11 @@ __unsafe int npdf_page_collect_images(npdf_document *doc, const npdf_value *page
   npdf_image_list list;
   npdf_zero_image_list(&list);
 
-  /* Process each content stream (single, array, or indirect). */
-  const npdf_value *contents = npdf_value_dict_get_const(page_dict, "Contents");
-  if (contents) {
-    if (contents->kind == NPDF_VALUE_STREAM) {
-      uint8_t *__single _Owned _Nullable data = NULL;
-      size_t size = 0;
-      int got = npdf_xobject_stream_data(doc, contents, &data, &size);
-      if (got) {
-        if (data != NULL) {
-          npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
-        }
-      }
-      free(data);
-    } else if (contents->kind == NPDF_VALUE_ARRAY) {
-      size_t n = npdf_value_array_length(contents);
-      for (size_t i = 0; i < n; ++i) {
-        const npdf_value *item = npdf_value_array_get_const(contents, i);
-        if (!item) continue;
-        npdf_value cs;
-        npdf_value_init(&cs);
-        if (item->kind == NPDF_VALUE_REFERENCE) {
-          npdf_resolved_object ro;
-          npdf_document_load_object(
-              doc, item->ref.object_number, item->ref.generation, &ro);
-          if (ro.success) npdf_value_move(&cs, &ro.value);
-          npdf_resolved_object_destroy(&ro);
-        } else {
-          npdf_value_copy(&cs, item);
-        }
-        if (cs.kind == NPDF_VALUE_STREAM) {
-          uint8_t *__single _Owned _Nullable data = NULL;
-          size_t size = 0;
-          int got = npdf_xobject_stream_data(doc, &cs, &data, &size);
-          if (got) {
-            if (data != NULL) {
-              npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
-            }
-          }
-          free(data);
-        }
-        npdf_value_destroy(&cs);
-      }
-    } else if (contents->kind == NPDF_VALUE_REFERENCE) {
-      npdf_resolved_object ro;
-      npdf_document_load_object(
-          doc, contents->ref.object_number, contents->ref.generation, &ro);
-      if (ro.success && ro.value.kind == NPDF_VALUE_STREAM) {
-        uint8_t *__single _Owned _Nullable data = NULL;
-        size_t size = 0;
-        int got = npdf_xobject_stream_data(doc, &ro.value, &data, &size);
-        if (got) {
-          if (data != NULL) {
-            npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
-          }
-        }
-        free(data);
-      }
-      npdf_resolved_object_destroy(&ro);
-    }
-  }
+  npdf_decoded_stream contents;
+  if (npdf_page_decode_contents(doc, page_dict, &contents, NULL) && contents.data)
+    npdf_collect_content_images(doc, npdf_bytes_view(contents.data, contents.size),
+                                contents.size, resources, &list, 0);
+  npdf_decoded_stream_destroy(&contents);
 
   /* strip images that failed to decode (they hold no pixels) */
   uint32_t keep = 0;

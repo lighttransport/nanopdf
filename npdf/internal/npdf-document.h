@@ -235,6 +235,13 @@ int npdf_document_decode_stream(npdf_document *doc,
                                 uint32_t obj_num,
                                 uint16_t gen,
                                 npdf_decoded_stream *out);
+/* Decode a page's /Contents. An array of streams is one program that may be
+ * split between any two tokens (ISO 32000-1 7.8.2), so the parts are joined,
+ * with a line break between them. `failed`, if given, counts unreadable
+ * parts. Returns 0 when there is nothing to run. */
+int npdf_page_decode_contents(npdf_document *doc, const npdf_value *page_dict,
+                              npdf_decoded_stream *out,
+                              uint32_t *_Nullable failed);
 /* As above, but permit DCTDecode to use 1/2, 1/4, or 1/8 native JPEG
  * reduction. Decoded JPEG dimensions/channels are returned when present. */
 int npdf_document_decode_stream_reduced_dct(
