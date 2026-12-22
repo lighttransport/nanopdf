@@ -3,8 +3,8 @@
  * incremental update (C11 port of the core of src/form-manipulation.cc).
  *
  * Filling sets the terminal field's /V and the form's /NeedAppearances true,
- * so viewers regenerate the widget appearances; it does not synthesize /AP
- * streams. Text (/Tx) and choice (/Ch) fields take a text value; button
+ * so viewers regenerate the widget appearances (npdf-render does, see
+ * npdf-annot-appearance.h); it does not write /AP streams. Text (/Tx) and choice (/Ch) fields take a text value; button
  * (/Btn) fields take a state name ("Off" or an on-state) applied to /V and to
  * each widget's /AS.
  */
