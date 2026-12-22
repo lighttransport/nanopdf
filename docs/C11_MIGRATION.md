@@ -296,6 +296,12 @@ and FDF import/export is not ported. Test `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
 
+**Stroking (done):** `npdf/internal/npdf-stroke.{h,c}` turns lines into polygons
+(dashes, caps, joins, miter limit, pens under uneven matrices), gives rules and
+boxes whole pixels, and computes antialiased coverage by the nonzero rule. Lines
+are at least one pixel wide. Not yet: patterns as a stroke's color. Fills and
+clips still use the older, not antialiased, filler.
+
 **Inline images and Type 3 fonts on rendered pages (done):**
 `npdf_content_inline_image` (`npdf-content.c`) turns `BI`..`EI` into an image
 stream; `npdf-render.c` runs Type 3 glyphs as content streams. Image masks,

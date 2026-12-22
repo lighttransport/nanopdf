@@ -20,6 +20,7 @@
 #include "npdf-font.h"
 #include "npdf-function.h"
 #include "npdf-annot-appearance.h"
+#include "npdf-stroke.h"
 #include "npdf-safemath.h"
 #include "npdf-sfnt.h"
 #include "npdf-type1.h"
@@ -123,7 +124,7 @@ typedef struct {
   double a, b, c, d, e, f; /* current transformation matrix */
   double fill_r, fill_g, fill_b;
   double stroke_r, stroke_g, stroke_b;
-  double line_width;
+  npdf_pen pen; /* its matrix is set when stroking */
   double font_size, text_spacing, text_word, text_hscale, text_leading,
       text_rise;
   int text_render; /* Tr; only the invisible modes 3 and 7 are honored */
@@ -152,7 +153,8 @@ __unsafe static void npdf_gstate_default(npdf_gstate* g) {
   g->d = 1;
   g->fill_r = g->fill_g = g->fill_b = 0; /* black fill */
   g->stroke_r = g->stroke_g = g->stroke_b = 0;
-  g->line_width = 1.0;
+  g->pen.width = 1.0;
+  g->pen.miter_limit = 10.0;
   g->fill_opacity = 1.0;
   g->stroke_opacity = 1.0;
   g->group_opacity = 1.0;
@@ -337,10 +339,6 @@ static void npdf_view_map(const npdf_view* v, double ux, double uy, double* dx,
 /* ------------------------------------------------------------------ */
 /* path                                                                 */
 /* ------------------------------------------------------------------ */
-
-typedef struct {
-  double x, y;
-} npdf_pt;
 
 /* A subpath: polyline of device-space points. */
 typedef struct {
@@ -833,81 +831,6 @@ static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask, npdf
     }
   }
   return 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* stroke (thick line segments)                                        */
-/* ------------------------------------------------------------------ */
-
-static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask,
-                             const npdf_path* path, double width, uint8_t r,
-                             uint8_t g, uint8_t b, int mode, double opacity) {
-  const uint8_t *_Nullable __bidi_indexable _clip = npdf_clip_pixels(clip_mask);
-  uint8_t *_Nullable __bidi_indexable fbp = npdf_fb_pixels(fb);
-  if (!fbp) return;
-  if (width < 0.5) width = 0.5;
-  double hw = width / 2.0;
-  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
-  if (!items) return;
-  for (size_t si = 0; si < path->count; ++si) {
-    const npdf_subpath* sp = &items[si];
-    npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
-    if (!pts) continue;
-    size_t n = sp->count;
-    for (size_t i = 0; i + 1 < n; ++i) {
-      double x0 = pts[i].x, y0 = pts[i].y;
-      double x1 = pts[i + 1].x, y1 = pts[i + 1].y;
-      double dx = x1 - x0, dy = y1 - y0;
-      double len = sqrt(dx * dx + dy * dy);
-      if (!isfinite(len) || len < 1e-6) continue;
-      double nx = -dy / len * hw, ny = dx / len * hw;
-      /* bounding box of the segment's quad, clamped before converting: device
-       * coordinates can be far outside the range of int */
-      double bx0 = fmin(fmin(x0 + nx, x0 - nx), fmin(x1 + nx, x1 - nx));
-      double bx1 = fmax(fmax(x0 + nx, x0 - nx), fmax(x1 + nx, x1 - nx));
-      double by0 = fmin(fmin(y0 + ny, y0 - ny), fmin(y1 + ny, y1 - ny));
-      double by1 = fmax(fmax(y0 + ny, y0 - ny), fmax(y1 + ny, y1 - ny));
-      double wmax = (double)fb->w, hmax = (double)fb->h;
-      if (!(bx1 >= 0 && by1 >= 0 && bx0 < wmax && by0 < hmax)) continue;
-      int minx = (int)floor(fmax(bx0, 0.0)), miny = (int)floor(fmax(by0, 0.0));
-      int maxx = (int)floor(fmin(bx1, wmax - 1));
-      int maxy = (int)floor(fmin(by1, hmax - 1));
-      /* point-in-quad test for each pixel in the bbox */
-      for (int py = miny; py <= maxy; ++py) {
-        for (int px = minx; px <= maxx; ++px) {
-          double px_ = (double)px, py_ = (double)py;
-          /* distance from point to line segment */
-          double t = ((px_ - x0) * dx + (py_ - y0) * dy) / (len * len);
-          if (t < 0) t = 0;
-          if (t > 1) t = 1;
-          double cx = x0 + t * dx, cy = y0 + t * dy;
-          double ddx = px_ - cx, ddy = py_ - cy;
-          if (ddx * ddx + ddy * ddy <= hw * hw) {
-            size_t mi = (size_t)py * fb->w + (size_t)px;
-            if (_clip && !_clip[mi]) continue;
-            size_t off = mi * fb->channels;
-            if (opacity >= 1.0) {
-              npdf_blend_rgb(r, g, b, fbp[off],
-                             fbp[off + 1], fbp[off + 2], mode,
-                             &fbp[off], &fbp[off + 1],
-                             &fbp[off + 2]);
-            } else {
-              uint8_t v0, v1, v2;
-        npdf_blend_rgb(r, g, b, fbp[off],
-                       fbp[off + 1], fbp[off + 2], mode,
-                       &v0, &v1, &v2);
-              fbp[off] =
-                  (uint8_t)(opacity * v0 + (1 - opacity) * fbp[off] + .5);
-              fbp[off + 1] =
-                  (uint8_t)(opacity * v1 + (1 - opacity) * fbp[off + 1] + .5);
-              fbp[off + 2] =
-                  (uint8_t)(opacity * v2 + (1 - opacity) * fbp[off + 2] + .5);
-            }
-          }
-        }
-      }
-    }
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3569,11 +3492,42 @@ __unsafe static const npdf_value* npdf_render_xobject_dict_get(npdf_renderer* r,
 }
 
 static void npdf_render_apply_clip(npdf_renderer* r, int even_odd);
-static double npdf_device_line_width(const npdf_renderer* r) {
-  double scale = sqrt((r->gs.a * r->gs.a + r->gs.b * r->gs.b +
-                       r->gs.c * r->gs.c + r->gs.d * r->gs.d) *
-                      .5);
-  return r->gs.line_width * scale * r->view.scale;
+/* Stroke the current path, and leave it in place. */
+static void npdf_render_stroke(npdf_renderer* r) {
+  npdf_outline outline = {0};
+  npdf_pen pen = r->gs.pen;
+  const double k = r->view.scale;
+  pen.m[0] = k * r->gs.a;
+  pen.m[1] = -k * r->gs.b;
+  pen.m[2] = k * r->gs.c;
+  pen.m[3] = -k * r->gs.d;
+  outline.w = r->fb.w;
+  outline.h = r->fb.h;
+  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(&r->path);
+  for (size_t i = 0; items && i < r->path.count; ++i) {
+    const npdf_subpath* sp = &items[i];
+    const npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
+    if (pts) npdf_outline_stroke(&outline, pts, sp->count, sp->closed, &pen);
+  }
+  const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.stroke_r) * 255),
+                            (uint8_t)(clamp01(r->gs.stroke_g) * 255),
+                            (uint8_t)(clamp01(r->gs.stroke_b) * 255)};
+  const double opacity = r->gs.stroke_opacity * r->gs.group_opacity;
+  int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+  if (npdf_outline_begin(&outline, &y0, &y1)) {
+    for (int y = y0; y < y1; ++y) {
+      if (!npdf_outline_row(&outline, y, &x0, &x1)) continue;
+      for (int x = x0; x < x1; ++x) {
+        const double *_Nullable __bidi_indexable coverage = outline.coverage;
+        const uint8_t *_Nullable __bidi_indexable clip =
+            npdf_clip_pixels(r->clip_mask);
+        size_t pixel = (size_t)y * r->fb.w + (size_t)x;
+        if (!coverage || coverage[x] <= 0 || (clip && !clip[pixel])) continue;
+        npdf_render_put(r, pixel, color, opacity * coverage[x]);
+      }
+    }
+  }
+  npdf_outline_destroy(&outline);
 }
 static void npdf_render_resolve_font(npdf_renderer*, const npdf_value*,
                                      const char*);
@@ -4991,15 +4945,10 @@ static void npdf_fill_and_stroke(npdf_renderer* r, int even_odd) {
   uint8_t fr = (uint8_t)(clamp01(r->gs.fill_r) * 255);
   uint8_t fg = (uint8_t)(clamp01(r->gs.fill_g) * 255);
   uint8_t fb_ = (uint8_t)(clamp01(r->gs.fill_b) * 255);
-  uint8_t sr = (uint8_t)(clamp01(r->gs.stroke_r) * 255);
-  uint8_t sg = (uint8_t)(clamp01(r->gs.stroke_g) * 255);
-  uint8_t sb = (uint8_t)(clamp01(r->gs.stroke_b) * 255);
   npdf_fill_path(&r->fb, r->clip_mask, &r->path, fr, fg, fb_,
                  r->gs.blend_mode, even_odd,
                  r->gs.fill_opacity * r->gs.group_opacity);
-  npdf_stroke_path(&r->fb, r->clip_mask, &r->path,
-                   npdf_device_line_width(r), sr, sg, sb, r->gs.blend_mode,
-                   r->gs.stroke_opacity * r->gs.group_opacity);
+  npdf_render_stroke(r);
   npdf_path_clear(&r->path);
 }
 
@@ -5024,6 +4973,46 @@ __unsafe static void npdf_render_apply_clip(npdf_renderer* r, int even_odd) {
   r->clip_mask = next;
 }
 
+/* Operand of J and j, 0 to 2. */
+static int npdf_line_style(double v) { return v == 1 ? 1 : v == 2 ? 2 : 0; }
+
+static int npdf_dict_real(const npdf_value* dict, const char* __null_terminated key,
+                          double* out) {
+  const npdf_value* v = npdf_value_dict_get_const(dict, key);
+  if (!v || v->kind != NPDF_VALUE_NUMBER) return 0;
+  *out = npdf_value_as_real(v);
+  return 1;
+}
+
+/* Apply a graphics state parameter dictionary (gs operator). */
+static void npdf_render_ext_gstate(npdf_renderer* r, const npdf_value* dict) {
+  double v = 0;
+  if (dict->kind != NPDF_VALUE_DICT) return;
+  const npdf_value* bm = npdf_value_dict_get_const(dict, "BM");
+  if (bm) r->gs.blend_mode = npdf_blend_mode_from_value(bm);
+  if (npdf_dict_real(dict, "ca", &v)) r->gs.fill_opacity = clamp01(v);
+  if (npdf_dict_real(dict, "CA", &v)) r->gs.stroke_opacity = clamp01(v);
+  if (npdf_dict_real(dict, "LW", &v)) r->gs.pen.width = v;
+  if (npdf_dict_real(dict, "LC", &v)) r->gs.pen.cap = npdf_line_style(v);
+  if (npdf_dict_real(dict, "LJ", &v)) r->gs.pen.join = npdf_line_style(v);
+  if (npdf_dict_real(dict, "ML", &v)) r->gs.pen.miter_limit = v;
+  const npdf_value* d = npdf_value_dict_get_const(dict, "D"); /* [[...] phase] */
+  if (d && d->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(d) == 2) {
+    const npdf_value* lengths = npdf_value_array_get_const(d, 0);
+    const npdf_value* phase = npdf_value_array_get_const(d, 1);
+    if (lengths && lengths->kind == NPDF_VALUE_ARRAY && phase) {
+      double dash[NPDF_DASH_MAX + 1];
+      size_t n = 0;
+      for (size_t i = 0;
+           i < npdf_value_array_length(lengths) && i < NPDF_DASH_MAX + 1; ++i) {
+        const npdf_value* item = npdf_value_array_get_const(lengths, i);
+        dash[n++] = item ? npdf_value_as_real(item) : 0;
+      }
+      npdf_pen_set_dash(&r->gs.pen, dash, n, npdf_value_as_real(phase));
+    }
+  }
+}
+
 static int npdf_op_sets_color(const npdf_content_token* tok) {
   static const char* const _Static ops[] = {"g",  "G",  "k",  "K",   "rg",  "RG", "cs",
                                             "CS", "sc", "SC", "scn", "SCN", "sh"};
@@ -5046,6 +5035,8 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
   double args[8];
   int arg_count = 0;
   char pending_xobj[64] = "";
+  double dash[NPDF_DASH_MAX + 1];
+  size_t dash_count = 0;
   double pen_x = 0, pen_y = 0;
   int in_text = 0;
   double tlm_x = 0, tlm_y = 0;
@@ -5115,6 +5106,9 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
         }
       } else {
         p = save;
+        dash_count = 0; /* perhaps the pattern of a d operator */
+        for (size_t i = 0; i < tok.elem_count && i < NPDF_DASH_MAX + 1; ++i)
+          dash[dash_count++] = npdf_ctok_elements(&tok)[i].number;
       }
       arg_count = 0;
       npdf_content_token_destroy(&op);
@@ -5312,26 +5306,14 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             break;
           case 'S':
             if (r->path.count > 0) {
-              npdf_stroke_path(&r->fb, r->clip_mask, &r->path,
-                               npdf_device_line_width(r),
-                               (uint8_t)(clamp01(r->gs.stroke_r) * 255),
-                               (uint8_t)(clamp01(r->gs.stroke_g) * 255),
-                               (uint8_t)(clamp01(r->gs.stroke_b) * 255),
-                               r->gs.blend_mode,
-                               r->gs.stroke_opacity * r->gs.group_opacity);
+              npdf_render_stroke(r);
               npdf_path_clear(&r->path);
             }
             break;
           case 's':
             if (r->path.count > 0 && r->path.has_cur) {
               npdf_path_items(&r->path)[r->path.count - 1].closed = 1;
-              npdf_stroke_path(&r->fb, r->clip_mask, &r->path,
-                               npdf_device_line_width(r),
-                               (uint8_t)(clamp01(r->gs.stroke_r) * 255),
-                               (uint8_t)(clamp01(r->gs.stroke_g) * 255),
-                               (uint8_t)(clamp01(r->gs.stroke_b) * 255),
-                               r->gs.blend_mode,
-                               r->gs.stroke_opacity * r->gs.group_opacity);
+              npdf_render_stroke(r);
               npdf_path_clear(&r->path);
             }
             break;
@@ -5379,7 +5361,20 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             }
             break;
           case 'w':
-            if (arg_count >= 1) r->gs.line_width = args[0];
+            if (arg_count >= 1) r->gs.pen.width = args[0];
+            break;
+          case 'J':
+            if (arg_count >= 1) r->gs.pen.cap = npdf_line_style(args[0]);
+            break;
+          case 'j':
+            if (arg_count >= 1) r->gs.pen.join = npdf_line_style(args[0]);
+            break;
+          case 'M':
+            if (arg_count >= 1) r->gs.pen.miter_limit = args[0];
+            break;
+          case 'd':
+            npdf_pen_set_dash(&r->gs.pen, dash, dash_count,
+                              arg_count >= 1 ? args[0] : 0);
             break;
           default:
             break;
@@ -5537,42 +5532,10 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
               npdf_document_load_object(
                   r->doc, gs_dict->ref.object_number,
                   gs_dict->ref.generation, &ro);
-              if (ro.success) {
-                const npdf_value* bm = npdf_value_dict_get_const(&ro.value, "BM");
-                if (bm) r->gs.blend_mode = npdf_blend_mode_from_value(bm);
-                const npdf_value* ca_v = npdf_value_dict_get_const(&ro.value, "ca");
-                if (ca_v && ca_v->kind == NPDF_VALUE_NUMBER) {
-                  double v = npdf_value_as_real(ca_v);
-                  if (v < 0) v = 0;
-                  if (v > 1) v = 1;
-                  r->gs.fill_opacity = v;
-                }
-                const npdf_value* CA_v = npdf_value_dict_get_const(&ro.value, "CA");
-                if (CA_v && CA_v->kind == NPDF_VALUE_NUMBER) {
-                  double v = npdf_value_as_real(CA_v);
-                  if (v < 0) v = 0;
-                  if (v > 1) v = 1;
-                  r->gs.stroke_opacity = v;
-                }
-              }
+              if (ro.success) npdf_render_ext_gstate(r, &ro.value);
               npdf_resolved_object_destroy(&ro);
             } else if (gs_dict->kind == NPDF_VALUE_DICT) {
-              const npdf_value* bm = npdf_value_dict_get_const(gs_dict, "BM");
-                if (bm) r->gs.blend_mode = npdf_blend_mode_from_value(bm);
-              const npdf_value* ca_v = npdf_value_dict_get_const(gs_dict, "ca");
-              if (ca_v && ca_v->kind == NPDF_VALUE_NUMBER) {
-                double v = npdf_value_as_real(ca_v);
-                if (v < 0) v = 0;
-                if (v > 1) v = 1;
-                r->gs.fill_opacity = v;
-              }
-              const npdf_value* CA_v = npdf_value_dict_get_const(gs_dict, "CA");
-              if (CA_v && CA_v->kind == NPDF_VALUE_NUMBER) {
-                double v = npdf_value_as_real(CA_v);
-                if (v < 0) v = 0;
-                if (v > 1) v = 1;
-                r->gs.stroke_opacity = v;
-              }
+              npdf_render_ext_gstate(r, gs_dict);
             }
           }
         }
