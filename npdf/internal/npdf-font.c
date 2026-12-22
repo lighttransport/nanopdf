@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "npdf-font.h"
+#include "npdf-encodings.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -301,6 +302,48 @@ __unsafe void npdf_font_destroy(npdf_font* f) {
   npdf_value_destroy(&f->widths);
   npdf_memset_bytes(f, 0, sizeof(*f));
 }
+/* Base encoding of a simple font: `name` is /Encoding or its /BaseEncoding. */
+static void base_encoding(npdf_font* f, const char *_Nullable __null_terminated name,
+                          int embedded) {
+  const npdf_value* bf = npdf_value_dict_get_const(&f->dictionary, "BaseFont");
+  const npdf_value* sub = npdf_value_dict_get_const(&f->dictionary, "Subtype");
+  const uint16_t *_Nullable __bidi_indexable own = NULL;
+  const char *_Nullable __null_terminated base = NULL;
+  const char *_Nullable __null_terminated kind = NULL;
+  __unsafe {
+    if (bf && bf->kind == NPDF_VALUE_NAME) base = bf->name;
+    if (sub && sub->kind == NPDF_VALUE_NAME) kind = sub->name;
+  }
+  if (base) {
+    const char *_Nullable __null_terminated plus = strchr(base, '+');
+    if (plus) base = plus + 1;
+    if (!strcmp(base, "Symbol") || !strcmp(base, "SymbolMT"))
+      own = npdf_enc_symbol;
+    else if (!strcmp(base, "ZapfDingbats"))
+      own = npdf_enc_zapf_dingbats;
+  }
+  if (own) { /* these fonts keep their built-in encoding */
+    for (int i = 32; i < 256; i++) {
+      uint16_t u = own[i - 32];
+      f->encoding[i] = u ? u : 0xfffd;
+    }
+    return;
+  }
+  int type1 = kind && !strcmp(kind, "Type1");
+  if (name && !strcmp(name, "MacRomanEncoding")) {
+    for (int i = 128; i < 256; i++)
+      f->encoding[i] = npdf_enc_mac_roman_high[i - 128];
+  } else if ((name && !strcmp(name, "StandardEncoding")) ||
+             (!name && type1 && !embedded)) {
+    f->encoding[0x27] = 0x2019;
+    f->encoding[0x60] = 0x2018;
+    for (int i = 128; i < 256; i++) {
+      uint16_t u = npdf_enc_standard_high[i - 128];
+      f->encoding[i] = u ? u : 0xfffd;
+    }
+  }
+}
+
 __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* name, npdf_font* f) {
   npdf_memset_bytes(f, 0, sizeof(*f));
@@ -381,7 +424,14 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     size_t n = strlen(encoding);
     const char *__bidi_indexable ev = __null_terminated_to_indexable(encoding);
     f->vertical = n >= 2 && ev[n - 2] == '-' && ev[n - 1] == 'V';
+    f->code_is_unicode = f->composite && !strncmp(encoding, "Uni", 3) &&
+                         (strstr(encoding, "UCS2") || strstr(encoding, "UTF16"));
   }
+  if (!f->composite)
+    base_encoding(f, encoding,
+                  npdf_value_dict_get_const(&desc, "FontFile") ||
+                      npdf_value_dict_get_const(&desc, "FontFile2") ||
+                      npdf_value_dict_get_const(&desc, "FontFile3"));
   if (!f->composite &&
       (enc.kind == NPDF_VALUE_NULL || enc.kind == NPDF_VALUE_UNDEFINED))
     builtin_type1_encoding(doc, &desc, f);
@@ -464,7 +514,8 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
   }
   *code = be(s, len);
   uint32_t cp = f->composite ? 0xfffd : f->encoding[*code & 255];
-  if (f->map_count && (f->composite || !f->encoding_known[*code & 255]))
+  if (f->code_is_unicode && !(*code >= 0xd800 && *code <= 0xdfff)) cp = *code;
+  if (f->map_count && !f->code_is_unicode && (f->composite || !f->encoding_known[*code & 255]))
     cp = 0xfffd;
   *unmapped = cp == 0xfffd || cp == 0;
   size_t z = npdf_utf8_encode(cp ? cp : 0xfffd, scratch);

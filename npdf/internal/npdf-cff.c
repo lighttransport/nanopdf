@@ -431,6 +431,59 @@ __unsafe int npdf_cff_parse(const uint8_t *__counted_by(size) data, size_t size,
 /* glyph name -> Unicode                                               */
 /* ------------------------------------------------------------------ */
 
+size_t npdf_cff_cid_to_gid(const uint8_t *__counted_by(size) data, size_t size,
+                           const npdf_cff_info *info,
+                           uint8_t *_Nullable __counted_by_or_null(map_size) map,
+                           size_t map_size) {
+  size_t start = info->charset_offset;
+  if (!info->is_cid || start <= 2 || start >= size) return 0;
+  uint8_t format = data[start];
+  if (format > 2) return 0;
+  uint32_t max_cid = 0;
+  /* First pass finds the largest CID, the second fills the table. */
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t need = ((size_t)max_cid + 1) * 2;
+    if (pass == 1) {
+      if (!map || map_size < need) return need;
+      npdf_memset_bytes(map, 0, need);
+    }
+    size_t pos = start + 1;
+    uint32_t gid = 1, glyphs = info->num_glyphs > 0 ? (uint32_t)info->num_glyphs : 0;
+    size_t record = format == 0 ? 2 : format == 1 ? 3 : 4;
+    while (gid < glyphs && pos + record <= size) {
+      uint32_t cid = rd_u16(data + pos);
+      uint32_t left = format == 0 ? 0 : format == 1 ? data[pos + 2]
+                                                    : rd_u16(data + pos + 2);
+      pos += record;
+      for (uint32_t i = 0; i <= left && gid < glyphs; ++i, ++gid) {
+        if (cid + i > 0xffff) continue;
+        if (pass == 0) {
+          if (cid + i > max_cid) max_cid = cid + i;
+        } else if (map) {
+          map[(size_t)(cid + i) * 2] = (uint8_t)(gid >> 8);
+          map[(size_t)(cid + i) * 2 + 1] = (uint8_t)gid;
+        }
+      }
+    }
+  }
+  return ((size_t)max_cid + 1) * 2;
+}
+
+size_t npdf_cff_find_in_sfnt(const uint8_t *__counted_by(size) data, size_t size,
+                             size_t *offset) {
+  if (size < 12 || rd_u32(data) != 0x4f54544fu /* OTTO */) return 0;
+  size_t tables = rd_u16(data + 4);
+  for (size_t i = 0; i < tables && 12 + (i + 1) * 16 <= size; ++i) {
+    const uint8_t *__bidi_indexable rec = data + 12 + i * 16;
+    if (rd_u32(rec) != 0x43464620u /* 'CFF ' */) continue;
+    size_t off = rd_u32(rec + 8), len = rd_u32(rec + 12);
+    if (off > size || len > size - off) return 0;
+    *offset = off;
+    return len;
+  }
+  return 0;
+}
+
 uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated name) {
   const char *__bidi_indexable namev = __null_terminated_to_indexable(name);
   if (!name || !namev[0]) return 0;

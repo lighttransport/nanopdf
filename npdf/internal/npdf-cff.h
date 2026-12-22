@@ -53,6 +53,18 @@ int npdf_cff_is_raw_cff(const uint8_t *__counted_by(size) data, size_t size);
 /* Parse raw CFF. Returns 1 on success; fills `info`. Caller must destroy. */
 int npdf_cff_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cff_info *info);
 
+/* Build a big-endian CID->GID table (the /CIDToGIDMap format) from the charset
+ * of a CID-keyed CFF font. Returns the table's size in bytes, 0 if the font
+ * has no usable charset; writes it only when `map_size` is large enough. */
+size_t npdf_cff_cid_to_gid(const uint8_t *__counted_by(size) data, size_t size,
+                           const npdf_cff_info *info,
+                           uint8_t *_Nullable __counted_by_or_null(map_size) map,
+                           size_t map_size);
+
+/* Locate the 'CFF ' table of an OpenType font. Returns its length, or 0. */
+size_t npdf_cff_find_in_sfnt(const uint8_t *__counted_by(size) data, size_t size,
+                             size_t *offset);
+
 /* Map a glyph name (AGL or uniXXXX / G<hex>) to a Unicode code point. */
 uint32_t npdf_cff_glyph_name_to_unicode(const char *name);
 

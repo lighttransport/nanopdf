@@ -366,6 +366,16 @@ EMSCRIPTEN_KEEPALIVE int nanopdf_load_pdf_owned(uint8_t* _Nullable _Owned data, 
   }
 }
 
+#ifndef NPDF_NO_RENDER
+/* Register a substitute font for the loaded document, before rendering it:
+ * there are no font files here. `face` is an npdf_fallback_face. */
+EMSCRIPTEN_KEEPALIVE int nanopdf_set_fallback_font(
+    int face, const uint8_t* __counted_by(size) data, size_t size) {
+  npdf_document *doc = state_document();
+  return doc ? npdf_fallback_font_set(doc, face, data, size) : 0;
+}
+#endif
+
 EMSCRIPTEN_KEEPALIVE int nanopdf_get_page_count(void) {
   npdf_document *doc = state_document();
   return doc ? (int)npdf_document_page_count(doc) : 0;

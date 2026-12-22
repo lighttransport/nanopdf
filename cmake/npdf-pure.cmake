@@ -120,6 +120,15 @@ npdf_configure_c(nanopdf-c)
 if(NPDF_VENDORED_LINK_LIBS)
   target_link_libraries(nanopdf-c PUBLIC ${NPDF_VENDORED_LINK_LIBS})
 endif()
+# Substitute fonts for text that is not embedded (npdf-fallback-font.h).
+if(EMSCRIPTEN)
+  set(NANOPDF_FONT_DIR "" CACHE PATH "Default fallback font directory (empty: none)")
+else()
+  set(NANOPDF_FONT_DIR "${PROJECT_SOURCE_DIR}/fonts" CACHE PATH
+    "Default fallback font directory (empty: none)")
+endif()
+set_source_files_properties(npdf/internal/npdf-fallback-font.c PROPERTIES
+  COMPILE_DEFINITIONS "NPDF_DEFAULT_FONT_DIR=\"${NANOPDF_FONT_DIR}\"")
 if(EMSCRIPTEN)
   # Keep the pixel loops optimized for throughput without forcing the reader
   # and Unicode/layout code to carry the O2/O3 size cost.
@@ -152,7 +161,7 @@ else()
   install(FILES npdf/npdf.h npdf/npdf-rag.h DESTINATION include/nanopdf)
   install(DIRECTORY npdf/internal/ DESTINATION include/nanopdf/internal FILES_MATCHING PATTERN "*.h")
   if(NANOPDF_BUILD_TESTS)
-    foreach(test IN ITEMS core vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write flate)
+    foreach(test IN ITEMS core vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write flate fallback_font)
       add_executable(nanopdf_c11_${test} tests/c/test_nanopdf_${test}.c)
       target_link_libraries(nanopdf_c11_${test} PRIVATE nanopdf-c)
       target_include_directories(nanopdf_c11_${test} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal ${PROJECT_SOURCE_DIR}/src/third_party)
