@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * fuzz_sfnt.c — libFuzzer harness for the checks in front of stb_truetype:
- * an embedded TrueType font, as given and with a synthesized cmap, is loaded
+ * an embedded TrueType or CFF font, as given and with a synthesized cmap, is loaded
  * and its first glyphs are drawn the way the renderer does it.
  */
 #include <stdint.h>
@@ -16,9 +16,8 @@ __unsafe static void draw_glyphs(uint8_t *__counted_by(size) data, size_t size) 
   if (!npdf_sfnt_prepare(data, size) ||
       !stbtt_InitFont(&font,
                       __unsafe_forge_null_terminated(const unsigned char *, data),
-                      0) ||
-      !font.glyf)
-    return; /* CFF outlines are not covered by the checks */
+                      0))
+    return;
   for (int glyph = 0; glyph < font.numGlyphs && glyph < 40; ++glyph) {
     int advance, bearing, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     stbtt_GetGlyphHMetrics(&font, glyph, &advance, &bearing);

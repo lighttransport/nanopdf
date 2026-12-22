@@ -4,7 +4,6 @@
  * stb_truetype trusts font data, and fonts in a PDF are untrusted: call
  * npdf_sfnt_prepare before stbtt_InitFont and npdf_sfnt_glyph_ok before drawing
  * a glyph, and use npdf_sfnt_glyph_index instead of stbtt_FindGlyphIndex.
- * CFF outlines are not covered.
  */
 #ifndef NPDF_SFNT_H_
 #define NPDF_SFNT_H_
@@ -41,7 +40,9 @@ int npdf_sfnt_prepare(uint8_t *__counted_by(size) data, size_t size);
 int npdf_sfnt_glyph_index(const uint8_t *__counted_by(size) data, size_t size,
                           uint32_t code);
 
-/* Whether a TrueType outline, with its components, stays inside the data. */
+/* Whether stb_truetype can draw the glyph: a TrueType outline, with its
+ * components, or a CFF charstring, with its subroutines, stays inside the data
+ * and is of reasonable length. */
 int npdf_sfnt_glyph_ok(const uint8_t *__counted_by(size) data, size_t size,
                        int glyph);
 

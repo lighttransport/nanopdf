@@ -4369,6 +4369,8 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
             r->font_data = wrapped;
             r->font_data_size = wrapped_size;
             if (wrapped && wrapped_size > 4 &&
+                npdf_sfnt_prepare(npdf_mut_bytes_view(wrapped, wrapped_size),
+                                  wrapped_size) &&
                 npdf_stbtt_init_font(&r->font_info, wrapped, 0)) {
               r->font_valid = 1;
               r->font_is_cid = is_cid_cff ? 2 : 0;
