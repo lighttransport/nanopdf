@@ -32,7 +32,7 @@ set(NPDF_RASTER_SOURCES_OWNED
   npdf/internal/npdf-image.c npdf/internal/npdf-dct.c npdf/internal/npdf-jpeg.c
   npdf/internal/npdf-color.c
   npdf/internal/npdf-function.c npdf/internal/npdf-type1.c
-  npdf/internal/npdf-render.c
+  npdf/internal/npdf-render.c npdf/internal/npdf-sfnt.c
   # Instantiates stb_truetype (legacy-pragma header). Builds under safecc as
   # long as stbtt__buf::data stays unannotated: a __counted_by on it crashes
   # Safe C 0.5.25 (issues/safe-c/001, local draft).
