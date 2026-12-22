@@ -10,14 +10,28 @@
 #include <string.h>
 
 #include "npdf-document.h"
+#include "npdf-flate.h"
+#include "npdf-font-subset.h"
 #include "npdf-safemath.h"
-#include "stb_truetype.h"
-__unsafe static int npdf_stbtt_init_font(stbtt_fontinfo *info,
-                                         const void *data, int offset) {
-  return stbtt_InitFont(
-      info, __unsafe_forge_null_terminated(const unsigned char *, data),
-      offset);
-}
+#include "npdf-text-util.h"
+
+/* A character used with a Unicode font; its place in the list is its code. */
+typedef struct {
+  uint32_t unicode;
+  uint16_t glyph;
+} npdf_writer_glyph;
+
+typedef struct {
+  char *_Nullable _Owned __null_terminated name;
+  size_t size;
+  uint8_t *_Nullable _Owned __counted_by_or_null(size) data;
+  npdf_font_metrics metrics;
+  int unicode; /* from npdf_writer_add_unicode_font */
+  size_t glyph_count, glyph_cap;
+  npdf_writer_glyph *_Nullable _Owned __counted_by_or_null(glyph_cap) glyphs;
+  size_t slot_count; /* a power of two */
+  uint16_t *_Nullable _Owned __counted_by_or_null(slot_count) slots; /* hash: character to code */
+} npdf_writer_font;
 
 typedef struct {
   double width, height;
@@ -44,9 +58,7 @@ struct npdf_writer {
   npdf_writer_page *_Nullable _Owned _Unchecked pages;
   size_t page_count;
   size_t page_cap;
-  char *_Nullable _Owned *_Nullable _Owned font_names;
-  uint8_t *_Nullable _Owned *_Nullable _Owned font_data;
-  size_t *_Nullable _Owned _Unchecked font_sizes;
+  npdf_writer_font *_Nullable _Owned _Unchecked fonts;
   size_t font_count;
   size_t font_cap;
   char *_Nullable _Owned __null_terminated title;
@@ -83,56 +95,21 @@ __unsafe static npdf_writer_object *__bidi_indexable npdf_w_objects(npdf_writer 
 __unsafe static npdf_writer_page *__bidi_indexable npdf_w_pages(npdf_writer *w) {
   return NPDF_VIEW(npdf_writer_page *, w->pages, w->page_cap ? w->page_cap : 1);
 }
-__unsafe static char *_Nullable npdf_w_font_name_at(npdf_writer *w, size_t i) {
-  char *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(char *_Nullable *, w->font_names,
-                                    w->font_cap ? w->font_cap : 1);
-  return arr[i];
-}
-__unsafe static char *_Nullable _Unchecked npdf_w_take_font_name(
-    npdf_writer *w, size_t i) {
-  char *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(char *_Nullable *, w->font_names,
-                                    w->font_cap ? w->font_cap : 1);
-  return _Take(arr[i]);
-}
-
-__unsafe static uint8_t *_Nullable _Unchecked npdf_w_take_font_data(
-    npdf_writer *w, size_t i) {
-  uint8_t *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(uint8_t *_Nullable *, w->font_data,
-                                    w->font_cap ? w->font_cap : 1);
-  return _Take(arr[i]);
-}
-
-__unsafe static void npdf_w_set_font_name(npdf_writer *w, size_t i,
-                                          char *_Nullable _Unchecked v) {
-  char *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(char *_Nullable *, w->font_names,
-                                    w->font_cap ? w->font_cap : 1);
-  arr[i] = v;
-}
-__unsafe static uint8_t *_Nullable npdf_w_font_data_at(npdf_writer *w, size_t i) {
-  uint8_t *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(uint8_t *_Nullable *, w->font_data,
-                                    w->font_cap ? w->font_cap : 1);
-  return arr[i];
-}
-__unsafe static void npdf_w_set_font_data(npdf_writer *w, size_t i,
-                                          uint8_t *_Nullable _Unchecked v) {
-  uint8_t *_Nullable *__bidi_indexable arr =
-      NPDF_VIEW(uint8_t *_Nullable *, w->font_data,
-                                    w->font_cap ? w->font_cap : 1);
-  arr[i] = v;
-}
-__unsafe static size_t *__bidi_indexable npdf_w_font_sizes(npdf_writer *w) {
-  return NPDF_VIEW(size_t *, w->font_sizes, w->font_cap ? w->font_cap : 1);
+__unsafe static npdf_writer_font *__bidi_indexable npdf_w_fonts(npdf_writer *w) {
+  return NPDF_VIEW(npdf_writer_font *, w->fonts, w->font_cap ? w->font_cap : 1);
 }
 __unsafe static uint32_t *__bidi_indexable npdf_w_kids(npdf_writer *w) {
   return NPDF_VIEW(uint32_t *, w->existing_kids, w->existing_kids_cap ? w->existing_kids_cap : 1);
 }
 __unsafe static uint16_t *__bidi_indexable npdf_w_kids_gen(npdf_writer *w) {
   return NPDF_VIEW(uint16_t *, w->existing_kids_gen, w->existing_kids_cap ? w->existing_kids_cap : 1);
+}
+
+static void w_font_clear(npdf_writer_font *f) {
+  free(_Take(f->name));
+  free(_Take(f->data));
+  free(_Take(f->glyphs));
+  free(_Take(f->slots));
 }
 
 npdf_writer *_Nullable _Owned npdf_writer_create(void) {
@@ -146,13 +123,8 @@ __unsafe void npdf_writer_destroy(npdf_writer *_Owned w) {
     free(npdf_w_pages(w)[i].content);
   }
   free(w->pages);
-  for (size_t i = 0; i < w->font_count; ++i) {
-    free(npdf_w_take_font_name(w, i));
-    free(npdf_w_take_font_data(w, i));
-  }
-  free(w->font_names);
-  free(w->font_data);
-  free(w->font_sizes);
+  for (size_t i = 0; i < w->font_count; ++i) w_font_clear(&npdf_w_fonts(w)[i]);
+  free(w->fonts);
   free(w->title);
   free(w->author);
   free(w->existing_pdf);
@@ -297,37 +269,180 @@ __unsafe static char *w_dup(const char *s) {
   return d;
 }
 
-__unsafe int npdf_writer_add_font(npdf_writer *w, const char *__null_terminated name,
-                         const uint8_t *__counted_by(font_size) font_data, size_t font_size) {
-  if (!w || !name || !font_data || font_size == 0) return 0;
-  if (w->font_count >= w->font_cap) {
-    size_t nc = w->font_cap ? w->font_cap * 2 : 2;
-    char **nn = (char **)realloc(w->font_names, nc * sizeof(char *));
-    uint8_t **nd = (uint8_t **)realloc(w->font_data, nc * sizeof(uint8_t *));
-    size_t *ns = (size_t *)realloc(w->font_sizes, nc * sizeof(size_t));
-    if (!nn || !nd || !ns) {
-      free(nn); free(nd); free(ns);
+/* Copy a font, giving it a Unicode cmap if it has none, and check it. */
+static int w_load_font(npdf_writer_font *f, const uint8_t *__counted_by(size) data,
+                       size_t size) {
+  uint8_t *_Owned _Nullable copy = (uint8_t *)malloc(size);
+  if (!copy) return 0;
+  npdf_memcpy_bytes(copy, data, size);
+  free(_Take(f->data));
+  f->size = size;
+  f->data = copy;
+  if (!f->data) return 0;
+  if (!npdf_sfnt_prepare(f->data, f->size)) {
+    npdf_sfnt_blob fixed = {0};
+    int ok = npdf_sfnt_add_cmap(data, size, &fixed) && fixed.data &&
+             npdf_sfnt_prepare(fixed.data, fixed.size);
+    if (!ok) {
+      free(_Take(fixed.data));
       return 0;
     }
-    w->font_names = nn;
-    w->font_data = nd;
-    w->font_sizes = ns;
+    uint8_t *_Owned _Nullable moved = _Take(fixed.data);
+    free(_Take(f->data));
+    f->size = fixed.size;
+    f->data = moved;
+  }
+  if (!f->data || !npdf_font_read_metrics(f->data, f->size, &f->metrics)) return 0;
+  /* Writing must not fail later, so try the subsetter now. */
+  static const uint16_t notdef[1] = {0};
+  npdf_sfnt_blob tried = {0};
+  int ok = npdf_font_can_subset(f->data, f->size, 0) &&
+           npdf_font_subset(f->data, f->size, notdef, NULL, 1, &tried);
+  free(_Take(tried.data));
+  return ok;
+}
+
+__unsafe static int w_add_font(npdf_writer *w, const char *__null_terminated name,
+                               const uint8_t *__counted_by(size) data, size_t size,
+                               int unicode) {
+  if (!w || !name || !data || size == 0 || w->font_count >= 100000) return 0;
+  if (w->font_count >= w->font_cap) {
+    size_t nc = w->font_cap ? w->font_cap * 2 : 2;
+    npdf_writer_font *grown =
+        (npdf_writer_font *)realloc(w->fonts, nc * sizeof(npdf_writer_font));
+    if (!grown) return 0;
+    w->fonts = grown;
     w->font_cap = nc;
   }
-  char *copy_name = (char *)malloc(strlen(name) + 1);
-  uint8_t *copy_data = (uint8_t *)malloc(font_size);
-  if (!copy_name || !copy_data) {
-    free(copy_name);
-    free(copy_data);
+  npdf_writer_font *f = &npdf_w_fonts(w)[w->font_count];
+  npdf_memset_bytes(f, 0, sizeof(*f));
+  f->unicode = unicode;
+  f->name = w_dup(name);
+  if (!f->name || !w_load_font(f, data, size)) {
+    w_font_clear(f);
     return 0;
   }
-  strcpy(copy_name, name);
-  npdf_memcpy_bytes(copy_data, font_data, font_size);
-  size_t idx = w->font_count++;
-  npdf_w_set_font_name(w, idx, copy_name);
-  npdf_w_set_font_data(w, idx, copy_data);
-  npdf_w_font_sizes(w)[idx] = font_size;
-  return (int)(idx + 1);
+  return (int)++w->font_count;
+}
+
+int npdf_writer_add_font(npdf_writer *w, const char *__null_terminated name,
+                         const uint8_t *__counted_by(font_size) font_data, size_t font_size) {
+  return w_add_font(w, name, font_data, font_size, 0);
+}
+
+int npdf_writer_add_unicode_font(npdf_writer *w, const char *__null_terminated name,
+                                 const uint8_t *__counted_by(font_size) font_data,
+                                 size_t font_size) {
+  return w_add_font(w, name, font_data, font_size, 1);
+}
+
+/* The next character of UTF-8 text, U+FFFD for a malformed one; 0 at the end. */
+static uint32_t w_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos) {
+  if (*pos >= n) return 0;
+  uint32_t c = s[(*pos)++];
+  if (c < 0x80) return c;
+  size_t more = c >= 0xf0 && c < 0xf5 ? 3 : c >= 0xe0 && c < 0xf0 ? 2
+                                        : c >= 0xc2 && c < 0xe0 ? 1 : 0;
+  if (!more) return 0xfffd;
+  uint32_t least = more == 3 ? 0x10000 : more == 2 ? 0x800 : 0x80;
+  c &= 0x3fu >> more;
+  for (size_t i = 0; i < more; ++i) {
+    if (*pos >= n || (s[*pos] & 0xc0) != 0x80) return 0xfffd;
+    c = c << 6 | (s[(*pos)++] & 0x3fu);
+  }
+  return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
+}
+
+/* Where the hash table has a character, or the free slot for it. */
+static size_t w_font_slot(const npdf_writer_font *f, uint32_t unicode) {
+  size_t at = unicode * 2654435761u >> 8;
+  for (;; ++at) {
+    at &= f->slot_count - 1;
+    if (!f->slots || !f->glyphs) return 0;
+    size_t code = f->slots[at];
+    if (!code || code >= f->glyph_cap || f->glyphs[code].unicode == unicode)
+      return at;
+  }
+}
+
+/* Keep room for one more character. Code 0 is .notdef, and the hash table stays
+ * at most half full. */
+static int w_font_grow(npdf_writer_font *f) {
+  if (f->glyphs && f->glyph_count < f->glyph_cap) return 1;
+  size_t cap = f->glyph_cap ? f->glyph_cap * 2 : 64;
+  if (cap > 65536) return 0;
+  npdf_writer_glyph *_Owned _Nullable glyphs =
+      (npdf_writer_glyph *)calloc(cap, sizeof(npdf_writer_glyph));
+  uint16_t *_Owned _Nullable slots = (uint16_t *)calloc(cap * 2, sizeof(uint16_t));
+  if (!glyphs || !slots) {
+    free(glyphs);
+    free(slots);
+    return 0;
+  }
+  if (f->glyphs)
+    for (size_t i = 0; i < f->glyph_count; ++i) glyphs[i] = f->glyphs[i];
+  free(_Take(f->glyphs));
+  free(_Take(f->slots));
+  f->glyph_cap = cap;
+  f->glyphs = glyphs;
+  f->slot_count = cap * 2;
+  f->slots = slots;
+  if (!f->glyph_count) f->glyph_count = 1;
+  for (size_t i = 1; i < f->glyph_count && f->glyphs; ++i) {
+    size_t at = w_font_slot(f, f->glyphs[i].unicode);
+    if (f->slots) f->slots[at] = (uint16_t)i;
+  }
+  return 1;
+}
+
+/* The code of a character, assigned at its first use; 0 without a glyph. */
+static uint32_t w_font_code(npdf_writer_font *f, uint32_t unicode) {
+  if (!f->data || !w_font_grow(f) || !f->slots || !f->glyphs) return 0;
+  size_t at = w_font_slot(f, unicode);
+  if (f->slots[at]) return f->slots[at];
+  int glyph = npdf_sfnt_glyph_index(f->data, f->size, unicode);
+  if (glyph <= 0 || f->glyph_count >= 65535 ||
+      !npdf_font_can_subset(f->data, f->size, (uint32_t)glyph))
+    return 0;
+  size_t code = f->glyph_count++;
+  f->glyphs[code].unicode = unicode;
+  f->glyphs[code].glyph = (uint16_t)glyph;
+  f->slots[at] = (uint16_t)code;
+  return (uint32_t)code;
+}
+
+char *_Nullable _Owned __null_terminated npdf_writer_font_text(
+    npdf_writer *w, int font, const char *__null_terminated utf8,
+    size_t *_Nullable missing) {
+  if (missing) *missing = 0;
+  if (!w || !utf8 || font < 1 || (size_t)font > w->font_count) return NULL;
+  npdf_writer_font *f = &npdf_w_fonts(w)[font - 1];
+  if (!f->unicode) return NULL;
+  size_t n = strlen(utf8), pos = 0;
+  const uint8_t *__bidi_indexable s = npdf_bytes_view(__null_terminated_to_indexable(utf8), n);
+  npdf_buffer b = {0};
+  npdf_buffer_puts(&b, "<");
+  while (pos < n) {
+    uint32_t code = w_font_code(f, w_utf8_next(s, n, &pos));
+    if (!code && missing) ++*missing;
+    npdf_buffer_printf(&b, "%04X", (unsigned)code);
+  }
+  npdf_buffer_puts(&b, ">");
+  return npdf_buffer_take(&b);
+}
+
+double npdf_writer_font_text_width(npdf_writer *w, int font,
+                                   const char *__null_terminated utf8) {
+  if (!w || !utf8 || font < 1 || (size_t)font > w->font_count) return 0;
+  const npdf_writer_font *f = &npdf_w_fonts(w)[font - 1];
+  size_t n = strlen(utf8), pos = 0;
+  const uint8_t *__bidi_indexable s = npdf_bytes_view(__null_terminated_to_indexable(utf8), n);
+  double width = 0;
+  while (pos < n && f->data) {
+    int glyph = npdf_sfnt_glyph_index(f->data, f->size, w_utf8_next(s, n, &pos));
+    width += npdf_font_advance(f->data, f->size, (uint32_t)glyph);
+  }
+  return width / f->metrics.units_per_em;
 }
 
 __unsafe void npdf_writer_set_title(npdf_writer *w, const char *title) {
@@ -365,24 +480,212 @@ static void w_pdf_string(npdf_writer *w, const char *s) {
   w_bytes(w, ")", 1);
 }
 
-__unsafe static void w_widths_for_font(
-                             const uint8_t *__counted_by(font_size) font_data,
-                             size_t font_size, int *__counted_by(224) widths) {
-  (void)font_size;
-  stbtt_fontinfo fi;
-  if (!npdf_stbtt_init_font(&fi, font_data, 0)) {
-    for (int c = 32; c <= 255; ++c) widths[c - 32] = 500;
+/* A name object. */
+static void w_name(npdf_writer *w, const char *__null_terminated _Nullable name) {
+  w_bytes(w, "/", 1);
+  if (!name) return;
+  for (const char *p = name; *p; ++p) {
+    const char one = *p;
+    unsigned char c = (unsigned char)one;
+    if (c > 32 && c < 127 && !strchr("#()<>[]{}/%", c))
+      w_bytes(w, &one, 1);
+    else
+      w_printf(w, "#%02X", c);
+  }
+}
+
+/* The font's name; a subset has a tag that depends on its characters. */
+static void w_font_name(npdf_writer *w, const npdf_writer_font *f, int subset) {
+  uint32_t hash = 2166136261u;
+  if (!subset) {
+    w_name(w, f->name);
     return;
   }
-  int upem = (int)(1.0f / stbtt_ScaleForMappingEmToPixels(&fi, 1.0f));
-  if (upem <= 0) upem = 1000;
-  for (int c = 32; c <= 255; ++c) {
-    int glyph = stbtt_FindGlyphIndex(&fi, c);
-    int advance = 0, lsb = 0;
-    stbtt_GetGlyphHMetrics(&fi, glyph, &advance, &lsb);
-    widths[c - 32] = (int)(advance * 1000.0 / upem + 0.5);
-    if (widths[c - 32] <= 0) widths[c - 32] = 500;
+  for (size_t i = 0; f->glyphs && i < f->glyph_count; ++i)
+    hash = (hash ^ f->glyphs[i].unicode) * 16777619u;
+  char tag[8];
+  for (size_t i = 0; i < 6; ++i, hash /= 26) tag[i] = (char)('A' + hash % 26);
+  tag[6] = '+';
+  tag[7] = 0;
+  w_bytes(w, "/", 1);
+  w_bytes(w, tag, 7);
+  size_t slash = w->size;
+  w_name(w, f->name);
+  /* drop the second slash */
+  uint8_t *__bidi_indexable d = npdf_w_data(w);
+  for (size_t i = slash; i + 1 < w->size; ++i) d[i] = d[i + 1];
+  if (w->size > slash) --w->size;
+}
+
+/* A compressed stream; `extra` and a nonzero /Length1 go into its dictionary. */
+static int w_stream(npdf_writer *w, const uint8_t *__counted_by(size) data, size_t size,
+                    const char *__null_terminated extra, size_t length1) {
+  npdf_flate_out packed = {0};
+  int ok = npdf_flate_deflate(data, size, &packed) && packed.data;
+  if (ok && packed.data) {
+    w_printf(w, "<< /Filter /FlateDecode /Length %zu%s", packed.size, extra);
+    if (length1) w_printf(w, " /Length1 %zu", length1);
+    ok = w_bytes(w, " >>\nstream\n", 11) &&
+         w_bytes(w, packed.data, packed.size) &&
+         w_bytes(w, "\nendstream\nendobj\n", 18);
   }
+  free(_Take(packed.data));
+  return ok;
+}
+
+/* ToUnicode CMap of a Unicode font. */
+__unsafe static int w_to_unicode(npdf_writer *w, const npdf_writer_font *f) {
+  npdf_buffer b = {0};
+  npdf_buffer_puts(&b,
+      "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+      "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+      "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+      "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+  for (size_t i = 1; f->glyphs && i < f->glyph_count; ++i) {
+    size_t left = f->glyph_count - i;
+    if (i % 100 == 1)
+      npdf_buffer_printf(&b, "%zu beginbfchar\n", left < 100 ? left : 100);
+    uint32_t c = f->glyphs[i].unicode;
+    if (c < 0x10000)
+      npdf_buffer_printf(&b, "<%04zX> <%04X>\n", i, (unsigned)c);
+    else
+      npdf_buffer_printf(&b, "<%04zX> <%04X%04X>\n", i,
+                         (unsigned)(0xd800 + ((c - 0x10000) >> 10)),
+                         (unsigned)(0xdc00 + (c & 0x3ff)));
+    if (i % 100 == 0 || left == 1) npdf_buffer_puts(&b, "endbfchar\n");
+  }
+  npdf_buffer_puts(&b, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+  int ok = !b.failed && w_stream(w, npdf_bytes_view(b.data, b.size), b.size, "", 0);
+  free(b.data);
+  return ok;
+}
+
+/* Codes 128-159 of WinAnsiEncoding; the others are their Unicode character. */
+static const uint16_t w_winansi_128[32] = {
+    0x20ac, 0x2022, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x2022, 0x017d, 0x2022,
+    0x2022, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x2022, 0x017e, 0x0178};
+
+/* The glyph a WinAnsi code shows, 0 if the font has none. */
+static int w_winansi_glyph(const npdf_writer_font *f, uint32_t code, uint32_t *unicode) {
+  *unicode = code == 127 ? 0x2022 : code >= 128 && code < 160 ? w_winansi_128[code - 128] : code;
+  if (!f->data) return 0;
+  int glyph = npdf_sfnt_glyph_index(f->data, f->size, *unicode);
+  if (!glyph) glyph = npdf_sfnt_glyph_index(f->data, f->size, NPDF_SFNT_RAW_CODE_BASE + code);
+  return glyph;
+}
+
+/* The font program: a subset, or all of a CFF font for WinAnsi text. */
+static int w_font_file(npdf_writer *w, const npdf_writer_font *f) {
+  if (!f->data) return 0;
+  if (!f->unicode && f->metrics.is_cff)
+    return w_stream(w, f->data, f->size, " /Subtype /OpenType", 0);
+  size_t cap = f->unicode ? (f->glyph_count ? f->glyph_count : 1) : 225, count = 1;
+  uint16_t *_Owned _Nullable glyphs = (uint16_t *)calloc(cap, sizeof(uint16_t));
+  uint16_t *_Owned _Nullable chars = (uint16_t *)calloc(cap, sizeof(uint16_t));
+  npdf_sfnt_blob subset = {0};
+  int ok = glyphs && chars;
+  if (ok && glyphs && f->unicode) {
+    for (; count < cap && f->glyphs; ++count) glyphs[count] = f->glyphs[count].glyph;
+    ok = npdf_font_subset(f->data, f->size, glyphs, NULL, count, &subset);
+  } else if (ok && glyphs && chars) {
+    for (uint32_t code = 32; code < 256; ++code) {
+      uint32_t unicode;
+      int glyph = w_winansi_glyph(f, code, &unicode);
+      if (glyph <= 0 || !npdf_font_can_subset(f->data, f->size, (uint32_t)glyph)) continue;
+      size_t at = count;
+      while (at > 1 && chars[at - 1] >= unicode) --at;
+      if (at < count && chars[at] == unicode) continue;
+      for (size_t i = count; i > at; --i) {
+        chars[i] = chars[i - 1];
+        glyphs[i] = glyphs[i - 1];
+      }
+      chars[at] = (uint16_t)unicode;
+      glyphs[at] = (uint16_t)glyph;
+      ++count;
+    }
+    uint16_t *__bidi_indexable used = glyphs, *__bidi_indexable names = chars;
+    ok = npdf_font_subset(f->data, f->size, used, names, count, &subset);
+  }
+  if (ok && subset.data) {
+    int cff = f->metrics.is_cff;
+    ok = w_stream(w, subset.data, subset.size, cff ? " /Subtype /CIDFontType0C" : "",
+                  cff ? 0 : subset.size);
+  }
+  free(_Take(subset.data));
+  free(glyphs);
+  free(chars);
+  return ok;
+}
+
+#define W_FONT_OBJECTS 5
+static size_t w_font_object_count(const npdf_writer_font *f) {
+  return f->unicode ? W_FONT_OBJECTS : 3;
+}
+/* Number of objects of the fonts before font i. */
+static size_t w_font_objects_before(npdf_writer *w, size_t i) {
+  size_t n = 0;
+  for (size_t k = 0; k < i; ++k) n += w_font_object_count(&npdf_w_fonts(w)[k]);
+  return n;
+}
+
+/* Write a font as objects `first`, first + 1, ...: the font, its descriptor and
+ * its program; for a Unicode font also the CIDFont and the ToUnicode CMap. */
+static int w_font_objects(npdf_writer *w, const npdf_writer_font *f, size_t first,
+                          size_t base, size_t *__counted_by(W_FONT_OBJECTS) offsets) {
+  const npdf_font_metrics *m = &f->metrics;
+  int subset = f->unicode || !m->is_cff;
+  if (!f->data) return 0;
+  offsets[0] = base + w->size;
+  w_printf(w, "%zu 0 obj\n<< /Type /Font /BaseFont ", first);
+  w_font_name(w, f, subset);
+  if (f->unicode) {
+    w_printf(w, " /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [%zu 0 R] "
+                "/ToUnicode %zu 0 R >>\nendobj\n", first + 3, first + 4);
+  } else {
+    w_printf(w, " /Subtype /%s /Encoding /WinAnsiEncoding /FontDescriptor %zu 0 R "
+                "/FirstChar 32 /LastChar 255 /Widths [",
+             m->is_cff ? "Type1" : "TrueType", first + 1);
+    for (uint32_t code = 32; code < 256; ++code) {
+      uint32_t unicode;
+      int glyph = w_winansi_glyph(f, code, &unicode);
+      w_printf(w, "%.5g ", npdf_font_advance(f->data, f->size, (uint32_t)glyph) *
+                               1000.0 / m->units_per_em);
+    }
+    w_printf(w, "] >>\nendobj\n");
+  }
+
+  offsets[1] = base + w->size;
+  w_printf(w, "%zu 0 obj\n<< /Type /FontDescriptor /FontName ", first + 1);
+  w_font_name(w, f, subset);
+  w_printf(w, " /Flags %d /FontBBox [%d %d %d %d] /ItalicAngle %g /Ascent %d "
+              "/Descent %d /CapHeight %d /StemV 80 /FontFile%d %zu 0 R >>\nendobj\n",
+           (f->unicode ? 4 : 32) + (m->italic_angle != 0 ? 64 : 0), m->bbox[0],
+           m->bbox[1], m->bbox[2], m->bbox[3], m->italic_angle, m->ascent,
+           m->descent, m->cap_height, m->is_cff ? 3 : 2, first + 2);
+
+  offsets[2] = base + w->size;
+  w_printf(w, "%zu 0 obj\n", first + 2);
+  if (!w_font_file(w, f)) return 0;
+  if (!f->unicode) return 1;
+
+  offsets[3] = base + w->size;
+  w_printf(w, "%zu 0 obj\n<< /Type /Font /Subtype /CIDFontType%d /BaseFont ",
+           first + 3, m->is_cff ? 0 : 2);
+  w_font_name(w, f, subset);
+  w_printf(w, " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
+              "/Supplement 0 >> /FontDescriptor %zu 0 R%s /DW 1000 /W [0 [",
+           first + 1, m->is_cff ? "" : " /CIDToGIDMap /Identity");
+  for (size_t i = 0; i < (f->glyph_count ? f->glyph_count : 1); ++i) {
+    uint32_t glyph = f->glyphs && i < f->glyph_cap ? f->glyphs[i].glyph : 0;
+    w_printf(w, "%.5g ", npdf_font_advance(f->data, f->size, glyph) * 1000.0 /
+                             m->units_per_em);
+  }
+  w_printf(w, "]] >>\nendobj\n");
+  offsets[4] = base + w->size;
+  w_printf(w, "%zu 0 obj\n", first + 4);
+  return w_to_unicode(w, f);
 }
 
 __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_data, size_t *out_size) {
@@ -392,11 +695,12 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
 
   size_t F = w->font_count;
   size_t P = w->page_count;
+  size_t font_objs = w_font_objects_before(w, F);
   size_t info_obj;
   {
-    size_t f_objs, p_objs;
-    if (!npdf_size_mul(3, F, &f_objs) || !npdf_size_mul(2, P, &p_objs) ||
-        !npdf_size_add(f_objs, p_objs, &info_obj) ||
+    size_t p_objs;
+    if (!npdf_size_mul(2, P, &p_objs) ||
+        !npdf_size_add(font_objs, p_objs, &info_obj) ||
         !npdf_size_add(info_obj, 2, &info_obj) ||
         !npdf_size_add(info_obj, 1, &info_obj)) {
       return 0;
@@ -412,7 +716,7 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   if (!offsets) return 0;
 
   w->size = 0;
-  w_bytes(w, "%PDF-1.4\n", 9);
+  w_bytes(w, "%PDF-1.7\n", 9);
 
   /* 1: catalog */
   offsets[0] = w->size;
@@ -422,49 +726,24 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   offsets[1] = w->size;
   w_printf(w, "2 0 obj\n<< /Type /Pages /Kids [");
   for (size_t i = 0; i < P; ++i) {
-    w_printf(w, "%zu 0 R ", 3 + 3 * F + 2 * i);
+    w_printf(w, "%zu 0 R ", 3 + font_objs + 2 * i);
   }
   w_printf(w, "] /Count %zu >>\nendobj\n", P);
 
-  /* fonts: for each, [font dict, descriptor, FontFile2] */
   for (size_t i = 0; i < F; ++i) {
-    size_t font_obj = 3 + 3 * i;
-    size_t desc_obj = font_obj + 1;
-    size_t ff_obj = font_obj + 2;
-    const char *_Nullable name = npdf_w_font_name_at(w, i);
-
-    offsets[font_obj - 1] = w->size;
-    w_printf(w, "%zu 0 obj\n<< /Type /Font /Subtype /TrueType /BaseFont /%s "
-                "/FirstChar 32 /LastChar 255 /Widths [", font_obj, name);
-    int widths[224];
-    uint8_t *_Nullable fdata = npdf_w_font_data_at(w, i);
-    size_t fsize = npdf_w_font_sizes(w)[i];
-    if (fdata) {
-      w_widths_for_font(NPDF_VIEW(const uint8_t *, fdata, fsize ? fsize : 1),
-                        fsize, widths);
+    size_t before = w_font_objects_before(w, i);
+    size_t at[W_FONT_OBJECTS] = {0};
+    if (!w_font_objects(w, &npdf_w_fonts(w)[i], 3 + before, 0, at)) {
+      free(offsets);
+      return 0;
     }
-    for (int c = 0; c < 224; ++c) {
-      w_printf(w, "%d ", widths[c]);
-    }
-    w_printf(w, "] /Encoding /WinAnsiEncoding /FontDescriptor %zu 0 R >>\n"
-                "endobj\n", desc_obj);
-
-    offsets[desc_obj - 1] = w->size;
-    w_printf(w, "%zu 0 obj\n<< /Type /FontDescriptor /FontName /%s /Flags 32 "
-                "/FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 "
-                "/Descent -200 /CapHeight 700 /StemV 80 /FontFile2 %zu 0 R >>\n"
-                "endobj\n", desc_obj, name, ff_obj);
-
-    offsets[ff_obj - 1] = w->size;
-    w_printf(w, "%zu 0 obj\n<< /Length %zu /Length1 %zu >>\nstream\n", ff_obj,
-             npdf_w_font_sizes(w)[i], npdf_w_font_sizes(w)[i]);
-    w_bytes(w, npdf_w_font_data_at(w, i), npdf_w_font_sizes(w)[i]);
-    w_bytes(w, "\nendstream\nendobj\n", 18);
+    for (size_t k = 0; k < w_font_object_count(&npdf_w_fonts(w)[i]); ++k)
+      offsets[2 + before + k] = at[k];
   }
 
   /* pages + content streams */
   for (size_t i = 0; i < P; ++i) {
-    size_t page_obj = 3 + 3 * F + 2 * i;
+    size_t page_obj = 3 + font_objs + 2 * i;
     size_t content_obj = page_obj + 1;
     const npdf_writer_page *p = &npdf_w_pages(w)[i];
 
@@ -475,7 +754,7 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
     if (F > 0) {
       w_bytes(w, " /Resources << /Font <<", 23);
       for (size_t f = 0; f < F; ++f) {
-        w_printf(w, " /F%zu %zu 0 R", f + 1, 3 + 3 * f);
+        w_printf(w, " /F%zu %zu 0 R", f + 1, 3 + w_font_objects_before(w, f));
       }
       w_bytes(w, " >> >>", 6);
     }
@@ -811,9 +1090,9 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
 
   size_t P = w->page_count;
   size_t F = w->font_count;
-  size_t new_page_objs, new_font_objs, new_total;
+  size_t new_font_objs = w_font_objects_before(w, F);
+  size_t new_page_objs, new_total;
   if (!npdf_size_mul(2, P, &new_page_objs) ||
-      !npdf_size_mul(3, F, &new_font_objs) ||
       !npdf_size_add(new_page_objs, new_font_objs, &new_total)) {
     return 0;
   }
@@ -859,37 +1138,16 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
 
   /* font objects */
   for (size_t i = 0; i < F; ++i) {
-    uint32_t font_obj = new_objs[obj_idx];
-    uint32_t desc_obj = new_objs[obj_idx + 1];
-    uint32_t ff_obj = new_objs[obj_idx + 2];
-    const char *_Nullable name = npdf_w_font_name_at(w, i);
-
-    offsets[obj_idx] = base + w->size;
-    w_printf(w, "%u 0 obj\n<< /Type /Font /Subtype /TrueType /BaseFont /%s "
-                "/FirstChar 32 /LastChar 255 /Widths [", font_obj, name);
-    int widths[224];
-    uint8_t *_Nullable fdata = npdf_w_font_data_at(w, i);
-    size_t fsize = npdf_w_font_sizes(w)[i];
-    if (fdata) {
-      w_widths_for_font(NPDF_VIEW(const uint8_t *, fdata, fsize ? fsize : 1),
-                        fsize, widths);
+    size_t at[W_FONT_OBJECTS] = {0};
+    if (!w_font_objects(w, &npdf_w_fonts(w)[i], new_objs[obj_idx], base, at)) {
+      free(new_objs);
+      free(offsets);
+      free(page_objs);
+      free(obj_offsets);
+      return 0;
     }
-    for (int c = 0; c < 224; ++c) w_printf(w, "%d ", widths[c]);
-    w_printf(w, "] /Encoding /WinAnsiEncoding /FontDescriptor %u 0 R >>\n"
-                "endobj\n", desc_obj);
-
-    offsets[obj_idx + 1] = base + w->size;
-    w_printf(w, "%u 0 obj\n<< /Type /FontDescriptor /FontName /%s /Flags 32 "
-                "/FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 "
-                "/Descent -200 /CapHeight 700 /StemV 80 /FontFile2 %u 0 R >>\n"
-                "endobj\n", desc_obj, name, ff_obj);
-
-    offsets[obj_idx + 2] = base + w->size;
-    w_printf(w, "%u 0 obj\n<< /Length %zu /Length1 %zu >>\nstream\n", ff_obj,
-             npdf_w_font_sizes(w)[i], npdf_w_font_sizes(w)[i]);
-    w_bytes(w, npdf_w_font_data_at(w, i), npdf_w_font_sizes(w)[i]);
-    w_bytes(w, "\nendstream\nendobj\n", 18);
-    obj_idx += 3;
+    for (size_t k = 0; k < w_font_object_count(&npdf_w_fonts(w)[i]); ++k)
+      offsets[obj_idx++] = at[k];
   }
 
   /* page objects + content streams */
@@ -906,7 +1164,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     if (F > 0) {
       w_bytes(w, " /Resources << /Font <<", 23);
       for (size_t f = 0; f < F; ++f) {
-        w_printf(w, " /F%zu %u 0 R", f + 1, new_objs[f * 3]);
+        w_printf(w, " /F%zu %u 0 R", f + 1, new_objs[w_font_objects_before(w, f)]);
       }
       w_bytes(w, " >> >>", 6);
     }

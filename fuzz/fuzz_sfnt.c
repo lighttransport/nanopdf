@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0
  * fuzz_sfnt.c — libFuzzer harness for the checks in front of stb_truetype:
  * an embedded TrueType or CFF font, as given and with a synthesized cmap, is loaded
- * and its first glyphs are drawn the way the renderer does it.
+ * and its first glyphs are drawn the way the renderer does it. The writer then
+ * embeds a subset, which must load again.
  */
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "npdf-font-subset.h"
 #include "npdf-sfnt.h"
+#include "npdf-writer.h"
 #include "../src/third_party/stb_truetype.h"
 
 #define SCALE 0.02f
@@ -36,6 +39,43 @@ __unsafe static void draw_glyphs(uint8_t *__counted_by(size) data, size_t size) 
   }
 }
 
+/* A subset of the first glyphs, with and without a cmap. */
+static void cut(uint8_t *__counted_by(size) data, size_t size) {
+  npdf_font_metrics metrics;
+  if (!npdf_sfnt_prepare(data, size) ||
+      !npdf_font_read_metrics(data, size, &metrics))
+    return;
+  uint16_t glyphs[40], chars[40];
+  size_t count = 0;
+  for (uint16_t glyph = 0; glyph < 40; ++glyph) {
+    if (!npdf_font_can_subset(data, size, glyph)) continue;
+    glyphs[count] = glyph;
+    chars[count] = (uint16_t)(glyph * 7);
+    ++count;
+  }
+  npdf_sfnt_blob subset = {0};
+  int ok = npdf_font_subset(data, size, glyphs, chars, count, &subset);
+  if (ok && subset.data && !metrics.is_cff) draw_glyphs(subset.data, subset.size);
+  free(_Take(subset.data));
+}
+
+static void embed(const uint8_t *__counted_by(size) data, size_t size) {
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  if (!w) return;
+  int fonts = npdf_writer_add_unicode_font(w, "A", data, size);
+  if (fonts) {
+    free(npdf_writer_font_text(w, fonts, "Az\xc3\xa9\xe6\x97\xa5 fi", NULL));
+    npdf_writer_add_font(w, "B", data, size);
+    static const uint8_t content[1] = {' '};
+    npdf_writer_add_page(w, 10, 10, content, 1);
+    uint8_t *__single _Owned _Nullable pdf = NULL;
+    size_t pdf_size = 0;
+    npdf_writer_write(w, &pdf, &pdf_size);
+    free(pdf);
+  }
+  npdf_writer_destroy(w);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   if (size == 0) return 0;
   npdf_sfnt_blob fixed = {0};
@@ -46,6 +86,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   if (!copy) return 0;
   npdf_memcpy_bytes(copy, data, size);
   draw_glyphs(copy, size);
+  cut(copy, size);
   free(copy);
+  embed(data, size);
   return 0;
 }

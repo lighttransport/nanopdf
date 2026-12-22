@@ -44,6 +44,10 @@ int npdf_flate_inflate_with_context_hint(npdf_flate_context *_Nullable context,
 int npdf_flate_inflate(const uint8_t *__counted_by(size) data, size_t size,
                        npdf_flate_out *out);
 
+/* Compress to zlib (FlateDecode) data. Returns 1 on success. */
+int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
+                       npdf_flate_out *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,6 +18,8 @@
 #define mz_inflateInit inflateInit
 #define mz_inflate inflate
 #define mz_inflateEnd inflateEnd
+#define mz_compressBound compressBound
+#define mz_compress2 compress2
 #define MZ_OK Z_OK
 #define MZ_BUF_ERROR Z_BUF_ERROR
 #define MZ_STREAM_END Z_STREAM_END
@@ -216,4 +218,22 @@ int npdf_flate_inflate_with_context(npdf_flate_context *_Nullable context,
 int npdf_flate_inflate(const uint8_t *__counted_by(size) data, size_t size,
                        npdf_flate_out *out) {
   return npdf_flate_inflate_with_context(NULL, data, size, out);
+}
+
+__unsafe int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
+                                npdf_flate_out *out) {
+  free(_Take(out->data));
+  out->size = 0;
+  out->data = NULL;
+  if (size > INT_MAX) return 0;
+  mz_ulong bound = mz_compressBound((mz_ulong)size), produced = bound;
+  uint8_t *buffer = (uint8_t *)malloc(bound ? bound : 1);
+  if (!buffer) return 0;
+  if (mz_compress2(buffer, &produced, data, (mz_ulong)size, 6) != MZ_OK) {
+    free(buffer);
+    return 0;
+  }
+  out->size = produced;
+  out->data = buffer;
+  return 1;
 }
