@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 typedef struct {
-  const uint8_t *_Unchecked data; /* borrowed, size bytes */
+  const uint8_t *_Nullable _Unchecked data; /* borrowed, size bytes (NULL iff size 0) */
   size_t size;
   size_t pos;
   /* Recursion depth guard for nested arrays/dictionaries (DoS defense). */

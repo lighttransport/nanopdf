@@ -157,6 +157,7 @@ static const npdf_value *_Nullable resolve_ref(npdf_value *scratch,
       npdf_resolved_object_destroy(&ro);
       return scratch;
     }
+    npdf_resolved_object_destroy(&ro);
   }
   if (!v) return NULL;
   if (!npdf_value_copy(scratch, v)) return NULL;
@@ -501,7 +502,7 @@ void npdf_color_to_rgb(const npdf_color_space *cs,
         double in[8];
         int inn = cs->n_comps > 8 ? 8 : cs->n_comps;
         for (int i = 0; i < inn; ++i) in[i] = n > i ? comps[i] : 0;
-        npdf_function_eval(cs->tint, in, out);
+        npdf_function_eval_n(cs->tint, in, (size_t)inn, out, 8);
       } else {
         /* no tint: pass components through if alt matches, else black */
         for (int i = 0; i < on && i < n; ++i) out[i] = comps[i];

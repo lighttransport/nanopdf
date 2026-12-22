@@ -1,0 +1,74 @@
+# Fuzzing the pure-C library
+
+Harnesses live in `fuzz/` and use the libFuzzer entry point
+`LLVMFuzzerTestOneInput`:
+
+| Harness | Exercises |
+| --- | --- |
+| `fuzz_document.c` | open, xref/repair, object resolution, every stream filter (incl. JBIG2/CCITT/DCT), page text, image collection |
+| `fuzz_render.c` | page 0 rasterization at 0.1 px/pt (content interpreter, paths, clipping, fonts, images, shadings) |
+| `fuzz_jbig2.c` | the JBIG2 codec directly; input = `[u16 BE globals_len][globals][page stream]` |
+| `fuzz_jpeg.c` | the owned JPEG (DCTDecode) decoder at full, 1/2 and 1/8 size; seeds in `fuzz/corpus/jpeg/` are small generated variants (baseline/progressive, subsampling, gray/RGB/CMYK, restart markers) |
+| `fuzz_jpx.c` | the JPX (JPEG 2000) codec directly; input = a JP2 file or raw J2K codestream. Seeds in `fuzz/corpus/jpx/` come from `scripts/gen-jpx-fixtures.sh` |
+
+## Replay (always on, every build)
+
+With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
+`fuzz/replay_main.c` and registered as a ctest
+(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg}`). The tests replay the seed
+corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
+`fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*` and
+`fuzz/corpus/jpeg/*`.
+
+In the **Safe-C build** the replay runs under Safe-C's runtime bounds and
+nullability checks. A panic there fails the test. On its first run this
+replay found six bounds bugs on empty or zero-length data. They made the Safe-C
+build panic on most real PDFs.
+
+## libFuzzer (clang)
+
+safecc ships no fuzzer runtime, so fuzz with a regular clang (ASan + UBSan):
+
+```bash
+cmake -S . -B build-fuzz -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_TESTS=OFF \
+  -DNANOPDF_BUILD_FUZZERS=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-fuzz --target npdf-fuzzers -j
+mkdir -p /tmp/corpus && cp data/*.pdf fuzz/corpus/document/* /tmp/corpus/
+./build-fuzz/npdf_fuzz_document /tmp/corpus -timeout=10 -rss_limit_mb=4096 -max_len=1048576
+./build-fuzz/npdf_fuzz_jbig2 fuzz/corpus/jbig2 -timeout=10
+./build-fuzz/npdf_fuzz_jpx fuzz/corpus/jpx -timeout=10 -max_len=65536
+./build-fuzz/npdf_fuzz_jpeg fuzz/corpus/jpeg -timeout=10 -max_len=16384
+```
+
+The JPX harness is slow (about 20 runs/s under ASan on 64 KB inputs), so it
+needs long runs; the session that added it ran 10 minutes (about 12k inputs)
+clean after the four fixes below.
+
+When a crash, leak or timeout is found:
+
+1. Fix it.
+2. Copy the reproducer into `fuzz/corpus/<harness>/regress-<what>`.
+3. Confirm the replay ctest passes in both `build-pure` and `build-safe-c`.
+
+## Findings so far
+
+| Reproducer | Bug | Fix |
+| --- | --- | --- |
+| `document/regress-imap-iter-hang-{1,2}.pdf` | xref repair: `while (npdf_imap_first(...))` re-started the iteration every pass, so the catalog search and the object-count loop never terminated (more than 2 minutes on a 1.6 KB file) | proper `first`/`++slot`/`next` iteration (`npdf-document.c`) |
+| `jbig2/regress-mq-marker-16m-rows` | MQ arithmetic decoder kept decoding fill bits at the end-of-data marker: a 16M-row region from 90 bytes took 40 s | stop after 2^22 decisions past the marker, 8× what a valid stream can need (`npdf-jbig2.c`) |
+| `jbig2/regress-compose-int32-truncation` | region composition clipped a 64-bit page offset through `int32_t`, so the origin wrapped and the loop crawled over the whole out-of-page span (11 s) | 64-bit clipping in `npdf_jbig2_image_compose_from` |
+| `jpx/regress-bitdepth-shift` | SIZ bit depth above 31 reached a 32-bit shift in sample conversion (UB) | reject components deeper than 16 bits at SIZ (coefficients are int32 in 24.8 fixed point); shifts guarded (`npdf-jpx.c`) |
+| `jpx/regress-duplicate-siz-leak` | a second SIZ marker reallocated `components` but overwrote the per-component COD/QCD/RGN tables, leaking them | reject a duplicate SIZ (T.800 A.5.1 allows one) |
+| `jpx/regress-siz-huge-alloc` | untrusted SIZ dimensions asked for an 11.7 GB output buffer | cap width × height × components at `NPDF_JPX_MAX_SAMPLES` (100M, as in `npdf-image.c`) |
+| `jpx/regress-lblock-shift` | packet-header length fields grow with Lblock on every packet; a corrupt stream asked for a 32+ bit field (signed shift overflow) | fields wider than 31 bits mark the header malformed |
+| `document/regress-function-type-leak.pdf` | an unsupported `/FunctionType` (and a calculator function without a program) returned before freeing the parsed `/Domain`/`/Range` | go through the common failure path (`npdf-function.c`) |
+| `document/regress-clip-edge-scratch-uaf.pdf` | clip-mask filling freed the path's cached edge buffer on early exits; the next clip or fill used freed memory | the buffer belongs to the path; stop freeing it (`npdf_fill_mask`) |
+| `document/regress-radial-short-coords.pdf` | a radial shading with 4 `/Coords` passed the check meant for axial and the painter read entries 4 and 5 (NULL) | radial needs 6 |
+| `document/regress-content-array-leak.pdf` | a content-stream array whose element failed to parse returned without freeing the elements already read | free the partial array on failure (`npdf-content.c`) |
+| `document/regress-kids-dag-collect.pdf` | `/Kids [2 0 R 2 0 R]`: the page-index collector (`npdf_collect_page_objects`) re-walked repeated kids, 2^depth work (>50 s for 1.6 KB) | skip visited kids, the same rule `npdf_pages_walk` already used |
+| `document/regress-mesh-huge-extent.pdf` | a Coons/tensor mesh patch with enormous device-space extent overflowed `(int)ceil(extent / 3.0)` when choosing the subdivision count (float-to-int UB, UBSan) | clamp in `double` before converting; NaN takes the minimum |
+| `jpeg/regress-idct-overflow` | corrupt coefficients overflowed the integer IDCT (signed overflow, UBSan) | IDCT in `uint32_t` (wraps exactly like stb's `int`, no UB) |
+| `jpeg/regress-huge-progressive-header` | a 1.1 KB progressive JPEG declaring 65501x239x4 (62M samples) decoded garbage for 18 s under ASan | reject headers claiming more than 64x the blocks the input can encode; DC-only blocks skip the IDCT |
+| `document/regress-type4-inputs.pdf` | `npdf_function_eval` takes no counts; an axial shading passed 1 input to a calculator function whose `/Domain` declared 2, and `eval_type4` read past the caller's stack array (ASan, render harness) | `npdf_function_eval_n` pads/clips through function-sized scratch; all library callers use it |
+| `document/regress-flate-ratio.pdf` | miniz loops on an out-of-window deflate distance, emitting output without consuming input; the inflate loop grew to the 256 MiB cap (5 s per stream, 12 s instrumented) | stop once output exceeds the deflate expansion bound, 1100:1 + 64 KiB (`npdf-flate.c`); `nanopdf_c11_flate` |
+| Safe-C replay (seed PDFs) | zero-length buffers converted to single-element pointers: empty password, empty filter output, empty page text, empty content stream, empty stream data, empty parser input | targeted fixes in security, document, text, object and parser |

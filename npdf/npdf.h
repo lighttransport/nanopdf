@@ -18,6 +18,11 @@
 #include "internal/npdf-document.h"
 #include "internal/npdf-render.h"
 #include "internal/npdf-text.h"
+#include "internal/npdf-attachments.h"
+#include "internal/npdf-structure.h"
+#include "internal/npdf-forms.h"
+#include "internal/npdf-annot-write.h"
+#include "internal/npdf-sign.h"
 #include "npdf-rag.h"
 
 #ifdef __cplusplus

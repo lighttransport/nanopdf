@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   int font_ok = 0;
-  __unsafe {
+  {
     font_ok = npdf_writer_add_font(w, "Tinos",
                                    npdf_bytes_view(font, font_size), font_size);
   }

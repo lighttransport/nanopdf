@@ -31,8 +31,16 @@ void npdf_function_destroy(npdf_function *_Owned fn);
 int npdf_function_input_count(const npdf_function *fn);
 int npdf_function_output_count(const npdf_function *fn);
 
-/* Evaluate: `in` has n_in values, `out` receives n_out values. */
+/* Evaluate: `in` must hold npdf_function_input_count(fn) values and `out`
+ * room for npdf_function_output_count(fn). Prefer npdf_function_eval_n when
+ * the counts come from elsewhere (e.g. a shading or colour space). */
 void npdf_function_eval(const npdf_function *fn, const double *in, double *out);
+
+/* Bounded evaluation: reads `in_count` inputs (missing ones are 0) and
+ * writes at most `out_count` outputs, whatever the function declares. */
+void npdf_function_eval_n(const npdf_function *fn,
+                          const double *__counted_by(in_count) in, size_t in_count,
+                          double *__counted_by(out_count) out, size_t out_count);
 
 #ifdef __cplusplus
 }

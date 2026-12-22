@@ -246,6 +246,7 @@ static void ccitt_fill_bits(uint8_t *__counted_by(dest_size) dest, size_t dest_s
 static int ccitt_get_run(const uint8_t *__counted_by(ins_size) ins_array,
                          const uint8_t *__counted_by(src_size) src,
                          size_t src_size, size_t ins_size, uint32_t *bitpos) {
+  (void)ins_size; /* bounds the __counted_by view only */
   uint32_t bitsize = (uint32_t)(src_size * 8);
   uint32_t code = 0;
   int ins_off = 0;
@@ -432,23 +433,22 @@ static void ccitt_invert(uint8_t *__counted_by(size) buf, size_t size) {
   }
 }
 
-__unsafe int npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size, int width,
-                      int height, int k, int end_of_line,
-                      int encoded_byte_align, int black_is_1,
-                      uint8_t *_Nullable _Unchecked *out_data, size_t *out_size) {
-  *out_data = NULL;
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size,
+                  int width, int height, int k, int end_of_line,
+                  int encoded_byte_align, int black_is_1, size_t *out_size) {
   *out_size = 0;
 
   if (width <= 0 || width > CCITT_MAX_IMAGE_DIMENSION || height <= 0 ||
       height > CCITT_MAX_IMAGE_DIMENSION || !src_data) {
-    return 0;
+    return NULL;
   }
 
   int pitch = (width + 7) / 8;
   size_t out_len = (size_t)pitch * (size_t)height;
   uint8_t *_Owned _Nullable output = (uint8_t *)malloc(out_len);
   if (!output) {
-    return 0;
+    return NULL;
   }
   npdf_memset_bytes(output, 0, out_len);
 
@@ -458,7 +458,7 @@ __unsafe int npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, s
     free(ref_buf);
     free(scanline);
     free(output);
-    return 0;
+    return NULL;
   }
   npdf_memset_bytes(ref_buf, 0xff, (size_t)pitch);
 
@@ -521,7 +521,6 @@ __unsafe int npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, s
 
   free(ref_buf);
   free(scanline);
-  *out_data = output;
   *out_size = out_len;
-  return 1;
+  return output;
 }

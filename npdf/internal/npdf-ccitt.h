@@ -19,10 +19,11 @@ extern "C" {
 #endif
 
 /* K < 0 = Group 4 (T.6), K == 0 = Group 3 1D (T.4), K > 0 = Group 3 2D. */
-int npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size, int width,
-                      int height, int k, int end_of_line,
-                      int encoded_byte_align, int black_is_1,
-                      uint8_t *_Owned _Nullable *out_data, size_t *out_size);
+/* Returns a malloc'd 1-bpp bitmap (caller frees) of *out_size bytes, or NULL. */
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size,
+                  int width, int height, int k, int end_of_line,
+                  int encoded_byte_align, int black_is_1, size_t *out_size);
 
 #ifdef __cplusplus
 }

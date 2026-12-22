@@ -68,7 +68,7 @@ int npdf_rag_cli_run(const char* _Nullable path,
                      size_t overlap_characters, int metadata_only, int chunks,
                      int detect_tables, int join_hyphens, int have_crop,
                      const double* _Nullable crop, const char* prog) {
-  __unsafe {
+  {
   npdf_rag_options options;
   npdf_rag_options_init(&options);
   options.chunk_characters = chunk_characters;
@@ -179,7 +179,7 @@ int npdf_rag_cli_run(const char* _Nullable path,
           break;
         }
         int good = fprintf(image, "P6\n%u %u\n255\n", width, height) > 0 &&
-                   fwrite(pixels, 1, size, image) == size;
+                   fwrite(npdf_bytes_view(pixels, size), 1, size, image) == size;
         if (fclose(image)) good = 0;
         fprintf(stderr, "%s: %ux%u\n", name, width, height);
         free(name);

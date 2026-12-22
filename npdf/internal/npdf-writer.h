@@ -56,6 +56,24 @@ int npdf_writer_load_existing(npdf_writer *w, const uint8_t *__counted_by(size) 
 int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Nullable *out_data,
                                   size_t *out_size);
 
+/* --- arbitrary objects in an incremental update (after load_existing) ---
+ * `body` is the object's serialized value (the bytes between "N G obj" and
+ * "endobj", e.g. from npdf_value_serialize); it is copied. */
+
+/* Add a new object; returns its object number (0 on failure). */
+uint32_t npdf_writer_add_object(npdf_writer *w, const uint8_t *__counted_by(len) body,
+                                size_t len);
+/* Replace existing object `num` in the next revision. Returns 1 on success. */
+int npdf_writer_replace_object(npdf_writer *w, uint32_t num, uint16_t gen,
+                               const uint8_t *__counted_by(len) body, size_t len);
+/* The document as it would be written now: the loaded bytes plus any
+ * pending update (a fresh copy; caller frees). Readers use it so a second
+ * change to an object starts from the pending version. Returns 1 on success. */
+int npdf_writer_current_bytes(npdf_writer *w, uint8_t *_Owned _Nullable *out, size_t *out_size);
+/* The loaded document bytes (borrowed; valid while `w` lives), or NULL. */
+const uint8_t *_Nullable __counted_by_or_null(*size) npdf_writer_existing_data(npdf_writer *w,
+                                                                      size_t *size);
+
 #ifdef __cplusplus
 }
 #endif

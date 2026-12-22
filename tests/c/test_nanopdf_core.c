@@ -243,6 +243,7 @@ static void walk_pages(npdf_document *doc, npdf_value *node,
     npdf_document_load_object(
         doc, kid->ref.object_number, kid->ref.generation, &ro);
     if (!ro.success) {
+      npdf_resolved_object_destroy(&ro);
       continue;
     }
     if (ro.value.kind == NPDF_VALUE_DICT) {
@@ -280,6 +281,7 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
     npdf_document_load_object(
         doc, kid->ref.object_number, kid->ref.generation, &ro);
     if (!ro.success) {
+      npdf_resolved_object_destroy(&ro);
       continue;
     }
     int found = 0;

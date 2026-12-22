@@ -18,11 +18,9 @@
 #include "npdf-render.h"
 #include "npdf-text.h"
 
-static void write_bytes(FILE *f, const uint8_t *_Unchecked p,
+static void write_bytes(FILE *f, const void *_Nullable __sized_by(n) p,
                         size_t n) {
-  __unsafe {
-    if (n > 0 && p) fwrite(p, 1, n, f);
-  }
+  if (n > 0 && p) fwrite(p, 1, n, f);
 }
 
 __unsafe static npdf_image *__bidi_indexable images_view(npdf_image *p,
@@ -299,7 +297,7 @@ int main(int argc, char **argv) {
       FILE *f = fopen(outfile, "wb");
       if (f) {
         fprintf(f, "P6\n%u %u\n255\n", w, h);
-        if (px) write_bytes(f, px, px_size);
+        if (px) write_bytes(f, npdf_bytes_view(px, px_size), px_size);
         fclose(f);
         printf("wrote %s (%ux%u)\n", outfile, w, h);
       } else {
@@ -326,7 +324,7 @@ int main(int argc, char **argv) {
           printf("  ");
         }
         if (item.title) {
-          const char *t = __null_terminated_to_indexable(item.title);
+          const char *t = (const char *)__null_terminated_to_indexable(item.title);
           printf("%s", t);
         }
         if (item.dest_page != 0xFFFFFFFF) {
@@ -362,7 +360,7 @@ int main(int argc, char **argv) {
         continue;
       }
       printf("--- page %d ---\n", p);
-      if (text) write_bytes(stdout, text, len);
+      if (text) write_bytes(stdout, npdf_bytes_view(text, len), len);
       printf("\n");
       free(_Take(text));
     }
@@ -375,7 +373,7 @@ int main(int argc, char **argv) {
         continue;
       }
       printf("--- page %u ---\n", p + 1);
-      if (text) write_bytes(stdout, text, len);
+      if (text) write_bytes(stdout, npdf_bytes_view(text, len), len);
       printf("\n");
       free(_Take(text));
     }

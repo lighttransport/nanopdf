@@ -28,6 +28,12 @@
 #endif
 
 #define NPDF_FLATE_MAX_DECODED_SIZE (256 * 1024 * 1024)
+/* Deflate cannot expand more than ~1032:1 (a 258-byte match costs at least
+ * 2 bits). Output beyond this bound means the decoder is looping on corrupt
+ * input (miniz does on some out-of-window distances), so stop early instead
+ * of growing to NPDF_FLATE_MAX_DECODED_SIZE. */
+#define NPDF_FLATE_MAX_RATIO 1100u /* margin over the ~1032 limit */
+#define NPDF_FLATE_RATIO_SLACK (64u * 1024u)
 
 struct npdf_flate_context {
 #if defined(NANOPDF_USE_LIBDEFLATE)
@@ -65,6 +71,7 @@ __unsafe int npdf_flate_inflate_with_context_hint(npdf_flate_context *_Nullable 
                                                   const uint8_t *__counted_by(size) data, size_t size,
                                                   size_t expected_output_size,
                                                   npdf_flate_out *out) {
+  (void)context;
   if (!data || !out) {
     return 0;
   }
@@ -160,6 +167,9 @@ __unsafe int npdf_flate_inflate_with_context_hint(npdf_flate_context *_Nullable 
       break;
     }
     if (rc != MZ_OK && rc != MZ_BUF_ERROR) break;
+    if ((uint64_t)stream.total_out >
+        (uint64_t)stream.total_in * NPDF_FLATE_MAX_RATIO + NPDF_FLATE_RATIO_SLACK)
+      break; /* impossible for valid deflate: corrupt stream */
     if (stream.avail_out == 0) {
       if (capacity >= NPDF_FLATE_MAX_DECODED_SIZE) break;
       size_t grown = capacity * 2;

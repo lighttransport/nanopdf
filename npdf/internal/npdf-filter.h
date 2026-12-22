@@ -31,6 +31,9 @@ typedef struct {
   int damaged_rows_before_error;
   size_t expected_output_size; /* optional bounded Flate allocation hint */
   npdf_flate_context *_Nullable _Unchecked flate_context; /* optional reusable decoder state */
+  /* JBIG2Decode: decoded /JBIG2Globals bytes, borrowed for the decode call. */
+  const uint8_t *_Nullable _Unchecked jbig2_globals;
+  size_t jbig2_globals_size;
 } npdf_decode_params;
 
 /* Result of decoding a stream. */

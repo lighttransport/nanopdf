@@ -753,6 +753,7 @@ set(NANOPDF_C_API_SOURCES
   src/c/nanopdf_crypto.c
   src/c/nanopdf_image_decoder.c
   src/c/nanopdf_jbig2.c
+  src/c/nanopdf_npdf_ccitt.c
   src/c/nanopdf_jpx.c
   src/c/nanopdf_object.c
   src/c/nanopdf_basic_document.c

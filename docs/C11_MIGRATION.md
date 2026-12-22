@@ -121,10 +121,27 @@ page-label count and annotation totals all match the C++ core on `data/*.pdf`;
 **Status: image decode started.** The stream filter set is complete:
 `FlateDecode`, `ASCII85`, `ASCIIHex`, `LZW`, `RunLength`, `CCITTFaxDecode`
 (Group 3/4, `npdf-ccitt`, byte-identical to the reference) and `DCTDecode`
-(`npdf-dct` via stb_image, byte-identical to the C API decoder). Image XObject
+(`npdf-dct` over the owned `npdf-jpeg` decoder; see below). Image XObject
 extraction (`npdf-image`) resolves images recursively through Form XObjects,
 applies `/Decode` and converts DeviceGray/RGB/CMYK + Indexed to 8-bit RGB
 (verified pixel-exact on dcsdd DCT figures).
+
+**JPEG (DCTDecode) decoder, owned (goal item 4):** `npdf/internal/npdf-jpeg.c`
+replaces stb_image in the pure-C library and compiles under safecc with no
+`__unsafe`. It ports stb_image's algorithms (integer IDCT, nanopdf's 1/2, 1/4,
+1/8 DCT-domain reductions, fancy upsampling, fixed-point YCbCr, Adobe
+CMYK/YCCK) and supports baseline/extended/progressive Huffman JPEGs with
+restart intervals and DNL. Output is byte-identical to stb's scalar path on
+1,576 decodes (393 JPEGs: generated variants plus 154 taken from repo PDFs, at
+all four reductions) and on 192 truncated files; it differs from stb only
+where stb is undefined (blocks stb leaves in uninitialized `malloc` memory,
+and its SSE2 IDCT saturating on corrupt coefficients). The IDCT runs in
+`uint32_t` so corrupt input wraps like stb without signed-overflow UB. A
+header that claims more than 64x the blocks the input could encode (one bit
+per block) is rejected as a decompression bomb. Speed: equal to scalar stb at
+-O3 (8% faster at -O2, the wasm setting); 1.2x stb's SSE2 path on x86 release
+builds (a branch-free IDCT the compiler vectorizes, plus a DC-only block fast
+path). Fuzzed via `fuzz/fuzz_jpeg.c`.
 
 **Rendering: substantially complete.** `npdf-render` interprets content
 streams and rasterizes vector graphics: m/l/c/h/re paths (Bézier flattening
@@ -179,14 +196,81 @@ Identity-H character codes, and apply either `/CIDToGIDMap /Identity` or a
 decoded CID-to-GID stream. Native and WASM regressions use the embedded
 MS-PGothic/HGGothicE subsets in
 `data/7392(ライトトランスポートエンタテインメント様).pdf`.
-**Remaining for Phase 4:** transparency groups/blend modes (W5), shading
-patterns (W6), JBIG2/JPX (no corpus data), and the visual-regression parity
-gate (W7).
+**Phase 4 status:** blend modes and transparency groups (W5), shadings (W6),
+the visual gate (W7), JBIG2 and JPX are done (below). Known gaps: knockout
+groups, blend modes used inside an isolated group, JPX `/SMaskInData`.
+
+**W7 visual gate (done):** ctest `nanopdf_c11_visual`
+(`tests/c/test_nanopdf_visual.c`) renders every page-1 fixture in
+`tests/fixtures/visual` at 150 DPI and compares it with a poppler render
+(`pdftoppm`) that setup tests write into the build tree; the gate is
+registered only when `pdftoppm` is found (CI installs `poppler-utils`). Metric
+and thresholds follow the C++ LightVG gate, but the allowed percentages are
+about twice what the C renderer measures (0.5-3.5%, versus 5-15% in C++), so
+regressions show. `test_cmyk` is left out as in C++.
+
+**W5 blend modes (done):** all 16 `/BM` modes (11.3.5): the separable ones and
+Hue/Saturation/Color/Luminosity, applied per pixel to every fill, stroke,
+image, glyph and shading; `/BM` arrays pick the first supported name. Fixture
+`test_blendmodes_all.pdf` (`scripts/gen-blend-fixture.py`): flat areas match
+poppler within ±1 in every mode.
+
+**W5 transparency groups (done, except knockout):** a form XObject with
+`/Group /S /Transparency` that is drawn with alpha < 1, a blend mode, or
+`/I true` is composited as a unit (`npdf_render_group_offscreen`). The RGB
+framebuffer has no alpha, so the group is rendered twice offscreen (over
+white and over black) to recover per-pixel coverage and colour, then
+blended onto the page with the `Do`-time alpha and `/BM`. Group opacity is
+now correct where the contents overlap, nested groups multiply, and an
+isolated group no longer blends with the page. Nesting is capped at 3
+offscreen levels (each costs two passes). Not handled: knockout (`/K true`),
+and blend modes *inside* an isolated group (they blend against the
+white/black pass backdrop). Fixture `test_groups.pdf`
+(`scripts/gen-group-fixture.py`): 10.3% -> 3.75% differing (edges).
+
+**W6 shadings (done):** types 1-7. Types 4-7 (free-form/lattice triangle
+meshes, Coons and tensor patches) are new: a bit reader with `/Decode`,
+edge-sharing flags, Coons interior points per 8.7.4.5.7, patches subdivided to
+Gouraud triangles, optional `/Function` on `t`. Shading patterns
+(`/Pattern cs /P scn ... f`) now paint, in pattern space (`/Matrix` x the
+page's or form's base CTM). Fixture `test_shadings.pdf`
+(`scripts/gen-shading-fixture.py`). Bugs fixed on the way: every `sh` of a
+plain `/Shading` resource was dropped (an early exit before the entry was
+resolved); `scn`/`SCN` never reached their handler (it sat in the two-letter
+operator block), which also lost colours set in ICCBased/Separation/DeviceN
+spaces; PostScript `copy` and `roll` gave wrong stacks.
 
 
-JBIG2/JPX: no JBIG2/JPX streams exist in the corpus and no encoder is
-available to generate test data, so a port would be unverifiable; deferred
-until test data exists.
+**JBIG2 (done):** `JBIG2Decode` (generic, MMR, symbol/text, halftone,
+refinement, `/JBIG2Globals`) decodes in nanopdf-c through
+`npdf/internal/npdf-jbig2.c`, the C port of PDFium's decoder that the C API
+already used. There is now one copy: `src/c/nanopdf_jbig2.c` builds the same
+file under the C API names (`scripts/gen-capi-codec-names.py`). Test data is
+generated by `scripts/gen-jbig2-fixture.py` (MMR via the CCITT encoder) and the
+decoder is fuzzed (`docs/FUZZING.md`). As in pdf.js, the filter output inverts
+JBIG2's 1 = black so that it is a DeviceGray-style image; the C++ core does not
+invert.
+
+**JPX (done):** `JPXDecode` decodes in nanopdf-c through
+`npdf/internal/npdf-jpx.c` (one copy; the C API builds the same file under its
+own names). The decoder was rewritten against ITU-T T.800 and checked against
+OpenJPEG's `opj_decompress`: MQ coder (Annex C), tier-1 scan order, contexts
+and magnitude reconstruction, packet headers (tag trees, Lblock, bit
+stuffing), precincts, all five progression orders, tiles and tile-parts,
+SOP/EPH, PLT/TLM, every code-block style (BYPASS, RESET, TERMALL, VSC, PTERM,
+SEGSYM), 5/3 and 9/7 wavelets, dequantization, RCT/ICT and the DC level
+shift. Lossless streams decode bit-exact; irreversible (9/7) ones are within
+±1 of OpenJPEG on about 0.2% of samples (float vs fixed-point rounding).
+Output is 8-bit interleaved samples with the component count from the
+codestream: when the image dictionary has no `/ColorSpace` (allowed for JPX,
+PDF 32000-1 7.4.9) the renderer and image extraction pick Gray/RGB/CMYK from
+it, and channels beyond the colour space (alpha) are dropped. Not yet
+handled: `/SMaskInData` (the alpha channel is dropped, not used as a soft
+mask), ICC/palette colour from the JP2 header, and samples deeper than 16
+bits (rejected). Fixtures: `tests/fixtures/jpx/` and `jpx.pdf`
+(`scripts/gen-jpx-fixtures.sh`, OpenJPEG + Pillow, test-only), test
+`nanopdf_c11_jpx`; fuzzed by `fuzz/fuzz_jpx.c`. The C++ `src/jpx-decoder.cc`
+is unchanged and still fails on these files.
 
 ### Phase 5 — Writer & higher-level features
 - `pdf-writer` (creation + incremental updates), `PageBuilder`, forms (fill / FDF), the full
@@ -194,10 +278,48 @@ until test data exists.
   RFC 3161 / PKCS#12).
 - **Exit:** writer + signature round-trip tests pass; signatures verify against `pdfsig`.
 
-**Status: started.** `npdf-writer` creates simple multi-page PDFs (catalog, page tree,
-content streams, classic xref, trailer, /Info metadata). A round-trip test writes a page,
-re-opens it with the reader and renders it. Incremental updates, fonts, forms and
-signatures remain.
+**Status: done (core).** `npdf-writer` creates multi-page PDFs (catalog, page tree,
+content streams, classic xref, trailer, /Info metadata, embedded TrueType fonts) and
+appends incremental updates to a loaded PDF (new pages; `/Prev` + `/ID`). It also adds
+and replaces arbitrary objects in an update (`npdf_writer_add_object` /
+`npdf_writer_replace_object`, bodies from `npdf_value_serialize`).
+
+**Forms (done):** `npdf/internal/npdf-forms.{h,c}` (Safe-C checked, public via
+`npdf.h`): `npdf_document_form_field_count` / `npdf_document_get_form_field`
+(fully qualified name, inherited `/FT` and `/Ff`, `/V` as UTF-8) and
+`npdf_writer_set_field_value`, which sets `/V` (text as PDFDocEncoding ASCII or
+UTF-16BE with surrogates; buttons as a state name also applied to each widget's `/AS`
+when it has that appearance) and `/NeedAppearances true` on the AcroForm (its own
+object, or the catalog when the AcroForm is direct). No `/AP` streams are synthesized
+and FDF import/export is not ported. Test `nanopdf_c11_forms`
+(`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
+passes `qpdf --check`. The document fuzz harness fills the first field.
+
+**Annotations (done):** `npdf/internal/npdf-annot-write.{h,c}`:
+`npdf_writer_add_annotation` (Text, Square, Circle, Highlight, Underline,
+StrikeOut, Squiggly, FreeText; normalized /Rect, /P, /F 4, optional /C and UTF-8
+/Contents, /QuadPoints for text markup, /Name /Note for Text, /DA for FreeText) and
+`npdf_writer_remove_annotation`. A direct /Annots array is updated by replacing the
+page; an indirect one by replacing the array object. Edits read the writer's current
+state (`npdf_writer_current_bytes`: loaded bytes plus the pending update), so several
+edits to one page or field accumulate. No /AP streams are generated; poppler renders a
+written Highlight and the output passes `qpdf --check`. Test `nanopdf_c11_annot_write`;
+the document fuzz harness adds and removes an annotation.
+
+**Signatures (done):** `npdf/internal/npdf-sign.{h,c}`, a two-step API with no crypto in
+the core: `npdf_writer_prepare_signature` appends an update with a /Sig dictionary
+(`/Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached`, optional /Reason /Location /Name
+/M), a fixed-width `/ByteRange` (patched in place after writing) and a zeroed `/Contents`
+placeholder, an invisible merged signature field/widget on the page, and the field in
+/AcroForm /Fields with /SigFlags 3 (the AcroForm is created when missing). It returns the
+bytes and the byte range; the caller builds a detached CMS over that range and
+`npdf_signature_embed` writes it into the placeholder. Test `nanopdf_c11_sign` signs with
+ncrypto (CMS/RSA/X.509 built as a host-compiled test helper, `tests/c/sign_cms_helper.c`),
+verifies the embedded CMS, and checks that tampering breaks it; poppler `pdfsig` reports
+"Signature is Valid" / "Total document signed" for both fixtures (the self-signed test
+certificate is untrusted, as expected). Not ported: visible signature appearances,
+RFC 3161 timestamps in the core (ncrypto's TSA callback can add one in the CMS), DocMDP,
+and signing in one call from a PKCS#12 (nanopdf-c does not link ncrypto's CMS/RSA).
 
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.
@@ -205,6 +327,53 @@ signatures remain.
 - Collapse the `NANOPDF_PURE_C` flag (now the only path).
 - **Exit:** the C++ core is gone; CI builds and tests the pure-C library only.
 
+
+**Attachments (done):** `npdf/internal/npdf-attachments.{h,c}` (Safe-C
+checked; public via `npdf.h`) reads the `/Names /EmbeddedFiles` name tree:
+`npdf_document_attachment_count`, `npdf_document_get_attachment_info` (key,
+`/UF`/`/F` filename and `/Desc` as UTF-8, MIME `/Subtype`,
+`/AFRelationship`, `/Params` size, dates and MD5 checksum as hex) and
+`npdf_document_get_attachment_data` (decoded through the filter pipeline).
+Kids are followed once each to depth 64. Not covered: FileAttachment
+annotations' own `/FS` (the C++ extractor does not read them either), and
+the C++ lookup by name (iterate and compare `key` instead).
+
+**Table export (done):** table detection already lives in the C layout
+pipeline (`npdf_page_layout.tables`, ruled and whitespace-aligned grids with
+spans, header rows, captions and cross-page continuation). `npdf-rag.h` now
+adds per-table `npdf_table_to_csv` (RFC 4180, CRLF), `npdf_table_to_html`
+(`<th>` header rows, rowspan/colspan, escaped text), `npdf_table_to_json` and
+`npdf_table_to_markdown`, matching the C++ `Table::to_*` set. Covered in
+`nanopdf_rag_tests` (quoting and escaping through a generated ruled table).
+
+**Structure tree (done):** `npdf/internal/npdf-structure.{h,c}` (Safe-C
+checked; public via `npdf.h`): `npdf_document_is_tagged`, and
+`npdf_document_load_struct_tree` returning an owned handle with the tree
+flattened in document order (parent index, depth, child count), the `/S`
+type and its `/RoleMap`-resolved standard type (bounded hops, so role cycles
+end), `/Pg` page inherited from ancestors, MCID count and first MCID (integer
+and MCR kids), OBJR count, and `/ID /T /Lang /Alt /ActualText /E` as UTF-8
+in one text arena. Kids are followed once each, depth 256, at most 262144
+elements. Not ported: attribute dictionaries (`/A`, `/C` class map), the
+ParentTree number tree and the IDTree. Fixture
+`tests/fixtures/structure/tagged.pdf` (`scripts/gen-structure-fixture.py`),
+test `nanopdf_c11_structure`; the document fuzz harness walks the tree.
+
+**LZW parameters (item 8, done):** `src/tiff-decoder.cc` is a standalone TIFF
+*file* reader with no PDF filter callers, so nothing needed porting from it.
+The audit found that the C `LZWDecode` ignored its parameters: it widened
+codes at the `/EarlyChange 0` point while PDF's default is 1 (so default LZW
+streams failed with "invalid code" once the table reached 511 entries), and it
+never applied `/Predictor`. Both are fixed in `npdf-filter.c` (the predictor
+step reuses the Flate path's TIFF/PNG predictor code). Test `nanopdf_c11_lzw`
+uses `tests/fixtures/lzw/` from `scripts/gen-lzw-fixtures.py`, whose encoder
+is checked bit-for-bit against libtiff, and covers table clears, both
+EarlyChange values and both predictor families. The C++ decoder
+(`src/nanopdf.cc` `LZWDecoder`) has the same `/EarlyChange` bug and is left
+unchanged here (C++ core is out of scope).
+Fixture `tests/fixtures/attachments/attachments.pdf`
+(`scripts/gen-attachment-fixture.py`), test `nanopdf_c11_attachments`; the
+document fuzz harness reads every attachment.
 ## Build targets
 
 | Target | Description | Status |
@@ -212,6 +381,9 @@ signatures remain.
 | `nanopdf` | C++17 core (`src/`) | unchanged, green |
 | `nanopdf-capi` | C++-backed C API wrapper (renamed from `nanopdf-c`) | unchanged, green |
 | `nanopdf-c` | **pure-C11 core** (`npdf/` + `ncrypto` AES/SHA + miniz) | new; compiles ~4.7× faster and in ~1/7 the RAM of the C++ parse+security TUs |
+
+The pure-C core also builds with Safe C (`safecc`) bounds/nullability/ownership
+checking; see [SAFE_C.md](SAFE_C.md).
 
 ## Benchmark (parse throughput)
 
@@ -240,7 +412,7 @@ both cores:
 | --- | --- |
 | Object model / parser (Phase 2) | Foundation for everything; subtle pointer/lifetime bugs |
 | CMap / Type0 / font loading (Phase 3) | Complex state machines; Unicode correctness |
-| JBIG2 / JPX (Phase 4) | Large C++-from-PDFium code; C port is substantial |
+| JPX (Phase 4) | Decoder is large and was fuzzed only briefly; `/SMaskInData` and JP2 ICC/palette colour not handled |
 | Writer + signatures (Phase 5) | Byte-exact output + cryptographic correctness |
 
 ## Scope note

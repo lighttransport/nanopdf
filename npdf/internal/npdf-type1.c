@@ -397,11 +397,6 @@ __unsafe static char* _Nullable _Owned t1_strdup(const char* s) {
   return copy;
 }
 
-/* strlen for a terminated string (unchecked view). */
-static size_t t1_strlen(const char* s) {
-  return strlen(s);
-}
-
 __unsafe static void t1_crypt(uint8_t* _Unchecked buf, uint32_t len,
                               uint16_t key) {
   uint8_t *__bidi_indexable b =
@@ -1161,7 +1156,6 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
   const char *__bidi_indexable dec_v = bin_v + decrypted_offset;
 
   /* Pass A: lenIV / defaultwidthx / nominalwidthx / FontMatrix / Encoding */
-  const char* _Unchecked q;
   long q_off;
   if ((q_off = find_name(dec, bin_len, "/lenIV")) >= 0 &&
       (size_t)q_off < bin_len) {
@@ -1618,7 +1612,6 @@ __unsafe static int compare_crossing(const void* a, const void* b) {
 __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
                                 int* gx0, int* gy0, int* gx1, int* gy1,
                                 uint8_t* _Unchecked buf, int bw, int bh) {
-  uint8_t* _Unchecked bu = buf;
   if (!out || out->num_pts == 0 || !gx0 || !gy0 || !gx1 || !gy1) return;
   npdf_t1_point *__bidi_indexable opts =
       NPDF_VIEW(npdf_t1_point *, out->pts, (size_t)out->num_pts);

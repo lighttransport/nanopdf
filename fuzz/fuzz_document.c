@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * fuzz_document.c — libFuzzer harness: open a PDF, resolve/decode objects
+ * (every stream filter incl. JBIG2/CCITT/DCT), extract page text and collect
+ * page images, read embedded files, the structure tree and form fields,
+ * fill the first form field, add/remove an annotation and prepare a
+ * signature (placeholder + /ByteRange patch) through incremental updates. Built with clang -fsanitize=fuzzer (NANOPDF_BUILD_FUZZERS) and
+ * replayed over the seed corpus by ctest in the normal and Safe-C builds.
+ */
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "npdf-annot-write.h"
+#include "npdf-attachments.h"
+#include "npdf-document.h"
+#include "npdf-forms.h"
+#include "npdf-image.h"
+#include "npdf-sign.h"
+#include "npdf-structure.h"
+#include "npdf-text.h"
+
+#define FUZZ_MAX_OBJECTS 256u
+#define FUZZ_MAX_PAGES 4u
+
+__unsafe static void free_images(npdf_image *_Owned _Nullable imgs, uint32_t n) {
+  if (!imgs) return;
+  npdf_image *__bidi_indexable v = NPDF_VIEW(npdf_image *, imgs, n ? n : 1);
+  for (uint32_t i = 0; i < n; i++) free(v[i].pixels);
+  free(imgs);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
+  npdf_document_out opened = {0};
+  int ok = npdf_document_open(data, size, &opened);
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  if (!doc) return 0;
+  if (!ok) {
+    npdf_document_close(doc);
+    return 0;
+  }
+
+  size_t nobj = npdf_document_size(doc);
+  if (nobj > FUZZ_MAX_OBJECTS) nobj = FUZZ_MAX_OBJECTS;
+  for (uint32_t i = 1; i < nobj; i++) {
+    npdf_resolved_object ro;
+    npdf_document_load_object(doc, i, 0, &ro);
+    if (ro.success && ro.value.kind == NPDF_VALUE_STREAM) {
+      npdf_decoded_stream ds;
+      npdf_document_decode_stream(doc, &ro.value, i, 0, &ds);
+      npdf_decoded_stream_destroy(&ds);
+    }
+    npdf_resolved_object_destroy(&ro);
+  }
+
+  uint32_t attachments = npdf_document_attachment_count(doc);
+  if (attachments > 8u) attachments = 8u;
+  for (uint32_t i = 0; i < attachments; i++) {
+    npdf_attachment_info info;
+    npdf_document_get_attachment_info(doc, i, &info);
+    npdf_decoded_stream ds;
+    npdf_document_get_attachment_data(doc, i, &ds);
+    npdf_decoded_stream_destroy(&ds);
+  }
+
+  uint32_t fields = npdf_document_form_field_count(doc);
+  if (fields > 0) {
+    npdf_form_field_info f;
+    if (npdf_document_get_form_field(doc, 0, &f)) {
+      char name[sizeof(f.name)];
+      size_t k = 0;
+      for (; k + 1 < sizeof(name) && f.name[k]; k++) name[k] = f.name[k];
+      name[k] = '\0';
+      npdf_writer *_Owned _Nullable w = npdf_writer_create();
+      if (w) {
+        if (npdf_writer_load_existing(w, data, size) &&
+            npdf_writer_set_field_value(w, name, "Yes")) {
+          uint8_t *__single _Owned _Nullable upd = NULL;
+          size_t upd_size = 0;
+          npdf_writer_write_incremental(w, &upd, &upd_size);
+          free(_Take(upd));
+        }
+        npdf_writer_destroy(w);
+      }
+    }
+  }
+
+  if (npdf_document_page_count(doc) > 0) {
+    npdf_writer *_Owned _Nullable aw = npdf_writer_create();
+    if (aw) {
+      const double rect[4] = {10, 10, 60, 40};
+      const double rgb[3] = {1, 0, 0};
+      if (npdf_writer_load_existing(aw, data, size) &&
+          npdf_writer_add_annotation(aw, 0, "Highlight", rect, rgb, "fuzz")) {
+        npdf_writer_remove_annotation(aw, 0, 0);
+        uint8_t *__single _Owned _Nullable signed_pdf = NULL;
+        size_t signed_size = 0;
+        size_t br[4] = {0, 0, 0, 0};
+        int prepared = npdf_writer_prepare_signature(aw, "FuzzSig", 0, "r", NULL, NULL, NULL,
+                                                     64, &signed_pdf, &signed_size, br);
+        if (signed_pdf) {
+          if (prepared) {
+            static const uint8_t cms[4] = {0x30, 0x02, 0x05, 0x00};
+            npdf_signature_embed(npdf_mut_bytes_view(signed_pdf, signed_size), signed_size, br,
+                                 cms, sizeof(cms));
+          }
+          free(_Take(signed_pdf));
+        }
+        uint8_t *__single _Owned _Nullable upd = NULL;
+        size_t upd_size = 0;
+        npdf_writer_write_incremental(aw, &upd, &upd_size);
+        free(_Take(upd));
+      }
+      npdf_writer_destroy(aw);
+    }
+  }
+
+  (void)npdf_document_is_tagged(doc);
+  npdf_struct_tree *_Owned _Nullable tree = npdf_document_load_struct_tree(doc);
+  if (tree) {
+    size_t n = npdf_struct_tree_count(tree);
+    for (size_t i = 0; i < n; i++) {
+      npdf_struct_element e;
+      if (npdf_struct_tree_get(tree, i, &e))
+        (void)npdf_struct_tree_text(tree, e.alt_text);
+    }
+    npdf_struct_tree_destroy(tree);
+  }
+
+  uint32_t pages = npdf_document_page_count(doc);
+  if (pages > FUZZ_MAX_PAGES) pages = FUZZ_MAX_PAGES;
+  for (uint32_t p = 0; p < pages; p++) {
+    char *__single _Owned _Nullable text = NULL;
+    size_t len = 0;
+    npdf_document_extract_page_text(doc, p, &text, &len);
+    free(_Take(text));
+
+    npdf_value page;
+    npdf_value_init(&page);
+    if (npdf_document_get_page(doc, p, &page)) {
+      npdf_image *__single _Owned _Nullable imgs = NULL;
+      uint32_t n = 0;
+      npdf_page_collect_images(doc, &page, &imgs, &n);
+      if (imgs) free_images(_Take(imgs), n);
+    }
+    npdf_value_destroy(&page);
+  }
+  npdf_document_close(doc);
+  return 0;
+}

@@ -33,7 +33,9 @@ static int npdf_hex_value(uint8_t c) {
 }
 
 void npdf_parser_init(npdf_parser *p, const uint8_t *__counted_by(size) data, size_t size) {
-  __unsafe { p->data = data; }
+  /* An empty buffer is stored as NULL: a zero-length counted pointer cannot
+   * become an (element-pointing) unchecked pointer. size 0 keeps it unread. */
+  p->data = size ? data : NULL;
   p->size = size;
   p->pos = 0;
   p->depth = 0;
@@ -991,11 +993,11 @@ static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out) {
   } else if (ch == '/') {
     npdf_name_out name_out = {0};
     if (!npdf_parse_name(p, &name_out)) {
-      __unsafe { char *_Owned _Nullable tmp = _Take(name_out.name); free(tmp); }
+      { char *_Owned _Nullable tmp = _Take(name_out.name); free(tmp); }
       return 0;
     }
     char *_Owned _Nullable __null_terminated name = NULL;
-    __unsafe { name = _Take(name_out.name); }
+    { name = _Take(name_out.name); }
     return npdf_value_set_name_owned(out, name);
   } else if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {
     npdf_parser_unread(p, 1);

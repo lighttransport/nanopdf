@@ -38,7 +38,11 @@ static void default_handler(npdf_log_level level,
 static _Thread_local uintptr_t global_handler_bits = 0;
 
 __unsafe static npdf_log_handler npdf_log__get_handler(void) {
+#if defined(__SAFE_C__)
   npdf_log_handler h = __unsafe_forge_single(npdf_log_handler, (void *)global_handler_bits);
+#else
+  npdf_log_handler h = (npdf_log_handler)global_handler_bits; /* no object-pointer hop */
+#endif
   return h ? h : default_handler;
 }
 

@@ -47,16 +47,16 @@ typedef struct {
   uint8_t *_Nullable _Unchecked str; /* STRING raw bytes (owned) */
   size_t str_len;
   /* ARRAY elements (owned; string payloads are owned individually). */
-  npdf_content_element *_Nullable _Unchecked elements;
-  size_t elem_count;
   size_t elem_cap;
+  npdf_content_element *_Owned _Nullable __counted_by_or_null(elem_cap) elements;
+  size_t elem_count;
   const char *_Nullable _Unchecked op; /* OPERATOR text, NUL-terminated view into the input */
   size_t op_len;
   const uint8_t *_Nullable _Unchecked dict_data; /* borrowed, includes << >> */
   size_t dict_size;
 } npdf_content_token;
 
-void npdf_content_token_destroy(npdf_content_token *t);
+void npdf_content_token_destroy(npdf_content_token *_Empties t);
 
 /* Read the next token from `p`. Returns 1 on success, 0 on error/EOF.
  * On EOF the token kind is NPDF_CTOK_EOF. */
