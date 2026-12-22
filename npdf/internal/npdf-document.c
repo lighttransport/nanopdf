@@ -1676,6 +1676,89 @@ int npdf_document_decode_stream_reduced_dct(
       decoded_channels, out);
 }
 
+/* Joined page contents stop growing here; arrays can repeat a stream. */
+#define NPDF_CONTENTS_MAX ((size_t)512 << 20)
+
+typedef struct {
+  size_t cap;
+  uint8_t *_Owned _Nullable __counted_by_or_null(cap) data;
+  size_t used;
+} npdf_contents_buffer;
+
+static int npdf_contents_append(npdf_contents_buffer *out,
+                                const npdf_decoded_stream *part) {
+  if (part->size >= NPDF_CONTENTS_MAX - out->used) return 0;
+  const size_t need = out->used + part->size + 1;
+  if (need > out->cap) {
+    size_t cap = out->cap * 2 > need ? out->cap * 2 : need;
+    uint8_t *_Owned _Nullable grown = (uint8_t *)malloc(cap);
+    if (!grown) return 0;
+    const uint8_t *_Nullable __bidi_indexable before = out->data;
+    uint8_t *__bidi_indexable to = grown;
+    if (before && out->used) npdf_memcpy_bytes(to, before, out->used);
+    free(_Take(out->data));
+    out->cap = cap;
+    out->data = grown;
+  }
+  uint8_t *_Nullable __bidi_indexable to = out->data;
+  const uint8_t *_Nullable __bidi_indexable added = part->data;
+  if (!to) return 0;
+  if (added && part->size) npdf_memcpy_bytes(to + out->used, added, part->size);
+  to[need - 1] = '\n';
+  out->used = need;
+  return 1;
+}
+
+static void npdf_contents_collect(npdf_document *doc, const npdf_value *v,
+                                  npdf_contents_buffer *out, uint32_t *failed,
+                                  int depth) {
+  if (depth > 16) {
+    ++*failed;
+    return;
+  }
+  if (v->kind == NPDF_VALUE_REFERENCE) {
+    npdf_resolved_object ro;
+    npdf_document_load_object(doc, v->ref.object_number, v->ref.generation, &ro);
+    if (ro.success)
+      npdf_contents_collect(doc, &ro.value, out, failed, depth + 1);
+    else
+      ++*failed;
+    npdf_resolved_object_destroy(&ro);
+  } else if (v->kind == NPDF_VALUE_ARRAY) {
+    for (size_t i = 0; i < npdf_value_array_length(v); ++i) {
+      const npdf_value *_Nullable item = npdf_value_array_get_const(v, i);
+      if (item) npdf_contents_collect(doc, item, out, failed, depth + 1);
+    }
+  } else if (v->kind == NPDF_VALUE_STREAM) {
+    npdf_decoded_stream part;
+    npdf_document_decode_stream(doc, v, v->object_number, v->generation, &part);
+    if (!part.success || !npdf_contents_append(out, &part)) ++*failed;
+    npdf_decoded_stream_destroy(&part);
+  }
+}
+
+int npdf_page_decode_contents(npdf_document *doc, const npdf_value *page_dict,
+                              npdf_decoded_stream *out,
+                              uint32_t *_Nullable failed) {
+  uint32_t bad = 0;
+  npdf_zero_decoded_stream(out);
+  const npdf_value *_Nullable contents =
+      npdf_value_dict_get_const(page_dict, "Contents");
+  npdf_contents_buffer joined = {0};
+  if (contents) npdf_contents_collect(doc, contents, &joined, &bad, 0);
+  const size_t used = joined.used;
+  uint8_t *_Owned _Nullable data = _Take(joined.data);
+  if (data && used) {
+    out->data = data;
+    out->size = used;
+    out->success = 1;
+  } else {
+    free(data);
+  }
+  if (failed) *failed = bad;
+  return out->success;
+}
+
 __unsafe void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream) {
   if (!stream) {
     return;

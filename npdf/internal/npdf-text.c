@@ -530,34 +530,15 @@ __unsafe void npdf_text_page_data_destroy(npdf_text_page_data* d) {
   free(d->rules);
   npdf_memset_bytes(d, 0, sizeof(*d));
 }
-__unsafe static int contents(text_context* c, const npdf_value* v, const npdf_value* res,
-                    unsigned depth) {
-  if (!v) return 1;
-  if (depth > 16) {
-    c->out->warnings++;
-    return 1;
-  }
-  npdf_value value;
-  npdf_value_init(&value);
-  if (!npdf_resolve_copy(c->doc, v, &value)) {
-    c->out->warnings++;
-    return 1;
-  }
+__unsafe static int contents(text_context* c, const npdf_value* page,
+                             const npdf_value* res) {
+  npdf_decoded_stream d;
+  uint32_t failed = 0;
   int ok = 1;
-  if (value.kind == NPDF_VALUE_ARRAY) {
-    for (size_t i = 0; i < value.array.count && ok; i++)
-      ok = contents(c, &npdf_array_items((npdf_value *)&value)[i], res, depth + 1);
-  } else if (value.kind == NPDF_VALUE_STREAM) {
-    npdf_decoded_stream d;
-    npdf_document_decode_stream(
-        c->doc, &value, value.object_number, value.generation, &d);
-    if (d.success)
-      ok = process(c, d.data, d.size, res, 0);
-    else
-      c->out->warnings++;
-    npdf_decoded_stream_destroy(&d);
-  }
-  npdf_value_destroy(&value);
+  if (npdf_page_decode_contents(c->doc, page, &d, &failed))
+    ok = process(c, d.data, d.size, res, 0);
+  c->out->warnings += failed;
+  npdf_decoded_stream_destroy(&d);
   return ok;
 }
 __unsafe int npdf_text_collect(npdf_document* doc, const npdf_value* page,
@@ -577,7 +558,7 @@ __unsafe int npdf_text_collect(npdf_document* doc, const npdf_value* page,
   npdf_value res;
   npdf_value_init(&res);
   npdf_resolve_copy(doc, npdf_value_dict_get_const(page, "Resources"), &res);
-  int ok = contents(c, npdf_value_dict_get_const(page, "Contents"), &res, 0);
+  int ok = contents(c, page, &res);
   while (c->marked_count) end_marked(c);
   for (size_t i = 0; i < c->font_count; i++) {
     npdf_font_destroy(&c->fonts[i]->font);
