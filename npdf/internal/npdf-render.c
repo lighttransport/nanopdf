@@ -1053,10 +1053,10 @@ __unsafe static void npdf_clip_release(npdf_clip_mask* clip) {
 
 
 typedef struct {
-  uint8_t* _Owned _Nullable _Unchecked source;
   size_t source_size;
-  uint8_t* _Owned _Nullable _Unchecked decoded;
+  uint8_t* _Owned _Nullable __counted_by_or_null(source_size) source;
   size_t decoded_size;
+  uint8_t* _Owned _Nullable __counted_by_or_null(decoded_size) decoded;
 } npdf_image_cache_entry;
 
 typedef struct {
@@ -1646,11 +1646,9 @@ int npdf_page_render(npdf_document* doc, const npdf_value* page_dict,
 /* Read the `idx`-th sample of an image with `bpc` bits per component from the
  * (already-filtered) byte buffer. Bits are packed MSB-first within each byte
  * for bpc < 8; 8-bit uses one byte; 16-bit uses two big-endian bytes. */
-__unsafe static uint32_t npdf_image_sample(const uint8_t* _Unchecked data,
-                                           uint32_t idx, int bpc) {
-  uint8_t* _Unchecked d = NPDF_VIEW(
-      uint8_t*, data, 1024 * 1024 * 1024); /* whole-heap view; idx bounds are
-                                              caller-validated */
+static uint32_t npdf_image_sample(const uint8_t* __counted_by(size) d,
+                                  size_t size, size_t idx, int bpc) {
+  (void)size;
   if (bpc <= 0) return 0;
   if (bpc == 8) return d[idx];
   if (bpc == 16) return ((uint32_t)d[2 * idx] << 8) | d[2 * idx + 1];
@@ -1732,10 +1730,10 @@ __unsafe static void npdf_render_store_image_cache(npdf_renderer* r,
                                        : 0;
   free(r->image_cache[idx].source);
   free(r->image_cache[idx].decoded);
-  r->image_cache[idx].source = source_copy;
   r->image_cache[idx].source_size = source_size;
-  r->image_cache[idx].decoded = decoded->data;
+  r->image_cache[idx].source = source_copy;
   r->image_cache[idx].decoded_size = decoded->size;
+  r->image_cache[idx].decoded = decoded->data;
   if (caller_owns) *caller_owns = 0;
 }
 
@@ -1757,8 +1755,8 @@ __unsafe static void npdf_render_decode_image_stream(
           r->image_cache[i].source &&
           npdf_memcmp_bytes(source, r->image_cache[i].source, source_size) == 0) {
         npdf_decoded_stream cached = {0};
-        uint8_t *__bidi_indexable cached_view = npdf_mut_bytes_view(
-            r->image_cache[i].decoded, r->image_cache[i].decoded_size);
+        uint8_t *_Nullable __bidi_indexable cached_view =
+            r->image_cache[i].decoded;
         cached.size = r->image_cache[i].decoded_size;
         cached.data = cached_view;
         cached.success = cached.data != NULL;
@@ -1979,7 +1977,12 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
     if (dec_owned) npdf_decoded_stream_destroy(&dec);
     return;
   }
-  const uint8_t* px = dec.data;
+  const uint8_t* _Nullable __bidi_indexable px = dec.data;
+  if (!px) {
+    npdf_color_space_destroy(cs);
+    if (dec_owned) npdf_decoded_stream_destroy(&dec);
+    return;
+  }
 
   /* /Decode array: [dmin0 dmax0 ...] applied per component. */
   double dmin[8], dmax[8];
@@ -2063,6 +2066,9 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
     npdf_value_destroy(&sm);
   }
 
+  const uint8_t* _Nullable __bidi_indexable smv = smdec.data;
+  if (!smv) have_smask = 0;
+
   double fill_r = r->gs.fill_r, fill_g = r->gs.fill_g, fill_b = r->gs.fill_b;
 
   /* Rasterize destination pixels and inverse-map their centers into the
@@ -2094,7 +2100,7 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
         size_t base = ((size_t)iy * sample_iw + ix) * (size_t)n;
         double comps[8];
         for (int i = 0; i < n; ++i) {
-          uint32_t s = npdf_image_sample(px, (uint32_t)(base + (size_t)i), bpc);
+          uint32_t s = npdf_image_sample(px, dec.size, base + (size_t)i, bpc);
           if (cs && cs->kind == NPDF_CS_INDEXED) {
             comps[0] = (double)s; /* raw index into lookup table */
           } else {
@@ -2138,7 +2144,7 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
           if (smx >= smask_iw) smx = smask_iw - 1;
           if (smy >= smask_ih) smy = smask_ih - 1;
           uint32_t sa = npdf_image_sample(
-              smdec.data, (uint32_t)((size_t)smy * smask_iw + smx), 8);
+              smv, smdec.size, (size_t)smy * smask_iw + smx, 8);
           double alpha = (double)sa / 255.0;
           uint8_t br = npdf_fb_pixels(&r->fb)[dst], bg = npdf_fb_pixels(&r->fb)[dst + 1],
                   bbk = npdf_fb_pixels(&r->fb)[dst + 2];
