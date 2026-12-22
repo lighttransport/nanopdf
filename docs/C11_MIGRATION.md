@@ -291,8 +291,11 @@ and replaces arbitrary objects in an update (`npdf_writer_add_object` /
 `npdf_writer_set_field_value`, which sets `/V` (text as PDFDocEncoding ASCII or
 UTF-16BE with surrogates; buttons as a state name also applied to each widget's `/AS`
 when it has that appearance) and `/NeedAppearances true` on the AcroForm (its own
-object, or the catalog when the AcroForm is direct). No `/AP` streams are synthesized
-and FDF import/export is not ported. Test `nanopdf_c11_forms`
+object, or the catalog when the AcroForm is direct). No `/AP` streams are synthesized.
+`npdf_document_export_fdf` writes all values as FDF (not signatures, push buttons or
+NoExport fields) and `npdf_writer_import_fdf` fills a form from an FDF file, with
+nested or full field names, and counts what had no field to go to. Not ported: XFDF,
+and FDF annotations. Tests `nanopdf_c11_form_data` and `fuzz_fdf`, and `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
 
@@ -362,9 +365,20 @@ bytes and the byte range; the caller builds a detached CMS over that range and
 ncrypto (CMS/RSA/X.509 built as a host-compiled test helper, `tests/c/sign_cms_helper.c`),
 verifies the embedded CMS, and checks that tampering breaks it; poppler `pdfsig` reports
 "Signature is Valid" / "Total document signed" for both fixtures (the self-signed test
-certificate is untrusted, as expected). Not ported: visible signature appearances,
-RFC 3161 timestamps in the core (ncrypto's TSA callback can add one in the CMS), DocMDP,
-and signing in one call from a PKCS#12 (nanopdf-c does not link ncrypto's CMS/RSA).
+certificate is untrusted, as expected).
+
+`npdf_writer_prepare_signature_ex` also signs an empty signature field of the form and
+draws the signature: signer, date, reason and location, or the caller's lines, sized to
+fit. With a font from `npdf_writer_add_unicode_font` any script works; without one,
+Helvetica shows characters outside Latin-1 as `?`. `npdf_writer_font_object` gives other
+added objects access to embedded fonts.
+
+`npdf_writer_sign_pkcs12` (`npdf-sign-pkcs12.h`) signs with a .p12 file in one call. It
+is a library of its own, `nanopdf-c-sign`, with ncrypto's CMS and RSA code, so nanopdf-c
+stays free of public-key code. RSA with SHA-256 only; .p12 files must use AES (not RC2 or
+3DES). The .p12 checksum, the certificate's dates and its issuer are not checked. Not
+ported: RFC 3161 timestamps in this call (ncrypto's TSA callback can add one), DocMDP,
+images in the appearance. Test `nanopdf_c11_form_data`.
 
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.

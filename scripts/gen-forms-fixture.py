@@ -55,3 +55,27 @@ annots_objs = [
     b"<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /P 3 0 R >>",                     # 5
 ]
 open(path.replace("form.pdf", "annots.pdf"), "wb").write(pdf(annots_objs))
+
+# fields.pdf: one of each kind of value an FDF file can carry, and an empty
+# signature field to sign.
+note = b"stream text"
+fields_objs = [
+    b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",                                    # 1
+    b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>",                     # 2
+    b"<< /Type /Page /Parent 2 0 R /Resources << >> /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 13 0 R] >>",  # 3
+    b"<< /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] "
+    b"/DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /DA (/Helv 10 Tf 0 g) >>",  # 4
+    b"<< /FT /Tx /T (name) /V (a \\(b\\) \\\\ c) /RV (<body>old</body>) /Type /Annot /Subtype /Widget /Rect [10 270 150 285] /P 3 0 R >>",  # 5
+    b"<< /FT /Tx /T (note) /V 14 0 R /Type /Annot /Subtype /Widget /Rect [10 250 150 265] /P 3 0 R >>",  # 6
+    b"<< /FT /Ch /Ff 2097152 /T (list) /Opt [(one) (two) (three)] /V [(one) (three)] /I [0 2] /Type /Annot /Subtype /Widget /Rect [10 200 150 245] /P 3 0 R >>",  # 7
+    b"<< /FT /Btn /T (agree) /V /Yes /AS /Yes /Type /Annot /Subtype /Widget /Rect [10 180 20 190] /P 3 0 R "
+    b"/AP << /N << /Yes 15 0 R /Off 15 0 R >> >> >>",                                          # 8
+    b"<< /FT /Tx /Ff 4 /T (secret) /V (not exported) /Type /Annot /Subtype /Widget /Rect [10 160 150 175] /P 3 0 R >>",  # 9
+    b"<< /FT /Btn /Ff 65536 /T (push) /V /X /Type /Annot /Subtype /Widget /Rect [10 140 50 155] /P 3 0 R >>",  # 10
+    b"<< /FT /Sig /T (sign here) /Type /Annot /Subtype /Widget /F 4 /Rect [10 60 210 120] /P 3 0 R >>",  # 11
+    b"<< /FT /Sig /T (split) /Kids [13 0 R] >>",                                              # 12
+    b"<< /Parent 12 0 R /Type /Annot /Subtype /Widget /Rect [10 10 110 50] /P 3 0 R >>",       # 13
+    b"<< /Length %d >>\nstream\n" % len(note) + note + b"\nendstream",                        # 14
+    ap,                                                                                      # 15
+]
+open(path.replace("form.pdf", "fields.pdf"), "wb").write(pdf(fields_objs))

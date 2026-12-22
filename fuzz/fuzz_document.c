@@ -3,11 +3,14 @@
  * (every stream filter incl. JBIG2/CCITT/DCT), extract page text and collect
  * page images, read embedded files, the structure tree and form fields,
  * fill the first form field, add/remove an annotation and prepare a
- * signature (placeholder + /ByteRange patch) through incremental updates. Built with clang -fsanitize=fuzzer (NANOPDF_BUILD_FUZZERS) and
+ * signature (placeholder + /ByteRange patch; visible, and in the form's own
+ * empty field if it has one) through incremental updates, and send the form's
+ * data through FDF and back. Built with clang -fsanitize=fuzzer (NANOPDF_BUILD_FUZZERS) and
  * replayed over the seed corpus by ctest in the normal and Safe-C builds.
  */
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "npdf-annot-write.h"
 #include "npdf-attachments.h"
@@ -20,6 +23,10 @@
 
 #define FUZZ_MAX_OBJECTS 256u
 #define FUZZ_MAX_PAGES 4u
+
+__unsafe static void use_name(npdf_signature_options *o, const npdf_form_field_info *field) {
+  o->field_name = __unsafe_forge_null_terminated(const char *, field->name);
+}
 
 __unsafe static void free_images(npdf_image *_Owned _Nullable imgs, uint32_t n) {
   if (!imgs) return;
@@ -80,6 +87,42 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
         }
         npdf_writer_destroy(w);
       }
+    }
+  }
+
+  char *_Owned _Nullable __null_terminated fdf = npdf_document_export_fdf(doc, NULL);
+  if (fdf) {
+    npdf_writer *_Owned _Nullable w = npdf_writer_create();
+    if (w) {
+      size_t n = strlen(fdf);
+      if (npdf_writer_load_existing(w, data, size))
+        npdf_writer_import_fdf(w, npdf_bytes_view(__null_terminated_to_indexable(fdf), n), n,
+                               NULL, NULL);
+      npdf_writer_destroy(w);
+    }
+    free(fdf);
+  }
+
+  /* Sign the first signature field, or a new one. */
+  if (npdf_document_page_count(doc) > 0) {
+    npdf_form_field_info field = {0};
+    int found = 0;
+    for (uint32_t i = 0; i < 16 && !found; ++i)
+      found = npdf_document_get_form_field(doc, i, &field) && strcmp(field.type, "Sig") == 0;
+    npdf_writer *_Owned _Nullable w = npdf_writer_create();
+    if (w) {
+      npdf_signature_options o = {0};
+      o.field_name = "FuzzVisible";
+      if (found) use_name(&o, &field);
+      o.rect[2] = 100;
+      o.rect[3] = 40;
+      o.contents_capacity = 64;
+      uint8_t *__single _Owned _Nullable out = NULL;
+      size_t out_size = 0, br[4] = {0, 0, 0, 0};
+      if (npdf_writer_load_existing(w, data, size))
+        npdf_writer_prepare_signature_ex(w, &o, &out, &out_size, br);
+      free(out);
+      npdf_writer_destroy(w);
     }
   }
 

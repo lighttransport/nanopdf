@@ -271,3 +271,19 @@ void npdf_matrix_point(const double m[6], double x, double y, double* ox,
   *ox = m[0] * x + m[2] * y + m[4];
   *oy = m[1] * x + m[3] * y + m[5];
 }
+
+uint32_t npdf_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos) {
+  if (*pos >= n) return 0;
+  uint32_t c = s[(*pos)++];
+  if (c < 0x80) return c;
+  size_t more = c >= 0xf0 && c < 0xf5 ? 3 : c >= 0xe0 && c < 0xf0 ? 2
+                                        : c >= 0xc2 && c < 0xe0 ? 1 : 0;
+  if (!more) return 0xfffd;
+  uint32_t least = more == 3 ? 0x10000 : more == 2 ? 0x800 : 0x80;
+  c &= 0x3fu >> more;
+  for (size_t i = 0; i < more; ++i) {
+    if (*pos >= n || (s[*pos] & 0xc0) != 0x80) return 0xfffd;
+    c = c << 6 | (s[(*pos)++] & 0x3fu);
+  }
+  return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
+}

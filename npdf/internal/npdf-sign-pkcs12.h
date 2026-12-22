@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * npdf-sign-pkcs12.h — sign a PDF with a certificate file (.p12, .pfx)
+ *
+ * In the library nanopdf-c-sign, so that nanopdf-c itself needs no RSA code.
+ */
+#ifndef NPDF_SIGN_PKCS12_H_
+#define NPDF_SIGN_PKCS12_H_
+
+#include "npdf-sign.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+  NPDF_SIGN_OK = 0,
+  /* Wrong password, no RSA key with its certificate, or encryption other than
+   * AES (files from old programs use RC2 or 3DES). */
+  NPDF_SIGN_BAD_CERTIFICATE_FILE,
+  /* The options do not fit the document, see npdf_writer_prepare_signature_ex,
+   * or signing_time is not in UTC. */
+  NPDF_SIGN_BAD_OPTIONS,
+} npdf_sign_status;
+
+/* Sign the writer's loaded document (RSA, SHA-256). Options left empty get
+ * defaults: the signer's name from the certificate, the current time, and
+ * enough room for the signature. Neither the certificate's validity period nor
+ * its issuer is checked, and no trusted timestamp is added. On success *out
+ * holds the signed PDF; caller frees. */
+npdf_sign_status npdf_writer_sign_pkcs12(npdf_writer *w, const npdf_signature_options *options,
+                                         const uint8_t *__counted_by(p12_size) p12,
+                                         size_t p12_size,
+                                         const char *__null_terminated _Noescape password,
+                                         uint8_t *_Owned _Nullable *out, size_t *out_size);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NPDF_SIGN_PKCS12_H_ */

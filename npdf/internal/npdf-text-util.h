@@ -17,6 +17,8 @@ __unsafe int npdf_buffer_printf(npdf_buffer* b, const char *__null_terminated fm
 int npdf_buffer_json(npdf_buffer* b, const char *__null_terminated _Noescape _Nullable s);
 char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* b);
 size_t npdf_utf8_encode(uint32_t cp, char out[4]);
+/* The next character of UTF-8 text, U+FFFD for a malformed one; 0 at the end. */
+uint32_t npdf_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos);
 char *_Nullable _Owned __null_terminated npdf_utf8_clean(const uint8_t *__counted_by(n) s, size_t n);
 char *_Nullable _Owned __null_terminated npdf_utf16(const uint8_t *__counted_by(n) s, size_t n, int little_endian);
 char *_Nullable _Owned __null_terminated npdf_pdf_string(const uint8_t *__counted_by(n) s, size_t n);

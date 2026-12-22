@@ -133,7 +133,7 @@ size_t npdf_value_array_length(const npdf_value *v);
 
 /* Insert or overwrite `key` with `value` (moved). Key is copied. Returns 1 on
  * success. */
-int npdf_value_dict_set(npdf_value *v, const char *__null_terminated key, npdf_value *value);
+int npdf_value_dict_set(npdf_value *v, const char *__null_terminated _Noescape key, npdf_value *value);
 /* Insert or overwrite using a caller-owned key. On success, ownership of
  * `key` and `value` moves into `v` (a duplicate key is freed after its value
  * is replaced). On failure both remain caller-owned. */

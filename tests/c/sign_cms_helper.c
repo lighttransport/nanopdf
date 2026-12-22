@@ -121,12 +121,15 @@ int sign_helper_cms(const uint8_t* content, size_t len, uint8_t** out, size_t* o
   return *out != NULL;
 }
 
+static const char* expected_signer = "nanopdf cms signer";
+void sign_helper_expect_signer(const char* cn) { expected_signer = cn; }
+
 int sign_helper_verify(const uint8_t* cms, size_t cms_len, const uint8_t* content,
                        size_t len) {
   nc_cms_verify_info info;
   if (nc_cms_verify_signed_data(&info, cms, cms_len, content, len) != 0) return 0;
   return info.parsed && info.signature_valid && info.digest_valid &&
-         strcmp(info.signer_cn, "nanopdf cms signer") == 0;
+         strcmp(info.signer_cn, expected_signer) == 0;
 }
 
 /* Concatenate the two signed ranges of `pdf` (malloc'd). */
