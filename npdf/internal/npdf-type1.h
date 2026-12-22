@@ -70,7 +70,8 @@ void npdf_t1_outline_free(npdf_t1_outline* out);
  * scale (may be negative to flip Y). Caller supplies bw*bh buffer. */
 __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
                                 int* gx0, int* gy0, int* gx1, int* gy1,
-                                uint8_t* _Unchecked buf, int bw, int bh);
+                                uint8_t* _Nullable __counted_by_or_null(buf_size) buf,
+                                size_t buf_size, int bw, int bh);
 
 #ifdef __cplusplus
 }

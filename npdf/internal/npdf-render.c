@@ -622,17 +622,16 @@ static int npdf_edge_bounds(
 
 /* Fill a coverage mask (1 byte per pixel) for the path, using nonzero or
  * even-odd winding. */
-__unsafe static void npdf_fill_mask(uint8_t* _Unchecked _Nullable mask,
+static void npdf_fill_mask(uint8_t* __counted_by(mask_size) mask,
+                                    size_t mask_size,
                                     uint32_t mw, uint32_t mh,
                                     npdf_path* path, int even_odd) {
+  if (mask_size < (size_t)mw * mh) return;
   size_t edge_count = 0;
   if (!npdf_collect_edges(path, &edge_count)) return;
   npdf_edge* _Nullable __bidi_indexable edges = npdf_path_edges(path);
   if (!edges) return;
-  __unsafe {
-  npdf_edge* __bidi_indexable ev = edges;
-  uint8_t* _Unchecked mv = NPDF_VIEW(
-      uint8_t*, mask, ((size_t)mw * (size_t)mh != 0) ? (size_t)mw * (size_t)mh : 1);
+  uint8_t* __bidi_indexable mv = mask;
   int x0, y0, x1, y1;
   /* `edges` is the path's cached edge_scratch (owned by the path, freed in
    * npdf_path_destroy); freeing it here left the path pointing at freed
@@ -643,6 +642,8 @@ __unsafe static void npdf_fill_mask(uint8_t* _Unchecked _Nullable mask,
   if (!npdf_path_prepare_scan(path, edge_count + 1)) {
     return;
   }
+  npdf_edge* _Nullable __bidi_indexable ev = npdf_path_edges(path);
+  if (!ev) return;
   double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
   int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
   if (!xs || !xdir) return;
@@ -684,7 +685,7 @@ __unsafe static void npdf_fill_mask(uint8_t* _Unchecked _Nullable mask,
       int inside = even_odd ? (cross & 1) : (winding != 0);
       if (inside) mv[(size_t)y * mw + x] = 1;
     }
-  }  } /* __unsafe fill_mask */
+  }
 }
 
 typedef struct npdf_clip_mask npdf_clip_mask;
@@ -693,16 +694,19 @@ struct npdf_clip_mask {
   size_t pixel_count;
   uint8_t pixels[] __counted_by(pixel_count);
 };
+/* One byte per framebuffer pixel, or NULL when nothing is clipped. */
+static const uint8_t *_Nullable __bidi_indexable npdf_clip_pixels(
+    const npdf_clip_mask *_Nullable clip) {
+  if (!clip) return NULL;
+  return clip->pixels;
+}
 
-__unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask, npdf_path* path,
+static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask, npdf_path* path,
                           uint8_t fr, uint8_t fg, uint8_t fb_, int mode,
                           int even_odd, double opacity) {
-  size_t _np = (size_t)fb->w * (size_t)fb->h;
-  const uint8_t *__bidi_indexable _clip =
-      clip_mask ? NPDF_VIEW(const uint8_t *,
-                                                clip_mask->pixels,
-                                                _np ? _np : 1)
-                : NULL;
+  const uint8_t *_Nullable __bidi_indexable _clip = npdf_clip_pixels(clip_mask);
+  uint8_t *_Nullable __bidi_indexable fbp = npdf_fb_pixels(fb);
+  if (!fbp) return 0;
   size_t edge_count = 0;
   if (!npdf_collect_edges(path, &edge_count)) return 0;
   if (edge_count == 0) return 1;
@@ -737,20 +741,23 @@ __unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_m
           double alpha = coverage * opacity;
           size_t base = pixel * fb->channels;
           uint8_t blended[3];
-          npdf_blend_rgb(colors[0], colors[1], colors[2], npdf_fb_pixels(fb)[base],
-                         npdf_fb_pixels(fb)[base + 1], npdf_fb_pixels(fb)[base + 2], mode,
+          npdf_blend_rgb(colors[0], colors[1], colors[2], fbp[base],
+                         fbp[base + 1], fbp[base + 2], mode,
                          &blended[0], &blended[1], &blended[2]);
           for (int k = 0; k < 3; k++) {
             size_t off = base + k;
             uint8_t v = blended[k];
-            npdf_fb_pixels(fb)[off] =
-                (uint8_t)(alpha * v + (1 - alpha) * npdf_fb_pixels(fb)[off] + .5);
+            fbp[off] =
+                (uint8_t)(alpha * v + (1 - alpha) * fbp[off] + .5);
           }
         }
       return 1;
     }
   }
   if (!npdf_path_prepare_scan(path, edge_count + 1)) return 0;
+  edges = npdf_path_edges(path);
+  if (!edges) return 0;
+  edges_v = edges;
   double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
   int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
   if (!xs || !xdir) return 0;
@@ -795,21 +802,21 @@ __unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_m
       if (_clip && !_clip[mi]) continue;
       size_t off = mi * fb->channels;
       if (opacity >= 1.0) {
-        npdf_blend_rgb(fr, fg, fb_, npdf_fb_pixels(fb)[off],
-                       npdf_fb_pixels(fb)[off + 1], npdf_fb_pixels(fb)[off + 2], mode,
-                       &npdf_fb_pixels(fb)[off], &npdf_fb_pixels(fb)[off + 1],
-                       &npdf_fb_pixels(fb)[off + 2]);
+        npdf_blend_rgb(fr, fg, fb_, fbp[off],
+                       fbp[off + 1], fbp[off + 2], mode,
+                       &fbp[off], &fbp[off + 1],
+                       &fbp[off + 2]);
       } else {
         uint8_t v0, v1, v2;
-        npdf_blend_rgb(fr, fg, fb_, npdf_fb_pixels(fb)[off],
-                       npdf_fb_pixels(fb)[off + 1], npdf_fb_pixels(fb)[off + 2], mode,
+        npdf_blend_rgb(fr, fg, fb_, fbp[off],
+                       fbp[off + 1], fbp[off + 2], mode,
                        &v0, &v1, &v2);
-        npdf_fb_pixels(fb)[off] =
-            (uint8_t)(opacity * v0 + (1 - opacity) * npdf_fb_pixels(fb)[off] + .5);
-        npdf_fb_pixels(fb)[off + 1] =
-            (uint8_t)(opacity * v1 + (1 - opacity) * npdf_fb_pixels(fb)[off + 1] + .5);
-        npdf_fb_pixels(fb)[off + 2] =
-            (uint8_t)(opacity * v2 + (1 - opacity) * npdf_fb_pixels(fb)[off + 2] + .5);
+        fbp[off] =
+            (uint8_t)(opacity * v0 + (1 - opacity) * fbp[off] + .5);
+        fbp[off + 1] =
+            (uint8_t)(opacity * v1 + (1 - opacity) * fbp[off + 1] + .5);
+        fbp[off + 2] =
+            (uint8_t)(opacity * v2 + (1 - opacity) * fbp[off + 2] + .5);
       }
     }
   }
@@ -820,23 +827,24 @@ __unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_m
 /* stroke (thick line segments)                                        */
 /* ------------------------------------------------------------------ */
 
-__unsafe static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask,
+static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_mask,
                              const npdf_path* path, double width, uint8_t r,
                              uint8_t g, uint8_t b, int mode, double opacity) {
-  size_t _np = (size_t)fb->w * (size_t)fb->h;
-  const uint8_t *__bidi_indexable _clip =
-      clip_mask ? NPDF_VIEW(const uint8_t *,
-                                                clip_mask->pixels,
-                                                _np ? _np : 1)
-                : NULL;
+  const uint8_t *_Nullable __bidi_indexable _clip = npdf_clip_pixels(clip_mask);
+  uint8_t *_Nullable __bidi_indexable fbp = npdf_fb_pixels(fb);
+  if (!fbp) return;
   if (width < 0.5) width = 0.5;
   double hw = width / 2.0;
+  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
+  if (!items) return;
   for (size_t si = 0; si < path->count; ++si) {
-    const npdf_subpath* sp = &npdf_path_items(path)[si];
+    const npdf_subpath* sp = &items[si];
+    npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
+    if (!pts) continue;
     size_t n = sp->count;
     for (size_t i = 0; i + 1 < n; ++i) {
-      double x0 = npdf_subpath_pts(sp)[i].x, y0 = npdf_subpath_pts(sp)[i].y;
-      double x1 = npdf_subpath_pts(sp)[i + 1].x, y1 = npdf_subpath_pts(sp)[i + 1].y;
+      double x0 = pts[i].x, y0 = pts[i].y;
+      double x1 = pts[i + 1].x, y1 = pts[i + 1].y;
       double dx = x1 - x0, dy = y1 - y0;
       double len = sqrt(dx * dx + dy * dy);
       if (len < 1e-6) continue;
@@ -882,21 +890,21 @@ __unsafe static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable cli
             if (_clip && !_clip[mi]) continue;
             size_t off = mi * fb->channels;
             if (opacity >= 1.0) {
-              npdf_blend_rgb(r, g, b, npdf_fb_pixels(fb)[off],
-                             npdf_fb_pixels(fb)[off + 1], npdf_fb_pixels(fb)[off + 2], mode,
-                             &npdf_fb_pixels(fb)[off], &npdf_fb_pixels(fb)[off + 1],
-                             &npdf_fb_pixels(fb)[off + 2]);
+              npdf_blend_rgb(r, g, b, fbp[off],
+                             fbp[off + 1], fbp[off + 2], mode,
+                             &fbp[off], &fbp[off + 1],
+                             &fbp[off + 2]);
             } else {
               uint8_t v0, v1, v2;
-        npdf_blend_rgb(r, g, b, npdf_fb_pixels(fb)[off],
-                       npdf_fb_pixels(fb)[off + 1], npdf_fb_pixels(fb)[off + 2], mode,
+        npdf_blend_rgb(r, g, b, fbp[off],
+                       fbp[off + 1], fbp[off + 2], mode,
                        &v0, &v1, &v2);
-              npdf_fb_pixels(fb)[off] =
-                  (uint8_t)(opacity * v0 + (1 - opacity) * npdf_fb_pixels(fb)[off] + .5);
-              npdf_fb_pixels(fb)[off + 1] =
-                  (uint8_t)(opacity * v1 + (1 - opacity) * npdf_fb_pixels(fb)[off + 1] + .5);
-              npdf_fb_pixels(fb)[off + 2] =
-                  (uint8_t)(opacity * v2 + (1 - opacity) * npdf_fb_pixels(fb)[off + 2] + .5);
+              fbp[off] =
+                  (uint8_t)(opacity * v0 + (1 - opacity) * fbp[off] + .5);
+              fbp[off + 1] =
+                  (uint8_t)(opacity * v1 + (1 - opacity) * fbp[off + 1] + .5);
+              fbp[off + 2] =
+                  (uint8_t)(opacity * v2 + (1 - opacity) * fbp[off + 2] + .5);
             }
           }
         }
@@ -913,7 +921,8 @@ __unsafe static void npdf_stroke_path(npdf_fb* fb, npdf_clip_mask* _Nullable cli
 #define NPDF_FONT_CACHE_CAP 12
 
 typedef struct {
-  uint8_t* _Owned _Nullable _Unchecked pixels;
+  size_t size; /* w * h once `pixels` is set */
+  uint8_t* _Owned _Nullable __counted_by_or_null(size) pixels;
   int gx0, gy0, w, h;
   int advance;
   int ready;
@@ -4212,16 +4221,20 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         if (npdf_type1_glyph_outline_for_code(r->type1, (int)code,
                                               &outline) == 0) {
           npdf_t1_rasterize(&outline, scale, &cg->gx0, &cg->gy0, &gx1, &gy1,
-                            NULL, 0, 0);
+                            NULL, 0, 0, 0);
           cg->w = gx1 - cg->gx0;
           cg->h = gy1 - cg->gy0;
           cg->advance = outline.advance;
           if (cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
               (size_t)cg->w * cg->h <= 1024 * 1024) {
-            cg->pixels = calloc((size_t)cg->w * cg->h, 1);
-            if (cg->pixels)
+            size_t bitmap_size = (size_t)cg->w * cg->h;
+            uint8_t* bitmap = (uint8_t*)calloc(bitmap_size, 1);
+            if (bitmap) {
               npdf_t1_rasterize(&outline, scale, &cg->gx0, &cg->gy0, &gx1, &gy1,
-                                cg->pixels, cg->w, cg->h);
+                                bitmap, bitmap_size, cg->w, cg->h);
+              cg->size = bitmap_size;
+              cg->pixels = bitmap;
+            }
           }
           npdf_t1_outline_free(&outline);
         }
@@ -4234,10 +4247,14 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         stbtt_GetGlyphHMetrics(&r->font_info, glyph, &cg->advance, &lsb);
         if (cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
             (size_t)cg->w * cg->h <= 1024 * 1024) {
-          cg->pixels = malloc((size_t)cg->w * cg->h);
-          if (cg->pixels)
-            stbtt_MakeGlyphBitmap(&r->font_info, cg->pixels, cg->w, cg->h,
+          size_t bitmap_size = (size_t)cg->w * cg->h;
+          uint8_t* bitmap = (uint8_t*)malloc(bitmap_size);
+          if (bitmap) {
+            stbtt_MakeGlyphBitmap(&r->font_info, bitmap, cg->w, cg->h,
                                   cg->w, (float)scale, (float)scale, glyph);
+            cg->size = bitmap_size;
+            cg->pixels = bitmap;
+          }
         }
       }
     }
@@ -4249,7 +4266,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     double a = ctm[0] * r->gs.text_hscale / norm,
            b = -ctm[1] * r->gs.text_hscale / norm, c = -ctm[2] / norm,
            d = ctm[3] / norm, det = a * d - b * c;
-    if (cg->pixels && fabs(det) > 1e-12) {
+    const uint8_t* _Nullable __bidi_indexable gpix = cg->pixels;
+    if (gpix && fabs(det) > 1e-12) {
       double minx = INFINITY, miny = INFINITY, maxx = -INFINITY,
              maxy = -INFINITY;
       for (int j = 0; j < 4; j++) {
@@ -4279,13 +4297,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
               for (int xx = 0; xx < 2; xx++) {
                 int xx0 = ix + xx, yy0 = iy + yy;
                 if (xx0 >= 0 && yy0 >= 0 && xx0 < cg->w && yy0 < cg->h) {
-                  __unsafe {
-                    uint8_t* _Unchecked gpix = NPDF_VIEW(
-                        uint8_t*, cg->pixels,
-                        (size_t)cg->w * (size_t)cg->h);
-                    cov += gpix[(size_t)yy0 * cg->w + xx0] *
-                           (xx ? fx : 1 - fx) * (yy ? fy : 1 - fy);
-                  }
+                  cov += gpix[(size_t)yy0 * cg->w + xx0] *
+                         (xx ? fx : 1 - fx) * (yy ? fy : 1 - fy);
                 }
               }
             size_t pixel = (size_t)y * r->fb.w + x;
@@ -4351,7 +4364,7 @@ __unsafe static void npdf_render_apply_clip(npdf_renderer* r, int even_odd) {
   if (!npdf_size_mul((size_t)r->fb.w, (size_t)r->fb.h, &pixel_count)) return;
   npdf_clip_mask* next = npdf_clip_create(pixel_count);
   if (!next) return;
-  npdf_fill_mask(next->pixels, r->fb.w, r->fb.h, &r->path, even_odd);
+  npdf_fill_mask(next->pixels, next->pixel_count, r->fb.w, r->fb.h, &r->path, even_odd);
   if (r->clip_mask) {
     for (size_t i = 0; i < pixel_count; ++i) {
       next->pixels[i] = (uint8_t)(r->clip_mask->pixels[i] & next->pixels[i]);
