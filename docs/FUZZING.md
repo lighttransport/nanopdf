@@ -10,15 +10,16 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_jbig2.c` | the JBIG2 codec directly; input = `[u16 BE globals_len][globals][page stream]` |
 | `fuzz_jpeg.c` | the owned JPEG (DCTDecode) decoder at full, 1/2 and 1/8 size; seeds in `fuzz/corpus/jpeg/` are small generated variants (baseline/progressive, subsampling, gray/RGB/CMYK, restart markers) |
 | `fuzz_jpx.c` | the JPX (JPEG 2000) codec directly; input = a JP2 file or raw J2K codestream. Seeds in `fuzz/corpus/jpx/` come from `scripts/gen-jpx-fixtures.sh` |
+| `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType font, loaded and drawn as the renderer does. CFF outlines are not covered |
 
 ## Replay (always on, every build)
 
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
 `fuzz/replay_main.c` and registered as a ctest
-(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg}`). The tests replay the seed
+(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt}`). The tests replay the seed
 corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
-`fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*` and
-`fuzz/corpus/jpeg/*`.
+`fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*`,
+`fuzz/corpus/jpeg/*` and `fuzz/corpus/sfnt/*`.
 
 In the **Safe-C build** the replay runs under Safe-C's runtime bounds and
 nullability checks. A panic there fails the test. On its first run this
@@ -38,11 +39,15 @@ mkdir -p /tmp/corpus && cp data/*.pdf fuzz/corpus/document/* /tmp/corpus/
 ./build-fuzz/npdf_fuzz_jbig2 fuzz/corpus/jbig2 -timeout=10
 ./build-fuzz/npdf_fuzz_jpx fuzz/corpus/jpx -timeout=10 -max_len=65536
 ./build-fuzz/npdf_fuzz_jpeg fuzz/corpus/jpeg -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_sfnt fuzz/corpus/sfnt -timeout=10 -max_len=16384
 ```
 
 The JPX harness is slow (about 20 runs/s under ASan on 64 KB inputs), so it
 needs long runs; the session that added it ran 10 minutes (about 12k inputs)
 clean after the four fixes below.
+
+Two UBSan checks (`shift-base`, `float-cast-overflow`) are off for the vendored
+stb_truetype only; see the comment in `cmake/npdf-pure.cmake`.
 
 When a crash, leak or timeout is found:
 
@@ -55,6 +60,8 @@ When a crash, leak or timeout is found:
 | Reproducer | Bug | Fix |
 | --- | --- | --- |
 | `document/regress-imap-iter-hang-{1,2}.pdf` | xref repair: `while (npdf_imap_first(...))` re-started the iteration every pass, so the catalog search and the object-count loop never terminated (more than 2 minutes on a 1.6 KB file) | proper `first`/`++slot`/`next` iteration (`npdf-document.c`) |
+| `document/regress-sfnt-{table,glyph}-bounds.pdf` | stb_truetype follows table offsets and glyph data without checking them, so a damaged embedded font read past its buffer | `npdf_sfnt_prepare` before loading, `npdf_sfnt_glyph_ok` before drawing (`npdf-sfnt.c`) |
+| `sfnt/regress-off-curve-last-contour` | stb_truetype reads the point after a contour that starts off-curve, also when it is the glyph's last point | such glyphs are not drawn |
 | `jbig2/regress-mq-marker-16m-rows` | MQ arithmetic decoder kept decoding fill bits at the end-of-data marker: a 16M-row region from 90 bytes took 40 s | stop after 2^22 decisions past the marker, 8× what a valid stream can need (`npdf-jbig2.c`) |
 | `jbig2/regress-compose-int32-truncation` | region composition clipped a 64-bit page offset through `int32_t`, so the origin wrapped and the loop crawled over the whole out-of-page span (11 s) | 64-bit clipping in `npdf_jbig2_image_compose_from` |
 | `jpx/regress-bitdepth-shift` | SIZ bit depth above 31 reached a 32-bit shift in sample conversion (UB) | reject components deeper than 16 bits at SIZ (coefficients are int32 in 24.8 fixed point); shifts guarded (`npdf-jpx.c`) |
