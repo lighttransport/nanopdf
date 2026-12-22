@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "npdf-cff.h"
+#include "npdf-fallback-font.h"
 #include "npdf-color.h"
 #include "npdf-content.h"
 #include "npdf-font.h"
@@ -123,6 +124,7 @@ typedef struct {
   double line_width;
   double font_size, text_spacing, text_word, text_hscale, text_leading,
       text_rise;
+  int text_render; /* Tr; only the invisible modes 3 and 7 are honored */
   const npdf_value* _Nullable _Unchecked text_resources;
   char text_font_name[64];
   /* blend mode: 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken,
@@ -930,6 +932,7 @@ typedef struct {
   int font_valid;
   int font_is_type1;
   int font_is_cid;
+  int font_is_fallback;
   npdf_type1* _Nullable _Unchecked type1;
   uint8_t* _Nullable _Unchecked cid_to_gid;
   size_t cid_to_gid_size;
@@ -1071,7 +1074,8 @@ typedef struct {
   size_t font_data_size;
   int font_valid;
   int font_is_type1;   /* 1 = raw Type1 (PostScript) font */
-  int font_is_cid;     /* 1 = Type0 + CIDFontType2 */
+  int font_is_cid;     /* 1 = CIDFontType2, 2 = CIDFontType0 (CFF) */
+  int font_is_fallback; /* 1 = substitute for a font that is not embedded */
   npdf_type1* _Owned _Nullable type1;   /* Type1 program (owned) */
   uint8_t* _Owned _Nullable __counted_by_or_null(cid_to_gid_size) cid_to_gid; /* optional CIDToGIDMap */
   size_t cid_to_gid_size;
@@ -3775,6 +3779,7 @@ __unsafe static void npdf_render_text_clear_font(npdf_renderer* r) {
   r->type1 = NULL;
   r->font_is_type1 = 0;
   r->font_is_cid = 0;
+  r->font_is_fallback = 0;
   free(r->cid_to_gid);
   r->cid_to_gid = NULL;
   r->cid_to_gid_size = 0;
@@ -3833,6 +3838,7 @@ __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
     dst->font_valid = r->font_valid;
     dst->font_is_type1 = r->font_is_type1;
     dst->font_is_cid = r->font_is_cid;
+    dst->font_is_fallback = r->font_is_fallback;
     dst->type1 = r->type1;
     dst->cid_to_gid = r->cid_to_gid;
     dst->cid_to_gid_size = r->cid_to_gid_size;
@@ -3845,6 +3851,7 @@ __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
     r->font_valid = 0;
     r->font_is_type1 = 0;
     r->font_is_cid = 0;
+    r->font_is_fallback = 0;
     r->type1 = NULL;
     r->cid_to_gid = NULL;
     r->cid_to_gid_size = 0;
@@ -3875,6 +3882,7 @@ __unsafe static int npdf_render_restore_cached_font(npdf_renderer* r, const char
     r->font_valid = src->font_valid;
     r->font_is_type1 = src->font_is_type1;
     r->font_is_cid = src->font_is_cid;
+    r->font_is_fallback = src->font_is_fallback;
     r->type1 = src->type1;
     uint8_t *__bidi_indexable c2g_view =
         npdf_mut_bytes_view(src->cid_to_gid, src->cid_to_gid_size);
@@ -3926,6 +3934,116 @@ __unsafe static void npdf_render_apply_type1_encoding(npdf_renderer* r,
     }
   }
   npdf_value_destroy(&owned);
+}
+
+/* Whether a CIDSystemInfo /Ordering string names a CJK character collection. */
+static int npdf_is_cjk_ordering(const npdf_value* v) {
+  static const char* const _Static names[] = {"Japan1", "GB1", "CNS1", "Korea1",
+                                              "KR"};
+  size_t len = npdf_value_string_size(v);
+  const uint8_t* _Nullable data = npdf_value_string_data(v);
+  if (!data || !len) return 0;
+  const uint8_t* __bidi_indexable s = npdf_bytes_view(data, len);
+  for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i)
+    if (len == strlen(names[i]) &&
+        npdf_memcmp_bytes(s, __null_terminated_to_indexable(names[i]), len) == 0)
+      return 1;
+  return 0;
+}
+
+/* CID->GID table for an embedded CID-keyed CFF font. Without one the CIDs are
+ * used as glyph indices, which is right for CFF fonts that are not CID-keyed. */
+__unsafe static void npdf_render_load_cff_cid_map(
+    npdf_renderer* r, const uint8_t* __counted_by(size) cff, size_t size) {
+  npdf_cff_info info;
+  npdf_cff_info_init(&info);
+  if (npdf_cff_parse(cff, size, &info)) {
+    size_t need = npdf_cff_cid_to_gid(cff, size, &info, NULL, 0);
+    uint8_t* map = need ? (uint8_t*)malloc(need) : NULL;
+    if (map) {
+      npdf_cff_cid_to_gid(cff, size, &info, map, need);
+      free(r->cid_to_gid);
+      r->cid_to_gid = map;
+      r->cid_to_gid_size = need;
+    }
+  }
+  npdf_cff_info_destroy(&info);
+}
+
+/* The font has no usable program: use a substitute face. `program_font` is
+ * the descendant CIDFont of a composite font, else `font` itself. */
+__unsafe static void npdf_render_load_fallback_font(
+    npdf_renderer* r, const npdf_value* font, const npdf_value* program_font) {
+  const npdf_value* subtype = npdf_value_dict_get_const(font, "Subtype");
+  if (subtype && subtype->kind == NPDF_VALUE_NAME &&
+      strcmp(npdf_value_name(subtype), "Type3") == 0)
+    return; /* its glyphs are content streams */
+  npdf_value desc, info;
+  npdf_value_init(&desc);
+  npdf_value_init(&info);
+  npdf_resolve_copy(r->doc,
+                    npdf_value_dict_get_const(program_font, "FontDescriptor"),
+                    &desc);
+  int cjk = 0;
+  if (npdf_resolve_copy(r->doc,
+                        npdf_value_dict_get_const(program_font, "CIDSystemInfo"),
+                        &info)) {
+    npdf_value ordering;
+    npdf_value_init(&ordering);
+    if (npdf_resolve_copy(r->doc, npdf_value_dict_get_const(&info, "Ordering"),
+                          &ordering) &&
+        ordering.kind == NPDF_VALUE_STRING)
+      cjk = npdf_is_cjk_ordering(&ordering);
+    npdf_value_destroy(&ordering);
+  }
+  double flags = npdf_dict_number(&desc, "Flags", 0);
+  double weight = npdf_dict_number(&desc, "FontWeight", 400);
+  const npdf_value* base = npdf_value_dict_get_const(font, "BaseFont");
+  int face = npdf_fallback_font_match(
+      base && base->kind == NPDF_VALUE_NAME ? npdf_value_name(base) : "",
+      flags >= 0 && flags <= 4294967295.0 ? (uint32_t)flags : 0,
+      weight >= 0 && weight <= 1000 ? (int)weight : 400, cjk);
+  npdf_value_destroy(&info);
+  npdf_value_destroy(&desc);
+  npdf_font_blob blob = {0};
+  if (!npdf_fallback_font_load(r->doc, face, &blob)) return;
+  size_t size = blob.size;
+  uint8_t* data = _Take(blob.data);
+  if (!data) return;
+  if (!npdf_stbtt_init_font(&r->font_info, data, 0)) {
+    free(data);
+    return;
+  }
+  free((void*)r->font_data);
+  r->font_data = data;
+  r->font_data_size = size;
+  free(r->cid_to_gid);
+  r->cid_to_gid = NULL;
+  r->cid_to_gid_size = 0;
+  r->font_is_cid = 0;
+  r->font_is_fallback = 1;
+  r->font_valid = 1;
+}
+
+/* Unicode for a character shown with a fallback font, 0 if unknown. */
+static uint32_t npdf_fallback_codepoint(
+    const npdf_font* f, uint32_t code, const uint8_t* __counted_by(len) t,
+    size_t len, int unmapped) {
+  uint32_t cp = 0;
+  if (!f->composite && f->encoding_known[code & 255]) {
+    cp = f->encoding[code & 255];
+  } else if (!unmapped && len) {
+    size_t n = t[0] < 0x80 ? 1 : t[0] < 0xe0 ? 2 : t[0] < 0xf0 ? 3 : 4;
+    if (n <= len) {
+      cp = n == 1 ? t[0] : t[0] & (0x7fu >> n);
+      for (size_t i = 1; i < n; ++i) cp = cp << 6 | (t[i] & 0x3f);
+    }
+  } else if (!f->composite) {
+    cp = f->encoding[code & 255];
+  }
+  if (cp == 0xa0) return 0x20;
+  if (cp == 0xad || cp == 0x2011) return 0x2d;
+  return cp == 0xfffd ? 0 : cp;
 }
 
 __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
@@ -3989,7 +4107,7 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
   /* Composite Type0 fonts keep the actual CIDFont dictionary in the first
    * DescendantFonts entry. CIDFontType2 embeds a TrueType program there. */
   const npdf_value* program_font = &font_obj;
-  int is_cid_truetype = 0;
+  int is_cid_truetype = 0, is_cid_cff = 0;
   npdf_value descendants_owned, cidfont_owned;
   npdf_value_init(&descendants_owned);
   npdf_value_init(&cidfont_owned);
@@ -4029,6 +4147,10 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
             strcmp(npdf_value_name(cid_sub), "CIDFontType2") == 0) {
           program_font = cidfont;
           is_cid_truetype = 1;
+        } else if (cid_sub && cid_sub->kind == NPDF_VALUE_NAME &&
+                   strcmp(npdf_value_name(cid_sub), "CIDFontType0") == 0) {
+          program_font = cidfont;
+          is_cid_cff = 1;
         }
       }
     }
@@ -4067,22 +4189,15 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
       npdf_resolved_object_destroy(&ro);
     }
   }
-  if (!ff) {
-    npdf_value_destroy(&desc_owned);
-    npdf_value_destroy(&cidfont_owned);
-    npdf_value_destroy(&descendants_owned);
-    npdf_value_destroy(&font_obj);
-    return;
-  }
   npdf_value fprog;
   npdf_value_init(&fprog);
-  if (ff->kind == NPDF_VALUE_REFERENCE) {
+  if (ff && ff->kind == NPDF_VALUE_REFERENCE) {
     npdf_resolved_object ro;
     npdf_document_load_object(
         r->doc, ff->ref.object_number, ff->ref.generation, &ro);
     if (ro.success) npdf_value_move(&fprog, &ro.value);
     npdf_resolved_object_destroy(&ro);
-  } else {
+  } else if (ff) {
     npdf_value_copy(&fprog, ff);
   }
   npdf_value_destroy(&desc_owned);
@@ -4146,7 +4261,12 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
                 npdf_memcmp_bytes(copy, "ttcf", 4) == 0));
           if (is_truetype && npdf_stbtt_init_font(&r->font_info, copy, 0)) {
             r->font_valid = 1;
-            r->font_is_cid = is_cid_truetype;
+            r->font_is_cid = is_cid_truetype ? 1 : is_cid_cff ? 2 : 0;
+            size_t cff_off = 0;
+            size_t cff_len =
+                is_cid_cff ? npdf_cff_find_in_sfnt(copy, dec.size, &cff_off) : 0;
+            if (cff_len)
+              npdf_render_load_cff_cid_map(r, copy + cff_off, cff_len);
           } else if (npdf_cff_is_raw_cff(copy, dec.size)) {
             /* Raw CFF (Type1C / CIDFontType0C): synthesize an OpenType-CFF
              * sfnt so stb_truetype can rasterize the embedded glyphs. */
@@ -4154,8 +4274,16 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
             npdf_cff_info_init(&cinfo);
             uint8_t* wrapped = NULL;
             size_t wrapped_size = 0;
-            if (npdf_cff_parse(copy, dec.size, &cinfo) && !cinfo.is_cid &&
-                cinfo.charset_count > 0) {
+            int parsed = npdf_cff_parse(copy, dec.size, &cinfo);
+            if (parsed && is_cid_cff && cinfo.num_glyphs > 0) {
+              /* Glyphs are looked up by index; the one entry is there because
+               * a font without a character map is not loadable. */
+              const npdf_uni_gid notdef[1] = {{0, 0}};
+              wrapped = npdf_cff_build_simple_opentype(
+                  copy, dec.size, notdef, 1, (uint16_t)cinfo.num_glyphs, 1000,
+                  &wrapped_size);
+              npdf_render_load_cff_cid_map(r, copy, dec.size);
+            } else if (parsed && !cinfo.is_cid && cinfo.charset_count > 0) {
               npdf_uni_gid* ug = (npdf_uni_gid*)calloc(
                   (size_t)cinfo.charset_count, sizeof(npdf_uni_gid));
               size_t un = 0;
@@ -4195,6 +4323,7 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
             if (wrapped && wrapped_size > 4 &&
                 npdf_stbtt_init_font(&r->font_info, wrapped, 0)) {
               r->font_valid = 1;
+              r->font_is_cid = is_cid_cff ? 2 : 0;
             } else {
               free((void*)r->font_data);
               r->font_data = NULL;
@@ -4209,6 +4338,7 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
     npdf_decoded_stream_destroy(&dec);
   }
   npdf_value_destroy(&fprog);
+  if (!r->font_valid) npdf_render_load_fallback_font(r, &font_obj, program_font);
   npdf_value_destroy(&cidfont_owned);
   npdf_value_destroy(&descendants_owned);
   npdf_value_destroy(&font_obj);
@@ -4249,16 +4379,25 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     const char* unicode;
     char scratch[8];
     int unmapped;
+    size_t text_len = 0;
     const uint8_t* __bidi_indexable sw = str;
     size_t consumed =
         npdf_font_decode(r->semantic, sw + i, len - i, &code,
-                                       &unicode, scratch, &unmapped, NULL);
+                                       &unicode, scratch, &unmapped, &text_len);
     if (!consumed) break;
     i += consumed;
     int glyph = (int)code;
     if (!r->font_is_type1) {
-      if (r->font_is_cid) {
+      if (r->font_is_fallback) {
+        if (!unicode) text_len = 0;
+        uint32_t cp = npdf_fallback_codepoint(
+            r->semantic, code,
+            NPDF_VIEW(const uint8_t*, unicode, text_len ? text_len : 1),
+            text_len, unmapped);
+        glyph = cp ? stbtt_FindGlyphIndex(&r->font_info, (int)cp) : 0;
+      } else if (r->font_is_cid) {
         size_t off = (size_t)code * 2;
+        if (r->cid_to_gid && r->font_is_cid == 2) glyph = 0;
         if (r->cid_to_gid && off + 1 < r->cid_to_gid_size)
           glyph = ((int)r->cid_to_gid[off] << 8) | r->cid_to_gid[off + 1];
       } else {
@@ -4326,6 +4465,23 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
            b = -ctm[1] * r->gs.text_hscale / norm, c = -ctm[2] / norm,
            d = ctm[3] / norm, det = a * d - b * c;
     const uint8_t* _Nullable __bidi_indexable gpix = cg->pixels;
+    /* Tr 3 and 7 paint nothing (OCR layers); a substitute's .notdef box would
+     * only be noise. */
+    if (r->gs.text_render == 3 || r->gs.text_render == 7 ||
+        (r->font_is_fallback && glyph == 0))
+      gpix = NULL;
+    if (r->font_is_fallback && !r->semantic->composite &&
+        r->semantic->has_widths && cg->advance > 0) {
+      /* Squeeze a substitute that is wider than the font it stands in for. */
+      double fit = npdf_font_width(r->semantic, code) * upem /
+                   (1000.0 * cg->advance);
+      if (fit > 0 && fit < 0.98) {
+        if (fit < 0.5) fit = 0.5;
+        a *= fit;
+        b *= fit;
+        det *= fit;
+      }
+    }
     if (gpix && fabs(det) > 1e-12) {
       double minx = INFINITY, miny = INFINITY, maxx = -INFINITY,
              maxy = -INFINITY;
@@ -4583,6 +4739,8 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
         r->gs.text_leading = args[0];
       } else if (ol == 2 && arg_count && npdf_tok_op_eq(&tok, "Ts", 2)) {
         r->gs.text_rise = args[0];
+      } else if (ol == 2 && arg_count && npdf_tok_op_eq(&tok, "Tr", 2)) {
+        r->gs.text_render = args[0] >= 0 && args[0] <= 7 ? (int)args[0] : 0;
       } else if (ol == 2 && npdf_tok_op_eq(&tok, "T*", 2)) {
         tlm_x -= r->text_matrix[2] * r->gs.text_leading;
         tlm_y -= r->text_matrix[3] * r->gs.text_leading;

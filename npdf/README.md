@@ -87,6 +87,17 @@ metrics. Rendering honors complete text matrices, character/word spacing,
 horizontal scale, rise, leading, Form matrices/BBox clipping, and page geometry.
 Type 1 cleartext encodings and thin filled rules are handled explicitly.
 
+Text whose font is not embedded is drawn with a substitute: Arimo, Tinos or
+Cousine for the text faces, STIX Two Math for Symbol and ZapfDingbats, Noto
+Sans/Serif JP for CJK. The files are read from `fonts/` in the source tree
+(CMake: `NANOPDF_FONT_DIR`; empty means none). Change that per document, before
+rendering, with `npdf_fallback_font_set_dir(doc, dir)`, or register a font from
+memory with `npdf_fallback_font_set(doc, face, data, size)`. WASM builds have
+no font files and need the latter (`nanopdf_set_fallback_font`). Without a
+substitute the text is left out. Known gaps: STIX has only 40 of the
+ZapfDingbats glyphs, and CJK fonts without `/ToUnicode` or a `Uni*` CMap are not
+mapped. Text render modes 3 and 7 are invisible; the others are drawn filled.
+
 `npdf_render_context_create(doc, budget)` retains font programs, Unicode maps,
 and glyph bitmaps between pages. Retained allocations (excluding allocator
 bookkeeping) are measured against the supplied budget; zero disables retention.
@@ -150,8 +161,7 @@ Both supplied PDFs currently report zero unmapped characters; this does not
 guarantee correct semantic or mathematical reading order. No OCR or LLM
 runtime is included. XMP parsing is a bounded field extractor, not a general XML
 implementation. Dates retain their source representation. Rendering remains
-limited for unembedded fonts, transparency groups, arbitrary soft masks, and
-shadings. Cache speedups depend on shared fonts and page content; the 20% batch
+limited for some transparency groups, arbitrary soft masks, and shadings. Cache speedups depend on shared fonts and page content; the 20% batch
 speedup target has not been demonstrated consistently across both documents.
 
 ### Local measurements

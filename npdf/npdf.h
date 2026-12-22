@@ -17,6 +17,7 @@
 #include "internal/npdf-object.h"
 #include "internal/npdf-document.h"
 #include "internal/npdf-render.h"
+#include "internal/npdf-fallback-font.h"
 #include "internal/npdf-text.h"
 #include "internal/npdf-attachments.h"
 #include "internal/npdf-structure.h"

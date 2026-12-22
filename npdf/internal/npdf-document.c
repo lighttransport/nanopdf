@@ -2247,6 +2247,7 @@ __unsafe void npdf_document_close(npdf_document *_Owned doc) {
   npdf_imap_destroy(&doc->object_cache);
   npdf_imap_destroy(&doc->object_stream_cache);
   npdf_flate_context_destroy(doc->flate_context);
+  npdf_fallback_fonts_destroy(doc->fallback_fonts);
   free(doc);
 }
 

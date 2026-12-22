@@ -9,6 +9,7 @@
 #define NPDF_DOCUMENT_IMPL_H_
 
 #include "npdf-document.h"
+#include "npdf-fallback-font.h"
 #include "npdf-flate.h"
 #include "npdf-imap.h"
 #include "npdf-object.h"
@@ -49,6 +50,8 @@ struct npdf_document {
 
   npdf_security security; /* encryption state (standard security handler) */
   npdf_flate_context *_Nullable _Owned flate_context; /* reused across stream decodes */
+
+  npdf_fallback_fonts *_Nullable _Owned fallback_fonts; /* renderer settings */
 
   /* document outline (bookmarks), lazily built */
   uint32_t outline_cap;

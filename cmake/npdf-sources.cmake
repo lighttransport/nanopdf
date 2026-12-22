@@ -13,7 +13,7 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-text-util.c npdf/internal/npdf-font.c
   npdf/internal/npdf-text.c npdf/internal/npdf-layout.c
   npdf/internal/npdf-rag.c npdf/internal/npdf-attachments.c
-  npdf/internal/npdf-structure.c
+  npdf/internal/npdf-structure.c npdf/internal/npdf-fallback-font.c
   npdf/internal/npdf-forms.c
   npdf/internal/npdf-annot-write.c
   npdf/internal/npdf-sign.c)
