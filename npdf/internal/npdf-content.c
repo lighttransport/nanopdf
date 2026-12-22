@@ -589,3 +589,201 @@ __unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
   out->op_len = len;
   return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* inline images (ISO 32000-1 8.9.7)                                   */
+/* ------------------------------------------------------------------ */
+
+/* Which entry a name belongs to. */
+typedef enum { NPDF_INLINE_KEY, NPDF_INLINE_SPACE, NPDF_INLINE_FILTER } npdf_inline_names;
+
+/* The full form of an abbreviated name, or NULL. */
+static const char *_Nullable _Static __null_terminated npdf_expand(
+    npdf_inline_names names, const char *__null_terminated name) {
+  static const char *const _Static keys[][2] = {
+      {"BPC", "BitsPerComponent"}, {"CS", "ColorSpace"}, {"D", "Decode"},
+      {"DP", "DecodeParms"},       {"F", "Filter"},      {"H", "Height"},
+      {"IM", "ImageMask"},         {"I", "Interpolate"}, {"W", "Width"},
+      {"L", "Length"}};
+  static const char *const _Static spaces[][2] = {{"G", "DeviceGray"},
+                                                  {"RGB", "DeviceRGB"},
+                                                  {"CMYK", "DeviceCMYK"},
+                                                  {"I", "Indexed"}};
+  static const char *const _Static filters[][2] = {
+      {"AHx", "ASCIIHexDecode"}, {"A85", "ASCII85Decode"},
+      {"LZW", "LZWDecode"},      {"Fl", "FlateDecode"},
+      {"RL", "RunLengthDecode"}, {"CCF", "CCITTFaxDecode"},
+      {"DCT", "DCTDecode"}};
+  if (names == NPDF_INLINE_KEY) {
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i)
+      if (strcmp(keys[i][0], name) == 0) return keys[i][1];
+  } else if (names == NPDF_INLINE_SPACE) {
+    for (size_t i = 0; i < sizeof(spaces) / sizeof(*spaces); ++i)
+      if (strcmp(spaces[i][0], name) == 0) return spaces[i][1];
+  } else {
+    for (size_t i = 0; i < sizeof(filters) / sizeof(*filters); ++i)
+      if (strcmp(filters[i][0], name) == 0) return filters[i][1];
+  }
+  return NULL;
+}
+
+/* Spell out a name, or the names in an array. */
+static void npdf_expand_value(npdf_value *v, npdf_inline_names names) {
+  size_t count = v->kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(v) : 1;
+  for (size_t i = 0; i < count; ++i) {
+    npdf_value *_Nullable item =
+        v->kind == NPDF_VALUE_ARRAY ? npdf_value_array_get(v, i) : v;
+    if (!item || item->kind != NPDF_VALUE_NAME) continue;
+    const char *_Nullable __null_terminated name = npdf_value_name(item);
+    if (!name) continue;
+    const char *_Nullable __null_terminated full = npdf_expand(names, name);
+    if (!full) continue;
+    npdf_value fresh;
+    npdf_value_init(&fresh);
+    if (npdf_value_set_name(&fresh, full)) {
+      npdf_value_destroy(item);
+      npdf_value_move(item, &fresh);
+    }
+    npdf_value_destroy(&fresh);
+  }
+}
+
+static int npdf_inline_dimension(const npdf_value *dict,
+                                 const char *__null_terminated key,
+                                 size_t *out) {
+  const npdf_value *_Nullable v = npdf_value_dict_get_const(dict, key);
+  return v && v->kind == NPDF_VALUE_NUMBER &&
+         npdf_double_to_size_t(npdf_value_as_real(v), out) && *out > 0;
+}
+
+/* Byte count of unfiltered image data, or 0 when the dictionary does not tell
+ * (a filter, or a color space from the resources). */
+static size_t npdf_inline_raw_size(const npdf_value *dict) {
+  size_t w = 0, h = 0, bpc = 1, n = 1, bits = 0, padded = 0, total = 0;
+  const npdf_value *_Nullable mask = npdf_value_dict_get_const(dict, "ImageMask");
+  const npdf_value *_Nullable cs = npdf_value_dict_get_const(dict, "ColorSpace");
+  const npdf_value *_Nullable filter = npdf_value_dict_get_const(dict, "Filter");
+  if (filter && (filter->kind != NPDF_VALUE_ARRAY ||
+                 npdf_value_array_length(filter) > 0))
+    return 0;
+  if (!npdf_inline_dimension(dict, "Width", &w) ||
+      !npdf_inline_dimension(dict, "Height", &h))
+    return 0;
+  if (!(mask && mask->kind == NPDF_VALUE_BOOL && mask->boolean)) {
+    if (!cs || !npdf_inline_dimension(dict, "BitsPerComponent", &bpc)) return 0;
+    if (cs->kind == NPDF_VALUE_NAME) {
+      const char *_Nullable __null_terminated name = npdf_value_name(cs);
+      if (!name) return 0;
+      if (strcmp(name, "DeviceRGB") == 0)
+        n = 3;
+      else if (strcmp(name, "DeviceCMYK") == 0)
+        n = 4;
+      else if (strcmp(name, "DeviceGray") != 0)
+        return 0;
+    } else if (cs->kind != NPDF_VALUE_ARRAY) {
+      return 0;
+    } /* the only array allowed is Indexed: one component */
+  }
+  if (!npdf_size_mul3(w, n, bpc, &bits) || !npdf_size_add(bits, 7, &padded) ||
+      !npdf_size_mul(padded / 8, h, &total))
+    return 0;
+  return total;
+}
+
+/* Whether EI, as an operator of its own, starts at `at`. */
+static int npdf_is_ei(const uint8_t *__counted_by(size) d, size_t size,
+                      size_t at) {
+  if (at > size || size - at < 2 || d[at] != 'E' || d[at + 1] != 'I') return 0;
+  if (at + 2 == size) return 1;
+  if (!npdf_ctok_is_ws(d[at + 2]) && d[at + 2] != 0) return 0;
+  /* Compressed data can hold these bytes too: text has to follow. */
+  for (size_t i = at + 3; i < size && i < at + 13; ++i)
+    if (d[i] >= 0x7f || (d[i] < 32 && d[i] != 0 && !npdf_ctok_is_ws(d[i])))
+      return 0;
+  return 1;
+}
+
+/* Find the end of the data at `start`; `*next` is the position after EI. */
+static size_t npdf_inline_data_end(const uint8_t *__counted_by(size) d,
+                                   size_t size, size_t start, size_t raw,
+                                   size_t *next) {
+  if (raw && raw <= size - start) {
+    size_t at = start + raw;
+    while (at < size && at < start + raw + 4 && npdf_ctok_is_ws(d[at])) ++at;
+    if (npdf_is_ei(d, size, at)) {
+      *next = at + 2;
+      return start + raw;
+    }
+  }
+  for (size_t at = start; at < size; ++at) {
+    if (d[at] != 'E') continue;
+    if (at > start && !npdf_ctok_is_ws(d[at - 1]) && d[at - 1] != '>') continue;
+    if (!npdf_is_ei(d, size, at)) continue;
+    *next = at + 2;
+    return at > start && npdf_ctok_is_ws(d[at - 1]) ? at - 1 : at;
+  }
+  *next = size;
+  return size;
+}
+
+/* Copy `size` bytes into a stream value that takes over `dict`. */
+__unsafe static int npdf_inline_make_stream(const uint8_t *__counted_by(size) d,
+                                            size_t size, npdf_value *dict,
+                                            npdf_value *out) {
+  uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
+  if (!copy) return 0;
+  if (size) npdf_memcpy_bytes(copy, d, size);
+  npdf_value_set_stream(out, dict, copy, size);
+  return out->kind == NPDF_VALUE_STREAM;
+}
+
+__unsafe int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
+  const uint8_t *__bidi_indexable d =
+      NPDF_VIEW(const uint8_t *, p->data, p->size);
+  npdf_value dict;
+  npdf_value_init(out);
+  npdf_value_init(&dict);
+  npdf_value_set_dict(&dict);
+  int ok = 0;
+  for (;;) {
+    uint8_t c;
+    if (!npdf_parser_skip_whitespace(p) || !npdf_parser_read(p, &c)) break;
+    if (c == 'I' && npdf_parser_peek(p, &c) && c == 'D') {
+      p->pos++;
+      ok = 1;
+      break;
+    }
+    if (c != '/') break;
+    npdf_name_out key = {0};
+    npdf_value value;
+    npdf_value_init(&value);
+    int parsed = npdf_parse_name(p, &key) && key.name &&
+                 npdf_parser_skip_whitespace(p) && npdf_parse_object(p, &value);
+    if (parsed) {
+      const char *full = npdf_expand(NPDF_INLINE_KEY, key.name);
+      if (!full) full = key.name;
+      if (strcmp(full, "ColorSpace") == 0)
+        npdf_expand_value(&value, NPDF_INLINE_SPACE);
+      else if (strcmp(full, "Filter") == 0)
+        npdf_expand_value(&value, NPDF_INLINE_FILTER);
+      parsed = npdf_value_dict_set(&dict, full, &value);
+    }
+    free(key.name);
+    npdf_value_destroy(&value);
+    if (!parsed) break;
+  }
+  if (ok) {
+    size_t start = p->pos;
+    if (start < p->size && npdf_ctok_is_ws(d[start])) {
+      start++;
+      if (d[start - 1] == '\r' && start < p->size && d[start] == '\n') start++;
+    }
+    size_t next = p->size;
+    size_t end = npdf_inline_data_end(d, p->size, start,
+                                      npdf_inline_raw_size(&dict), &next);
+    p->pos = next;
+    ok = npdf_inline_make_stream(d + start, end - start, &dict, out);
+  }
+  npdf_value_destroy(&dict);
+  return ok;
+}

@@ -90,6 +90,9 @@ static const char *__null_terminated npdf_name_cstr(const npdf_value *v) {
 /* color space + bits -> RGB                                           */
 /* ------------------------------------------------------------------ */
 
+/* A /Decode range may lead outside 0..1. */
+static double npdf_unit(double v) { return v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0; }
+
 /* jpx_channels > 0: the data came from JPXDecode, which yields 8-bit samples
  * with that many interleaved channels regardless of /BitsPerComponent; with
  * no /ColorSpace the space follows from the channel count (PDF 7.4.9), and
@@ -275,7 +278,8 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       double c[4];
       for (int k = 0; k < components; ++k) {
         double v = raw[i * (size_t)stride + k];
-        c[k] = decode_lo[k] + v * (decode_hi[k] - decode_lo[k]) / 255.0;
+        c[k] = npdf_unit(decode_lo[k] +
+                         v * (decode_hi[k] - decode_lo[k]) / 255.0);
       }
       uint8_t r, g, b;
       if (cs == CS_DEVICE_GRAY) {
@@ -306,7 +310,8 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       size_t x = i % width, y = i / width;
       int bit = (raw[y * row_bytes + x / 8] >> (7 - (x % 8))) & 1;
       double v = bit ? 1.0 : 0.0;
-      double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
+      double c0 =
+          npdf_unit(decode_lo[0] + v * (decode_hi[0] - decode_lo[0]));
       uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
       rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = val;
     }
@@ -320,7 +325,8 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
     for (size_t i = 0; i < samples; ++i) {
       int sample = (raw[i * 2] << 8) | raw[i * 2 + 1];
       double v = sample / 65535.0;
-      double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
+      double c0 =
+          npdf_unit(decode_lo[0] + v * (decode_hi[0] - decode_lo[0]));
       uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
       rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = val;
     }
@@ -342,7 +348,8 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       int shift = 8 - bits * ((int)(x % (size_t)samples_per_byte) + 1);
       int sample = (raw[byte] >> shift) & ((1 << bits) - 1);
       double v = sample / (double)((1 << bits) - 1);
-      double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
+      double c0 =
+          npdf_unit(decode_lo[0] + v * (decode_hi[0] - decode_lo[0]));
       uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
       rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = val;
     }
@@ -591,8 +598,16 @@ static void npdf_collect_content_images(npdf_document *doc,
         }
       }
     } else if (tok.kind == NPDF_CTOK_OPERATOR) {
-      int is_do = 0;
-      __unsafe { is_do = npdf_op_eq(tok.op, tok.op_len, "Do", 2); }
+      int is_do = 0, is_bi = 0;
+      __unsafe {
+        is_do = npdf_op_eq(tok.op, tok.op_len, "Do", 2);
+        is_bi = npdf_op_eq(tok.op, tok.op_len, "BI", 2);
+      }
+      if (is_bi) { /* step over the data; only XObjects are listed */
+        npdf_value skipped;
+        npdf_content_inline_image(&p, &skipped);
+        npdf_value_destroy(&skipped);
+      }
       if (is_do) {
         if (pending_xobj[0]) {
           npdf_handle_xobject_draw(doc, pending_xobj, resources, list, depth);
