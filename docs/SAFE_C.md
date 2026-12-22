@@ -83,6 +83,11 @@ are wrapped in `#pragma clang safe_c legacy` (guarded by `#ifdef __SAFE_C__`).
   old one with `free(_Take(...))`, then assign the count and the pointer
   together (no other statements between them). Two arrays may share one
   count if both are assigned right after it.
+- **Borrowed buffers in structs:** a field that borrows a buffer (e.g.
+  `npdf_fb.pixels`) cannot be a plain counted pointer. Use `_Unchecked
+  __counted_by_or_null(size)` and read it through a helper whose body is
+  `__unsafe { return s->field; }`. Bounds checks still fire on the returned
+  view; only the lifetime of the borrow is unchecked.
 - **`_Unchecked` + `__unsafe`:** used only inside audited internals (raw
   parsers such as Type1/CFF/PS tokenizer), never at API boundaries. safecc
   rejects unneeded `__unsafe` (`-Wunused-unsafe`), so the remaining marks are

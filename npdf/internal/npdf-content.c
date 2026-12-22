@@ -43,18 +43,25 @@ __unsafe void npdf_content_token_destroy(npdf_content_token *_Empties t) {
   t->kind = NPDF_CTOK_EOF;
 }
 
+/* Takes ownership of `str`, also on failure. */
 __unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
-                                double num, uint8_t *_Nullable str, size_t str_len) {
+                                double num,
+                                uint8_t *_Owned _Nullable __counted_by_or_null(str_len) str,
+                                size_t str_len) {
   if (t->elem_count >= t->elem_cap) {
     size_t new_cap = t->elem_cap ? t->elem_cap * 2 : 8;
     size_t bytes;
     if (new_cap < t->elem_cap ||
         !npdf_size_mul(new_cap, sizeof(npdf_content_element), &bytes)) {
+      free(str);
       return 0;
     }
     npdf_content_element *grown =
         (npdf_content_element *)calloc(new_cap, sizeof(npdf_content_element));
-    if (!grown) return 0;
+    if (!grown) {
+      free(str);
+      return 0;
+    }
     if (t->elements && t->elem_count > 0) {
       npdf_memcpy_bytes(grown, t->elements, t->elem_count * sizeof(npdf_content_element));
     }
@@ -66,8 +73,8 @@ __unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind k
   size_t i = t->elem_count++;
   elems[i].kind = kind;
   elems[i].number = num;
-  elems[i].str = str;
   elems[i].str_len = str_len;
+  elems[i].str = str;
   return 1;
 }
 
@@ -206,8 +213,8 @@ __unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
     }
     free(buf);
     t->kind = NPDF_CTOK_STRING;
-    t->str = out;
     t->str_len = bytes;
+    t->str = out;
     return 1;
   } else {
     /* literal string with escapes, ported from the object string parser */
@@ -323,8 +330,8 @@ __unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
     }
     (void)sv;
     t->kind = NPDF_CTOK_STRING;
-    t->str = buf;
     t->str_len = len;
+    t->str = buf;
     return 1;
   }
 }
@@ -429,12 +436,10 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
         npdf_content_token_destroy(&sub);
         goto fail;
       }
-      if (!npdf_array_push_elem(t, NPDF_CTOK_STRING, 0, sub.str,
+      if (!npdf_array_push_elem(t, NPDF_CTOK_STRING, 0, _Take(sub.str),
                                 sub.str_len)) {
-        free(sub.str);
         goto fail;
       }
-      sub.str = NULL;
       continue;
     }
     if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {

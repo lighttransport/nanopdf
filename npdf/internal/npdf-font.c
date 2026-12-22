@@ -12,8 +12,8 @@ static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
   return t->elements;
 }
 
-__unsafe static uint8_t *__bidi_indexable npdf_ctok_str(npdf_content_token *t) {
-  return NPDF_VIEW(uint8_t *, t->str, t->str_len ? t->str_len : 1);
+static uint8_t *_Nullable __bidi_indexable npdf_ctok_str(npdf_content_token *t) {
+  return t->str;
 }
 
 static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
@@ -121,10 +121,12 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
         ok = 0;
         break;
       }
-      const uint8_t *__bidi_indexable asv =
-          NPDF_VIEW(const uint8_t *, a.str, a.str_len ? a.str_len : 1);
-      const uint8_t *__bidi_indexable bsv =
-          NPDF_VIEW(const uint8_t *, b.str, b.str_len ? b.str_len : 1);
+      const uint8_t *_Nullable __bidi_indexable asv = npdf_ctok_str(&a);
+      const uint8_t *_Nullable __bidi_indexable bsv = npdf_ctok_str(&b);
+      if (!asv || !bsv) {
+        ok = 0;
+        break;
+      }
       uint32_t lo = be(asv, a.str_len), hi = be(bsv, b.str_len);
       if (mode == 1)
         ok = add_map(f, lo, (unsigned)a.str_len, bsv, b.str_len);
@@ -142,26 +144,24 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
             for (uint64_t code = lo; code <= hi && code - lo < c.elem_count;
                  code++) {
               npdf_content_element* e = &npdf_ctok_elements(&c)[code - lo];
-              if (e->kind == NPDF_CTOK_STRING &&
-                  !add_map(f, (uint32_t)code, (unsigned)a.str_len,
-                           NPDF_VIEW(const uint8_t *, e->str,
-                                     e->str_len ? e->str_len : 1),
+              const uint8_t *_Nullable __bidi_indexable ev = e->str;
+              if (e->kind == NPDF_CTOK_STRING && ev &&
+                  !add_map(f, (uint32_t)code, (unsigned)a.str_len, ev,
                            e->str_len)) {
                 ok = 0;
                 break;
               }
             }
           } else if (c.kind == NPDF_CTOK_STRING && c.str_len) {
-            for (uint64_t code = lo; code <= hi; code++) {
-              if (!add_map(f, (uint32_t)code, (unsigned)a.str_len,
-                           NPDF_VIEW(const uint8_t *, c.str,
-                                     c.str_len ? c.str_len : 1),
+            uint8_t *_Nullable __bidi_indexable csv = npdf_ctok_str(&c);
+            for (uint64_t code = lo; csv && code <= hi; code++) {
+              if (!add_map(f, (uint32_t)code, (unsigned)a.str_len, csv,
                            c.str_len)) {
                 ok = 0;
                 break;
               }
               for (size_t j = c.str_len; j > 0; j--) {
-                if (++npdf_ctok_str(&c)[j - 1]) break;
+                if (++csv[j - 1]) break;
               }
             }
           }

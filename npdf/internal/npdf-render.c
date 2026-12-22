@@ -63,7 +63,9 @@ static double clamp01(double v) {
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-  uint8_t* _Nullable _Unchecked pixels;
+  size_t size; /* bytes at `pixels`: w * h * channels */
+  /* Borrowed: page storage, tile or group buffer. Bounds stay checked. */
+  uint8_t* _Nullable _Unchecked __counted_by_or_null(size) pixels;
   uint32_t w, h, channels;
 } npdf_fb;
 
@@ -81,9 +83,9 @@ static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
   return v->array.items;
 }
 
-__unsafe static uint8_t *__bidi_indexable npdf_fb_pixels(npdf_fb *fb) {
-  size_t n = (size_t)fb->w * (size_t)fb->h * (size_t)fb->channels;
-  return NPDF_VIEW(uint8_t *, fb->pixels, n ? n : 1);
+/* `__unsafe` only for following the borrow; the bounds come from `size`. */
+static uint8_t *_Nullable __bidi_indexable npdf_fb_pixels(npdf_fb *fb) {
+  __unsafe { return fb->pixels; }
 }
 
 __unsafe static int npdf_fb_prepare(npdf_fb* fb, uint32_t w, uint32_t h,
@@ -99,8 +101,10 @@ __unsafe static int npdf_fb_prepare(npdf_fb* fb, uint32_t w, uint32_t h,
     return 0;
   }
   if (storage && storage_capacity < bytes) return 0;
-  fb->pixels = storage ? storage : (uint8_t*)malloc(bytes);
-  if (!fb->pixels) return 0;
+  uint8_t* _Unchecked mem = storage ? storage : (uint8_t*)malloc(bytes);
+  if (!mem) return 0;
+  fb->size = bytes;
+  fb->pixels = NPDF_VIEW(uint8_t *, mem, bytes);
   fb->w = w;
   fb->h = h;
   fb->channels = channels;
@@ -3225,6 +3229,7 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
   tr.view.scale = scale;
   tr.view.fw = (uint32_t)tile_w;
   tr.view.fh = (uint32_t)tile_h;
+  tr.fb.size = (size_t)tile_w * tile_h * 3;
   tr.fb.pixels = tile;
   tr.fb.w = (uint32_t)tile_w;
   tr.fb.h = (uint32_t)tile_h;
@@ -3455,7 +3460,8 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
     return 0;
   }
   npdf_memset_bytes(white, 255, n);
-  uint8_t* page = r->fb.pixels;
+  size_t page_size = r->fb.size;
+  uint8_t* __bidi_indexable page = r->fb.pixels;
   double saved_fill = r->gs.fill_opacity, saved_stroke = r->gs.stroke_opacity;
   double saved_group = r->gs.group_opacity;
   r->gs.fill_opacity = 1.0;
@@ -3464,12 +3470,15 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
   r->gs.blend_mode = 0;
   r->group_offscreen_depth++;
   for (int pass = 0; pass < 2; pass++) {
-    r->fb.pixels = pass == 0 ? white : black;
+    uint8_t* __bidi_indexable target = pass == 0 ? white : black;
+    r->fb.size = n;
+    r->fb.pixels = target;
     r->group_inline_once = 1;
     npdf_render_draw_xobject(r, name, resources, depth);
     r->group_inline_once = 0;
   }
   r->group_offscreen_depth--;
+  r->fb.size = page_size;
   r->fb.pixels = page;
   r->gs.fill_opacity = saved_fill;
   r->gs.stroke_opacity = saved_stroke;
@@ -4142,7 +4151,7 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
   }
 }
 
-__unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* str,
+__unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __counted_by(len) str,
                                   size_t len, double* pen_x, double* pen_y) {
   if (!r->font_valid || !r->semantic || !len) return;
   double ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f};
@@ -4173,8 +4182,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* str,
     const char* unicode;
     char scratch[8];
     int unmapped;
-    const uint8_t* _Unchecked sw =
-        NPDF_VIEW(const uint8_t*, str, len ? len : 1);
+    const uint8_t* __bidi_indexable sw = str;
     size_t consumed =
         npdf_font_decode(r->semantic, sw + i, len - i, &code,
                                        &unicode, scratch, &unmapped, NULL);
@@ -4386,7 +4394,7 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
       continue;
     }
     if (tok.kind == NPDF_CTOK_STRING) {
-      uint8_t* str = tok.str;
+      uint8_t* _Nullable __bidi_indexable str = tok.str;
       size_t len = tok.str_len;
       npdf_parser save = p;
       npdf_content_token op;
@@ -4405,7 +4413,7 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             pen_x = tlm_x;
             pen_y = tlm_y;
           }
-          npdf_render_show_text(r, str, len, &pen_x, &pen_y);
+          if (str) npdf_render_show_text(r, str, len, &pen_x, &pen_y);
         }
       } else {
         p = save;
