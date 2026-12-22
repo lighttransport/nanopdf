@@ -244,9 +244,103 @@ void nc_bi_mod(nc_bigint* r, const nc_bigint* a, const nc_bigint* m) {
   nc_bi_copy(r, &t);
 }
 
+/* r = a * b / 2^(32 n) mod m for n-limb a, b < m and odd m (Montgomery);
+ * minv = -1/m mod 2^32. r may be a or b. */
+static void mont_mul(uint32_t* r, const uint32_t* a, const uint32_t* b,
+                     const uint32_t* m, int n, uint32_t minv) {
+  uint32_t t[NC_BIGINT_MAX_LIMBS / 2 + 2];
+  uint32_t d[NC_BIGINT_MAX_LIMBS / 2];
+  uint32_t borrow = 0, keep;
+  int i, j;
+  for (i = 0; i < n + 2; ++i) t[i] = 0;
+  for (i = 0; i < n; ++i) {
+    uint64_t c = 0;
+    uint32_t q;
+    for (j = 0; j < n; ++j) {
+      c += (uint64_t)a[i] * b[j] + t[j];
+      t[j] = (uint32_t)c;
+      c >>= 32;
+    }
+    c += t[n];
+    t[n] = (uint32_t)c;
+    t[n + 1] = (uint32_t)(c >> 32);
+    q = t[0] * minv;
+    c = ((uint64_t)q * m[0] + t[0]) >> 32;
+    for (j = 1; j < n; ++j) {
+      c += (uint64_t)q * m[j] + t[j];
+      t[j - 1] = (uint32_t)c;
+      c >>= 32;
+    }
+    c += t[n];
+    t[n - 1] = (uint32_t)c;
+    t[n] = t[n + 1] + (uint32_t)(c >> 32);
+  }
+  /* Subtract m if t >= m, without a branch. */
+  for (j = 0; j < n; ++j) {
+    uint64_t v = (uint64_t)t[j] - m[j] - borrow;
+    d[j] = (uint32_t)v;
+    borrow = (uint32_t)(v >> 32) & 1u;
+  }
+  keep = (uint32_t)0 - (uint32_t)(borrow & (t[n] ^ 1u)); /* all ones: t < m */
+  for (j = 0; j < n; ++j) r[j] = (t[j] & keep) | (d[j] & ~keep);
+}
+
+/* base^exp mod m for odd m. Does the same work whatever the bits of exp are, as
+ * those are the private key. */
+static void modexp_odd(nc_bigint* r, const nc_bigint* base, const nc_bigint* exp,
+                       const nc_bigint* m) {
+  uint32_t b[NC_BIGINT_MAX_LIMBS / 2], x[NC_BIGINT_MAX_LIMBS / 2];
+  uint32_t y[NC_BIGINT_MAX_LIMBS / 2];
+  const int n = m->len;
+  uint32_t inv = 1;
+  nc_bigint t;
+  int i, j;
+  for (i = 0; i < 5; ++i) inv *= 2u - m->limb[0] * inv; /* 1/m mod 2^32 */
+  inv = (uint32_t)0 - inv;
+
+  /* x = 1 and b = base, both times 2^(32 n) mod m */
+  for (i = 0; i < n; ++i) t.limb[i] = 0;
+  t.limb[n] = 1;
+  t.len = n + 1;
+  nc_bi_mod(&t, &t, m);
+  for (i = 0; i < n; ++i) x[i] = i < t.len ? t.limb[i] : 0;
+  nc_bi_mod(&t, base, m);
+  for (i = t.len; i-- > 0;) t.limb[i + n] = t.limb[i];
+  for (i = 0; i < n; ++i) t.limb[i] = 0;
+  t.len = t.len ? t.len + n : 0;
+  nc_bi_mod(&t, &t, m);
+  for (i = 0; i < n; ++i) b[i] = i < t.len ? t.limb[i] : 0;
+
+  for (i = exp->len; i-- > 0;) {
+    for (j = 32; j-- > 0;) {
+      uint32_t take = (uint32_t)0 - ((exp->limb[i] >> j) & 1u);
+      int k;
+      mont_mul(x, x, x, m->limb, n, inv);
+      mont_mul(y, x, b, m->limb, n, inv);
+      for (k = 0; k < n; ++k) x[k] = (y[k] & take) | (x[k] & ~take);
+    }
+  }
+  /* times 1 takes the factor out again */
+  for (i = 0; i < n; ++i) y[i] = 0;
+  y[0] = 1;
+  mont_mul(x, x, y, m->limb, n, inv);
+  for (i = 0; i < n; ++i) r->limb[i] = x[i];
+  r->len = n;
+  nc_bi_trim(r);
+}
+
 void nc_bi_modexp(nc_bigint* r, const nc_bigint* base, const nc_bigint* exp,
                   const nc_bigint* m) {
   nc_bigint result, b, tmp;
+  if (m->len > 0 && (m->limb[0] & 1u) && m->len <= NC_BIGINT_MAX_LIMBS / 2 &&
+      !(m->len == 1 && m->limb[0] == 1)) {
+    modexp_odd(r, base, exp, m);
+    return;
+  }
+  if (m->len == 1 && m->limb[0] == 1) {
+    nc_bi_zero(r);
+    return;
+  }
   nc_bi_set_u32(&result, 1);
   nc_bi_mod(&b, base, m);
   size_t bits = nc_bi_bitlen(exp);

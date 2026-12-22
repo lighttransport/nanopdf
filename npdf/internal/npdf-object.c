@@ -507,7 +507,7 @@ size_t npdf_value_array_length(const npdf_value *v) {
   return v->array.count;
 }
 
-__unsafe int npdf_value_dict_set(npdf_value *v, const char *__null_terminated key, npdf_value *value) {
+__unsafe int npdf_value_dict_set(npdf_value *v, const char *__null_terminated _Noescape key, npdf_value *value) {
   if (v->kind != NPDF_VALUE_DICT) {
     return 0;
   }

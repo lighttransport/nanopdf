@@ -151,7 +151,7 @@ static void parse_safe_contents(const uint8_t* b, const uint8_t* e,
       }
     } else if (oid_is(ob, oe, OID_SHROUDED, sizeof(OID_SHROUDED))) {
       /* bagValue = EncryptedPrivateKeyInfo (PBES2) */
-      if (!out->key.valid) {
+      if (!out->key.valid && out->decryptions++ < NC_PKCS12_MAX_DECRYPTIONS) {
         size_t enclen = (size_t)(ce - cb);
         uint8_t* p8 = (uint8_t*)malloc(enclen ? enclen : 1);
         if (p8) {
@@ -203,6 +203,7 @@ static void parse_content_info(const uint8_t* b, const uint8_t* e,
     if (nc_der_read(&eci, &xb, &xe) != TAG_CTX0_P) return;      /* [0] encryptedContent */
     {
       size_t enclen = (size_t)(xe - xb);
+      if (out->decryptions++ >= NC_PKCS12_MAX_DECRYPTIONS) return;
       plain = (uint8_t*)malloc(enclen ? enclen : 1);
       if (!plain) return;
       n = nc_pbes2_decrypt(ab, (size_t)(ae - ab), xb, enclen, pw, plain, enclen);

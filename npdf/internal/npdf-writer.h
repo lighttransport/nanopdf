@@ -65,6 +65,10 @@ int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_data, size_
 /* Write the PDF to a file. Returns 1 on success. */
 int npdf_writer_write_file(npdf_writer *w, const char *__null_terminated path);
 
+/* Object number of a font, for /Font resources of objects added with
+ * npdf_writer_add_object. Needs a loaded document; 0 on failure. */
+uint32_t npdf_writer_font_object(npdf_writer *w, int font);
+
 /* --- incremental updates --- */
 
 /* Load an existing PDF (bytes are copied) so subsequent writes can append an

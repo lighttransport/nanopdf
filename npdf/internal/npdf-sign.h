@@ -9,6 +9,8 @@
  *   2. The caller builds a detached CMS SignedData (adbe.pkcs7.detached)
  *      over bytes [r0, r0+r1) and [r2, r2+r3) of that PDF, e.g. with
  *      ncrypto's nc_cms_build_signed_data, and calls npdf_signature_embed.
+ *
+ * npdf-sign-pkcs12.h does both with a certificate file.
  */
 #ifndef NPDF_INTERNAL_SIGN_H_
 #define NPDF_INTERNAL_SIGN_H_
@@ -26,8 +28,34 @@ extern "C" {
 /* Largest accepted CMS placeholder, in bytes (the hex string is twice it). */
 #define NPDF_SIGN_MAX_CONTENTS (256u * 1024u)
 
-/* Prepare a signature in field `field_name` (must not exist yet) on page
- * `page_index` (invisible widget). `reason`, `location`, `signer_name` and
+/* What to sign with and where to show it. Unused entries stay 0 or NULL. */
+typedef struct {
+  /* A new field, or an empty signature field of the form (its place on the page
+   * is then used instead of page_index and rect). */
+  const char *_Nullable _Unchecked __null_terminated field_name;
+  uint32_t page_index;
+  double rect[4]; /* x0, y0, x1, y1 on the page; empty = invisible */
+  /* Font from npdf_writer_add_unicode_font for the visible text. 0 =
+   * Helvetica, not embedded, which only has Latin-1 characters. */
+  int font;
+  /* Lines to show instead of the signer, date, reason and location. */
+  const char *_Nullable _Unchecked __null_terminated text;
+  const char *_Nullable _Unchecked __null_terminated reason;
+  const char *_Nullable _Unchecked __null_terminated location;
+  const char *_Nullable _Unchecked __null_terminated signer_name;
+  const char *_Nullable _Unchecked __null_terminated signing_time; /* "D:YYYYMMDDHHmmSSZ" */
+  size_t contents_capacity; /* CMS size to reserve, e.g. 8192 */
+} npdf_signature_options;
+
+/* Prepare a signature. On success, *out holds the PDF (caller frees) and
+ * byte_range the four /ByteRange numbers. Fails if the field exists and is
+ * signed already or not a signature field. Returns 1 on success. */
+int npdf_writer_prepare_signature_ex(npdf_writer *w, const npdf_signature_options *options,
+                                     uint8_t *_Owned _Nullable *out, size_t *out_size,
+                                     size_t byte_range[4]);
+
+/* The same for an invisible signature in field `field_name` on page
+ * `page_index`. `reason`, `location`, `signer_name` and
  * `signing_time` ("D:YYYYMMDDHHmmSSZ"; omitted when NULL) are optional.
  * `contents_capacity` is the CMS size to reserve (e.g. 8192). On success,
  * *out holds the PDF (caller frees) and byte_range the four /ByteRange

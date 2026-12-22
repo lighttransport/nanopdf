@@ -121,6 +121,43 @@ npdf_configure_c(nanopdf-c)
 if(NPDF_VENDORED_LINK_LIBS)
   target_link_libraries(nanopdf-c PUBLIC ${NPDF_VENDORED_LINK_LIBS})
 endif()
+# Plain C (no Safe-C annotations) as a library; host-compiled in Safe-C builds.
+function(npdf_add_plain_c_library target)
+  if(NPDF_IS_SAFE_C)
+    set(_objs "")
+    foreach(_src ${ARGN})
+      get_filename_component(_name ${_src} NAME_WE)
+      set(_abs ${PROJECT_SOURCE_DIR}/${_src})
+      set(_obj ${CMAKE_CURRENT_BINARY_DIR}/${target}_${_name}.o)
+      add_custom_command(OUTPUT ${_obj}
+        COMMAND ${NPDF_HOST_C_COMPILER} -O2 -fPIC -std=c11
+          -I${PROJECT_SOURCE_DIR}/ncrypto/include -I${PROJECT_SOURCE_DIR}/tests/c
+          -c ${_abs} -o ${_obj}
+        DEPENDS ${_abs}
+        COMMENT "Host-CC (plain C) ${_src}"
+        VERBATIM)
+      list(APPEND _objs ${_obj})
+    endforeach()
+    add_library(${target} STATIC ${_objs})
+    set_target_properties(${target} PROPERTIES LINKER_LANGUAGE C)
+  else()
+    add_library(${target} STATIC ${ARGN})
+    target_include_directories(${target} PRIVATE
+      ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/tests/c)
+  endif()
+endfunction()
+
+# Signing with a certificate file (npdf-sign-pkcs12.h), apart from nanopdf-c so
+# that the core carries no public-key code.
+npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
+  ncrypto/src/nc_pkcs12.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
+  ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c
+  ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
+add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c)
+npdf_configure_c(nanopdf-c-sign)
+target_link_libraries(nanopdf-c-sign PUBLIC npdf-sign-crypto nanopdf-c)
+
 # Substitute fonts for text that is not embedded (npdf-fallback-font.h).
 if(EMSCRIPTEN)
   set(NANOPDF_FONT_DIR "" CACHE PATH "Default fallback font directory (empty: none)")
@@ -158,7 +195,7 @@ else()
   add_executable(npdf-extract-text examples/npdf-extract-text/npdf-extract-text.c examples/npdf-extract-text/npdf-rag-cli.c)
   target_link_libraries(npdf-extract-text PRIVATE nanopdf-c)
   target_include_directories(npdf-extract-text PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
-  install(TARGETS npdf-extract-text nanopdf-c nanopdf-extract-core)
+  install(TARGETS npdf-extract-text nanopdf-c nanopdf-c-sign npdf-sign-crypto nanopdf-extract-core)
   install(FILES npdf/npdf.h npdf/npdf-rag.h DESTINATION include/nanopdf)
   install(DIRECTORY npdf/internal/ DESTINATION include/nanopdf/internal FILES_MATCHING PATTERN "*.h")
   if(NANOPDF_BUILD_TESTS)
@@ -169,39 +206,22 @@ else()
       add_test(NAME nanopdf_c11_${test} COMMAND nanopdf_c11_${test})
       set_tests_properties(nanopdf_c11_${test} PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     endforeach()
-    # Signing test: the CMS side (ncrypto CMS/RSA/X.509 + a test helper) is
-    # test-only code built with the host compiler, like vendored sources.
-    set(_npdf_sign_helper_srcs tests/c/sign_cms_helper.c ncrypto/src/nc_cms.c
-      ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
-      ncrypto/src/nc_x509.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
-    if(NPDF_IS_SAFE_C)
-      set(_npdf_sign_helper_objs "")
-      foreach(_src ${_npdf_sign_helper_srcs})
-        get_filename_component(_name ${_src} NAME_WE)
-        set(_abs ${PROJECT_SOURCE_DIR}/${_src})
-        set(_obj ${CMAKE_CURRENT_BINARY_DIR}/npdf_sign_helper_${_name}.o)
-        add_custom_command(OUTPUT ${_obj}
-          COMMAND ${NPDF_HOST_C_COMPILER} -O2 -fPIC -std=c11
-            -I${PROJECT_SOURCE_DIR}/ncrypto/include -I${PROJECT_SOURCE_DIR}/tests/c
-            -c ${_abs} -o ${_obj}
-          DEPENDS ${_abs}
-          COMMENT "Host-CC (sign test helper) ${_src}"
-          VERBATIM)
-        list(APPEND _npdf_sign_helper_objs ${_obj})
-      endforeach()
-      add_library(npdf-sign-test-helper STATIC ${_npdf_sign_helper_objs})
-      set_target_properties(npdf-sign-test-helper PROPERTIES LINKER_LANGUAGE C)
-    else()
-      add_library(npdf-sign-test-helper STATIC ${_npdf_sign_helper_srcs})
-      target_include_directories(npdf-sign-test-helper PRIVATE
-        ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/tests/c)
-    endif()
+    # Test-only CMS helper on ncrypto, host-compiled like vendored sources.
+    npdf_add_plain_c_library(npdf-sign-test-helper tests/c/sign_cms_helper.c)
+    target_link_libraries(npdf-sign-test-helper PUBLIC nanopdf-c-sign)
     add_executable(nanopdf_c11_sign tests/c/test_nanopdf_sign.c)
     target_link_libraries(nanopdf_c11_sign PRIVATE npdf-sign-test-helper nanopdf-c)
     target_include_directories(nanopdf_c11_sign PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
       ${PROJECT_SOURCE_DIR}/src/third_party ${PROJECT_SOURCE_DIR}/tests/c)
     add_test(NAME nanopdf_c11_sign COMMAND nanopdf_c11_sign)
     set_tests_properties(nanopdf_c11_sign PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
+    add_executable(nanopdf_c11_form_data tests/c/test_nanopdf_form_data.c)
+    target_link_libraries(nanopdf_c11_form_data PRIVATE npdf-sign-test-helper nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_form_data PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests/c)
+    add_test(NAME nanopdf_c11_form_data COMMAND nanopdf_c11_form_data)
+    set_tests_properties(nanopdf_c11_form_data PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
     add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
     target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
@@ -241,12 +261,14 @@ else()
       ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/jbig2/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/jpx/*.pdf
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/forms/*.pdf
       ${PROJECT_SOURCE_DIR}/fuzz/corpus/document/*)
     file(GLOB _npdf_fuzz_jbig2_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jbig2/*)
     file(GLOB _npdf_fuzz_jpx_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpx/*)
     file(GLOB _npdf_fuzz_jpeg_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpeg/*)
     file(GLOB _npdf_fuzz_sfnt_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/sfnt/*)
-    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt)
+    file(GLOB _npdf_fuzz_fdf_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/fdf/*)
+    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf)
       add_executable(npdf_fuzz_replay_${harness} fuzz/fuzz_${harness}.c fuzz/replay_main.c)
       target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c)
       target_include_directories(npdf_fuzz_replay_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
@@ -258,6 +280,8 @@ else()
         set(_seeds ${_npdf_fuzz_jpeg_seeds})
       elseif(harness STREQUAL "sfnt")
         set(_seeds ${_npdf_fuzz_sfnt_seeds})
+      elseif(harness STREQUAL "fdf")
+        set(_seeds ${_npdf_fuzz_fdf_seeds})
       else()
         set(_seeds ${_npdf_fuzz_pdf_seeds})
       endif()
@@ -299,7 +323,7 @@ if(NANOPDF_BUILD_FUZZERS)
   set_property(SOURCE npdf/internal/npdf-truetype.c APPEND PROPERTY
     COMPILE_OPTIONS -fno-sanitize=shift-base,float-cast-overflow)
   add_custom_target(npdf-fuzzers)
-  foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt)
+  foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf)
     add_executable(npdf_fuzz_${harness} fuzz/fuzz_${harness}.c)
     target_include_directories(npdf_fuzz_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
     target_compile_options(npdf_fuzz_${harness} PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})

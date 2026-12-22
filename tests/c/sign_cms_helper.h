@@ -21,6 +21,8 @@ int sign_helper_verify(const uint8_t* cms, size_t cms_len, const uint8_t* conten
 size_t sign_helper_cms_pdf(const uint8_t* pdf, size_t size, const size_t br[4], uint8_t* out,
                            size_t cap);
 /* 1 when the /Contents CMS of a signed PDF verifies over its /ByteRange. */
+/* Common name the verified certificate must have (default: the helper's). */
+void sign_helper_expect_signer(const char* cn);
 int sign_helper_verify_pdf(const uint8_t* pdf, size_t size, const size_t br[4]);
 #ifdef __cplusplus
 }

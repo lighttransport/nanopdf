@@ -151,7 +151,7 @@ static int64_t parse_time(uint8_t tag, const uint8_t* b, const uint8_t* e) {
   size_t i = 0;
   int year, mon, day, hour, min, sec = 0;
   if (slen >= sizeof(s)) slen = sizeof(s) - 1;
-  memcpy(s, b, slen);
+  if (slen > 0) memcpy(s, b, slen);
   s[slen] = 0;
   memset(&tmv, 0, sizeof(tmv));
 

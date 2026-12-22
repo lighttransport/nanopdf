@@ -27,6 +27,9 @@ typedef struct {
   uint8_t *_Nullable _Owned __counted_by_or_null(size) data;
   npdf_font_metrics metrics;
   int unicode; /* from npdf_writer_add_unicode_font */
+  uint32_t reserved; /* first object number, from npdf_writer_font_object */
+  uint32_t written;  /* first object number in this update if not reserved */
+  size_t offsets[5]; /* of the reserved objects in this update */
   size_t glyph_count, glyph_cap;
   npdf_writer_glyph *_Nullable _Owned __counted_by_or_null(glyph_cap) glyphs;
   size_t slot_count; /* a power of two */
@@ -135,6 +138,11 @@ __unsafe void npdf_writer_destroy(npdf_writer *_Owned w) {
   free(w);
 }
 
+#define W_FONT_OBJECTS 5
+static size_t w_font_object_count(const npdf_writer_font *f) {
+  return f->unicode ? W_FONT_OBJECTS : 3;
+}
+
 /* Store (or overwrite) the body of object `num`. */
 __unsafe static int w_put_object(npdf_writer *w, uint32_t num, uint16_t gen,
                                  const uint8_t *__counted_by(len) body, size_t len) {
@@ -177,6 +185,17 @@ uint32_t npdf_writer_add_object(npdf_writer *w,
   if (!w_put_object(w, num, 0, body, len)) return 0;
   w->next_obj_id++;
   return num;
+}
+
+uint32_t npdf_writer_font_object(npdf_writer *w, int font) {
+  if (!w || !w->has_existing || font < 1 || (size_t)font > w->font_count) return 0;
+  npdf_writer_font *f = &npdf_w_fonts(w)[font - 1];
+  if (!f->reserved) {
+    if (w->next_obj_id == 0 || w->next_obj_id >= 0x7FFFFFF0u) return 0;
+    f->reserved = w->next_obj_id;
+    w->next_obj_id += (uint32_t)w_font_object_count(f);
+  }
+  return f->reserved;
 }
 
 int npdf_writer_replace_object(npdf_writer *w, uint32_t num, uint16_t gen,
@@ -336,23 +355,6 @@ int npdf_writer_add_unicode_font(npdf_writer *w, const char *__null_terminated n
   return w_add_font(w, name, font_data, font_size, 1);
 }
 
-/* The next character of UTF-8 text, U+FFFD for a malformed one; 0 at the end. */
-static uint32_t w_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos) {
-  if (*pos >= n) return 0;
-  uint32_t c = s[(*pos)++];
-  if (c < 0x80) return c;
-  size_t more = c >= 0xf0 && c < 0xf5 ? 3 : c >= 0xe0 && c < 0xf0 ? 2
-                                        : c >= 0xc2 && c < 0xe0 ? 1 : 0;
-  if (!more) return 0xfffd;
-  uint32_t least = more == 3 ? 0x10000 : more == 2 ? 0x800 : 0x80;
-  c &= 0x3fu >> more;
-  for (size_t i = 0; i < more; ++i) {
-    if (*pos >= n || (s[*pos] & 0xc0) != 0x80) return 0xfffd;
-    c = c << 6 | (s[(*pos)++] & 0x3fu);
-  }
-  return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
-}
-
 /* Where the hash table has a character, or the free slot for it. */
 static size_t w_font_slot(const npdf_writer_font *f, uint32_t unicode) {
   size_t at = unicode * 2654435761u >> 8;
@@ -423,7 +425,7 @@ char *_Nullable _Owned __null_terminated npdf_writer_font_text(
   npdf_buffer b = {0};
   npdf_buffer_puts(&b, "<");
   while (pos < n) {
-    uint32_t code = w_font_code(f, w_utf8_next(s, n, &pos));
+    uint32_t code = w_font_code(f, npdf_utf8_next(s, n, &pos));
     if (!code && missing) ++*missing;
     npdf_buffer_printf(&b, "%04X", (unsigned)code);
   }
@@ -439,7 +441,7 @@ double npdf_writer_font_text_width(npdf_writer *w, int font,
   const uint8_t *__bidi_indexable s = npdf_bytes_view(__null_terminated_to_indexable(utf8), n);
   double width = 0;
   while (pos < n && f->data) {
-    int glyph = npdf_sfnt_glyph_index(f->data, f->size, w_utf8_next(s, n, &pos));
+    int glyph = npdf_sfnt_glyph_index(f->data, f->size, npdf_utf8_next(s, n, &pos));
     width += npdf_font_advance(f->data, f->size, (uint32_t)glyph);
   }
   return width / f->metrics.units_per_em;
@@ -619,10 +621,6 @@ static int w_font_file(npdf_writer *w, const npdf_writer_font *f) {
   return ok;
 }
 
-#define W_FONT_OBJECTS 5
-static size_t w_font_object_count(const npdf_writer_font *f) {
-  return f->unicode ? W_FONT_OBJECTS : 3;
-}
 /* Number of objects of the fonts before font i. */
 static size_t w_font_objects_before(npdf_writer *w, size_t i) {
   size_t n = 0;
@@ -1090,7 +1088,13 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
 
   size_t P = w->page_count;
   size_t F = w->font_count;
-  size_t new_font_objs = w_font_objects_before(w, F);
+  /* Fonts get numbers after the pages' ones unless they have some already;
+   * without pages, only the latter are in use. */
+  size_t new_font_objs = 0;
+  for (size_t i = 0; i < F && P > 0; ++i) {
+    const npdf_writer_font *f = &npdf_w_fonts(w)[i];
+    if (!f->reserved) new_font_objs += w_font_object_count(f);
+  }
   size_t new_page_objs, new_total;
   if (!npdf_size_mul(2, P, &new_page_objs) ||
       !npdf_size_add(new_page_objs, new_font_objs, &new_total)) {
@@ -1137,8 +1141,10 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
   size_t obj_idx = 0;
 
   /* font objects */
-  for (size_t i = 0; i < F; ++i) {
+  for (size_t i = 0; i < F && P > 0; ++i) {
+    if (npdf_w_fonts(w)[i].reserved) continue;
     size_t at[W_FONT_OBJECTS] = {0};
+    npdf_w_fonts(w)[i].written = new_objs[obj_idx];
     if (!w_font_objects(w, &npdf_w_fonts(w)[i], new_objs[obj_idx], base, at)) {
       free(new_objs);
       free(offsets);
@@ -1164,7 +1170,8 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     if (F > 0) {
       w_bytes(w, " /Resources << /Font <<", 23);
       for (size_t f = 0; f < F; ++f) {
-        w_printf(w, " /F%zu %u 0 R", f + 1, new_objs[w_font_objects_before(w, f)]);
+        const npdf_writer_font *font = &npdf_w_fonts(w)[f];
+        w_printf(w, " /F%zu %u 0 R", f + 1, font->reserved ? font->reserved : font->written);
       }
       w_bytes(w, " >> >>", 6);
     }
@@ -1185,6 +1192,17 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     w_printf(w, "%u %u obj\n", o->num, (unsigned)o->gen);
     if (o->body_len) w_bytes(w, o->body, o->body_len);
     w_bytes(w, "\nendobj\n", 8);
+  }
+
+  for (size_t i = 0; i < F; ++i) {
+    npdf_writer_font *f = &npdf_w_fonts(w)[i];
+    if (f->reserved && !w_font_objects(w, f, f->reserved, base, f->offsets)) {
+      free(new_objs);
+      free(offsets);
+      free(page_objs);
+      free(obj_offsets);
+      return 0;
+    }
   }
 
   /* Re-emit the Pages node with combined kids (existing + new). */
@@ -1214,6 +1232,13 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
   for (size_t i = 0; i < w->object_count; ++i) {
     const npdf_writer_object *o = &npdf_w_objects(w)[i];
     w_printf(w, "%u 1\n%010zu %05u n \n", o->num, obj_offsets[i], (unsigned)o->gen);
+  }
+  for (size_t i = 0; i < F; ++i) {
+    const npdf_writer_font *f = &npdf_w_fonts(w)[i];
+    if (!f->reserved) continue;
+    w_printf(w, "%u %zu\n", f->reserved, w_font_object_count(f));
+    for (size_t k = 0; k < w_font_object_count(f); ++k)
+      w_printf(w, "%010zu 00000 n \n", f->offsets[k]);
   }
   if (new_total > 0) {
     w_printf(w, "%u %zu\n", w->next_obj_id, new_total);

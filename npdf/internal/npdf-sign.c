@@ -3,6 +3,7 @@
  */
 #include "npdf-sign.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,18 +88,220 @@ __unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity,
   return num;
 }
 
-/* 1 when a terminal form field named `name` exists. */
-static int sign_field_exists(npdf_document *doc, const char *__null_terminated _Noescape name) {
+/* Object number of terminal field `name`, 0 if there is none; *is_sig tells
+ * whether it is a signature field. */
+static uint32_t sign_find_field(npdf_document *doc, const char *__null_terminated _Noescape name,
+                                int *is_sig) {
   uint32_t n = npdf_document_form_field_count(doc);
+  *is_sig = 0;
   for (uint32_t i = 0; i < n; i++) {
     npdf_form_field_info f;
-    if (npdf_document_get_form_field(doc, i, &f) && strcmp(f.name, name) == 0) return 1;
+    if (!npdf_document_get_form_field(doc, i, &f) || strcmp(f.name, name) != 0) continue;
+    *is_sig = strcmp(f.type, "Sig") == 0;
+    return f.object_number ? f.object_number : UINT32_MAX;
   }
   return 0;
 }
 
-/* Add `field_num` to /AcroForm /Fields and set /SigFlags 3, creating the
- * AcroForm when the catalog has none. */
+/* ---- appearance ---- */
+
+__unsafe static const char *__bidi_indexable sign_chars(const npdf_buffer *b) {
+  return NPDF_VIEW(const char *, b->data, b->size ? b->size : 1);
+}
+__unsafe static void sign_free(npdf_buffer *b) {
+  free(b->data);
+  b->data = NULL;
+  b->size = b->capacity = 0;
+}
+/* Add the stream object that `head` starts. */
+__unsafe static uint32_t sign_add_stream(npdf_writer *w, npdf_buffer *head,
+                                         const npdf_buffer *content) {
+  if (content->failed || !content->data) return 0;
+  npdf_buffer_append(head, sign_chars(content), content->size);
+  npdf_buffer_puts(head, "\nendstream");
+  if (head->failed || !head->data) return 0;
+  return npdf_writer_add_object(w, NPDF_VIEW(const uint8_t *, head->data, head->size),
+                                head->size);
+}
+
+/* Helvetica advances of codes 32 to 126, in 1/1000 em. */
+static const uint16_t kHelvetica[95] = {
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584};
+
+/* One line of text: its width at size 1, and with `out` its string operand. */
+static double sign_line(npdf_writer *w, int font, const char *__null_terminated _Noescape line,
+                        npdf_buffer *_Nullable out) {
+  if (font) {
+    if (out) {
+      char *_Owned _Nullable __null_terminated s = npdf_writer_font_text(w, font, line, NULL);
+      npdf_buffer_puts(out, s ? s : "<>");
+      free(s);
+    }
+    return npdf_writer_font_text_width(w, font, line);
+  }
+  size_t n = strlen(line), pos = 0;
+  const uint8_t *__bidi_indexable p =
+      npdf_bytes_view(__unsafe_null_terminated_to_indexable(line), n);
+  double width = 0;
+  if (out) npdf_buffer_puts(out, "<");
+  while (pos < n) {
+    uint32_t c = npdf_utf8_next(p, n, &pos);
+    if (c < 32 || c > 255 || (c > 126 && c < 160)) c = '?';
+    width += c < 127 ? kHelvetica[c - 32] / 1000.0 : 0.6;
+    if (out) {
+      char hex[3];
+      snprintf(hex, sizeof(hex), "%02X", (unsigned)c);
+      npdf_buffer_puts(out, hex);
+    }
+  }
+  if (out) npdf_buffer_puts(out, ">");
+  return width;
+}
+
+/* Take the next line of `text` from `pos` on. Returns 0 at the end. */
+static int sign_next_line(const char *__counted_by(n) text, size_t n, size_t *pos,
+                          char *__counted_by(512) line) {
+  if (*pos >= n) return 0;
+  size_t len = 0;
+  for (; *pos < n && text[*pos] != '\n'; ++*pos)
+    if (len < 511 && text[*pos] != '\r') line[len++] = text[*pos];
+  if (*pos < n) ++*pos;
+  /* not in the middle of a character */
+  if (len == 511)
+    while (len > 0 && ((unsigned char)line[len] & 0xc0) == 0x80) --len;
+  line[len] = 0;
+  return 1;
+}
+
+/* Write the appearance of a `width` x `height` signature showing `text`. The
+ * text is as large as fits, up to 12 units. Returns its object number. */
+static uint32_t sign_add_appearance(npdf_writer *w, double width, double height, int font,
+                                    const char *__counted_by(n) text, size_t n) {
+  const double margin = 3;
+  char line[512] = {0};
+  double widest = 0;
+  size_t pos = 0, lines = 0;
+  while (sign_next_line(text, n, &pos, line)) {
+    double advance = sign_line(w, font, line, NULL);
+    if (advance > widest) widest = advance;
+    ++lines;
+  }
+  double size = 12;
+  if (lines && (height - 2 * margin) / (1.2 * (double)lines) < size)
+    size = (height - 2 * margin) / (1.2 * (double)lines);
+  if (widest > 0 && (width - 2 * margin) / widest < size) size = (width - 2 * margin) / widest;
+
+  uint32_t font_object = 0;
+  if (font) {
+    font_object = npdf_writer_font_object(w, font);
+  } else {
+    static const uint8_t helvetica[] =
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding>>";
+    font_object = npdf_writer_add_object(w, helvetica, sizeof(helvetica) - 1);
+  }
+  if (!font_object) return 0;
+
+  npdf_buffer c = {0}, b = {0};
+  char part[256];
+  snprintf(part, sizeof(part), "q 0.6 G 0.5 w 0.25 0.25 %.3f %.3f re S Q\n", width - 0.5,
+           height - 0.5);
+  npdf_buffer_puts(&c, part);
+  if (size > 0.5) {
+    snprintf(part, sizeof(part), "BT /F0 %.3f Tf %.3f TL %.3f %.3f Td 0 g\n", size, size * 1.2,
+             margin, height - margin - size * 0.95);
+    npdf_buffer_puts(&c, part);
+    pos = 0;
+    while (sign_next_line(text, n, &pos, line)) {
+      sign_line(w, font, line, &c);
+      npdf_buffer_puts(&c, " Tj T*\n");
+    }
+    npdf_buffer_puts(&c, "ET");
+  }
+  snprintf(part, sizeof(part),
+           "<</Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] /Resources <</Font "
+           "<</F0 %u 0 R>>>> /Length %zu>>\nstream\n",
+           width, height, font_object, c.size);
+  npdf_buffer_puts(&b, part);
+  uint32_t num = sign_add_stream(w, &b, &c);
+  sign_free(&c);
+  sign_free(&b);
+  return num;
+}
+
+static void sign_text_line(npdf_buffer *b, const char *__null_terminated _Noescape label,
+                           const char *_Nullable __null_terminated _Noescape value) {
+  if (!value || !value[0]) return;
+  if (b->size) npdf_buffer_puts(b, "\n");
+  npdf_buffer_puts(b, label);
+  npdf_buffer_puts(b, value);
+}
+
+/* The lines shown when the caller gives none. */
+static void sign_default_text(npdf_buffer *b, const npdf_signature_options *o) {
+  __unsafe {
+    sign_text_line(b, "Digitally signed by ", o->signer_name);
+    const char *_Nullable __null_terminated given = o->signing_time;
+    if (given && strlen(given) >= 16) {
+      const char *__bidi_indexable t = __unsafe_null_terminated_to_indexable(given);
+      char date[64];
+      snprintf(date, sizeof(date), "%.4s-%.2s-%.2s %.2s:%.2s:%.2s%s", &t[2], &t[6], &t[8],
+               &t[10], &t[12], &t[14], strlen(given) == 17 && t[16] == 'Z' ? " UTC" : "");
+      sign_text_line(b, "Date: ", date);
+    }
+    sign_text_line(b, "Reason: ", o->reason);
+    sign_text_line(b, "Location: ", o->location);
+  }
+  if (!b->size) npdf_buffer_puts(b, "Digitally signed");
+}
+
+/* Give `widget` the appearance for its /Rect, unless that is empty, and mark it
+ * as printed and locked. */
+static int sign_draw(npdf_writer *w, npdf_document *doc, npdf_value *widget,
+                     const npdf_signature_options *o) {
+  double rect[4] = {0, 0, 0, 0};
+  npdf_value array;
+  npdf_value_init(&array);
+  const npdf_value *r = npdf_value_dict_get_const(widget, "Rect");
+  if (r && npdf_resolve_copy(doc, r, &array) && array.kind == NPDF_VALUE_ARRAY)
+    for (size_t i = 0; i < 4; ++i) {
+      const npdf_value *v = npdf_value_array_get_const(&array, i);
+      if (v && v->kind == NPDF_VALUE_NUMBER) rect[i] = npdf_value_as_real(v);
+    }
+  npdf_value_destroy(&array);
+  int64_t flags = 0;
+  const npdf_value *f = npdf_value_dict_get_const(widget, "F");
+  if (f && f->kind == NPDF_VALUE_NUMBER) flags = npdf_value_as_integer(f);
+  if (!sign_set_int(widget, "F", flags | 132)) return 0;
+  double width = fabs(rect[2] - rect[0]), height = fabs(rect[3] - rect[1]);
+  if (!(width >= 1 && height >= 1 && width < 1e5 && height < 1e5)) return 1;
+
+  npdf_buffer text = {0};
+  __unsafe {
+    if (o->text)
+      npdf_buffer_puts(&text, o->text);
+    else
+      sign_default_text(&text, o);
+  }
+  uint32_t drawing =
+      text.failed || !text.size
+          ? 0
+          : sign_add_appearance(w, width, height, o->font, sign_chars(&text), text.size);
+  sign_free(&text);
+  npdf_value ap;
+  npdf_value_init(&ap);
+  npdf_value_set_dict(&ap);
+  int ok = drawing && sign_set_ref(&ap, "N", drawing, 0) && npdf_value_dict_set(widget, "AP", &ap);
+  npdf_value_destroy(&ap);
+  return ok;
+}
+
+/* Add `field_num`, unless 0, to /AcroForm /Fields and set /SigFlags 3, creating
+ * the AcroForm when the catalog has none. */
 static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t field_num) {
   uint32_t root_num = npdf_document_root_object(doc);
   npdf_resolved_object root;
@@ -125,7 +328,8 @@ static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t fiel
       npdf_value_set_array(&fields);
     }
     npdf_value_set_reference(&ref, field_num, 0);
-    ok = npdf_value_array_push(&fields, &ref) && npdf_value_dict_set(&acro, "Fields", &fields) &&
+    if (field_num) ok = npdf_value_array_push(&fields, &ref);
+    ok = ok && npdf_value_dict_set(&acro, "Fields", &fields) &&
          sign_set_int(&acro, "SigFlags", 3);
   }
   if (ok) {
@@ -144,55 +348,102 @@ static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t fiel
   return ok;
 }
 
-static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
-                            const char *__null_terminated _Noescape field_name,
-                            uint32_t page_index,
-                            const char *_Nullable __null_terminated _Noescape reason,
-                            const char *_Nullable __null_terminated _Noescape location,
-                            const char *_Nullable __null_terminated _Noescape signer_name,
-                            const char *_Nullable __null_terminated _Noescape signing_time,
-                            size_t capacity) {
-  if (!field_name[0] || sign_field_exists(doc, field_name)) return 0;
+/* Sign an empty signature field of the form. */
+static int sign_existing_field(npdf_writer *w, npdf_document *doc, uint32_t field_num,
+                               uint32_t sig_num, const npdf_signature_options *o) {
+  npdf_resolved_object field;
+  npdf_document_load_object(doc, field_num, 0, &field);
+  int ok = field.success && field.value.kind == NPDF_VALUE_DICT &&
+           sign_set_ref(&field.value, "V", sig_num, 0);
+  const npdf_value *kids = ok ? npdf_value_dict_get_const(&field.value, "Kids") : NULL;
+  if (ok && npdf_value_dict_get_const(&field.value, "Rect")) {
+    ok = sign_draw(w, doc, &field.value, o);
+  } else if (kids && kids->kind == NPDF_VALUE_ARRAY) {
+    /* separate widgets */
+    for (size_t i = 0; ok && i < npdf_value_array_length(kids); ++i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids, i);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+      npdf_resolved_object widget;
+      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &widget);
+      if (widget.success && widget.value.kind == NPDF_VALUE_DICT)
+        ok = sign_draw(w, doc, &widget.value, o) &&
+             npdf_writer_replace_value(w, kid->ref.object_number, &widget.value);
+      npdf_resolved_object_destroy(&widget);
+    }
+  }
+  ok = ok && npdf_writer_replace_value(w, field_num, &field.value);
+  npdf_resolved_object_destroy(&field);
+  return ok && sign_register_field(w, doc, 0);
+}
+
+/* Whether an existing field can be signed: it has no value yet. */
+static int sign_field_is_empty(npdf_document *doc, uint32_t field_num) {
+  npdf_resolved_object field;
+  npdf_document_load_object(doc, field_num, 0, &field);
+  int ok = field.success && field.value.kind == NPDF_VALUE_DICT;
+  const npdf_value *v = ok ? npdf_value_dict_get_const(&field.value, "V") : NULL;
+  if (v && v->kind != NPDF_VALUE_NULL) ok = 0;
+  npdf_resolved_object_destroy(&field);
+  return ok;
+}
+
+/* A signature field merged with its widget. */
+static int sign_new_field(npdf_writer *w, npdf_document *doc, uint32_t sig_num,
+                          const char *__null_terminated _Noescape name,
+                          const npdf_signature_options *o) {
   npdf_value page;
   npdf_value_init(&page);
-  int ok = npdf_document_get_page(doc, page_index, &page) && page.object_number != 0;
+  int ok = npdf_document_get_page(doc, o->page_index, &page) && page.object_number != 0;
   uint32_t page_num = page.object_number;
   uint16_t page_gen = page.generation;
   npdf_value_destroy(&page);
-  if (!ok) return 0;
-
-  uint32_t sig_num = 0;
-  sig_num = sign_add_sig_dict(w, capacity, reason, location, signer_name, signing_time);
-  if (!sig_num) return 0;
-
-  /* Signature field merged with an invisible widget (/F 132: print + locked). */
-  npdf_value field;
+  npdf_value field, rect;
   npdf_value_init(&field);
-  npdf_value_set_dict(&field);
-  const double zero[4] = {0, 0, 0, 0};
-  npdf_value rect;
   npdf_value_init(&rect);
+  npdf_value_set_dict(&field);
   npdf_value_set_array(&rect);
-  ok = 1;
   for (int i = 0; i < 4 && ok; i++) {
+    double low = fmin(o->rect[i % 2], o->rect[i % 2 + 2]);
+    double high = fmax(o->rect[i % 2], o->rect[i % 2 + 2]);
     npdf_value z;
     npdf_value_init(&z);
-    npdf_value_set_integer(&z, (int64_t)zero[i]);
+    npdf_value_set_real(&z, i < 2 ? low : high);
     ok = npdf_value_array_push(&rect, &z);
     npdf_value_destroy(&z);
   }
-  ok = ok && sign_set_name(&field, "FT", "Sig") &&
-       npdf_dict_set_text(&field, "T", field_name) && sign_set_ref(&field, "V", sig_num, 0) &&
-       sign_set_name(&field, "Type", "Annot") && sign_set_name(&field, "Subtype", "Widget") &&
-       npdf_value_dict_set(&field, "Rect", &rect) && sign_set_int(&field, "F", 132) &&
-       sign_set_ref(&field, "P", page_num, page_gen);
+  ok = ok && sign_set_name(&field, "FT", "Sig") && npdf_dict_set_text(&field, "T", name) &&
+       sign_set_ref(&field, "V", sig_num, 0) && sign_set_name(&field, "Type", "Annot") &&
+       sign_set_name(&field, "Subtype", "Widget") &&
+       npdf_value_dict_set(&field, "Rect", &rect) &&
+       sign_set_ref(&field, "P", page_num, page_gen) && sign_draw(w, doc, &field, o);
   npdf_value_destroy(&rect);
   uint32_t field_num = ok ? npdf_writer_add_value(w, &field) : 0;
   npdf_value_destroy(&field);
-  if (!field_num) return 0;
-
-  return npdf_writer_append_page_annot(w, doc, page_index, field_num) &&
+  return field_num && npdf_writer_append_page_annot(w, doc, o->page_index, field_num) &&
          sign_register_field(w, doc, field_num);
+}
+
+static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
+                            const npdf_signature_options *o) {
+  const char *_Nullable __null_terminated name = NULL;
+  __unsafe { name = o->field_name; }
+  if (!name || !name[0]) return 0;
+  int is_sig = 0;
+  uint32_t field_num = sign_find_field(doc, name, &is_sig);
+  /* Check first: a failure must not leave objects behind in the writer. */
+  if (field_num) {
+    if (!is_sig || field_num == UINT32_MAX || !sign_field_is_empty(doc, field_num)) return 0;
+  } else if (o->page_index >= npdf_document_page_count(doc)) {
+    return 0;
+  }
+  uint32_t sig_num = 0;
+  __unsafe {
+    sig_num = sign_add_sig_dict(w, o->contents_capacity, o->reason, o->location,
+                                o->signer_name, o->signing_time);
+  }
+  if (!sig_num) return 0;
+  return field_num ? sign_existing_field(w, doc, field_num, sig_num, o)
+                   : sign_new_field(w, doc, sig_num, name, o);
 }
 
 /* Find the last /ByteRange placeholder in `pdf` at or after `from`, patch it
@@ -228,16 +479,14 @@ __unsafe static int sign_patch_owned(uint8_t *pdf, size_t size, size_t *__counte
   return sign_patch(NPDF_VIEW(uint8_t *, pdf, size), size, 0, br);
 }
 
-int npdf_writer_prepare_signature(
-    npdf_writer *w, const char *__null_terminated _Noescape field_name, uint32_t page_index,
-    const char *_Nullable __null_terminated _Noescape reason,
-    const char *_Nullable __null_terminated _Noescape location,
-    const char *_Nullable __null_terminated _Noescape signer_name,
-    const char *_Nullable __null_terminated _Noescape signing_time, size_t contents_capacity,
-    uint8_t *_Owned _Nullable *out, size_t *out_size, size_t byte_range[4]) {
+int npdf_writer_prepare_signature_ex(npdf_writer *w, const npdf_signature_options *options,
+                                     uint8_t *_Owned _Nullable *out, size_t *out_size,
+                                     size_t byte_range[4]) {
   if (*out) free(_Take(*out));
   *out_size = 0;
-  if (!w || contents_capacity == 0 || contents_capacity > NPDF_SIGN_MAX_CONTENTS) return 0;
+  if (!w || !options || options->contents_capacity == 0 ||
+      options->contents_capacity > NPDF_SIGN_MAX_CONTENTS)
+    return 0;
 
   uint8_t *__single _Owned _Nullable bytes = NULL;
   size_t size = 0;
@@ -247,9 +496,7 @@ int npdf_writer_prepare_signature(
   if (ok) ok = npdf_document_open(npdf_bytes_view(bytes, size), size, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (doc) {
-    if (ok)
-      ok = sign_prepare_doc(w, doc, field_name, page_index, reason, location, signer_name,
-                            signing_time, contents_capacity);
+    if (ok) ok = sign_prepare_doc(w, doc, options);
     npdf_document_close(doc);
   } else {
     ok = 0;
@@ -275,6 +522,24 @@ int npdf_writer_prepare_signature(
   *out = _Take(pdf);
   *out_size = pdf_size;
   return 1;
+}
+
+int npdf_writer_prepare_signature(
+    npdf_writer *w, const char *__null_terminated _Noescape field_name, uint32_t page_index,
+    const char *_Nullable __null_terminated _Noescape reason,
+    const char *_Nullable __null_terminated _Noescape location,
+    const char *_Nullable __null_terminated _Noescape signer_name,
+    const char *_Nullable __null_terminated _Noescape signing_time, size_t contents_capacity,
+    uint8_t *_Owned _Nullable *out, size_t *out_size, size_t byte_range[4]) {
+  npdf_signature_options o = {0};
+  o.field_name = field_name;
+  o.page_index = page_index;
+  o.reason = reason;
+  o.location = location;
+  o.signer_name = signer_name;
+  o.signing_time = signing_time;
+  o.contents_capacity = contents_capacity;
+  return npdf_writer_prepare_signature_ex(w, &o, out, out_size, byte_range);
 }
 
 int npdf_signature_embed(uint8_t *__counted_by(size) pdf, size_t size,

@@ -56,6 +56,23 @@ int npdf_document_get_form_field(npdf_document *doc, uint32_t index,
 int npdf_writer_set_field_value(npdf_writer *w, const char *__null_terminated _Noescape name,
                                 const char *__null_terminated _Noescape value);
 
+/* --- FDF (ISO 32000-1 12.7.7): form data without the form --- */
+
+/* The values of all fields as an FDF file, except signatures, push buttons and
+ * fields marked NoExport. Fields are listed flat under their full names.
+ * `pdf_name`, if given, is recorded as the form's file. Caller frees. */
+char *_Nullable _Owned __null_terminated npdf_document_export_fdf(
+    npdf_document *doc, const char *_Nullable __null_terminated _Noescape pdf_name);
+
+/* Fill the fields of the writer's loaded document from an FDF file, whose names
+ * may be nested (/Kids) or full. `filled` and `skipped`, if given, receive how
+ * many fields of the form were set and how many names in the file had no field
+ * to go to or an unsuitable value. Returns 0 if the file cannot be read or
+ * nothing could be written. */
+int npdf_writer_import_fdf(npdf_writer *w, const uint8_t *__counted_by(size) fdf,
+                           size_t size, uint32_t *_Nullable filled,
+                           uint32_t *_Nullable skipped);
+
 #ifdef __cplusplus
 }
 #endif

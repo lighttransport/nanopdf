@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 #define NC_PKCS12_MAX_CERTS 16
+#define NC_PKCS12_MAX_DECRYPTIONS 8
 
 typedef struct {
   int ok;
@@ -21,6 +22,7 @@ typedef struct {
   uint8_t* certs[NC_PKCS12_MAX_CERTS];  /* owned DER cert copies; signer first */
   size_t cert_lens[NC_PKCS12_MAX_CERTS];
   int cert_count;
+  int decryptions; /* encrypted parts tried so far, to bound the time */
   char error[160];
 } nc_pkcs12_bundle;
 

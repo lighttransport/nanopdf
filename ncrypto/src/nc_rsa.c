@@ -131,7 +131,8 @@ int nc_rsa_parse_privkey_der(nc_rsa_privkey* key, const uint8_t* der,
   der_read_integer(&p1, &key->n);
   der_read_integer(&p1, &key->e);
   der_read_integer(&p1, &key->d);
-  if (!p1.ok || nc_bi_is_zero(&key->n) || nc_bi_is_zero(&key->d)) {
+  if (!p1.ok || nc_bi_is_zero(&key->n) || nc_bi_is_zero(&key->d) ||
+      !(key->n.limb[0] & 1u)) { /* a product of odd primes */
     memset(key, 0, sizeof(*key));
     return -1;
   }
@@ -215,7 +216,7 @@ int nc_pbes2_decrypt(const uint8_t* algid, size_t algidlen, const uint8_t* enc,
   if (der_read_tl(&pk, &itc, &itclen) != 0x02) return -1; /* iterationCount */
   uint32_t iters = 0;
   for (size_t i = 0; i < itclen; ++i) iters = (iters << 8) | itc[i];
-  if (iters == 0 || iters > 10000000u) return -1; /* bound CPU (DoS guard) */
+  if (iters == 0 || iters > 2000000u) return -1; /* bound CPU (DoS guard) */
   nc_prf prf = NC_PRF_SHA1; /* PBKDF2 default PRF */
   while (pk.p < pk.end && pk.ok) {
     /* optional keyLength (INTEGER) and prf (AlgorithmIdentifier SEQUENCE) */
@@ -331,6 +332,7 @@ int nc_rsa_verify_pkcs1v15(const nc_rsa_pubkey* key, const uint8_t* sig,
                            size_t sig_len, const uint8_t* digest_info,
                            size_t di_len) {
   if (!key->valid || sig_len != key->modulus_bytes) return 0;
+  if (key->n.len == 0 || !(key->n.limb[0] & 1u)) return 0;
   size_t k = key->modulus_bytes;
   if (di_len + 11 > k) return 0;
   if (k > NC_RSA_MAX_MODULUS_BYTES) return 0;
@@ -398,6 +400,7 @@ static int mgf1(const uint8_t* seed, size_t seed_len, uint8_t* mask,
 int nc_rsa_verify_pss(const nc_rsa_pubkey* key, const uint8_t* sig,
                       size_t sig_len, const uint8_t* mhash, size_t hlen) {
   if (!key->valid || sig_len != key->modulus_bytes) return 0;
+  if (key->n.len == 0 || !(key->n.limb[0] & 1u)) return 0;
   if (hlen != 32 && hlen != 48 && hlen != 64) return 0;
 
   size_t mod_bits = nc_bi_bitlen(&key->n);
