@@ -1611,7 +1611,8 @@ __unsafe static int compare_crossing(const void* a, const void* b) {
 
 __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
                                 int* gx0, int* gy0, int* gx1, int* gy1,
-                                uint8_t* _Unchecked buf, int bw, int bh) {
+                                uint8_t* _Nullable __counted_by_or_null(buf_size) buf,
+                                size_t buf_size, int bw, int bh) {
   if (!out || out->num_pts == 0 || !gx0 || !gy0 || !gx1 || !gy1) return;
   npdf_t1_point *__bidi_indexable opts =
       NPDF_VIEW(npdf_t1_point *, out->pts, (size_t)out->num_pts);
@@ -1643,7 +1644,7 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
   *gy0 = by0;
   *gx1 = bx1;
   *gy1 = by1;
-  if (!buf || bw <= 0 || bh <= 0) {
+  if (!buf || bw <= 0 || bh <= 0 || buf_size < (size_t)bw * (size_t)bh) {
     free(sx);
     free(sy);
     return;
@@ -1752,8 +1753,7 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
         }
       }
     }
-    uint8_t *__bidi_indexable buf_v =
-        NPDF_VIEW(uint8_t *, buf, (size_t)bw * (size_t)bh);
+    uint8_t *__bidi_indexable buf_v = buf;
     for (int pxc = 0; pxc < bw; pxc++) {
       buf_v[(size_t)py * (size_t)bw + (size_t)pxc] =
           (uint8_t)((coverage[pxc] * 255 + (SS * SS) / 2) / (SS * SS));
