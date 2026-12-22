@@ -44,12 +44,21 @@ typedef struct {
   double y0, y1; /* y0 < y1 */
   double x0, slope;
   int dir;
+  int32_t next; /* edge that starts at the same sample row, or -1 */
 } npdf_outline_edge;
 
 typedef struct {
   double x;
-  size_t edge;
+  uint32_t edge;
+  int dir;
 } npdf_crossing;
+
+/* Edges that cross a sample row in one pixel or part of it, by direction. */
+typedef struct {
+  int up, down;
+  int before;  /* winding left of the cell */
+  uint32_t at; /* in `sorted` */
+} npdf_outline_cell;
 
 /* Zero it, and set the size. */
 typedef struct {
@@ -60,11 +69,19 @@ typedef struct {
   size_t count;
   int failed; /* out of memory, or too many edges */
   size_t dashes; /* drawn so far; lines turn solid when there are too many */
+  int first, last; /* sample rows in which edges start, if there are any */
   /* row iteration */
-  size_t next;
+  size_t starts_cap;
+  int32_t *_Owned _Nullable __counted_by_or_null(starts_cap) starts;
+  size_t waiting; /* edges not reached yet */
   size_t active_cap;
   npdf_crossing *_Owned _Nullable __counted_by_or_null(active_cap) active;
   size_t active_count;
+  /* for rows with many crossings */
+  size_t sorted_cap;
+  npdf_crossing *_Owned _Nullable __counted_by_or_null(sorted_cap) sorted;
+  size_t cells_cap;
+  npdf_outline_cell *_Owned _Nullable __counted_by_or_null(cells_cap) cells;
   size_t coverage_cap;
   double *_Owned _Nullable __counted_by_or_null(coverage_cap) coverage;
   int dirty0, dirty1; /* what the last row wrote */
@@ -85,7 +102,8 @@ void npdf_outline_fill(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
 void npdf_outline_stroke(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
                          size_t n, int closed, const npdf_pen *pen);
 
-/* Get ready to read rows [*y0, *y1), in order. Returns 0 if there are none. */
+/* Get ready to read rows [*y0, *y1), in order. Returns 0 if there are none.
+ * Nothing can be added after this. */
 int npdf_outline_begin(npdf_outline *o, int *y0, int *y1);
 /* Coverage (0..1) of row `y` in o->coverage, for pixels [*x0, *x1). Returns 0
  * if the row is empty. */

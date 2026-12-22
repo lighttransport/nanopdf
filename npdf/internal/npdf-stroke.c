@@ -14,6 +14,10 @@
 /* Coordinates beyond this are damage, not drawing. */
 #define NPDF_COORD_MAX 1e12
 #define NPDF_ARC_MAX 34
+/* From this many crossings on, a row is worth sorting by pixel first. */
+#define NPDF_MANY_CROSSINGS 64
+/* Pixels are cut into this many cells where lines are thinner apart than that. */
+#define NPDF_FINE_CELLS 8
 
 void npdf_outline_destroy(npdf_outline *_Empties o) {
   free(_Take(o->edges));
@@ -22,6 +26,15 @@ void npdf_outline_destroy(npdf_outline *_Empties o) {
   free(_Take(o->active));
   o->active_cap = 0;
   o->active = NULL;
+  free(_Take(o->starts));
+  o->starts_cap = 0;
+  o->starts = NULL;
+  free(_Take(o->sorted));
+  o->sorted_cap = 0;
+  o->sorted = NULL;
+  free(_Take(o->cells));
+  o->cells_cap = 0;
+  o->cells = NULL;
   free(_Take(o->coverage));
   o->coverage_cap = 0;
   o->coverage = NULL;
@@ -54,6 +67,8 @@ static int npdf_outline_reserve(npdf_outline *o, size_t more) {
   return 1;
 }
 
+static double npdf_sample_y(int row) { return (row + 0.5) / NPDF_SUBROWS; }
+
 /* Add the sides of a polygon; `sign` -1 turns it around. */
 static void npdf_outline_edges(npdf_outline *o,
                                const npdf_pt *__counted_by(n) pts, size_t n,
@@ -72,7 +87,13 @@ static void npdf_outline_edges(npdf_outline *o,
       dir = -dir;
     }
     if (b.y <= 0 || a.y >= o->h) continue;
+    /* Keep only what crosses the middle of a sample row. */
+    const int row = a.y > 0 ? (int)ceil(a.y * NPDF_SUBROWS - 0.5) : 0;
+    if (b.y <= npdf_sample_y(row) || npdf_sample_y(row) >= o->h) continue;
+    if (o->count == 0 || row < o->first) o->first = row;
+    if (o->count == 0 || row > o->last) o->last = row;
     npdf_outline_edge *e = &edges[o->count++];
+    e->next = row; /* until the rows are known */
     e->y0 = a.y;
     e->y1 = b.y;
     e->x0 = a.x;
@@ -546,17 +567,6 @@ void npdf_outline_stroke(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
 /* coverage                                                            */
 /* ------------------------------------------------------------------ */
 
-__unsafe static int npdf_edge_order(const void *a, const void *b) {
-  double ya = ((const npdf_outline_edge *)a)->y0;
-  double yb = ((const npdf_outline_edge *)b)->y0;
-  return ya < yb ? -1 : ya > yb;
-}
-
-static void npdf_sort_edges(npdf_outline *o) {
-  npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
-  if (edges) qsort(edges, o->count, sizeof(npdf_outline_edge), npdf_edge_order);
-}
-
 __unsafe static int npdf_crossing_order(const void *a, const void *b) {
   double xa = ((const npdf_crossing *)a)->x;
   double xb = ((const npdf_crossing *)b)->x;
@@ -580,7 +590,7 @@ static void npdf_sort_crossings(npdf_crossing *__counted_by(n) c, size_t n) {
 }
 
 int npdf_outline_begin(npdf_outline *o, int *y0, int *y1) {
-  const npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
+  npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
   if (!edges || o->count == 0 || !(o->w >= 1 && o->h >= 1)) return 0;
   size_t width = (size_t)o->w + 2;
   if (o->coverage_cap < width) {
@@ -599,66 +609,188 @@ int npdf_outline_begin(npdf_outline *o, int *y0, int *y1) {
     o->active_cap = o->count;
     o->active = active;
   }
-  npdf_sort_edges(o);
-  edges = o->edges;
-  if (!edges) return 0;
+  /* Chain up the edges that start in the same row. */
+  const size_t rows = (size_t)(o->last - o->first) + 1;
+  int32_t *_Owned _Nullable fresh = (int32_t *)malloc(rows * sizeof(int32_t));
+  if (!fresh) return 0;
+  free(_Take(o->starts));
+  o->starts_cap = rows;
+  o->starts = fresh;
+  int32_t *_Nullable __bidi_indexable starts = o->starts;
+  if (!starts) return 0;
+  for (size_t i = 0; i < rows; ++i) starts[i] = -1;
   double bottom = 0;
-  for (size_t i = 0; i < o->count; ++i) bottom = fmax(bottom, edges[i].y1);
-  *y0 = (int)floor(fmax(0.0, edges[0].y0));
+  for (size_t i = o->count; i-- > 0;) {
+    const size_t row = (size_t)(edges[i].next - o->first);
+    edges[i].next = starts[row];
+    starts[row] = (int32_t)i;
+    bottom = fmax(bottom, edges[i].y1);
+  }
+  *y0 = o->first / NPDF_SUBROWS;
   *y1 = (int)ceil(fmin(o->h, bottom));
-  o->next = 0;
+  o->waiting = o->count;
   o->active_count = 0;
+  o->count = 0; /* the chains took the place of what adding edges needs */
   return *y0 < *y1;
 }
 
-int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
-  const npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
+/* Paint [from, to) in a sample row. sum[] holds differences: what is right of
+ * `from`, less what is right of `to`. */
+static void npdf_outline_span(double *__bidi_indexable sum, double from, double to,
+                              int *lo, int *hi) {
+  int a = (int)from, b = (int)to;
+  sum[a] += a + 1 - from;
+  sum[a + 1] += from - a;
+  sum[b] -= b + 1 - to;
+  sum[b + 1] -= to - b;
+  if (a < *lo) *lo = a;
+  if (b + 1 > *hi) *hi = b + 1;
+}
+
+/* Paint a sample row with the crossings in order. */
+static void npdf_outline_sparse(npdf_outline *o, int *lo, int *hi) {
+  const size_t n = o->active_count;
   npdf_crossing *_Nullable __bidi_indexable active = o->active;
   double *_Nullable __bidi_indexable sum = o->coverage;
-  if (!edges || !active || !sum) return 0;
-  if (o->active_count == 0 &&
-      (o->next >= o->count || edges[o->next].y0 >= (double)y + 1))
+  if (!active || !sum) return;
+  npdf_sort_crossings(active, n);
+  int winding = 0;
+  double from = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const int was = winding;
+    if (o->even_odd)
+      winding ^= 1;
+    else
+      winding += active[i].dir;
+    if (was == 0) from = active[i].x;
+    if (winding == 0 && was != 0 && active[i].x > from)
+      npdf_outline_span(sum, from, active[i].x, lo, hi);
+  }
+}
+
+/* The same by the nonzero rule, for many crossings between `x0` and `x1`. Where
+ * more lines start before a cell than end in it, all of the cell is inside:
+ * only the crossings in other cells need sorting. Returns 0 if there is no
+ * memory for it. */
+static int npdf_outline_dense(npdf_outline *o, double x0, double x1, int *lo, int *hi) {
+  const size_t n = o->active_count;
+  const double fine = (double)n > 2 * (x1 - x0 + 1) ? NPDF_FINE_CELLS : 1;
+  const size_t width = ((size_t)o->w + 1) * NPDF_FINE_CELLS;
+  if (o->cells_cap < width) {
+    npdf_outline_cell *_Owned _Nullable grown =
+        (npdf_outline_cell *)calloc(width, sizeof(npdf_outline_cell));
+    if (!grown) return 0;
+    free(_Take(o->cells));
+    o->cells_cap = width;
+    o->cells = grown;
+  }
+  if (o->sorted_cap < n) {
+    const size_t cap = n + n / 2;
+    npdf_crossing *_Owned _Nullable grown =
+        (npdf_crossing *)calloc(cap, sizeof(npdf_crossing));
+    if (!grown) return 0;
+    free(_Take(o->sorted));
+    o->sorted_cap = cap;
+    o->sorted = grown;
+  }
+  const npdf_crossing *_Nullable __bidi_indexable active = o->active;
+  npdf_crossing *_Nullable __bidi_indexable sorted = o->sorted;
+  npdf_outline_cell *_Nullable __bidi_indexable cells = o->cells;
+  double *_Nullable __bidi_indexable sum = o->coverage;
+  if (!active || !sorted || !cells || !sum) return 0;
+  const size_t first = (size_t)(x0 * fine), last = (size_t)(x1 * fine);
+  for (size_t i = 0; i < n; ++i) {
+    npdf_outline_cell *c = &cells[(size_t)(active[i].x * fine)];
+    c->up += active[i].dir > 0;
+    c->down += active[i].dir < 0;
+  }
+  uint32_t used = 0;
+  int winding = 0;
+  for (size_t k = first; k <= last; ++k) {
+    npdf_outline_cell *c = &cells[k];
+    c->before = winding;
+    c->at = used;
+    winding += c->up - c->down;
+    if (c->before > c->down || c->before + c->up < 0)
+      c->up = c->down = 0; /* nothing to sort */
+    else
+      used += (uint32_t)(c->up + c->down);
+  }
+  for (size_t i = 0; used && i < n; ++i) {
+    npdf_outline_cell *c = &cells[(size_t)(active[i].x * fine)];
+    if (c->up || c->down) sorted[c->at++] = active[i];
+  }
+  double from = 0;
+  size_t i = 0;
+  for (size_t k = first; k <= last; ++k) {
+    npdf_outline_cell *c = &cells[k];
+    if (!c->up && !c->down) continue;
+    const size_t end = c->at;
+    c->up = c->down = 0;
+    npdf_sort_crossings(sorted + i, end - i);
+    winding = c->before;
+    for (; i < end; ++i) {
+      const int was = winding;
+      winding += sorted[i].dir;
+      if (was == 0) from = sorted[i].x;
+      if (winding == 0 && was != 0 && sorted[i].x > from)
+        npdf_outline_span(sum, from, sorted[i].x, lo, hi);
+    }
+  }
+  return 1;
+}
+
+/* Find where a sample row crosses the edges: `x0` to `x1`. */
+static void npdf_outline_cross(npdf_outline *o, int row, double *x0, double *x1) {
+  const npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
+  const int32_t *_Nullable __bidi_indexable starts = o->starts;
+  npdf_crossing *_Nullable __bidi_indexable active = o->active;
+  if (!edges || !starts || !active) return;
+  const double at = npdf_sample_y(row), width = o->w;
+  size_t n = 0;
+  size_t count = o->active_count;
+  if (row >= o->first && row <= o->last)
+    for (int32_t e = starts[row - o->first]; e >= 0; e = edges[e].next) {
+      active[count].edge = (uint32_t)e;
+      active[count++].dir = edges[e].dir;
+      --o->waiting;
+    }
+  double least = width, most = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const npdf_crossing c = active[i];
+    const npdf_outline_edge *e = &edges[c.edge];
+    if (e->y1 <= at) continue;
+    double x = e->x0 + (at - e->y0) * e->slope;
+    x = x > 0 ? (x < width ? x : width) : 0.0;
+    active[n].edge = c.edge;
+    active[n].dir = c.dir;
+    active[n++].x = x;
+    if (x < least) least = x;
+    if (x > most) most = x;
+  }
+  o->active_count = n;
+  *x0 = least;
+  *x1 = most;
+}
+
+int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
+  const int row = y * NPDF_SUBROWS;
+  if (o->active_count == 0 && (o->waiting == 0 || row + NPDF_SUBROWS <= o->first))
     return 0;
   const int width = (int)o->w;
   int lo = width, hi = 0;
-  for (int k = o->dirty0; k < o->dirty1; ++k) sum[k] = 0;
+  double *_Nullable __bidi_indexable sum = o->coverage;
+  for (int k = o->dirty0; sum && k < o->dirty1; ++k) sum[k] = 0;
   o->dirty0 = o->dirty1 = 0;
   for (int sub = 0; sub < NPDF_SUBROWS; ++sub) {
-    double at = y + (sub + 0.5) / NPDF_SUBROWS;
-    size_t n = 0;
-    for (size_t i = 0; i < o->active_count; ++i)
-      if (edges[active[i].edge].y1 > at) active[n++] = active[i];
-    for (; o->next < o->count && edges[o->next].y0 <= at; ++o->next)
-      if (edges[o->next].y1 > at) active[n++].edge = o->next;
-    o->active_count = n;
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_outline_edge *e = &edges[active[i].edge];
-      double x = e->x0 + (at - e->y0) * e->slope;
-      active[i].x = x > 0 ? fmin(x, o->w) : 0.0;
-    }
-    npdf_sort_crossings(active, n);
-    int winding = 0;
-    double from = 0;
-    for (size_t i = 0; i < n; ++i) {
-      int was = winding;
-      if (o->even_odd)
-        winding ^= 1;
-      else
-        winding += edges[active[i].edge].dir;
-      if (was == 0) from = active[i].x;
-      if (winding != 0 || was == 0 || !(active[i].x > from)) continue;
-      /* sum[] holds differences: what is right of `from`, less what is right
-       * of the end. */
-      double to = active[i].x;
-      int a = (int)from, b = (int)to;
-      sum[a] += a + 1 - from;
-      sum[a + 1] += from - a;
-      sum[b] -= b + 1 - to;
-      sum[b + 1] -= to - b;
-      if (a < lo) lo = a;
-      if (b + 1 > hi) hi = b + 1;
-    }
+    double left = 0, right = 0;
+    npdf_outline_cross(o, row + sub, &left, &right);
+    if (o->even_odd || o->active_count < NPDF_MANY_CROSSINGS ||
+        !npdf_outline_dense(o, left, right, &lo, &hi))
+      npdf_outline_sparse(o, &lo, &hi);
   }
+  sum = o->coverage;
+  if (!sum) return 0;
   if (lo < hi) {
     o->dirty0 = lo;
     o->dirty1 = hi + 1;

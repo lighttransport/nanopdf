@@ -2,10 +2,12 @@
  * Line dashes, caps, joins, miter limits and widths. Fixture:
  * scripts/gen-stroke-fixture.py; coordinates below are its page points.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-stroke.h"
 #include "npdf.h"
 
 static _Atomic int failures = 0;
@@ -101,7 +103,74 @@ static size_t rows(const image *im, int x, int y0, int y1, uint32_t color) {
 #define BLUE 0x0000ffu
 #define WHITE 0xffffffu
 
+__unsafe static int by_position(const void *a, const void *b) {
+  const double x = ((const npdf_pt *)a)->x, y = ((const npdf_pt *)b)->x;
+  return x < y ? -1 : x > y;
+}
+
+/* Coverage of dense lines, against sorting all the crossings of each row. */
+static void check_dense(void) {
+  enum { W = 50, H = 24, POINTS = 1500 };
+  npdf_pt pts[POINTS], cross[8 * POINTS];
+  for (int kind = 0; kind < 4; ++kind) {
+    uint32_t seed = 7 + (uint32_t)kind;
+    for (int i = 0; i < POINTS; ++i) {
+      seed = seed * 1103515245u + 12345u;
+      pts[i].x = kind < 2 ? 40.0 * i / POINTS + 3 : seed / 65536 % 700 / 10.0 - 10;
+      seed = seed * 1103515245u + 12345u;
+      pts[i].y = seed / 65536 % 300 / 10.0 - 3;
+    }
+    npdf_outline o = {0};
+    npdf_pen pen = {{1, 0, 0, 1}, kind % 2 ? 0.02 : 1.0, 0, 1, NPDF_CAP_BUTT, NPDF_JOIN_MITER, 4,
+                    {0}, 0, 0};
+    o.w = W;
+    o.h = H;
+    /* the last kind is sparse lines that leave gaps */
+    npdf_outline_stroke(&o, pts, kind == 3 ? 60 : POINTS, 0, &pen);
+    npdf_outline_edge *edges = (npdf_outline_edge *)malloc((o.count + 1) * sizeof(*edges));
+    const size_t count = o.count;
+    if (!edges || !o.edges || count == 0) {
+      CHECK(!"no edges");
+      free(edges);
+      npdf_outline_destroy(&o);
+      continue;
+    }
+    for (size_t i = 0; i < count; ++i) edges[i] = o.edges[i];
+    int y0 = 0, y1 = 0, off = 0;
+    CHECK(npdf_outline_begin(&o, &y0, &y1));
+    for (int y = y0; y < y1; ++y) {
+      double want[W] = {0};
+      for (int sub = 0; sub < 4; ++sub) {
+        const double at = y + (sub + 0.5) / 4;
+        size_t n = 0;
+        for (size_t i = 0; i < count && n < 8 * POINTS; ++i) {
+          if (edges[i].y0 > at || edges[i].y1 <= at) continue;
+          cross[n].x = fmin(W, fmax(0, edges[i].x0 + (at - edges[i].y0) * edges[i].slope));
+          cross[n++].y = edges[i].dir;
+        }
+        qsort(cross, n, sizeof(cross[0]), by_position);
+        double winding = 0;
+        for (size_t i = 0; i + 1 < n; ++i) {
+          winding += cross[i].y;
+          for (int x = (int)cross[i].x; winding != 0 && x < W && x < cross[i + 1].x; ++x)
+            want[x] += (fmin(x + 1, cross[i + 1].x) - fmax(x, cross[i].x)) / 4;
+        }
+      }
+      int x0 = 0, x1 = 0;
+      const int any = npdf_outline_row(&o, y, &x0, &x1);
+      for (int x = 0; x < W; ++x) {
+        const double got = any && x >= x0 && x < x1 && o.coverage ? o.coverage[x] : 0;
+        if (fabs(got - want[x]) > 2e-4) ++off;
+      }
+    }
+    CHECK(off == 0);
+    free(edges);
+    npdf_outline_destroy(&o);
+  }
+}
+
 int main(void) {
+  check_dense();
   npdf_font_blob pdf = {0};
   npdf_document_out opened = {0};
   if (!read_file("tests/fixtures/visual/test_strokes.pdf", &pdf) || !pdf.data) {

@@ -8,7 +8,9 @@
 
 #include "npdf-document.h"
 #include "npdf-export.h"
+#include "npdf-jpeg-write.h"
 #include "npdf-render.h"
+#include "npdf-text-util.h"
 #include "npdf-xml.h"
 
 static _Atomic int failures = 0;
@@ -258,6 +260,105 @@ __unsafe static void check_rendered(void) {
   bytes.data = NULL;
 }
 
+static void add_stream(npdf_buffer *b, size_t *at, int number,
+                       const char *__null_terminated _Noescape dict,
+                       const uint8_t *__counted_by(n) data, size_t n) {
+  char s[320];
+  *at = b->size;
+  snprintf(s, sizeof(s), "%d 0 obj\n<<%s/Length %zu>>stream\n", number, dict, n);
+  npdf_buffer_puts(b, s);
+  npdf_buffer_append(b, data, n);
+  npdf_buffer_puts(b, "\nendstream\nendobj\n");
+}
+
+/* A photo with a soft mask is a JPEG and a gray PNG file, not a large PNG. */
+__unsafe static void check_photo(void) {
+  enum { SIZE = 64 };
+  uint8_t photo[SIZE * SIZE * 3], mask[SIZE * SIZE];
+  for (int i = 0; i < SIZE * SIZE; ++i) {
+    photo[3 * i] = (uint8_t)(i % SIZE * 4);
+    photo[3 * i + 1] = (uint8_t)(i / SIZE * 4);
+    photo[3 * i + 2] = (uint8_t)(i * 7);
+    mask[i] = (uint8_t)(i * 3);
+  }
+  npdf_flate_out jpeg = {0}, rows = {0}, packed = {0};
+  CHECK(npdf_jpeg_encode(photo, sizeof(photo), SIZE, SIZE, 3, 90, 0, &jpeg) && jpeg.data);
+  CHECK(npdf_png_filter(mask, SIZE, SIZE, 1, &rows) && rows.data &&
+        npdf_flate_deflate(rows.data, rows.size, &packed) && packed.data);
+  /* the mask as PNG has it; as plain samples of 8 and of 4 bits; and a photo
+   * that has to be stored anew */
+  for (int kind = 0; kind < 4 && jpeg.data && packed.data; ++kind) {
+    npdf_buffer b = {0};
+    size_t at[7] = {0};
+    static const uint8_t content[] = "50 0 0 50 0 0 cm /I Do";
+    npdf_buffer_puts(&b, "%PDF-1.5\n");
+    at[1] = b.size;
+    npdf_buffer_puts(&b, "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n");
+    at[2] = b.size;
+    npdf_buffer_puts(&b,
+                     "2 0 obj\n<</Type/Pages/Count 1/Kids[6 0 R]>>\nendobj\n");
+    at[6] = b.size;
+    npdf_buffer_puts(&b,
+                     "6 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 50 50]/Contents 3 0 R"
+                     "/Resources<</XObject<</I 4 0 R>>>>>>\nendobj\n");
+    add_stream(&b, &at[3], 3, "", content, sizeof(content) - 1);
+    add_stream(&b, &at[4], 4,
+               kind == 3 ? "/Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace"
+                           "/DeviceRGB/Filter/DCTDecode/SMask 5 0 R/Decode[1 0 1 0 1 0]"
+                         : "/Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace"
+                           "/DeviceRGB/Filter/DCTDecode/SMask 5 0 R",
+               npdf_bytes_view(jpeg.data, jpeg.size), jpeg.size);
+    if (kind == 0)
+      add_stream(&b, &at[5], 5,
+                 "/Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace/DeviceGray"
+                 "/Filter/FlateDecode/DecodeParms<</Predictor 15/Columns 64>>",
+                 npdf_bytes_view(packed.data, packed.size), packed.size);
+    else if (kind == 2)
+      add_stream(&b, &at[5], 5,
+                 "/Subtype/Image/Width 32/Height 64/BitsPerComponent 4/ColorSpace/DeviceGray",
+                 mask, 16 * SIZE);
+    else
+      add_stream(&b, &at[5], 5,
+                 "/Subtype/Image/Width 64/Height 64/BitsPerComponent 8/ColorSpace/DeviceGray",
+                 mask, sizeof(mask));
+    const size_t xref = b.size;
+    char line[96];
+    npdf_buffer_puts(&b, "xref\n0 7\n0000000000 65535 f \n");
+    for (int i = 1; i < 7; ++i) {
+      snprintf(line, sizeof(line), "%010zu 00000 n \n", at[i]);
+      npdf_buffer_puts(&b, line);
+    }
+    snprintf(line, sizeof(line), "trailer\n<</Size 7/Root 1 0 R>>\nstartxref\n%zu\n%%%%EOF\n", xref);
+    npdf_buffer_puts(&b, line);
+    npdf_document_out d = {0};
+    CHECK(b.data && npdf_document_open(npdf_bytes_view(b.data, b.size), b.size, &d) && d.doc);
+    if (d.doc) {
+      npdf_export_options canvas = {0};
+      canvas.format = NPDF_EXPORT_CANVAS_JS;
+      char *_Nullable __null_terminated svg = export_text(d.doc, 0, NULL);
+      char *_Nullable __null_terminated script = export_text(d.doc, 0, &canvas);
+      CHECK(svg && script);
+      if (svg && script) {
+        CHECK(count(svg, "data:image/jpeg") == 1 && count(svg, "data:image/png") == 1);
+        CHECK(count(svg, "mask-type:luminance") == 1 && count(svg, "mask=\"url(#") == 1);
+        CHECK(references_hold(svg, "href=\"#") && references_hold(svg, "url(#"));
+        CHECK(count(script, "data:image/jpeg") == 1 && count(script, "data:image/png") == 1);
+        CHECK(count(script, "\",1);") == 1); /* the photo names its mask */
+        npdf_xml xml = {0};
+        CHECK(npdf_xml_parse(NPDF_VIEW(const uint8_t *, svg, strlen(svg)), strlen(svg), &xml));
+        npdf_xml_destroy(&xml);
+      }
+      free(svg);
+      free(script);
+      npdf_document_close(d.doc);
+    }
+    free(b.data);
+  }
+  free(jpeg.data);
+  free(rows.data);
+  free(packed.data);
+}
+
 int main(void) {
   static const char *const files[] = {
       "blank",           "test_annotations",    "test_blendmodes",  "test_blendmodes_all",
@@ -270,6 +371,7 @@ int main(void) {
   check_options();
   check_output();
   check_rendered();
+  check_photo();
   if (failures) fprintf(stderr, "%d checks failed\n", failures);
   return failures != 0;
 }

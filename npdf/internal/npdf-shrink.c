@@ -1143,7 +1143,8 @@ __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pd
     const font_use *u = &uses_of(f)[i];
     if (u->file != file) continue;
     if (u->unclear) return 1;
-    const char *name = npdf_value_name(entry(s, u->font, "BaseFont", NULL));
+    const npdf_value *base = entry(s, u->font, "BaseFont", NULL);
+    const char *name = base ? npdf_value_name(base) : NULL;
     if (!name || !strchr(name, '+')) tagged = 0;
     if (!u->composite) simple = 1;
     seen = 1;

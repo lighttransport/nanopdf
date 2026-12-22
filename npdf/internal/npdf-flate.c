@@ -243,20 +243,63 @@ int npdf_flate_deflate(const uint8_t *__counted_by(size) data, size_t size,
   return npdf_flate_deflate_level(data, size, 6, out);
 }
 
-static int abs_byte(uint8_t v) { return v < 128 ? v : 256 - v; }
+/* Bytes between looks at whether a filter can still be the best. */
+#define PNG_FILTER_BLOCK 256
 
-static uint8_t png_predict(int type, int left, int up, int corner) {
-  switch (type) {
-    case 1: return (uint8_t)left;
-    case 2: return (uint8_t)up;
-    case 3: return (uint8_t)((left + up) / 2);
-    case 4: {
-      int p = left + up - corner;
-      int a = abs(p - left), b = abs(p - up), c = abs(p - corner);
-      return (uint8_t)(a <= b && a <= c ? left : b <= c ? up : corner);
+static uint8_t png_paeth(int left, int up, int corner) {
+  const int a = abs(up - corner), b = abs(left - corner), c = abs(left + up - 2 * corner);
+  return (uint8_t)(a <= b && a <= c ? left : b <= c ? up : corner);
+}
+
+/* Filter a row, of which `above` is the one before. Returns the sum of the
+ * differences' sizes, or gives up when it reaches `limit`. */
+static uint64_t png_filter_row(int type, const uint8_t *__counted_by(row) p,
+                               const uint8_t *__counted_by(row) above,
+                               uint8_t *__counted_by(row) to, size_t row, size_t step,
+                               uint64_t limit) {
+  uint64_t cost = 0;
+  size_t x = 0;
+  while (x < row && cost < limit) {
+    /* The first pixel has nothing to its left. */
+    const size_t from = x;
+    const size_t end = x < step ? (step < row ? step : row)
+                                : (row - x > PNG_FILTER_BLOCK ? x + PNG_FILTER_BLOCK : row);
+    if (type == 0 || (type == 1 && x < step)) {
+      for (; x < end; ++x) to[x] = p[x];
+    } else if (type == 2 || (type == 4 && x < step)) {
+      for (; x < end; ++x) to[x] = (uint8_t)(p[x] - above[x]);
+    } else if (type == 3 && x < step) {
+      for (; x < end; ++x) to[x] = (uint8_t)(p[x] - above[x] / 2);
+    } else if (type == 1) {
+      for (; x < end; ++x) to[x] = (uint8_t)(p[x] - p[x - step]);
+    } else if (type == 3) {
+      for (; x < end; ++x) to[x] = (uint8_t)(p[x] - (p[x - step] + above[x]) / 2);
+    } else {
+      for (; x < end; ++x)
+        to[x] = (uint8_t)(p[x] - png_paeth(p[x - step], above[x], above[x - step]));
     }
-    default: return 0;
+    uint32_t sum = 0;
+    for (size_t k = from; k < end; ++k) sum += (uint32_t)abs((int8_t)to[k]);
+    cost += sum;
   }
+  return cost;
+}
+
+/* Write a row with the filter that suits it best, after the filter's number. */
+static void png_filter_best(const uint8_t *__counted_by(row) p,
+                            const uint8_t *__counted_by(row) above,
+                            uint8_t *__counted_by(row + 1) out, size_t row, size_t step) {
+  uint8_t *__bidi_indexable to = out;
+  int best = 0;
+  uint64_t best_cost = UINT64_MAX;
+  for (int type = 0; type < 5; ++type) {
+    const uint64_t cost = png_filter_row(type, p, above, to + 1, row, step, best_cost);
+    if (cost >= best_cost) continue;
+    best_cost = cost;
+    best = type;
+  }
+  if (best != 4) png_filter_row(best, p, above, to + 1, row, step, UINT64_MAX);
+  to[0] = (uint8_t)best;
 }
 
 /* Store each row as differences to its neighbors, which photos and gradients
@@ -265,32 +308,21 @@ int npdf_png_filter(const uint8_t *__counted_by(row * rows) pixels, size_t row, 
                       size_t step, npdf_flate_out *out) {
   size_t total = (row + 1) * rows;
   uint8_t *buf = (uint8_t *)malloc(total);
-  if (!buf) return 0;
+  uint8_t *zero = (uint8_t *)calloc(row ? row : 1, 1); /* above the first row */
+  if (!buf || !zero) {
+    free(buf);
+    free(zero);
+    return 0;
+  }
   uint8_t *__bidi_indexable to = npdf_mut_bytes_view(buf, total);
   const uint8_t *__bidi_indexable from = pixels;
   for (size_t y = 0; y < rows; ++y) {
-    const uint8_t *__bidi_indexable p = from + y * row;
-    int best = 0;
-    uint64_t best_cost = UINT64_MAX;
-    for (int type = 0; type <= 5; ++type) {
-      int t = type == 5 ? best : type;
-      uint64_t cost = 0;
-      to[y * (row + 1)] = (uint8_t)t;
-      for (size_t x = 0; x < row; ++x) {
-        int left = x >= step ? p[x - step] : 0;
-        int up = y ? from[(y - 1) * row + x] : 0;
-        int corner = y && x >= step ? from[(y - 1) * row + x - step] : 0;
-        uint8_t v = (uint8_t)(p[x] - png_predict(t, left, up, corner));
-        to[y * (row + 1) + 1 + x] = v;
-        cost += (uint64_t)abs_byte(v);
-        if (cost >= best_cost && type < 5) break; /* not better */
-      }
-      if (type < 5 && cost < best_cost) {
-        best_cost = cost;
-        best = type;
-      }
-    }
+    if (y)
+      png_filter_best(from + y * row, from + (y - 1) * row, to + y * (row + 1), row, step);
+    else
+      png_filter_best(from, npdf_bytes_view(zero, row), to, row, step);
   }
+  free(zero);
   free(_Take(out->data));
   out->size = total;
   out->data = buf;
