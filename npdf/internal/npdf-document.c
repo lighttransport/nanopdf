@@ -438,16 +438,17 @@ static void npdf_handle_trailer_offsets(npdf_document *doc,
                                         const npdf_value *dict,
                                         npdf_q64 *worklist) {
   npdf_update_trailer(doc, dict);
-  const npdf_value *prev_v = npdf_value_dict_get_const(dict, "Prev");
-  if (prev_v && prev_v->kind == NPDF_VALUE_NUMBER) {
-    uint64_t off = (uint64_t)npdf_value_as_integer(prev_v);
+  /* A hybrid file's stream belongs to this revision, so it comes first. */
+  const npdf_value *xstm_v = npdf_value_dict_get_const(dict, "XRefStm");
+  if (xstm_v && xstm_v->kind == NPDF_VALUE_NUMBER) {
+    uint64_t off = (uint64_t)npdf_value_as_integer(xstm_v);
     if (off < doc->data_size) {
       npdf_q64_push(worklist, off);
     }
   }
-  const npdf_value *xstm_v = npdf_value_dict_get_const(dict, "XRefStm");
-  if (xstm_v && xstm_v->kind == NPDF_VALUE_NUMBER) {
-    uint64_t off = (uint64_t)npdf_value_as_integer(xstm_v);
+  const npdf_value *prev_v = npdf_value_dict_get_const(dict, "Prev");
+  if (prev_v && prev_v->kind == NPDF_VALUE_NUMBER) {
+    uint64_t off = (uint64_t)npdf_value_as_integer(prev_v);
     if (off < doc->data_size) {
       npdf_q64_push(worklist, off);
     }
@@ -509,8 +510,10 @@ static void npdf_store_entry(npdf_document *doc, uint32_t object_number,
                                       &body_offset)) {
     uint64_t key = ((uint64_t)object_number << 32) |
                    (uint64_t)generation;
-    /* xref chain walked newest-first; first offset seen for an object wins. */
-    if (!npdf_imap_contains(&doc->object_offsets, key)) {
+    /* The xref chain is walked from the newest revision on, so the first entry
+     * seen for an object wins, also over one of the other kind. */
+    if (!npdf_imap_contains(&doc->object_offsets, key) &&
+        !npdf_imap_contains(&doc->object_stream_entries, (uint64_t)object_number << 32)) {
       npdf_imap_set(&doc->object_offsets, key, body_offset, 0);
     }
   }
@@ -904,8 +907,10 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
             uint32_t stream_object = (uint32_t)field2;
             uint32_t index = (uint32_t)field3;
             uint64_t key = (uint64_t)obj << 32;
-            npdf_imap_set(&doc->object_stream_entries, key, stream_object,
-                          index);
+            if (!npdf_imap_contains(&doc->object_stream_entries, key) &&
+                !npdf_imap_contains(&doc->object_offsets, key))
+              npdf_imap_set(&doc->object_stream_entries, key, stream_object,
+                            index);
             any_entries = 1;
           }
         }

@@ -33,7 +33,7 @@ static void put32(uint8_t *__counted_by(4) p, uint32_t v) {
 
 /* Look a code up in a format 0, 4, 6, 12 or 13 subtable. `n` is what remains of
  * the data from the subtable on. */
-static uint32_t lookup(const uint8_t *__counted_by(n) t, size_t n, uint32_t code) {
+uint32_t npdf_sfnt_cmap_lookup(const uint8_t *__counted_by(n) t, size_t n, uint32_t code) {
   if (n < 10) return 0;
   uint32_t format = get16(t);
   if (format == 0) return code < 256 && 6 + (size_t)code < n ? t[6 + code] : 0;
@@ -107,8 +107,8 @@ static size_t read_cmap(const uint8_t *__counted_by(n) t, size_t n,
     /* (3,0) codes usually sit at 0xf000, sometimes at 0xf100, 0xf200 or 0 */
     static const uint32_t bases[] = {0xf000, 0, 0xf100, 0xf200};
     for (size_t b = 0; symbol && !gid && b < 4; ++b)
-      gid = lookup(t + symbol, n - symbol, bases[b] + c);
-    uint32_t mac_gid = mac ? lookup(t + mac, n - mac, c) : 0;
+      gid = npdf_sfnt_cmap_lookup(t + symbol, n - symbol, bases[b] + c);
+    uint32_t mac_gid = mac ? npdf_sfnt_cmap_lookup(t + mac, n - mac, c) : 0;
     count = add_pair(pairs, count, NPDF_SFNT_RAW_CODE_BASE + c,
                      gid ? gid : mac_gid);
     if (c >= 32)
@@ -510,7 +510,7 @@ int npdf_sfnt_prepare(uint8_t *__counted_by(size) data, size_t size) {
 int npdf_sfnt_glyph_index(const uint8_t *__counted_by(size) data, size_t size,
                           uint32_t code) {
   size_t at = unicode_subtable(data, size);
-  uint32_t gid = at ? lookup(data + at, size - at, code) : 0;
+  uint32_t gid = at ? npdf_sfnt_cmap_lookup(data + at, size - at, code) : 0;
   return gid <= 0xffff ? (int)gid : 0;
 }
 

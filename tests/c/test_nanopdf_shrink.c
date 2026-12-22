@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-content.h"
 #include "npdf-document.h"
 #include "npdf-jpeg-write.h"
 #include "npdf-jpeg.h"
@@ -435,7 +436,176 @@ __unsafe static void check_edges(void) {
   }
 }
 
+/* --- fonts --- */
+
+__unsafe static int font_program(file *f, const char *__null_terminated path,
+                                 const char *__null_terminated _Noescape dict) {
+  FILE *in = fopen(path, "rb");
+  if (!in) return 0;
+  fseek(in, 0, SEEK_END);
+  long n = ftell(in);
+  rewind(in);
+  uint8_t *data = n > 0 ? (uint8_t *)malloc((size_t)n) : NULL;
+  int ok = data && fread(npdf_mut_bytes_view(data, (size_t)n), 1, (size_t)n, in) == (size_t)n;
+  fclose(in);
+  if (ok) stream(f, dict, npdf_bytes_view(data, (size_t)n), (size_t)n);
+  free(data);
+  return ok;
+}
+
+enum { SIMPLE, COMPOSITE, CFF };
+
+/* A page that shows `shown`, with an appearance that shows `note`, in a whole
+ * font. `resources` adds to those of the page and `catalog` to the catalog. */
+static void font_file(file *f, int kind, const char *__null_terminated _Noescape shown,
+                               const char *__null_terminated _Noescape note,
+                               const char *__null_terminated _Noescape resources,
+                               const char *__null_terminated _Noescape catalog) {
+  char s[512];
+  snprintf(s, sizeof(s), "<</Type/Catalog/Pages 2 0 R%s>>", catalog);
+  object(f, s);
+  object(f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+  snprintf(s, sizeof(s),
+           "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R/Annots[9 0 R]"
+           "/Resources<</Font<</F 5 0 R>>%s>>>>", resources);
+  object(f, s);
+  snprintf(s, sizeof(s), "BT /F 30 Tf 10 50 Td %s Tj ET", shown);
+  stream(f, "", npdf_bytes_view(s, strlen(s)), strlen(s));
+  object(f, kind == SIMPLE ? "<</Type/Font/Subtype/TrueType/BaseFont/Whole"
+                             "/Encoding/WinAnsiEncoding/FontDescriptor 7 0 R>>"
+                           : "<</Type/Font/Subtype/Type0/BaseFont/Whole/Encoding/Identity-H"
+                             "/DescendantFonts[6 0 R]>>");
+  object(f, kind == CFF ? "<</Type/Font/Subtype/CIDFontType0/BaseFont/Whole/FontDescriptor 7 0 R"
+                          "/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>>>"
+                        : "<</Type/Font/Subtype/CIDFontType2/BaseFont/Whole/FontDescriptor 7 0 R"
+                          "/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>"
+                          "/CIDToGIDMap/Identity>>");
+  object(f, kind == CFF ? "<</Type/FontDescriptor/FontName/Whole/Flags 4/FontFile3 8 0 R>>"
+                        : "<</Type/FontDescriptor/FontName/Whole/Flags 32/FontFile2 8 0 R>>");
+  CHECK(kind == CFF ? font_program(f, "fonts/stix/STIXTwoMath-Regular.otf", "/Subtype/OpenType")
+                    : font_program(f, "fonts/arimo/Arimo-Regular.ttf", "/Length1 1"));
+  object(f, "<</Type/Annot/Subtype/Stamp/F 4/Rect[100 0 200 40]/AP<</N 10 0 R>>>>");
+  snprintf(s, sizeof(s), "BT /F 30 Tf 5 10 Td %s Tj ET", note);
+  stream(f, "/Type/XObject/Subtype/Form/BBox[0 0 100 40]/Resources<</Font<</F 5 0 R>>>>",
+         npdf_bytes_view(s, strlen(s)), strlen(s));
+  object(f, "<</Type/ExtGState/Font[5 0 R 12]>>");
+  finish(f, "/Root 1 0 R");
+}
+
+/* Whether the font was cut down; pages must look the same in any case. */
+__unsafe static int reduced(int kind, const char *__null_terminated _Noescape shown,
+                            const char *__null_terminated _Noescape resources,
+                            const char *__null_terminated _Noescape catalog, int keep) {
+  file f = {0};
+  result r;
+  npdf_shrink_options opt = {0};
+  opt.keep_fonts = keep;
+  opt.classic = 1; /* names can be looked for */
+  font_file(&f, kind, shown, kind == SIMPLE ? "(Z\\344)" : "<00500051>", resources, catalog);
+  shrink_bytes(f.b.data, f.b.size, &opt, &r);
+  CHECK(r.ok);
+  CHECK(page_hash(f.b.data, f.b.size) == page_hash(r.data, r.size));
+  int count = (int)r.report.fonts_reduced;
+  CHECK(contains(r.data, r.size, "+Whole") == count);
+  CHECK(!count || r.size < 60000);
+  CHECK(count || r.size > 150000);
+  CHECK(contains(r.data, r.size, "CIDFontType0C") == (kind == CFF && count));
+  release(&r);
+  release_file(&f);
+  return count;
+}
+
+static void check_fonts(void) {
+  /* accents are made of other glyphs */
+  CHECK(reduced(SIMPLE, "(Ag\\351 fi)", "", "", 0) == 1);
+  CHECK(reduced(COMPOSITE, "<00240045012300F0>", "", "", 0) == 1);
+  CHECK(reduced(CFF, "<00240045012304F0>", "", "", 0) == 1);
+  CHECK(reduced(SIMPLE, "(Ag)", "", "", 1) == 0);
+  /* a font for filling in forms */
+  CHECK(reduced(SIMPLE, "(Ag)", "", "/AcroForm<</Fields[]/DR<</Font<</F 5 0 R>>>>>>", 0) == 0);
+  /* a graphics state may set the font: do not guess */
+  CHECK(reduced(SIMPLE, "/G gs (Ag)", "/ExtGState<</G 11 0 R>>", "", 0) == 0);
+}
+
+/* --- reading files --- */
+
+/* The page is in an object stream, and a second revision has it in another one;
+ * a third has it outside of any. */
+__unsafe static void check_revisions(void) {
+  for (int revisions = 1; revisions <= 3; ++revisions) {
+    file f = {0};
+    long previous = 0;
+    object(&f, "<</Type/Catalog/Pages 2 0 R>>");
+    object(&f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+    size_t page_at = 0;
+    f.count = 3;
+    for (int i = 0; i < revisions; ++i) {
+      char s[160];
+      snprintf(s, sizeof(s), "<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d 50]>>", 100 + i);
+      const int number_of_stream = f.count + 1;
+      if (i < 2) {
+        char whole[200];
+        snprintf(whole, sizeof(whole), "3 0 %s", s);
+        stream(&f, "/Type/ObjStm/N 1/First 4", npdf_bytes_view(whole, strlen(whole)),
+               strlen(whole));
+      } else {
+        page_at = f.b.size;
+        text(&f, "3 0 obj\n");
+        npdf_buffer_append(&f.b, npdf_bytes_view(s, strlen(s)), strlen(s));
+        text(&f, "\nendobj\n");
+      }
+      /* objects 1 to 3 and the object stream; one entry has four bytes */
+      uint8_t table[16] = {0};
+      for (int k = 0; k < 4; ++k) {
+        size_t at = k < 2 ? f.offsets[k] : k == 2 ? page_at : i < 2 ? f.offsets[f.count - 1] : 0;
+        const int packed = k == 2 && i < 2;
+        table[k * 4] = packed ? 2 : k == 3 && i == 2 ? 0 : 1;
+        if (packed) at = (size_t)number_of_stream;
+        table[k * 4 + 1] = (uint8_t)(at >> 8);
+        table[k * 4 + 2] = (uint8_t)at;
+      }
+      char dict[200], before[32] = "";
+      if (previous) snprintf(before, sizeof(before), "/Prev %ld", previous);
+      snprintf(dict, sizeof(dict), "/Type/XRef/Root 1 0 R/Size %d/W[1 2 1]/Index[1 3 %d 1]%s",
+               f.count + 2, number_of_stream, before);
+      previous = (long)f.b.size;
+      stream(&f, __unsafe_forge_null_terminated(const char *, dict), table, sizeof(table));
+      text(&f, "startxref\n");
+      number(&f, previous);
+      text(&f, "\n%%EOF\n");
+    }
+    npdf_document_out d = {0};
+    npdf_value page;
+    npdf_value_init(&page);
+    CHECK(npdf_document_open(npdf_bytes_view(f.b.data, f.b.size), f.b.size, &d) && d.doc);
+    if (d.doc && npdf_document_get_page(d.doc, 0, &page)) {
+      const npdf_value *box = npdf_value_dict_get_const(&page, "MediaBox");
+      const npdf_value *width = box ? npdf_value_array_get_const(box, 2) : NULL;
+      CHECK(width && npdf_value_as_integer(width) == 99 + revisions);
+    } else {
+      CHECK(!"no page");
+    }
+    npdf_value_destroy(&page);
+    if (d.doc) npdf_document_close(d.doc);
+    release_file(&f);
+  }
+}
+
+/* A missing last digit of a hexadecimal string in content is 0. */
+static void check_hex(void) {
+  static const uint8_t bytes[] = {'<', '4', '8', '5', '>'};
+  npdf_parser p;
+  npdf_parser_init(&p, bytes, sizeof(bytes));
+  npdf_content_token t = {0};
+  CHECK(npdf_content_next(&p, &t) && t.kind == NPDF_CTOK_STRING && t.str_len == 2 && t.str);
+  if (t.str && t.str_len == 2) CHECK(t.str[0] == 0x48 && t.str[1] == 0x50);
+  npdf_content_token_destroy(&t);
+}
+
 int main(void) {
+  check_fonts();
+  check_revisions();
+  check_hex();
   check_lossless();
   check_empty();
   check_images();

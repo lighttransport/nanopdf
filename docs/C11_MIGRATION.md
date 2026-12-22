@@ -406,7 +406,14 @@ pages show them at, and photos stored without loss become JPEGs
 (`npdf-jpeg-write.{h,c}`, a baseline encoder); images drawn by patterns, annotations,
 soft masks or Type 3 glyphs, and CMYK, indexed, 1-bit, JPEG 2000 and color-key masked
 ones are left alone. Encrypted and signed files and files with unreadable objects are
-refused. Not ported: flattening pages to images, and cutting down embedded fonts.
+refused. Not ported: flattening pages to images.
+Embedded fonts lose the outlines nothing in the file shows (`npdf_font_trim`; glyph
+numbers stay the same), unless `keep_fonts` is set. This covers TrueType fonts, and
+CFF ones in composite fonts with Identity encodings. Fonts of a form's `/DR` stay
+whole, and all do if some text cannot be tied to its font. Type 1 fonts and simple
+CFF ones are left alone.
+In files with several cross-reference streams the loader now takes the newest version
+of each object, and a missing last digit of a hexadecimal string in content is 0.
 The loader now honors an indirect `/Length`, so stream data that ends in a line break
 or contains `endstream` is no longer cut. Test `nanopdf_c11_shrink`, fuzzer
 `fuzz_shrink`.

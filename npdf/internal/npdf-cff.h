@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,7 +47,7 @@ typedef struct {
 } npdf_cff_info;
 
 void npdf_cff_info_init(npdf_cff_info *info);
-void npdf_cff_info_destroy(npdf_cff_info *info);
+void npdf_cff_info_destroy(npdf_cff_info *_Empties info);
 
 /* True if the blob looks like raw CFF (major version 1). */
 int npdf_cff_is_raw_cff(const uint8_t *__counted_by(size) data, size_t size);

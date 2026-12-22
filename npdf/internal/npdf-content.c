@@ -200,7 +200,7 @@ __unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
       }
       buf[len++] = (uint8_t)hv;
     }
-    size_t bytes = len / 2;
+    size_t bytes = (len + 1) / 2; /* a missing last digit is 0 (7.3.4.3) */
     uint8_t *out = (uint8_t *)malloc(bytes > 0 ? bytes : 1);
     if (!out) {
       free(buf);

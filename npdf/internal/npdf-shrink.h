@@ -20,6 +20,7 @@ typedef struct {
    * does lose detail; 150 suits screens, 300 print. */
   int image_dpi;
   int jpeg_quality; /* 1 to 100, 0 for 80 */
+  int keep_fonts;   /* leave characters in embedded fonts that no page uses */
 } npdf_shrink_options;
 
 typedef struct {
@@ -27,14 +28,17 @@ typedef struct {
   size_t merged;                  /* objects that were copies of others */
   size_t streams_packed;          /* streams that got smaller */
   size_t images_reduced;          /* with image_dpi */
+  size_t fonts_reduced;
   int unchanged;                  /* no gain: the output is the input */
   const char *_Nullable _Unchecked __null_terminated error; /* static */
 } npdf_shrink_report;
 
 /* Rewrite a PDF without earlier revisions, unused objects and duplicates, with
  * all data compressed as well as Flate can. Unless image_dpi is set, nothing
- * visible changes: images in JPEG and similar formats, fonts and the document's
- * metadata stay as they are.
+ * visible changes: images in JPEG and similar formats and the document's metadata
+ * stay as they are. TrueType fonts, and CFF ones in composite fonts, lose the
+ * characters that nothing in the file shows, so text typed into the file later
+ * may lack some; fonts for filling in forms stay whole.
  *
  * Refuses, with a reason in `report`, encrypted and signed files (a signature
  * would break) and files with an object that cannot be read. `options` and

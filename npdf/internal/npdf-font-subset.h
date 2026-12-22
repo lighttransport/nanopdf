@@ -41,4 +41,21 @@ int npdf_font_subset(const uint8_t *__counted_by(size) data, size_t size,
                      const uint16_t *_Nullable __counted_by_or_null(count) chars,
                      size_t count, npdf_sfnt_blob *out);
 
+#define NPDF_FONT_MARKS 65536
+
+/* Mark the glyphs a TrueType font may show for a character code of a simple
+ * font: `code` itself and the Unicode character `unicode` it stands for, by
+ * all of the font's cmaps. Returns how many there are. */
+size_t npdf_font_mark_code(const uint8_t *__counted_by(size) data, size_t size,
+                           uint32_t code, uint32_t unicode,
+                           uint8_t *__counted_by(NPDF_FONT_MARKS) used);
+
+/* Empty all glyphs that are not marked in `used`; glyph numbers and what CIDs
+ * stand for stay the same. The font is TrueType (`cmap` keeps its cmap, which
+ * simple fonts need) or CFF, bare or in an OpenType font, which gives a bare
+ * CID-keyed font. It need not have been checked. Returns 0 if it is damaged. */
+int npdf_font_trim(const uint8_t *__counted_by(size) data, size_t size,
+                   const uint8_t *__counted_by(NPDF_FONT_MARKS) used, int cmap,
+                   npdf_sfnt_blob *out);
+
 #endif /* NPDF_FONT_SUBSET_H_ */
