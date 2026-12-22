@@ -92,7 +92,7 @@ jobs:
           cp fuzz/corpus/sfnt/* corpus/sfnt/
           cp fuzz/corpus/fdf/* corpus/fdf/
           cp fuzz/corpus/xmp/* corpus/xmp/
-          for h in document render pdfa shrink; do
+          for h in document render pdfa shrink export; do
             ./build-fuzz/npdf_fuzz_$h corpus/document -max_total_time=60 -timeout=10 \
               -rss_limit_mb=4096 -max_len=1048576 -artifact_prefix=artifacts/$h-
           done

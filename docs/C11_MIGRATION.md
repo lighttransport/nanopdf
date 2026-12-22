@@ -411,6 +411,25 @@ The loader now honors an indirect `/Length`, so stream data that ends in a line 
 or contains `endstream` is no longer cut. Test `nanopdf_c11_shrink`, fuzzer
 `fuzz_shrink`.
 
+**SVG and canvas export (done):** `npdf_export_page` (`npdf-export.h`) replaces
+`src/canvas-exporter.cc`. It writes a page as an SVG file, as a JavaScript function
+that draws on a canvas, or as an HTML page holding that function. The page renderer
+itself runs, with `npdf-vector.{h,c}` taking its paint operations in place of pixels,
+so both support the same content. Curves, strokes, clips, tiling patterns, axial and
+most radial shadings, groups, blend modes and soft masks stay vectors; mesh, function
+and the other radial shadings become pictures. Glyphs are outlines defined once, so no
+fonts are needed; SVG also gets invisible text to select and search (`no_text` leaves
+it out). JPEGs are kept as they are where a browser shows them the same, other images
+become PNGs. Output stops at `max_size`. Not covered: links, several pages in one
+file, text selection on canvas. Test `nanopdf_c11_export`, fuzzer `fuzz_export`.
+
+Rendering changed along with it: `v` and `y` curves used wrong control points, tiling
+patterns moved with the current matrix and were cut off when a cell was larger than
+1024 pixels, axial and radial shadings ignored a `/Domain` other than 0 to 1, and a
+pattern that uses itself no longer recurses without end. Still open: tiles whose
+`/BBox` is larger than their step do not overlap when rendered (they do when
+exported).
+
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.
 - Rename the C core to the canonical library; `npdf.h` becomes the single public header.

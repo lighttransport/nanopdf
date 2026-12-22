@@ -27,6 +27,7 @@
 #include "internal/npdf-xmp.h"
 #include "internal/npdf-pdfa.h"
 #include "internal/npdf-shrink.h"
+#include "internal/npdf-export.h"
 #include "npdf-rag.h"
 
 #ifdef __cplusplus
