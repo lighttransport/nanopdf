@@ -82,7 +82,7 @@ jobs:
           cmake --build build-fuzz --target npdf-fuzzers
       - name: Fuzz 60 s per harness
         run: |
-          mkdir -p corpus/document corpus/jbig2 corpus/jpx corpus/jpeg corpus/sfnt corpus/fdf artifacts
+          mkdir -p corpus/document corpus/jbig2 corpus/jpx corpus/jpeg corpus/sfnt corpus/fdf corpus/xmp artifacts
           cp data/*.pdf tests/fixtures/visual/*.pdf tests/fixtures/jpx/*.pdf \
             tests/fixtures/forms/*.pdf \
             fuzz/corpus/document/* corpus/document/
@@ -91,7 +91,8 @@ jobs:
           cp fuzz/corpus/jpeg/* corpus/jpeg/
           cp fuzz/corpus/sfnt/* corpus/sfnt/
           cp fuzz/corpus/fdf/* corpus/fdf/
-          for h in document render; do
+          cp fuzz/corpus/xmp/* corpus/xmp/
+          for h in document render pdfa; do
             ./build-fuzz/npdf_fuzz_$h corpus/document -max_total_time=60 -timeout=10 \
               -rss_limit_mb=4096 -max_len=1048576 -artifact_prefix=artifacts/$h-
           done
@@ -105,6 +106,8 @@ jobs:
             -rss_limit_mb=4096 -max_len=16384 -artifact_prefix=artifacts/sfnt-
           ./build-fuzz/npdf_fuzz_fdf corpus/fdf -max_total_time=60 -timeout=10 \
             -rss_limit_mb=4096 -max_len=16384 -artifact_prefix=artifacts/fdf-
+          ./build-fuzz/npdf_fuzz_xmp corpus/xmp -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -max_len=16384 -artifact_prefix=artifacts/xmp-
       - name: Upload findings
         if: failure()
         uses: actions/upload-artifact@v4

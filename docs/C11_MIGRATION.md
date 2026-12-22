@@ -380,6 +380,23 @@ stays free of public-key code. RSA with SHA-256 only; .p12 files must use AES (n
 ported: RFC 3161 timestamps in this call (ncrypto's TSA callback can add one), DocMDP,
 images in the appearance. Test `nanopdf_c11_form_data`.
 
+**Metadata and PDF/A (done):** `npdf-xmp.{h,c}`, on a small XML reader
+(`npdf-xml.{h,c}`: namespaces, UTF-8/16/32, no DTDs), reads XMP into `npdf_xmp`
+(`npdf_document_get_xmp`), builds packets, and replaces a file's metadata together
+with the matching information entries (`npdf_writer_set_metadata`).
+`npdf_pdfa_check` (`npdf-pdfa.{h,c}`) checks a file against PDF/A-1, -2 or -3 at
+level A, B or U and lists each issue with rule, object and page. It goes well beyond
+the C++ `validate_pdfa`: it checks all objects and follows page content, so fonts and
+colors count where they are used. Against the public veraPDF corpus it raises no
+false alarm on the 688 valid files for these parts and finds 593 of the 962 invalid
+ones, and 169 of the 205 Isartor files. Not checked: glyph widths, missing glyphs and
+`.notdef`, CharSet/CIDSet contents, low-level syntax, JPEG 2000 details, most
+structure-tree rules and the value types of some XMP properties. A pass is therefore
+no certificate. `npdf_writer_set_pdfa` makes new files PDF/A-2 or -3 (B or U), with
+a generated sRGB profile (`npdf-icc.{h,c}`); content must use added fonts and no
+CMYK. Not ported: PDF/A-4, output intents other than sRGB. Test
+`nanopdf_c11_pdfa`, fuzzers `fuzz_pdfa` and `fuzz_xmp`.
+
 ### Phase 6 — Cutover
 - Delete the C++ `src/` core and the `src/c/*_bridge.cc` shims.
 - Rename the C core to the canonical library; `npdf.h` becomes the single public header.

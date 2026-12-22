@@ -67,6 +67,14 @@ int npdf_document_version_minor(const npdf_document *doc);
 int npdf_document_is_encrypted(const npdf_document *doc);
 /* Trailer /Size as an upper bound on object numbers. */
 size_t npdf_document_size(const npdf_document *doc);
+
+/* The objects the file defines, each as number << 32 | generation, in order.
+ * `out` must be zeroed; free its keys. Returns 0 if out of memory. */
+typedef struct {
+  size_t count;
+  uint64_t *_Nullable _Owned __counted_by_or_null(count) keys;
+} npdf_object_list;
+int npdf_document_objects(npdf_document *doc, npdf_object_list *out);
 /* Number of xref entries (offsets + object-stream entries). */
 size_t npdf_document_xref_count(const npdf_document *doc);
 

@@ -24,6 +24,8 @@
 #include "internal/npdf-forms.h"
 #include "internal/npdf-annot-write.h"
 #include "internal/npdf-sign.h"
+#include "internal/npdf-xmp.h"
+#include "internal/npdf-pdfa.h"
 #include "npdf-rag.h"
 
 #ifdef __cplusplus

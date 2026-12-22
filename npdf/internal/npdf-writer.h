@@ -60,6 +60,14 @@ double npdf_writer_font_text_width(npdf_writer *w, int font,
 void npdf_writer_set_title(npdf_writer *w, const char *__null_terminated _Nullable title);
 void npdf_writer_set_author(npdf_writer *w, const char *__null_terminated _Nullable author);
 
+/* Make a new file a PDF/A: part 2 or 3 (ISO 19005), conformance 'B', or 'U'
+ * when all text comes from npdf_writer_font_text or is WinAnsi. Adds the XMP
+ * metadata, an sRGB output intent and a file ID. What the pages contain is up
+ * to the caller: all text in added fonts, and no DeviceCMYK colors. Check the
+ * result with npdf_pdfa_check. Returns 0 for other levels and for a writer
+ * with a loaded document. */
+int npdf_writer_set_pdfa(npdf_writer *w, int part, char conformance);
+
 /* Write the PDF to a malloc'd buffer. Caller frees. Returns 1 on success. */
 int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_data, size_t *out_size);
 /* Write the PDF to a file. Returns 1 on success. */
