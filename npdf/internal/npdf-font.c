@@ -47,9 +47,8 @@ static int npdf_tok_name_eq(const npdf_content_token *t,
   return r;
 }
 
-__unsafe static npdf_unicode_entry *__bidi_indexable npdf_font_map(const npdf_font *f) {
-  return NPDF_VIEW(npdf_unicode_entry *, f->map,
-                                       f->map_cap ? f->map_cap : 1);
+static npdf_unicode_entry *_Nullable __bidi_indexable npdf_font_map(const npdf_font *f) {
+  return f->map;
 }
 
 static uint32_t be(const uint8_t* __counted_by(n) s, size_t n) {
@@ -64,22 +63,27 @@ __unsafe static int add_map(npdf_font* f, uint32_t code, unsigned len, const uin
     size_t cap = f->map_cap ? f->map_cap * 2 : 64;
     npdf_unicode_entry *tmp = (npdf_unicode_entry *)calloc(cap, sizeof(npdf_unicode_entry));
     if (!tmp) return 0;
-    if (f->map && f->map_count > 0) {
-      npdf_unicode_entry *__bidi_indexable old = npdf_font_map(f);
+    npdf_unicode_entry *_Nullable __bidi_indexable old = npdf_font_map(f);
+    if (old && f->map_count > 0) {
       for (size_t i = 0; i < f->map_count; ++i) {
         tmp[i].code = old[i].code;
         tmp[i].len = old[i].len;
-        tmp[i].text = old[i].text;
+        tmp[i].text = _Take(old[i].text);
       }
     }
-    free(f->map);
-    f->map = tmp;
+    free(_Take(f->map));
     f->map_cap = cap;
+    f->map = tmp;
   }
   char* text = npdf_utf16(s, n, 0);
   if (!text) return 0;
+  npdf_unicode_entry *_Nullable __bidi_indexable mp = npdf_font_map(f);
+  if (!mp || f->map_count >= f->map_cap) {
+    free(text);
+    return 0;
+  }
   {
-    npdf_unicode_entry *slot = &npdf_font_map(f)[f->map_count++];
+    npdf_unicode_entry *slot = &mp[f->map_count++];
     slot->code = code;
     slot->len = len;
     slot->text = _Take(text);
@@ -172,8 +176,9 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
   npdf_content_token_destroy(&a);
   npdf_content_token_destroy(&b);
   npdf_content_token_destroy(&c);
-  if (f->map_count)
-    qsort(npdf_font_map(f), f->map_count, sizeof(*f->map), cmp_map);
+  npdf_unicode_entry *_Nullable __bidi_indexable sorted = npdf_font_map(f);
+  if (f->map_count && sorted)
+    qsort(sorted, f->map_count, sizeof(*f->map), cmp_map);
   return ok;
 }
 static uint32_t glyph_unicode(const char* name) {
@@ -285,10 +290,13 @@ static void builtin_type1_encoding(npdf_document* doc,
 }
 __unsafe void npdf_font_destroy(npdf_font* f) {
   {
-    npdf_unicode_entry *__bidi_indexable mp = npdf_font_map(f);
-    for (size_t i = 0; i < f->map_count; i++) free(mp[i].text);
+    npdf_unicode_entry *_Nullable __bidi_indexable mp = npdf_font_map(f);
+    if (mp)
+      for (size_t i = 0; i < f->map_count; i++) free(mp[i].text);
   }
-  free(f->map);
+  free(_Take(f->map));
+  f->map_cap = 0;
+  f->map = NULL;
   npdf_value_destroy(&f->dictionary);
   npdf_value_destroy(&f->widths);
   npdf_memset_bytes(f, 0, sizeof(*f));

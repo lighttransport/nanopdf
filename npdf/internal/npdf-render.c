@@ -357,12 +357,24 @@ typedef struct {
   size_t count;
   npdf_pt cur; /* current point (device space) */
   int has_cur;
-  npdf_edge* _Owned _Nullable _Unchecked edge_scratch;
   size_t edge_cap;
-  double* _Owned _Nullable _Unchecked intersection_scratch;
-  int* _Owned _Nullable _Unchecked direction_scratch;
-  size_t scan_cap;
+  npdf_edge* _Owned _Nullable __counted_by_or_null(edge_cap) edge_scratch;
+  size_t scan_cap; /* both scan buffers hold at least scan_cap entries */
+  size_t inter_cap;
+  double* _Owned _Nullable __counted_by_or_null(inter_cap) intersection_scratch;
+  size_t dir_cap;
+  int* _Owned _Nullable __counted_by_or_null(dir_cap) direction_scratch;
 } npdf_path;
+
+static npdf_edge *_Nullable __bidi_indexable npdf_path_edges(const npdf_path *pa) {
+  return pa->edge_scratch;
+}
+static double *_Nullable __bidi_indexable npdf_path_xs(const npdf_path *pa) {
+  return pa->intersection_scratch;
+}
+static int *_Nullable __bidi_indexable npdf_path_xdir(const npdf_path *pa) {
+  return pa->direction_scratch;
+}
 
 static npdf_subpath *_Nullable __bidi_indexable npdf_path_items(const npdf_path *pa) {
   return pa->items;
@@ -476,62 +488,73 @@ static double npdf_pt_line_dist(double px, double py, double x0, double y0,
 /* Flatness threshold (device px) for Bézier subdivision. */
 #define NPDF_FLATNESS 0.25
 
-/* Build the edge list for a path (device space, y down). Returns the edge
- * array (caller frees) and the count via *out_count. Returns NULL on OOM. */
-__unsafe static npdf_edge* npdf_collect_edges(npdf_path* path, size_t* out_count) {
-  *out_count = 0;
-  if (path->edge_cap < 64) {
-    npdf_edge* initial =
-        (npdf_edge*)realloc(path->edge_scratch, 64 * sizeof(npdf_edge));
-    if (!initial) return NULL;
-    path->edge_scratch = initial;
-    path->edge_cap = 64;
-  }
-  size_t edge_count = 0;
-  npdf_edge* edges = path->edge_scratch;
-  for (size_t si = 0; si < path->count; ++si) {
-    const npdf_subpath* sp = &npdf_path_items(path)[si];
-    if (sp->count < 2) continue;
-    for (size_t i = 0; i + 1 < sp->count; ++i) {
-      if (edge_count >= path->edge_cap) {
-        if (path->edge_cap > SIZE_MAX / 2 / sizeof(npdf_edge)) return NULL;
-        size_t edge_cap = path->edge_cap * 2;
-        npdf_edge* tmp =
-            (npdf_edge*)realloc(edges, edge_cap * sizeof(npdf_edge));
-        if (!tmp) return NULL;
-        edges = tmp;
-        path->edge_scratch = tmp;
-        path->edge_cap = edge_cap;
-      }
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].x0 = npdf_subpath_pts(sp)[i].x;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].y0 = npdf_subpath_pts(sp)[i].y;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].x1 = npdf_subpath_pts(sp)[i + 1].x;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].y1 = npdf_subpath_pts(sp)[i + 1].y;
-      edge_count++;
-    }
-    if (sp->count > 2 && sp->closed) {
-      if (edge_count >= path->edge_cap) {
-        if (path->edge_cap > SIZE_MAX / 2 / sizeof(npdf_edge)) return NULL;
-        size_t edge_cap = path->edge_cap * 2;
-        npdf_edge* tmp =
-            (npdf_edge*)realloc(edges, edge_cap * sizeof(npdf_edge));
-        if (!tmp) return NULL;
-        edges = tmp;
-        path->edge_scratch = tmp;
-        path->edge_cap = edge_cap;
-      }
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].x0 = npdf_subpath_pts(sp)[sp->count - 1].x;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].y0 = npdf_subpath_pts(sp)[sp->count - 1].y;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].x1 = npdf_subpath_pts(sp)[0].x;
-      NPDF_VIEW(npdf_edge *, edges, path->edge_cap ? path->edge_cap : 1)[edge_count].y1 = npdf_subpath_pts(sp)[0].y;
-      edge_count++;
-    }
-  }
-  *out_count = edge_count;
-  return edges;
+/* Grow the path's edge scratch to `cap` entries, keeping the first `keep`. */
+__unsafe static int npdf_path_grow_edges(npdf_path* path, size_t cap, size_t keep) {
+  if (cap > SIZE_MAX / sizeof(npdf_edge)) return 0;
+  npdf_edge* grown = (npdf_edge*)calloc(cap, sizeof(npdf_edge));
+  if (!grown) return 0;
+  if (path->edge_scratch && keep > 0)
+    npdf_memcpy_bytes(grown, path->edge_scratch,
+                      (keep < path->edge_cap ? keep : path->edge_cap) * sizeof(npdf_edge));
+  free(path->edge_scratch);
+  path->edge_cap = cap;
+  path->edge_scratch = grown;
+  return 1;
 }
 
-__unsafe static int npdf_path_prepare_scan(npdf_path* path, size_t count) {
+/* Build the edge list for a path (device space, y down) in the path's edge
+ * scratch (read it with npdf_path_edges). Returns 0 on OOM. */
+static int npdf_collect_edges(npdf_path* path, size_t* out_count) {
+  *out_count = 0;
+  size_t total = 0;
+  {
+    npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
+    if (!items) return 1;
+    for (size_t si = 0; si < path->count; ++si) {
+      size_t c = items[si].count;
+      if (c < 2) continue;
+      total += c - 1;
+      if (c > 2 && items[si].closed) total++;
+    }
+  }
+  if (total > path->edge_cap) {
+    size_t cap = path->edge_cap > 64 ? path->edge_cap : 64;
+    while (cap < total) {
+      if (cap > SIZE_MAX / 2 / sizeof(npdf_edge)) return 0;
+      cap *= 2;
+    }
+    if (!npdf_path_grow_edges(path, cap, 0)) return 0;
+  } else if (path->edge_cap < 64 && !npdf_path_grow_edges(path, 64, 0)) {
+    return 0;
+  }
+  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(path);
+  npdf_edge *_Nullable __bidi_indexable ev = npdf_path_edges(path);
+  if (!items || !ev) return 0;
+  size_t n = 0;
+  for (size_t si = 0; si < path->count; ++si) {
+    const npdf_subpath* sp = &items[si];
+    if (sp->count < 2) continue;
+    npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
+    if (!pts) continue;
+    for (size_t i = 0; i + 1 < sp->count; ++i, ++n) {
+      ev[n].x0 = pts[i].x;
+      ev[n].y0 = pts[i].y;
+      ev[n].x1 = pts[i + 1].x;
+      ev[n].y1 = pts[i + 1].y;
+    }
+    if (sp->count > 2 && sp->closed) {
+      ev[n].x0 = pts[sp->count - 1].x;
+      ev[n].y0 = pts[sp->count - 1].y;
+      ev[n].x1 = pts[0].x;
+      ev[n].y1 = pts[0].y;
+      n++;
+    }
+  }
+  *out_count = n;
+  return 1;
+}
+
+static int npdf_path_prepare_scan(npdf_path* path, size_t count) {
   if (count <= path->scan_cap) return 1;
   size_t cap = path->scan_cap ? path->scan_cap : 64;
   while (cap < count) {
@@ -539,25 +562,32 @@ __unsafe static int npdf_path_prepare_scan(npdf_path* path, size_t count) {
     cap *= 2;
   }
   if (cap > SIZE_MAX / sizeof(double) || cap > SIZE_MAX / sizeof(int)) return 0;
-  double* intersections =
-      (double*)realloc(path->intersection_scratch, cap * sizeof(double));
-  if (!intersections) return 0;
-  path->intersection_scratch = intersections;
-  int* directions = (int*)realloc(path->direction_scratch, cap * sizeof(int));
-  if (!directions) return 0;
-  path->direction_scratch = directions;
+  /* Scan buffers are rebuilt per row, so nothing needs to be kept. */
+  free(_Take(path->intersection_scratch));
+  path->inter_cap = 0;
+  path->intersection_scratch = NULL;
+  free(_Take(path->direction_scratch));
+  path->dir_cap = 0;
+  path->direction_scratch = NULL;
+  path->scan_cap = 0;
+  double* _Owned _Nullable xs = (double*)calloc(cap, sizeof(double));
+  if (!xs) return 0;
+  path->inter_cap = cap;
+  path->intersection_scratch = xs;
+  int* _Owned _Nullable dirs = (int*)calloc(cap, sizeof(int));
+  if (!dirs) return 0;
+  path->dir_cap = cap;
+  path->direction_scratch = dirs;
   path->scan_cap = cap;
   return 1;
 }
 
-__unsafe static int npdf_edge_bounds(
-    const npdf_edge* edges, size_t edge_count,
+static int npdf_edge_bounds(
+    const npdf_edge* _Nullable __bidi_indexable edges, size_t edge_count,
     uint32_t width, uint32_t height, int* out_x0,
     int* out_y0, int* out_x1, int* out_y1) {
   if (!edges || edge_count == 0 || width == 0 || height == 0) return 0;
-  __unsafe {
-  const npdf_edge* _Unchecked ev =
-      NPDF_VIEW(const npdf_edge*, edges, edge_count);
+  const npdf_edge* __bidi_indexable ev = edges;
   double min_x = ev[0].x0, max_x = ev[0].x0;
   double min_y = ev[0].y0, max_y = ev[0].y0;
   for (size_t i = 0; i < edge_count; ++i) {
@@ -584,8 +614,7 @@ __unsafe static int npdf_edge_bounds(
   *out_x1 = x1;
   *out_y1 = y1;
   return 1;
-
-  } /* __unsafe edge_bounds */}
+}
 
 /* Fill a coverage mask (1 byte per pixel) for the path, using nonzero or
  * even-odd winding. */
@@ -593,11 +622,11 @@ __unsafe static void npdf_fill_mask(uint8_t* _Unchecked _Nullable mask,
                                     uint32_t mw, uint32_t mh,
                                     npdf_path* path, int even_odd) {
   size_t edge_count = 0;
-  npdf_edge* edges = npdf_collect_edges(path, &edge_count);
+  if (!npdf_collect_edges(path, &edge_count)) return;
+  npdf_edge* _Nullable __bidi_indexable edges = npdf_path_edges(path);
   if (!edges) return;
   __unsafe {
-  npdf_edge* _Unchecked ev =
-      NPDF_VIEW(npdf_edge*, edges, edge_count);
+  npdf_edge* __bidi_indexable ev = edges;
   uint8_t* _Unchecked mv = NPDF_VIEW(
       uint8_t*, mask, ((size_t)mw * (size_t)mh != 0) ? (size_t)mw * (size_t)mh : 1);
   int x0, y0, x1, y1;
@@ -610,12 +639,9 @@ __unsafe static void npdf_fill_mask(uint8_t* _Unchecked _Nullable mask,
   if (!npdf_path_prepare_scan(path, edge_count + 1)) {
     return;
   }
-  double *__bidi_indexable xs =
-      NPDF_VIEW(double *, path->intersection_scratch,
-                path->scan_cap ? path->scan_cap : 1);
-  int *__bidi_indexable xdir =
-      NPDF_VIEW(int *, path->direction_scratch,
-                path->scan_cap ? path->scan_cap : 1);
+  double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
+  int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
+  if (!xs || !xdir) return;
   for (int y = y0; y < y1; ++y) {
     double ys = (double)y + 0.5;
     size_t n = 0;
@@ -674,11 +700,11 @@ __unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_m
                                                 _np ? _np : 1)
                 : NULL;
   size_t edge_count = 0;
-  npdf_edge* edges = npdf_collect_edges(path, &edge_count);
-  if (!edges) return 0;
+  if (!npdf_collect_edges(path, &edge_count)) return 0;
   if (edge_count == 0) return 1;
-  npdf_edge *__bidi_indexable edges_v =
-      NPDF_VIEW(npdf_edge *, edges, edge_count ? edge_count : 1);
+  npdf_edge* _Nullable __bidi_indexable edges = npdf_path_edges(path);
+  if (!edges) return 0;
+  npdf_edge *__bidi_indexable edges_v = edges;
   int x0, y0, x1, y1;
   if (!npdf_edge_bounds(edges, edge_count, fb->w, fb->h, &x0, &y0, &x1, &y1)) {
     return 1;
@@ -721,12 +747,9 @@ __unsafe static int npdf_fill_path(npdf_fb* fb, npdf_clip_mask* _Nullable clip_m
     }
   }
   if (!npdf_path_prepare_scan(path, edge_count + 1)) return 0;
-  double *__bidi_indexable xs =
-      NPDF_VIEW(double *, path->intersection_scratch,
-                path->scan_cap ? path->scan_cap : 1);
-  int *__bidi_indexable xdir =
-      NPDF_VIEW(int *, path->direction_scratch,
-                path->scan_cap ? path->scan_cap : 1);
+  double *_Nullable __bidi_indexable xs = npdf_path_xs(path);
+  int *_Nullable __bidi_indexable xdir = npdf_path_xdir(path);
+  if (!xs || !xdir) return 0;
   for (int y = y0; y < y1; ++y) {
     double ys = (double)y + 0.5;
     size_t n = 0;
@@ -979,10 +1002,8 @@ __unsafe static size_t font_bytes(const npdf_cached_font* f) {
          v->map_cap * sizeof(npdf_unicode_entry);
     {
       __unsafe {
-        npdf_unicode_entry* _Unchecked m =
-            NPDF_VIEW(npdf_unicode_entry*, v->map,
-                                          v->map_count ? v->map_count : 1);
-        for (size_t i = 0; i < v->map_count; i++) n += strlen(m[i].text) + 1;
+        npdf_unicode_entry* _Nullable __bidi_indexable m = v->map;
+        if (m) for (size_t i = 0; i < v->map_count; i++) n += strlen(m[i].text) + 1;
       }
     }
   }
