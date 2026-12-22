@@ -1439,7 +1439,12 @@ __unsafe static int npdf_document_decode_stream_impl(
     int identity =
         has_crypt_filter && npdf_security_filter_is_identity(&doc->security,
                                                              crypt_filter_name);
-    if (!is_xref && !identity) {
+    /* /EncryptMetadata false leaves the XMP stream readable. */
+    int plain_metadata =
+        !doc->security.dict.encrypt_metadata && type_v &&
+        type_v->kind == NPDF_VALUE_NAME &&
+        strcmp(npdf_name_cstr(type_v), "Metadata") == 0;
+    if (!is_xref && !identity && !plain_metadata) {
       const char *effective_filter = has_crypt_filter ? crypt_filter_name : "";
       uint8_t *__single _Owned _Nullable dec = NULL;
       size_t dec_len = 0;
@@ -1449,7 +1454,7 @@ __unsafe static int npdf_document_decode_stream_impl(
       if (dec_ok && dec != NULL) {
         decrypted = _Take(dec);
         current_size = dec_len;
-        current_data = npdf_stream_bytes(dec, dec_len);
+        current_data = npdf_stream_bytes(decrypted, dec_len);
       }
     }
   }
@@ -2084,6 +2089,14 @@ int npdf_document_load_object(npdf_document *doc,
 
   result->value.object_number = obj_num;
   result->value.generation = gen;
+  if (obj_num != doc->encrypt &&
+      !npdf_security_decrypt_strings(&doc->security, &result->value, obj_num,
+                                     gen, 0)) {
+    npdf_value_destroy(&result->value);
+    npdf_value_init(&result->value);
+    result->error = "out of memory";
+    return result->success;
+  }
   result->success = 1;
   if (npdf_should_cache_resolved_object(&result->value)) {
     npdf_cache_object(doc, key, &result->value);
@@ -2259,10 +2272,17 @@ int npdf_document_version_minor(const npdf_document *doc) {
   return doc->version_minor;
 }
 
+int npdf_document_has_encryption(const npdf_document *doc) {
+  if (doc->encrypt) return 1;
+  if (doc->trailer.kind != NPDF_VALUE_DICT) return 0;
+  const npdf_value *direct = npdf_value_dict_get_const(&doc->trailer, "Encrypt");
+  return direct && direct->kind == NPDF_VALUE_DICT;
+}
+
 int npdf_document_is_encrypted(const npdf_document *doc) {
   /* A document is "encrypted" from the consumer's viewpoint when it requires
    * decryption that we cannot perform (no authenticated security handler). */
-  if (doc->encrypt == 0) {
+  if (!npdf_document_has_encryption(doc)) {
     return 0;
   }
   return !(doc->security.authenticated && doc->security.file_key_len > 0);

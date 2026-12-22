@@ -54,6 +54,7 @@ Thumbs.db
 !tests/fixtures/forms/*.pdf
 !tests/fixtures/jbig2/*.pdf
 !tests/fixtures/jpx/*.pdf
+!tests/fixtures/encryption/*.pdf
 !fuzz/corpus/*/*.pdf
 canvas_output.*
 svg_output.*

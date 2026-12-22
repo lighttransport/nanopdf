@@ -3,9 +3,7 @@
  *
  * Handles PDF encryption: /Encrypt dictionary parsing, file encryption key
  * derivation (Algorithms 2, 2.A, 2.B), empty-password authentication, and
- * stream decryption (RC4-40/128, AES-128-CBC, AES-256-CBC). Only stream
- * decryption is applied (the C++ core never decrypts strings in the parse
- * path).
+ * stream and string decryption (RC4-40/128, AES-128-CBC, AES-256-CBC).
  */
 #ifndef NANOPDF_SECURITY_H_
 #define NANOPDF_SECURITY_H_
@@ -13,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-object.h"
 #include "npdf-safec.h"
 
 #ifdef __cplusplus
@@ -76,7 +75,7 @@ typedef struct {
 int npdf_security_init(npdf_security *sec, npdf_document *doc);
 
 /* Decrypt a stream's bytes for obj_num/gen with the given crypt filter name
- * ("" uses the default StmF algorithm). Allocates *out (free() it). Returns 1
+ * ("" uses /StmF). Allocates *out (free() it). Returns 1
  * on success, 0 on failure (caller should use the raw bytes). */
 int npdf_security_decrypt_stream(const npdf_security *sec,
                                  const uint8_t *__counted_by(size) data,
@@ -84,6 +83,12 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
                                  const char *__null_terminated crypt_filter_name,
                                  uint8_t *_Owned _Nullable *out,
                                  size_t *out_size);
+
+/* Decrypt every string inside `v`, which was read directly from object
+ * obj_num/gen (strings in object streams are not encrypted one by one).
+ * `depth` starts at 0. Returns 0 when out of memory. */
+int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
+                                  uint32_t obj_num, uint16_t gen, int depth);
 
 /* Whether a given named crypt filter uses the Identity algorithm. */
 int npdf_security_filter_is_identity(const npdf_security *sec,

@@ -318,7 +318,7 @@ static void compute_user_key(const char *password,
                              uint32_t permissions,
                              const uint8_t *__counted_by(file_id_len) file_id,
                              size_t file_id_len, int key_bits, int revision,
-                             uint8_t out_user_key[32]) {
+                             int encrypt_metadata, uint8_t out_user_key[32]) {
   uint8_t padded[32];
   pad_password(password, padded);
 
@@ -338,7 +338,7 @@ static void compute_user_key(const char *password,
     npdf_memcpy_bytes(hash_data + hlen, file_id, file_id_len);
     hlen += file_id_len;
   }
-  if (revision >= 4) {
+  if (revision >= 4 && !encrypt_metadata) {
     uint32_t metadata_val = 0xFFFFFFFF;
     hash_data[hlen++] = (uint8_t)(metadata_val & 0xFF);
     hash_data[hlen++] = (uint8_t)((metadata_val >> 8) & 0xFF);
@@ -393,7 +393,7 @@ static int verify_user_password(const npdf_security *sec, const char *password) 
   uint8_t computed[32];
   compute_user_key(password, sec->dict.o, sec->dict.permissions, sec->file_id,
                    sec->file_id_len, sec->dict.key_bits, sec->dict.revision,
-                   computed);
+                   sec->dict.encrypt_metadata, computed);
   if (sec->dict.u_len < 16) {
     return 0;
   }
@@ -446,9 +446,11 @@ static void compute_encryption_key(npdf_security *sec, const char *password) {
   sec->file_key_len = (size_t)key_len_bytes;
 }
 
-/* Algorithm 2.B (ISO 32000-2, R=6): hash used for validation + key
- * derivation. */
-static void compute_hash_r6(const char *password, const uint8_t *salt,
+/* Hash used for validation and key derivation: Algorithm 2.B of ISO 32000-2
+ * for R=6; the earlier R=5 stops after the first SHA-256. Returns 0 when out of
+ * memory. */
+static int compute_hash_v5(int revision, const char *password,
+                           const uint8_t *salt,
                             size_t salt_len, const uint8_t *u_data,
                             size_t u_data_len, uint8_t out[32]) {
   size_t pwd_len = password ? strlen(password) : 0;
@@ -457,13 +459,13 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
   size_t input_len;
   if (!npdf_size_add(pwd_len, salt_len, &input_len) ||
       !npdf_size_add(input_len, u_data_len, &input_len)) {
-    return;
+    return 0;
   }
   uint8_t *input = (uint8_t *)malloc(input_len > 0 ? input_len : 1);
   uint8_t K[64];
   size_t K_len = 32;
   if (!input) {
-    return;
+    return 0;
   }
   size_t pos = 0;
   npdf_copy_nt(input + pos, password, pwd_len);
@@ -477,6 +479,11 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
     pos += u_data_len;
   }
   npdf_sha256(input, pos, K);
+  if (revision < 6) {
+    npdf_memcpy_bytes(out, K, 32);
+    free(input);
+    return 1;
+  }
 
   int round = 0;
   for (;;) {
@@ -484,17 +491,17 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
     if (!npdf_size_add(pwd_len, K_len, &k1_single_len) ||
         !npdf_size_add(k1_single_len, u_data_len, &k1_single_len)) {
       free(input);
-      return;
+      return 0;
     }
     size_t k1_bytes;
     if (!npdf_size_mul(k1_single_len, 64, &k1_bytes)) {
       free(input);
-      return;
+      return 0;
     }
     uint8_t *k1 = (uint8_t *)malloc(k1_bytes);
     if (!k1) {
       free(input);
-      return;
+      return 0;
     }
     for (int i = 0; i < 64; i++) {
       size_t base = (size_t)i * k1_single_len;
@@ -509,7 +516,7 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
     if (!E) {
       free(k1);
       free(input);
-      return;
+      return 0;
     }
     npdf_aes_cbc_encrypt(K, 16, K + 16, k1, k1_bytes, E);
 
@@ -542,54 +549,32 @@ static void compute_hash_r6(const char *password, const uint8_t *salt,
 
   npdf_memcpy_bytes(out, K, 32);
   free(input);
+  return 1;
 }
 
-/* Algorithm 2.A (R=6): derive the file key from OE/UE. */
-static int compute_encryption_key_r6(npdf_security *sec, const char *password,
-                                     int is_owner_password) {
-  size_t pwd_len = password ? strlen(password) : 0;
-  if (pwd_len > 127) pwd_len = 127;
-  uint8_t key_hash[32];
-
-  if (is_owner_password) {
-    if (sec->dict.o_len < 48 || sec->dict.oe_len < 32) {
-      return 0;
-    }
-    /* key = hash(password, O[40:48], U[0:48]) */
-    size_t salt_len = 8;
-    size_t u_len = 48;
-    size_t input_len = pwd_len + salt_len + u_len;
-    uint8_t *input = (uint8_t *)malloc(input_len);
-    if (!input) return 0;
-    npdf_copy_nt(input, password, pwd_len);
-    npdf_memcpy_bytes(input + pwd_len, sec->dict.o + 40, salt_len);
-    npdf_memcpy_bytes(input + pwd_len + salt_len, sec->dict.u, u_len);
-    npdf_sha256(input, input_len, key_hash);
-    free(input);
-    uint8_t zero_iv[16] = {0};
-    return npdf_aes_cbc_decrypt(key_hash, 32, zero_iv, sec->dict.oe, 32,
-                              sec->file_key) == 0;
-  } else {
-    if (sec->dict.u_len < 48 || sec->dict.ue_len < 32) {
-      return 0;
-    }
-    size_t salt_len = 8;
-    size_t input_len = pwd_len + salt_len;
-    uint8_t *input = (uint8_t *)malloc(input_len);
-    if (!input) return 0;
-    npdf_copy_nt(input, password, pwd_len);
-    npdf_memcpy_bytes(input + pwd_len, sec->dict.u + 40, salt_len);
-    npdf_sha256(input, input_len, key_hash);
-    free(input);
-    uint8_t zero_iv[16] = {0};
-    int rc = npdf_aes_cbc_decrypt(key_hash, 32, zero_iv, sec->dict.ue, 32,
-                                sec->file_key);
-    if (rc == 0) {
-      sec->file_key_len = 32;
-      return 1;
-    }
+/* Algorithm 2.A (R>=5): check the password as the user or owner password and
+ * recover the file key. U and O hold a 32-byte hash, an 8-byte validation salt
+ * and an 8-byte key salt; the owner hashes also cover U. */
+static int authenticate_v5(npdf_security *sec, const char *password, int owner) {
+  const npdf_encrypt_dict *d = &sec->dict;
+  if (d->u_len < 48) return 0;
+  if (owner ? d->o_len < 48 || d->oe_len < 32 : d->ue_len < 32) return 0;
+  const uint8_t *__bidi_indexable entry = owner ? d->o : d->u;
+  const uint8_t *__bidi_indexable wrapped = owner ? d->oe : d->ue;
+  const uint8_t *u = owner ? d->u : NULL;
+  size_t u_len = owner ? 48 : 0;
+  uint8_t hash[32];
+  if (!compute_hash_v5(d->revision, password, entry + 32, 8, u, u_len, hash) ||
+      npdf_memcmp_bytes(hash, entry, 32) != 0)
     return 0;
-  }
+  if (!compute_hash_v5(d->revision, password, entry + 40, 8, u, u_len, hash))
+    return 0;
+  uint8_t zero_iv[16] = {0};
+  uint8_t key[32];
+  if (npdf_aes_cbc_decrypt(hash, 32, zero_iv, wrapped, 32, key) != 0) return 0;
+  npdf_memcpy_bytes(sec->file_key, key, 32);
+  sec->file_key_len = 32;
+  return 1;
 }
 
 /* ---------------------------------------------------------------- */
@@ -671,6 +656,13 @@ static void parse_encrypt_dict(npdf_security *sec, const npdf_value *encrypt_dic
       }
     }
   }
+
+  /* Only RC4 keys vary in length; crypt filters (V4) use 128 bits unless the
+   * dictionary says otherwise. */
+  if (d->version == 4 && !npdf_value_dict_get_const(encrypt_dict, "Length"))
+    d->key_bits = 128;
+  if (d->key_bits < 40 || d->key_bits > 256)
+    d->key_bits = d->version >= 4 ? 128 : 40;
 }
 
 static npdf_enc_algorithm algorithm_for_v(const npdf_encrypt_dict *d) {
@@ -688,7 +680,7 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc) {
   sec->authenticated = 1; /* no encryption */
   sec->algorithm = NPDF_ENC_NONE;
 
-  if (npdf_document_encrypt_object(doc) == 0) {
+  if (!npdf_document_has_encryption(doc)) {
     return 1;
   }
 
@@ -707,9 +699,16 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc) {
     }
   }
 
-  npdf_resolved_object enc_obj;
-  npdf_document_load_object(
-      doc, npdf_document_encrypt_object(doc), 0, &enc_obj);
+  npdf_resolved_object enc_obj = {0};
+  uint32_t enc_num = npdf_document_encrypt_object(doc);
+  if (enc_num) {
+    npdf_document_load_object(doc, enc_num, 0, &enc_obj);
+  } else { /* a direct dictionary in the trailer */
+    npdf_value_init(&enc_obj.value);
+    const npdf_value *direct =
+        trailer ? npdf_value_dict_get_const(trailer, "Encrypt") : NULL;
+    enc_obj.success = direct && npdf_value_copy(&enc_obj.value, direct);
+  }
   if (!enc_obj.success || enc_obj.value.kind != NPDF_VALUE_DICT) {
     npdf_resolved_object_destroy(&enc_obj);
     sec->authenticated = 0;
@@ -725,30 +724,10 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc) {
     return 0;
   }
 
-  if (sec->dict.revision >= 6) {
-    /* Algorithm 2.B user password validation. */
-    size_t pwd_len = 0;
-    uint8_t hash[32];
-    if (sec->dict.u_len >= 48) {
-      compute_hash_r6("", sec->dict.u + 32, 8, NULL, 0, hash);
-      pwd_len = 32;
-      if (npdf_memcmp_bytes(hash, sec->dict.u, 32) == 0) {
-        sec->authenticated = compute_encryption_key_r6(sec, "", 0) == 1;
-        return sec->authenticated;
-      }
-    }
-    /* Fall back to owner password derivation. */
-    if (sec->dict.o_len >= 48) {
-      compute_hash_r6("", sec->dict.o + 40, 8, sec->dict.u, 48, hash);
-      pwd_len = 32;
-      if (npdf_memcmp_bytes(hash, sec->dict.o, 32) == 0) {
-        sec->authenticated = compute_encryption_key_r6(sec, "", 1) == 1;
-        return sec->authenticated;
-      }
-    }
-    (void)pwd_len;
-    sec->authenticated = 0;
-    return 0;
+  if (sec->dict.version >= 5) {
+    sec->authenticated =
+        authenticate_v5(sec, "", 0) || authenticate_v5(sec, "", 1);
+    return sec->authenticated;
   }
 
   if (verify_user_password(sec, "")) {
@@ -760,7 +739,7 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc) {
   /* Fallback for AES: some PDFs have non-standard U; compute the key and
    * assume authentication, matching the C++ core. Decryption fails naturally
    * if the key is wrong. */
-  if (sec->algorithm == NPDF_ENC_AES_128 || sec->algorithm == NPDF_ENC_AES_256) {
+  if (sec->algorithm == NPDF_ENC_AES_128) {
     compute_encryption_key(sec, "");
     if (sec->file_key_len > 0) {
       sec->authenticated = 1;
@@ -798,11 +777,27 @@ int npdf_security_filter_is_identity(const npdf_security *sec,
   return 0;
 }
 
+/* The algorithm of a named crypt filter. "" (and any filter before V4) means
+ * the document's own algorithm; NPDF_ENC_NONE means not encrypted. */
+static npdf_enc_algorithm filter_algorithm(const npdf_security *sec,
+                                           const char *__null_terminated name) {
+  if (sec->dict.version < 4 || !name[0]) return sec->algorithm;
+  if (strcmp(name, "Identity") == 0) return NPDF_ENC_NONE;
+  const npdf_crypt_filter *cf = find_filter(sec, name);
+  if (!cf) return sec->algorithm;
+  if (strcmp(cf->cfm, "None") == 0) return NPDF_ENC_NONE;
+  if (strcmp(cf->cfm, "V2") == 0) return NPDF_ENC_RC4_128;
+  if (strcmp(cf->cfm, "AESV2") == 0) return NPDF_ENC_AES_128;
+  if (strcmp(cf->cfm, "AESV3") == 0) return NPDF_ENC_AES_256;
+  return sec->algorithm;
+}
+
 /* Per-object key (Algorithm 3 / 3.1). */
-static int compute_object_key(const npdf_security *sec, uint32_t obj_num,
+static int compute_object_key(const npdf_security *sec,
+                              npdf_enc_algorithm algorithm, uint32_t obj_num,
                               uint16_t gen_num, uint8_t out[32],
                               size_t *out_len) {
-  if (sec->algorithm == NPDF_ENC_AES_256) {
+  if (algorithm == NPDF_ENC_AES_256) {
     npdf_memcpy_bytes(out, sec->file_key, 32);
     *out_len = 32;
     return 1;
@@ -816,7 +811,7 @@ static int compute_object_key(const npdf_security *sec, uint32_t obj_num,
   hash_data[hlen++] = (uint8_t)((obj_num >> 16) & 0xFF);
   hash_data[hlen++] = (uint8_t)(gen_num & 0xFF);
   hash_data[hlen++] = (uint8_t)((gen_num >> 8) & 0xFF);
-  if (sec->algorithm == NPDF_ENC_AES_128) {
+  if (algorithm == NPDF_ENC_AES_128) {
     hash_data[hlen++] = 's';
     hash_data[hlen++] = 'A';
     hash_data[hlen++] = 'l';
@@ -870,23 +865,14 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
     return 1;
   }
 
-  /* Determine the effective algorithm. */
-  npdf_enc_algorithm effective = sec->algorithm;
-  const npdf_crypt_filter *cf = find_filter(sec, crypt_filter_name);
-  if (cf) {
-    if (strcmp(cf->cfm, "None") == 0) {
-      *out = _Take(result);
-      *out_size = size;
-      return 1;
-    }
-    if (strcmp(cf->cfm, "V2") == 0) {
-      effective = NPDF_ENC_RC4_128;
-    } else if (strcmp(cf->cfm, "AESV2") == 0) {
-      effective = NPDF_ENC_AES_128;
-    } else if (strcmp(cf->cfm, "AESV3") == 0) {
-      effective = NPDF_ENC_AES_256;
-    }
-  }
+  char stm_f[sizeof(sec->dict.stm_f)];
+  npdf_memcpy_bytes(stm_f, sec->dict.stm_f, sizeof(stm_f));
+  npdf_enc_algorithm effective = crypt_filter_name[0]
+                                     ? filter_algorithm(sec, crypt_filter_name)
+                                     : filter_algorithm(sec, stm_f);
+  /* A 256-bit key only goes with AESV3, and the other way round. */
+  if ((effective == NPDF_ENC_AES_256) != (sec->file_key_len == 32))
+    effective = NPDF_ENC_NONE;
 
   if (effective == NPDF_ENC_NONE) {
     *out = _Take(result);
@@ -900,7 +886,7 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
     npdf_memcpy_bytes(obj_key, sec->file_key, 32);
     obj_key_len = 32;
   } else {
-    compute_object_key(sec, obj_num, gen, obj_key, &obj_key_len);
+    compute_object_key(sec, effective, obj_num, gen, obj_key, &obj_key_len);
   }
 
   if (effective == NPDF_ENC_RC4_40 || effective == NPDF_ENC_RC4_128) {
@@ -946,5 +932,71 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
 
   *out = _Take(result);
   *out_size = size;
+  return 1;
+}
+
+static int decrypt_string(const npdf_security *sec, npdf_value *v,
+                          uint32_t obj_num, uint16_t gen,
+                          const char *__null_terminated _Noescape filter) {
+  size_t size = npdf_value_string_size(v);
+  const uint8_t *data = npdf_value_string_data(v);
+  if (!data || !size || filter_algorithm(sec, filter) == NPDF_ENC_NONE)
+    return 1;
+  uint8_t *__single _Owned _Nullable plain = NULL;
+  size_t plain_size = 0;
+  int ok = npdf_security_decrypt_stream(sec, npdf_bytes_view(data, size), size,
+                                        obj_num, gen, filter, &plain,
+                                        &plain_size);
+  if (plain) {
+    ok = ok && npdf_value_set_string(v, npdf_bytes_view(plain, plain_size),
+                                     plain_size);
+  } else {
+    ok = 0;
+  }
+  free(_Take(plain));
+  return ok;
+}
+
+int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
+                                  uint32_t obj_num, uint16_t gen, int depth) {
+  if (!sec->authenticated || sec->file_key_len == 0 || depth > 128) return 1;
+  if (v->kind == NPDF_VALUE_STRING) {
+    if (sec->dict.version < 4) return decrypt_string(sec, v, obj_num, gen, "");
+    if (!sec->dict.str_f[0]) return 1; /* /StrF defaults to Identity */
+    char str_f[sizeof(sec->dict.str_f)];
+    npdf_memcpy_bytes(str_f, sec->dict.str_f, sizeof(str_f));
+    return decrypt_string(sec, v, obj_num, gen, str_f);
+  }
+  if (v->kind == NPDF_VALUE_ARRAY) {
+    npdf_value *_Nullable __bidi_indexable items = v->array.items;
+    if (!items) return 1;
+    for (size_t i = 0; i < v->array.count; ++i)
+      if (!npdf_security_decrypt_strings(sec, &items[i], obj_num, gen,
+                                         depth + 1))
+        return 0;
+    return 1;
+  }
+  if (v->kind == NPDF_VALUE_STREAM) {
+    npdf_value *_Nullable dict = npdf_value_stream_dict(v);
+    return !dict ||
+           npdf_security_decrypt_strings(sec, dict, obj_num, gen, depth + 1);
+  }
+  if (v->kind != NPDF_VALUE_DICT) return 1;
+  /* A signature's /Contents is stored as is. */
+  int signature = npdf_value_dict_get_const(v, "ByteRange") != NULL;
+  npdf_dict_entry *_Nullable __bidi_indexable entries = v->dict.entries;
+  if (!entries) return 1;
+  for (size_t i = 0; i < v->dict.count; ++i) {
+    if (signature) {
+      int contents = 0;
+      __unsafe {
+        contents = entries[i].key && strcmp(entries[i].key, "Contents") == 0;
+      }
+      if (contents) continue;
+    }
+    if (!npdf_security_decrypt_strings(sec, &entries[i].value, obj_num, gen,
+                                       depth + 1))
+      return 0;
+  }
   return 1;
 }
