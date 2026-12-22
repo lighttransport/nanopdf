@@ -29,8 +29,8 @@ int npdf_value_serialize(const npdf_value *v, npdf_buffer *out);
 
 /* Set dict[key] to a PDF text string: ASCII as is, otherwise UTF-16BE with a
  * BOM (surrogate pairs above U+FFFF). Returns 1 on success. */
-int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated key,
-                       const char *__null_terminated utf8);
+int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated _Noescape key,
+                       const char *__null_terminated _Noescape utf8);
 /* Serialize `v` into the writer's update as object `num` (replacing it), or as
  * a new object (returns its number, 0 on failure). */
 int npdf_writer_replace_value(npdf_writer *w, uint32_t num, const npdf_value *v);

@@ -21,6 +21,12 @@ typedef struct {
   uint32_t stream_num;
 } npdf_osc_entry;
 
+typedef struct {
+  uint32_t number;
+  uint16_t generation;
+  uint32_t node; /* index of its parent in page_nodes */
+} npdf_page_ref;
+
 struct npdf_document {
   const uint8_t *_Unchecked data; /* borrowed from the caller */
   size_t data_size;
@@ -62,6 +68,15 @@ struct npdf_document {
   /* page object-number index (obj num -> 0-based page), lazily built */
   uint32_t page_obj_cap;
   uint32_t *_Nullable _Owned __counted_by_or_null(page_obj_cap) page_obj_numbers;
+  /* The pages in order, and the attributes they inherit. Built by the first
+   * call that needs the whole page tree. */
+  int page_index_built;
+  size_t page_ref_cap;
+  npdf_page_ref *_Nullable _Owned __counted_by_or_null(page_ref_cap) page_refs;
+  size_t page_ref_count;
+  size_t page_node_cap;
+  npdf_value *_Nullable _Owned __counted_by_or_null(page_node_cap) page_nodes;
+  size_t page_node_count;
   uint32_t page_obj_count;
   int page_obj_built;
 

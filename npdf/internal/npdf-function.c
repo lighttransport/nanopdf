@@ -98,9 +98,14 @@ static npdf_function *_Nullable _Owned alloc_fn(void) {
   return f;
 }
 
-__unsafe npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nullable doc,
-                                                    const npdf_value *fn) {
-  if (!fn) return NULL;
+#define NPDF_FUNCTION_MAX_DEPTH 8
+#define NPDF_FUNCTION_MAX_COUNT 4096
+
+/* `budget` counts the functions still allowed: stitching functions may refer
+ * to themselves, many times over. */
+__unsafe static npdf_function *_Nullable _Owned npdf_function_parse_nested(
+    npdf_document *_Nullable doc, const npdf_value *fn, int depth, int *budget) {
+  if (!fn || depth > NPDF_FUNCTION_MAX_DEPTH || --*budget < 0) return NULL;
   npdf_value scratch;
   npdf_value_init(&scratch);
   if (fn->kind == NPDF_VALUE_REFERENCE) {
@@ -362,14 +367,11 @@ __unsafe npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nul
       npdf_function *_Nullable _Owned *ss =
           (npdf_function **)calloc((size_t)ns, sizeof(npdf_function *));
       if (!ss) goto parse_fail;
-      for (int i = 0; i < ns; ++i) {
-        const npdf_value *sf = npdf_value_array_get_const(funcs, (size_t)i);
-        if (!sf) goto parse_fail;
-        ss[i] = npdf_function_parse(doc, sf);
-      }
       subs = ss;
       n_subs = ns;
       for (int i = 0; i < ns; ++i) {
+        const npdf_value *sf = npdf_value_array_get_const(funcs, (size_t)i);
+        ss[i] = npdf_function_parse_nested(doc, sf, depth + 1, budget);
         if (!ss[i]) goto parse_fail;
       }
     }
@@ -510,12 +512,19 @@ parse_fail:
       if (sf2) npdf_function_destroy(sf2);
     }
   }
+  free(subs);
   free(bounds);
   free(encode3);
   free(ps);
   npdf_function_destroy(f);
   npdf_value_destroy(&scratch);
   return NULL;
+}
+
+npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nullable doc,
+                                                    const npdf_value *fn) {
+  int budget = NPDF_FUNCTION_MAX_COUNT;
+  return npdf_function_parse_nested(doc, fn, 0, &budget);
 }
 
 __unsafe void npdf_function_destroy(npdf_function *_Owned fn) {

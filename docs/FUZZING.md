@@ -12,15 +12,18 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_jpx.c` | the JPX (JPEG 2000) codec directly; input = a JP2 file or raw J2K codestream. Seeds in `fuzz/corpus/jpx/` come from `scripts/gen-jpx-fixtures.sh` |
 | `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType or OpenType-CFF font, loaded and drawn as the renderer does, then cut down and embedded by the writer (`npdf-font-subset.c`) |
 | `fuzz_fdf.c` | FDF import: input = an FDF file that fills a small built-in form; the result must open again |
+| `fuzz_pdfa.c` | the PDF/A checker for parts 1 to 3, with the document seeds |
+| `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
 
 ## Replay (always on, every build)
 
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
 `fuzz/replay_main.c` and registered as a ctest
-(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf}`). The tests replay the seed
+(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp}`). The tests replay the seed
 corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
 `fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*`,
-`fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*` and `fuzz/corpus/fdf/*`.
+`fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*`, `fuzz/corpus/fdf/*` and
+`fuzz/corpus/xmp/*`.
 
 In the **Safe-C build** the replay runs under Safe-C's runtime bounds and
 nullability checks. A panic there fails the test. On its first run this
@@ -42,6 +45,8 @@ mkdir -p /tmp/corpus && cp data/*.pdf fuzz/corpus/document/* /tmp/corpus/
 ./build-fuzz/npdf_fuzz_jpeg fuzz/corpus/jpeg -timeout=10 -max_len=16384
 ./build-fuzz/npdf_fuzz_sfnt fuzz/corpus/sfnt -timeout=10 -max_len=16384
 ./build-fuzz/npdf_fuzz_fdf fuzz/corpus/fdf -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_pdfa /tmp/corpus -timeout=10 -rss_limit_mb=4096 -max_len=1048576
+./build-fuzz/npdf_fuzz_xmp fuzz/corpus/xmp -timeout=10 -max_len=16384
 ```
 
 The JPX harness is slow (about 20 runs/s under ASan on 64 KB inputs), so it

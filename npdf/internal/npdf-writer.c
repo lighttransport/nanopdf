@@ -2,6 +2,8 @@
  * npdf-writer — Pure C11 minimal PDF writer
  */
 #include "npdf-writer.h"
+#include "npdf-icc.h"
+#include "npdf-xmp.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -12,6 +14,7 @@
 #include "npdf-document.h"
 #include "npdf-flate.h"
 #include "npdf-font-subset.h"
+#include "npdf-ncrypto-legacy.h"
 #include "npdf-safemath.h"
 #include "npdf-text-util.h"
 
@@ -66,6 +69,8 @@ struct npdf_writer {
   size_t font_cap;
   char *_Nullable _Owned __null_terminated title;
   char *_Nullable _Owned __null_terminated author;
+  int pdfa_part; /* 0 = no PDF/A */
+  char pdfa_level;
   /* incremental-update state (set by load_existing) */
   uint8_t *_Nullable _Owned _Unchecked existing_pdf; /* copy of the original document */
   size_t existing_size;
@@ -73,6 +78,8 @@ struct npdf_writer {
   size_t prev_xref_offset; /* original startxref */
   uint32_t existing_root_obj;
   uint16_t existing_root_gen;
+  uint32_t existing_info_obj; /* 0 = none */
+  uint16_t existing_info_gen;
   uint32_t existing_pages_obj;
   uint16_t existing_pages_gen;
   uint32_t *_Nullable _Owned _Unchecked existing_kids; /* object numbers of existing leaf pages */
@@ -686,6 +693,45 @@ static int w_font_objects(npdf_writer *w, const npdf_writer_font *f, size_t firs
   return w_to_unicode(w, f);
 }
 
+int npdf_writer_set_pdfa(npdf_writer *w, int part, char conformance) {
+  if (!w || w->has_existing || (part != 2 && part != 3) ||
+      (conformance != 'B' && conformance != 'U'))
+    return 0;
+  w->pdfa_part = part;
+  w->pdfa_level = conformance;
+  return 1;
+}
+
+__unsafe static void w_buffer_free(npdf_buffer *b) { free(b->data); }
+
+/* The XMP metadata as object `num` and the sRGB profile as the next. */
+static int w_pdfa_objects(npdf_writer *w, size_t num, size_t *metadata, size_t *profile) {
+  npdf_xmp xmp = {0};
+  xmp.pdfa_part = w->pdfa_part;
+  xmp.pdfa_conformance[0] = w->pdfa_level;
+  int ok = npdf_xmp_set(&xmp, NPDF_XMP_TITLE, w->title) && npdf_xmp_set(&xmp, NPDF_XMP_AUTHOR, w->author) &&
+           npdf_xmp_set(&xmp, NPDF_XMP_PRODUCER, "npdf");
+  char *_Nullable _Owned __null_terminated text = NULL;
+  if (ok) text = npdf_xmp_build(&xmp);
+  npdf_xmp_destroy(&xmp);
+  npdf_buffer icc = {0};
+  ok = text && npdf_icc_srgb(&icc) && icc.data;
+  if (ok && text) {
+    size_t n = strlen(text);
+    *metadata = w->size;
+    w_printf(w, "%zu 0 obj\n<< /Type /Metadata /Subtype /XML /Length %zu >>\nstream\n", num, n);
+    w_bytes(w, __null_terminated_to_indexable(text), n);
+    w_bytes(w, "\nendstream\nendobj\n", 18);
+    *profile = w->size;
+    w_printf(w, "%zu 0 obj\n<< /N 3 /Length %zu >>\nstream\n", num + 1, icc.size);
+    __unsafe { w_bytes(w, npdf_bytes_view(icc.data, icc.size), icc.size); }
+    w_bytes(w, "\nendstream\nendobj\n", 18);
+  }
+  w_buffer_free(&icc);
+  free(text);
+  return ok;
+}
+
 __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_data, size_t *out_size) {
   *out_data = NULL;
   *out_size = 0;
@@ -704,7 +750,7 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
       return 0;
     }
   }
-  size_t total_objs = info_obj;
+  size_t total_objs = info_obj + (w->pdfa_part ? 2 : 0);
   /* offsets for xref (objects 1..info_obj) */
   size_t obytes;
   if (!npdf_size_mul(total_objs, sizeof(size_t), &obytes)) {
@@ -715,10 +761,17 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
 
   w->size = 0;
   w_bytes(w, "%PDF-1.7\n", 9);
+  if (w->pdfa_part) w_bytes(w, "%\xE2\xE3\xCF\xD3\n", 6);
 
   /* 1: catalog */
   offsets[0] = w->size;
-  w_printf(w, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+  w_printf(w, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R");
+  if (w->pdfa_part)
+    w_printf(w,
+             " /Metadata %zu 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 "
+             "/OutputConditionIdentifier (sRGB) /Info (sRGB) /DestOutputProfile %zu 0 R >>]",
+             info_obj + 1, info_obj + 2);
+  w_printf(w, " >>\nendobj\n");
 
   /* 2: pages */
   offsets[1] = w->size;
@@ -755,8 +808,10 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
         w_printf(w, " /F%zu %zu 0 R", f + 1, 3 + w_font_objects_before(w, f));
       }
       w_bytes(w, " >> >>", 6);
+    } else {
+      w_printf(w, " /Resources << >>");
     }
-    w_bytes(w, " >>\nendobj\n", 12);
+    w_bytes(w, " >>\nendobj\n", 11);
 
     offsets[content_obj - 1] = w->size;
     w_printf(w, "%zu 0 obj\n<< /Length %zu >>\nstream\n", content_obj,
@@ -781,14 +836,27 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   }
   w_bytes(w, " >>\nendobj\n", 11);
 
+  char id[80] = {0};
+  if (w->pdfa_part) {
+    if (!w_pdfa_objects(w, info_obj + 1, &offsets[info_obj], &offsets[info_obj + 1])) {
+      free(offsets);
+      return 0;
+    }
+    uint8_t hash[32];
+    char hex[33] = {0};
+    nc_sha256(npdf_w_data(w), w->size, hash);
+    for (int i = 0; i < 16; ++i) snprintf(hex + 2 * i, 3, "%02X", hash[i]);
+    snprintf(id, sizeof(id), " /ID [<%s> <%s>]", hex, hex);
+  }
+
   size_t first_xref = w->size;
   w_printf(w, "xref\n0 %zu\n", total_objs + 1);
   w_printf(w, "0000000000 65535 f \n");
   for (size_t i = 0; i < total_objs; ++i) {
     w_printf(w, "%010zu 00000 n \n", offsets[i]);
   }
-  w_printf(w, "trailer\n<< /Size %zu /Root 1 0 R /Info %zu 0 R >>\n",
-           total_objs + 1, info_obj);
+  w_printf(w, "trailer\n<< /Size %zu /Root 1 0 R /Info %zu 0 R%s >>\n",
+           total_objs + 1, info_obj, id);
   w_printf(w, "startxref\n%zu\n%%%%EOF\n", first_xref);
 
   free(offsets);
@@ -949,6 +1017,10 @@ __unsafe int npdf_writer_load_existing(npdf_writer *w,
 
   /* /Root */
   const npdf_value *root = npdf_value_dict_get_const(&trailer, "Root");
+  const npdf_value *info = npdf_value_dict_get_const(&trailer, "Info");
+  if (!info || info->kind != NPDF_VALUE_REFERENCE ||
+      !w_ref_to_u32(info, &w->existing_info_obj, &w->existing_info_gen))
+    w->existing_info_obj = 0;
   if (!w_ref_to_u32(root, &w->existing_root_obj, &w->existing_root_gen)) {
     npdf_value_destroy(&trailer);
     npdf_document_close(doc);
@@ -1174,8 +1246,10 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
         w_printf(w, " /F%zu %u 0 R", f + 1, font->reserved ? font->reserved : font->written);
       }
       w_bytes(w, " >> >>", 6);
+    } else {
+      w_printf(w, " /Resources << >>");
     }
-    w_bytes(w, " >>\nendobj\n", 12);
+    w_bytes(w, " >>\nendobj\n", 11);
 
     offsets[obj_idx + 1] = base + w->size;
     w_printf(w, "%u 0 obj\n<< /Length %zu >>\nstream\n", content_obj,
@@ -1249,6 +1323,8 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
   uint32_t new_size = w->next_obj_id + (uint32_t)new_total;
   w_printf(w, "trailer\n<< /Size %u /Root %u %u R", new_size,
            w->existing_root_obj, w->existing_root_gen);
+  if (w->existing_info_obj)
+    w_printf(w, " /Info %u %u R", w->existing_info_obj, w->existing_info_gen);
   if (w->doc_id1_len > 0 || w->doc_id2_len > 0) {
     w_bytes(w, " /ID [", 6);
     w_write_hex_id(w, w->doc_id1, w->doc_id1_len ? w->doc_id1_len : 16);

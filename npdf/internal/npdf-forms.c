@@ -415,8 +415,8 @@ __unsafe uint32_t npdf_writer_add_value(npdf_writer *wr, const npdf_value *v) {
   return num;
 }
 
-__unsafe int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated key,
-                                  const char *__null_terminated utf8) {
+__unsafe int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated _Noescape key,
+                                  const char *__null_terminated _Noescape utf8) {
   size_t len = strlen(utf8);
   const uint8_t *__bidi_indexable p = NPDF_VIEW(const uint8_t *, utf8, len ? len : 1);
   int ascii = 1;
