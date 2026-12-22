@@ -32,8 +32,8 @@ typedef enum {
 typedef struct {
   npdf_ctok_kind kind;
   double number;
-  uint8_t *_Nullable _Unchecked str;
   size_t str_len;
+  uint8_t *_Owned _Nullable __counted_by_or_null(str_len) str;
 } npdf_content_element;
 
 typedef struct {
@@ -44,8 +44,9 @@ typedef struct {
   char *_Nullable _Unchecked __null_terminated name; /* NAME; normally points to the inline buffer below */
   char name_inline[64];
   int name_owned;
-  uint8_t *_Nullable _Unchecked str; /* STRING raw bytes (owned) */
+  /* STRING raw bytes */
   size_t str_len;
+  uint8_t *_Owned _Nullable __counted_by_or_null(str_len) str;
   /* ARRAY elements (owned; string payloads are owned individually). */
   size_t elem_cap;
   npdf_content_element *_Owned _Nullable __counted_by_or_null(elem_cap) elements;

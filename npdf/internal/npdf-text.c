@@ -387,19 +387,13 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
           c->gs.spacing = args[1];
         }
         if (OP("'") || OP("\"")) next_line(c, 0, -c->gs.leading);
-        if (pending.kind == NPDF_CTOK_STRING)
-          ok = show(c,
-                    NPDF_VIEW(const uint8_t *, pending.str,
-                              pending.str_len ? pending.str_len : 1),
-                    pending.str_len);
+        if (pending.kind == NPDF_CTOK_STRING && pending.str)
+          ok = show(c, pending.str, pending.str_len);
       } else if (OP("TJ") && pending.kind == NPDF_CTOK_ARRAY) {
         for (size_t i = 0; i < pending.elem_count && ok; i++) {
           npdf_content_element* e = &npdf_ctok_elements(&pending)[i];
-          if (e->kind == NPDF_CTOK_STRING)
-            ok = show(c,
-                      NPDF_VIEW(const uint8_t *, e->str,
-                                e->str_len ? e->str_len : 1),
-                      e->str_len);
+          if (e->kind == NPDF_CTOK_STRING && e->str)
+            ok = show(c, e->str, e->str_len);
           else if (e->kind == NPDF_CTOK_NUMBER)
             shift_text(
                 c, -e->number / 1000 * c->gs.size *
