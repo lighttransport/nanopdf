@@ -7,19 +7,17 @@
 
 #include "npdf-content.h"
 #include "npdf-glyphnames.h"
-__unsafe static npdf_content_element *__bidi_indexable npdf_ctok_elements(
+static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
     npdf_content_token *t) {
-  return NPDF_VIEW(npdf_content_element *, t->elements,
-                                       t->elem_cap ? t->elem_cap : 1);
+  return t->elements;
 }
 
 __unsafe static uint8_t *__bidi_indexable npdf_ctok_str(npdf_content_token *t) {
   return NPDF_VIEW(uint8_t *, t->str, t->str_len ? t->str_len : 1);
 }
 
-__unsafe static npdf_value *__bidi_indexable npdf_array_items(npdf_value *v) {
-  return NPDF_VIEW(npdf_value *, v->array.items,
-                                       v->array.capacity ? v->array.capacity : 1);
+static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
+  return v->array.items;
 }
 
 static int npdf_tag_eq(const char *_Nullable opv, size_t len,
@@ -49,7 +47,7 @@ static int npdf_tok_name_eq(const npdf_content_token *t,
   return r;
 }
 
-__unsafe static npdf_unicode_entry *__bidi_indexable npdf_font_map(npdf_font *f) {
+__unsafe static npdf_unicode_entry *__bidi_indexable npdf_font_map(const npdf_font *f) {
   return NPDF_VIEW(npdf_unicode_entry *, f->map,
                                        f->map_cap ? f->map_cap : 1);
 }

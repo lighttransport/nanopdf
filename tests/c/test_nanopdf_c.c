@@ -44,12 +44,12 @@ static void counting_free(void* user_data, void* ptr) {
 
 static void append_text(char* buffer, size_t* length, const char* text) {
   size_t chunk = strlen(text);
-  npdf_memcpy_bytes(buffer + *length, text, chunk);
+  memcpy(buffer + *length, text, chunk);
   *length += chunk;
 }
 
 static void append_bytes(char* buffer, size_t* length, const void* data, size_t size) {
-  npdf_memcpy_bytes(buffer + *length, data, size);
+  memcpy(buffer + *length, data, size);
   *length += size;
 }
 
@@ -130,7 +130,7 @@ static int has_zero_byte(const uint8_t* data, size_t size) {
 }
 
 static int bytes_equal(const uint8_t* a, const uint8_t* b, size_t size) {
-  return npdf_memcmp_bytes(a, b, size) == 0;
+  return memcmp(a, b, size) == 0;
 }
 
 static int buffer_contains_text(
@@ -143,7 +143,7 @@ static int buffer_contains_text(
   }
 
   for (i = 0; i + needle_size <= size; ++i) {
-    if (npdf_memcmp_bytes(data + i, needle, needle_size) == 0) {
+    if (memcmp(data + i, needle, needle_size) == 0) {
       return 1;
     }
   }
@@ -162,7 +162,7 @@ static size_t buffer_count_text(
   }
 
   for (i = 0; i + needle_size <= size; ++i) {
-    if (npdf_memcmp_bytes(data + i, needle, needle_size) == 0) {
+    if (memcmp(data + i, needle, needle_size) == 0) {
       count += 1;
     }
   }
@@ -279,8 +279,8 @@ static int basic_object_is_name(
     const char* expected_name) {
   return object && expected_name &&
          object->type == NANOPDF_BASIC_OBJECT_NAME &&
-         object->text != NULL &&
-         strcmp(object->text, expected_name) == 0;
+         object->as.text != NULL &&
+         strcmp(object->as.text, expected_name) == 0;
 }
 
 static size_t find_first_page_annotation_count(
@@ -338,17 +338,17 @@ static size_t find_first_page_annotation_count(
     if (!annots_object) {
       annotation_count = 0;
     } else if (annots_object->type == NANOPDF_BASIC_OBJECT_ARRAY) {
-      annotation_count = annots_object->array.count;
+      annotation_count = annots_object->as.array.count;
     } else if (annots_object->type == NANOPDF_BASIC_OBJECT_REF) {
       nanopdf_basic_object annots_array;
       nanopdf_basic_object_init(&annots_array);
       if (nanopdf_basic_load_object(
               context,
               &document,
-              annots_object->ref,
+              annots_object->as.ref,
               &annots_array) == NANOPDF_STATUS_OK &&
           annots_array.type == NANOPDF_BASIC_OBJECT_ARRAY) {
-        annotation_count = annots_array.array.count;
+        annotation_count = annots_array.as.array.count;
       }
       nanopdf_basic_object_destroy(nanopdf_context_get_allocator(context), &annots_array);
     }
@@ -367,7 +367,7 @@ typedef struct TestBitBuilder {
 } TestBitBuilder;
 
 static void bit_builder_init(TestBitBuilder* builder) {
-  npdf_memset_bytes(builder, 0, sizeof(*builder));
+  memset(builder, 0, sizeof(*builder));
 }
 
 static void bit_builder_append(TestBitBuilder* builder, uint16_t code, uint8_t length) {
@@ -411,7 +411,7 @@ static size_t build_ccitt_1d_sample(uint8_t out[64]) {
   append_ccitt_white_8(&builder);
   append_ccitt_black_8(&builder);
   bit_builder_append(&builder, 0x001, 12);
-  npdf_memcpy_bytes(out, builder.bytes, bit_builder_size(&builder));
+  memcpy(out, builder.bytes, bit_builder_size(&builder));
   return bit_builder_size(&builder);
 }
 
@@ -427,7 +427,7 @@ static size_t build_ccitt_2d_sample(uint8_t out[64]) {
   bit_builder_append_string(&builder, "1");
   bit_builder_append_string(&builder, "1");
   bit_builder_append(&builder, 0x001, 12);
-  npdf_memcpy_bytes(out, builder.bytes, bit_builder_size(&builder));
+  memcpy(out, builder.bytes, bit_builder_size(&builder));
   return bit_builder_size(&builder);
 }
 
@@ -443,7 +443,7 @@ static size_t build_ccitt_group4_sample(uint8_t out[64]) {
   bit_builder_append_string(&builder, "1");
   bit_builder_append(&builder, 0x001, 12);
   bit_builder_append(&builder, 0x001, 12);
-  npdf_memcpy_bytes(out, builder.bytes, bit_builder_size(&builder));
+  memcpy(out, builder.bytes, bit_builder_size(&builder));
   return bit_builder_size(&builder);
 }
 
@@ -477,11 +477,11 @@ static nanopdf_status decode_test_stream(
     return NANOPDF_STATUS_OUT_OF_MEMORY;
   }
 
-  npdf_memcpy_bytes(object_data, prefix, prefix_size);
+  memcpy(object_data, prefix, prefix_size);
   if (payload_size > 0) {
-    npdf_memcpy_bytes(object_data + prefix_size, payload, payload_size);
+    memcpy(object_data + prefix_size, payload, payload_size);
   }
-  npdf_memcpy_bytes(object_data + prefix_size + payload_size, suffix, suffix_size);
+  memcpy(object_data + prefix_size + payload_size, suffix, suffix_size);
 
   nanopdf_basic_object_init(&object);
   status = nanopdf_basic_parse_indirect_object_at(
@@ -527,11 +527,11 @@ static nanopdf_status decode_test_stream_with_decode_parms(
     return NANOPDF_STATUS_OUT_OF_MEMORY;
   }
 
-  npdf_memcpy_bytes(object_data, prefix, prefix_size);
+  memcpy(object_data, prefix, prefix_size);
   if (payload_size > 0) {
-    npdf_memcpy_bytes(object_data + prefix_size, payload, payload_size);
+    memcpy(object_data + prefix_size, payload, payload_size);
   }
-  npdf_memcpy_bytes(object_data + prefix_size + payload_size, suffix, suffix_size);
+  memcpy(object_data + prefix_size + payload_size, suffix, suffix_size);
 
   nanopdf_basic_object_init(&object);
   status = nanopdf_basic_parse_indirect_object_at(
@@ -555,12 +555,12 @@ static void pad_password(const char* password, uint8_t out[32]) {
   if (len > 32) {
     len = 32;
   }
-  npdf_memset_bytes(out, 0, 32);
+  memset(out, 0, 32);
   if (len > 0) {
-    npdf_memcpy_bytes(out, password, len);
+    memcpy(out, password, len);
   }
   if (len < 32) {
-    npdf_memcpy_bytes(out + len, padding, 32 - len);
+    memcpy(out + len, padding, 32 - len);
   }
 }
 
@@ -593,7 +593,7 @@ static void compute_owner_key_rc4(
       nanopdf_md5_hash(digest, key_len, digest);
     }
   }
-  npdf_memcpy_bytes(out_owner, padded_user, 32);
+  memcpy(out_owner, padded_user, 32);
   {
     nanopdf_rc4 rc4;
     nanopdf_rc4_init(&rc4, digest, key_len);
@@ -660,7 +660,7 @@ static void compute_file_key_rc4(
     }
   }
 
-  npdf_memcpy_bytes(out_key, digest, key_len);
+  memcpy(out_key, digest, key_len);
   *out_key_length = (uint8_t)key_len;
 }
 
@@ -677,7 +677,7 @@ static void compute_user_key_rc4(
       0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
   if (revision == 2) {
     nanopdf_rc4 rc4;
-    npdf_memcpy_bytes(out_user, padding, 32);
+    memcpy(out_user, padding, 32);
     nanopdf_rc4_init(&rc4, file_key, file_key_length);
     nanopdf_rc4_crypt(&rc4, out_user, 32);
   } else {
@@ -688,7 +688,7 @@ static void compute_user_key_rc4(
     nanopdf_md5_update(&md5, padding, 32);
     nanopdf_md5_update(&md5, file_id, 16);
     nanopdf_md5_final(&md5, digest);
-    npdf_memcpy_bytes(out_user, digest, 16);
+    memcpy(out_user, digest, 16);
     for (i = 0; i < 16; ++i) {
       out_user[16 + i] = (uint8_t)('A' + i);
     }
@@ -721,7 +721,7 @@ static void compute_object_key_rc4(
     uint8_t* out_key_length) {
   uint8_t material[21];
   uint8_t digest[16];
-  npdf_memcpy_bytes(material, file_key, file_key_length);
+  memcpy(material, file_key, file_key_length);
   material[file_key_length + 0] = (uint8_t)(object_number & 0xff);
   material[file_key_length + 1] = (uint8_t)((object_number >> 8) & 0xff);
   material[file_key_length + 2] = (uint8_t)((object_number >> 16) & 0xff);
@@ -732,7 +732,7 @@ static void compute_object_key_rc4(
   if (*out_key_length > 16) {
     *out_key_length = 16;
   }
-  npdf_memcpy_bytes(out_key, digest, *out_key_length);
+  memcpy(out_key, digest, *out_key_length);
 }
 
 static void compute_object_key_aesv2(
@@ -744,7 +744,7 @@ static void compute_object_key_aesv2(
     uint8_t* out_key_length) {
   uint8_t material[25];
   uint8_t digest[16];
-  npdf_memcpy_bytes(material, file_key, file_key_length);
+  memcpy(material, file_key, file_key_length);
   material[file_key_length + 0] = (uint8_t)(object_number & 0xff);
   material[file_key_length + 1] = (uint8_t)((object_number >> 8) & 0xff);
   material[file_key_length + 2] = (uint8_t)((object_number >> 16) & 0xff);
@@ -759,7 +759,7 @@ static void compute_object_key_aesv2(
   if (*out_key_length > 16) {
     *out_key_length = 16;
   }
-  npdf_memcpy_bytes(out_key, digest, *out_key_length);
+  memcpy(out_key, digest, *out_key_length);
 }
 
 static uint8_t* encrypt_object_data_aesv2(
@@ -783,12 +783,12 @@ static uint8_t* encrypt_object_data_aesv2(
   pad = (uint8_t)(padded_size - plaintext_size);
   padded = (uint8_t*)malloc(padded_size);
   TEST_CHECK(padded != NULL);
-  npdf_memcpy_bytes(padded, plaintext, plaintext_size);
-  npdf_memset_bytes(padded + plaintext_size, pad, padded_size - plaintext_size);
+  memcpy(padded, plaintext, plaintext_size);
+  memset(padded + plaintext_size, pad, padded_size - plaintext_size);
 
   encrypted = (uint8_t*)malloc(16 + padded_size);
   TEST_CHECK(encrypted != NULL);
-  npdf_memcpy_bytes(encrypted, iv, 16);
+  memcpy(encrypted, iv, 16);
 
   compute_object_key_aesv2(
       file_key, file_key_length, object_number, generation, object_key, &object_key_length);
@@ -814,12 +814,12 @@ static uint8_t* encrypt_object_data_aes256(
 
   padded = (uint8_t*)malloc(padded_size);
   TEST_CHECK(padded != NULL);
-  npdf_memcpy_bytes(padded, plaintext, plaintext_size);
-  npdf_memset_bytes(padded + plaintext_size, pad, padded_size - plaintext_size);
+  memcpy(padded, plaintext, plaintext_size);
+  memset(padded + plaintext_size, pad, padded_size - plaintext_size);
 
   encrypted = (uint8_t*)malloc(16 + padded_size);
   TEST_CHECK(encrypted != NULL);
-  npdf_memcpy_bytes(encrypted, iv, 16);
+  memcpy(encrypted, iv, 16);
   nanopdf_aes256_set_key(&aes256, file_key);
   nanopdf_aes256_encrypt_cbc(&aes256, padded, encrypted + 16, padded_size, iv);
 
@@ -853,7 +853,7 @@ static char* encode_ascii85(const uint8_t* data, size_t size, size_t* out_size) 
       group[j] = (char)('!' + (value % 85u));
       value /= 85u;
     }
-    npdf_memcpy_bytes(encoded + length, group, 5);
+    memcpy(encoded + length, group, 5);
     length += 5;
     i += 4;
   }
@@ -870,7 +870,7 @@ static char* encode_ascii85(const uint8_t* data, size_t size, size_t* out_size) 
       group[j - 1] = (char)('!' + (value % 85u));
       value /= 85u;
     }
-    npdf_memcpy_bytes(encoded + length, group, remaining + 1);
+    memcpy(encoded + length, group, remaining + 1);
     length += remaining + 1;
   }
 
@@ -893,7 +893,7 @@ static uint8_t* encode_runlength(const uint8_t* data, size_t size, size_t* out_s
       chunk = 128;
     }
     encoded[length++] = (uint8_t)(chunk - 1);
-    npdf_memcpy_bytes(encoded + length, data + pos, chunk);
+    memcpy(encoded + length, data + pos, chunk);
     length += chunk;
     pos += chunk;
   }
@@ -1424,7 +1424,7 @@ static uint8_t* build_encrypted_text_pdf(
   TEST_CHECK(encoded_stream != NULL);
   encrypted_stream = (uint8_t*)malloc(encoded_size);
   TEST_CHECK(encrypted_stream != NULL);
-  npdf_memcpy_bytes(encrypted_stream, encoded_stream, encoded_size);
+  memcpy(encrypted_stream, encoded_stream, encoded_size);
   compute_object_key_rc4(file_key, file_key_length, 4, 0, object_key, &object_key_length);
   {
     nanopdf_rc4 rc4;
@@ -1570,7 +1570,7 @@ static uint8_t* build_encrypted_v4_crypt_filter_pdf(size_t* out_size) {
   TEST_CHECK(encoded_stream != NULL);
   encrypted_stream = (uint8_t*)malloc(encoded_size);
   TEST_CHECK(encrypted_stream != NULL);
-  npdf_memcpy_bytes(encrypted_stream, encoded_stream, encoded_size);
+  memcpy(encrypted_stream, encoded_stream, encoded_size);
   compute_object_key_rc4(file_key, file_key_length, 4, 0, stream_key, &stream_key_length);
   {
     nanopdf_rc4 rc4;
@@ -1578,7 +1578,7 @@ static uint8_t* build_encrypted_v4_crypt_filter_pdf(size_t* out_size) {
     nanopdf_rc4_crypt(&rc4, encrypted_stream, encoded_size);
   }
 
-  npdf_memcpy_bytes(title_bytes, title_plaintext, title_size);
+  memcpy(title_bytes, title_plaintext, title_size);
   compute_object_key_rc4(file_key, file_key_length, 6, 0, title_key, &title_key_length);
   {
     nanopdf_rc4 rc4;
@@ -1898,15 +1898,15 @@ static uint8_t* build_encrypted_v5_aes256_pdf(size_t* out_size) {
 
   {
     uint8_t buffer[127 + 8];
-    npdf_memcpy_bytes(buffer, "aes256user", 10);
-    npdf_memcpy_bytes(buffer + 10, user_val_salt, 8);
+    memcpy(buffer, "aes256user", 10);
+    memcpy(buffer + 10, user_val_salt, 8);
     nanopdf_sha256_hash(buffer, 18, u_hash);
-    npdf_memcpy_bytes(u_value, u_hash, 32);
-    npdf_memcpy_bytes(u_value + 32, user_val_salt, 8);
-    npdf_memcpy_bytes(u_value + 40, user_key_salt, 8);
+    memcpy(u_value, u_hash, 32);
+    memcpy(u_value + 32, user_val_salt, 8);
+    memcpy(u_value + 40, user_key_salt, 8);
 
-    npdf_memcpy_bytes(buffer, "aes256user", 10);
-    npdf_memcpy_bytes(buffer + 10, user_key_salt, 8);
+    memcpy(buffer, "aes256user", 10);
+    memcpy(buffer + 10, user_key_salt, 8);
     nanopdf_sha256_hash(buffer, 18, u_key_hash);
   }
 
@@ -1915,17 +1915,17 @@ static uint8_t* build_encrypted_v5_aes256_pdf(size_t* out_size) {
 
   {
     uint8_t buffer[127 + 8 + 48];
-    npdf_memcpy_bytes(buffer, "aes256owner", 11);
-    npdf_memcpy_bytes(buffer + 11, owner_val_salt, 8);
-    npdf_memcpy_bytes(buffer + 19, u_value, 48);
+    memcpy(buffer, "aes256owner", 11);
+    memcpy(buffer + 11, owner_val_salt, 8);
+    memcpy(buffer + 19, u_value, 48);
     nanopdf_sha256_hash(buffer, 67, o_hash);
-    npdf_memcpy_bytes(o_value, o_hash, 32);
-    npdf_memcpy_bytes(o_value + 32, owner_val_salt, 8);
-    npdf_memcpy_bytes(o_value + 40, owner_key_salt, 8);
+    memcpy(o_value, o_hash, 32);
+    memcpy(o_value + 32, owner_val_salt, 8);
+    memcpy(o_value + 40, owner_key_salt, 8);
 
-    npdf_memcpy_bytes(buffer, "aes256owner", 11);
-    npdf_memcpy_bytes(buffer + 11, owner_key_salt, 8);
-    npdf_memcpy_bytes(buffer + 19, u_value, 48);
+    memcpy(buffer, "aes256owner", 11);
+    memcpy(buffer + 11, owner_key_salt, 8);
+    memcpy(buffer + 19, u_value, 48);
     nanopdf_sha256_hash(buffer, 67, o_key_hash);
   }
 
@@ -2065,13 +2065,13 @@ static int compute_hash_r6_test(
   input = (uint8_t*)malloc(input_len ? input_len : 1);
   TEST_CHECK(input != NULL);
   if (password_len > 0) {
-    npdf_memcpy_bytes(input, password, password_len);
+    memcpy(input, password, password_len);
   }
   if (salt_len > 0) {
-    npdf_memcpy_bytes(input + password_len, salt, salt_len);
+    memcpy(input + password_len, salt, salt_len);
   }
   if (u_data_len > 0) {
-    npdf_memcpy_bytes(input + password_len + salt_len, u_data, u_data_len);
+    memcpy(input + password_len + salt_len, u_data, u_data_len);
   }
   nanopdf_sha256_hash(input, input_len, k);
   free(input);
@@ -2090,13 +2090,13 @@ static int compute_hash_r6_test(
     for (i = 0; i < 64; ++i) {
       uint8_t* dst = k1 + (size_t)i * single_len;
       if (password_len > 0) {
-        npdf_memcpy_bytes(dst, password, password_len);
+        memcpy(dst, password, password_len);
         dst += password_len;
       }
-      npdf_memcpy_bytes(dst, k, k_len);
+      memcpy(dst, k, k_len);
       dst += k_len;
       if (u_data_len > 0) {
-        npdf_memcpy_bytes(dst, u_data, u_data_len);
+        memcpy(dst, u_data, u_data_len);
       }
     }
     nanopdf_aes128_set_key(&aes128, k);
@@ -2124,7 +2124,7 @@ static int compute_hash_r6_test(
     free(k1);
   }
 
-  npdf_memcpy_bytes(out_hash, k, 32);
+  memcpy(out_hash, k, 32);
   return 1;
 }
 
@@ -2214,9 +2214,9 @@ static uint8_t* build_encrypted_v6_aes256_pdf(size_t* out_size) {
                  NULL,
                  0,
                  u_hash) == 1);
-  npdf_memcpy_bytes(u_value, u_hash, 32);
-  npdf_memcpy_bytes(u_value + 32, user_val_salt, 8);
-  npdf_memcpy_bytes(u_value + 40, user_key_salt, 8);
+  memcpy(u_value, u_hash, 32);
+  memcpy(u_value + 32, user_val_salt, 8);
+  memcpy(u_value + 40, user_key_salt, 8);
   TEST_CHECK(compute_hash_r6_test(
                  (const uint8_t*)user_password,
                  strlen(user_password),
@@ -2236,9 +2236,9 @@ static uint8_t* build_encrypted_v6_aes256_pdf(size_t* out_size) {
                  u_value,
                  48,
                  o_hash) == 1);
-  npdf_memcpy_bytes(o_value, o_hash, 32);
-  npdf_memcpy_bytes(o_value + 32, owner_val_salt, 8);
-  npdf_memcpy_bytes(o_value + 40, owner_key_salt, 8);
+  memcpy(o_value, o_hash, 32);
+  memcpy(o_value + 32, owner_val_salt, 8);
+  memcpy(o_value + 40, owner_key_salt, 8);
   TEST_CHECK(compute_hash_r6_test(
                  (const uint8_t*)owner_password,
                  strlen(owner_password),
@@ -2404,7 +2404,7 @@ static uint8_t* build_xref_stream_pdf(size_t* out_size) {
   size_t off5;
   size_t xref_off;
 
-  npdf_memset_bytes(xref_data, 0, sizeof(xref_data));
+  memset(xref_data, 0, sizeof(xref_data));
 
   TEST_CHECK(pdf != NULL);
   append_text(pdf, &length, header);
@@ -2490,7 +2490,7 @@ static uint8_t* build_object_stream_pdf(size_t* out_size) {
   size_t obj6_stream_len = 0;
 
   TEST_CHECK(pdf != NULL);
-  npdf_memset_bytes(xref_data, 0, sizeof(xref_data));
+  memset(xref_data, 0, sizeof(xref_data));
 
   snprintf(
       obj6_header,
@@ -3202,7 +3202,7 @@ static uint8_t* build_hybrid_xref_pdf(size_t* out_size) {
   size_t obj6_stream_len = 0;
 
   TEST_CHECK(pdf != NULL);
-  npdf_memset_bytes(xref_data, 0, sizeof(xref_data));
+  memset(xref_data, 0, sizeof(xref_data));
 
   snprintf(
       obj6_header,
@@ -5762,7 +5762,7 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(components == 3u);
   TEST_CHECK(bit_depth == 8u);
 
-  npdf_memcpy_bytes(codestream_origin, codestream, sizeof(codestream_origin));
+  memcpy(codestream_origin, codestream, sizeof(codestream_origin));
   codestream_origin[11] = 0x12;
   codestream_origin[15] = 0x09;
   codestream_origin[19] = 0x02;
@@ -5846,9 +5846,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(header.plt_markers[0].length_count == 2u);
   TEST_CHECK(header.plt_markers[0].lengths[0] == 1u);
   TEST_CHECK(header.plt_markers[0].lengths[1] == 256u);
-  npdf_memcpy_bytes(codestream_ppt_decode + ppt_decode_offset, codestream, 71u);
+  memcpy(codestream_ppt_decode + ppt_decode_offset, codestream, 71u);
   ppt_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_ppt_decode + ppt_decode_offset,
       tile_part_with_ppt_sod,
       sizeof(tile_part_with_ppt_sod));
@@ -5875,9 +5875,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_split_ppt_decode + split_ppt_decode_offset, codestream, 71u);
+  memcpy(codestream_split_ppt_decode + split_ppt_decode_offset, codestream, 71u);
   split_ppt_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_ppt_decode + split_ppt_decode_offset,
       tile_part_with_split_ppt_sod,
       sizeof(tile_part_with_split_ppt_sod));
@@ -5904,14 +5904,14 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_two_tile_part_decode + two_tile_part_decode_offset, codestream, 71u);
+  memcpy(codestream_two_tile_part_decode + two_tile_part_decode_offset, codestream, 71u);
   two_tile_part_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_two_tile_part_decode + two_tile_part_decode_offset,
       tile_part_packet_header_only,
       sizeof(tile_part_packet_header_only));
   two_tile_part_decode_offset += sizeof(tile_part_packet_header_only);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_two_tile_part_decode + two_tile_part_decode_offset,
       tile_part_packet_body_only,
       sizeof(tile_part_packet_body_only));
@@ -5938,15 +5938,15 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_two_tile_decode + two_tile_decode_offset, codestream, 71u);
+  memcpy(codestream_two_tile_decode + two_tile_decode_offset, codestream, 71u);
   codestream_two_tile_decode[11] = 0x20;
   two_tile_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_two_tile_decode + two_tile_decode_offset,
       tile0_with_packet,
       sizeof(tile0_with_packet));
   two_tile_decode_offset += sizeof(tile0_with_packet);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_two_tile_decode + two_tile_decode_offset,
       tile1_with_packet_eoc,
       sizeof(tile1_with_packet_eoc));
@@ -5973,15 +5973,15 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_tile_marker_scope_decode, codestream, 71u);
+  memcpy(codestream_tile_marker_scope_decode, codestream, 71u);
   codestream_tile_marker_scope_decode[11] = 0x20;
   tile_marker_scope_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_tile_marker_scope_decode + tile_marker_scope_decode_offset,
       tile_part_with_ppt_sod_no_eoc,
       sizeof(tile_part_with_ppt_sod_no_eoc));
   tile_marker_scope_decode_offset += sizeof(tile_part_with_ppt_sod_no_eoc);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_tile_marker_scope_decode + tile_marker_scope_decode_offset,
       tile1_with_packet_eoc,
       sizeof(tile1_with_packet_eoc));
@@ -6012,14 +6012,14 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_bad_component_cod_decode, codestream, 71u);
+  memcpy(codestream_bad_component_cod_decode, codestream, 71u);
   bad_component_cod_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_bad_component_cod_decode + bad_component_cod_decode_offset,
       bad_coc_marker,
       sizeof(bad_coc_marker));
   bad_component_cod_decode_offset += sizeof(bad_coc_marker);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_bad_component_cod_decode + bad_component_cod_decode_offset,
       tile_part_empty_packet_eoc,
       sizeof(tile_part_empty_packet_eoc));
@@ -6041,14 +6041,14 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_ppm_decode + ppm_decode_offset, codestream, 71u);
+  memcpy(codestream_ppm_decode + ppm_decode_offset, codestream, 71u);
   ppm_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_ppm_decode + ppm_decode_offset,
       ppm_packet_header_marker,
       sizeof(ppm_packet_header_marker));
   ppm_decode_offset += sizeof(ppm_packet_header_marker);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_ppm_decode + ppm_decode_offset,
       tile_part_with_eoc,
       sizeof(tile_part_with_eoc));
@@ -6075,14 +6075,14 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_real_ppm_decode + real_ppm_decode_offset, codestream, 71u);
+  memcpy(codestream_real_ppm_decode + real_ppm_decode_offset, codestream, 71u);
   real_ppm_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_real_ppm_decode + real_ppm_decode_offset,
       real_ppm_packet_header_marker,
       sizeof(real_ppm_packet_header_marker));
   real_ppm_decode_offset += sizeof(real_ppm_packet_header_marker);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_real_ppm_decode + real_ppm_decode_offset,
       tile_part_with_eoc,
       sizeof(tile_part_with_eoc));
@@ -6109,20 +6109,20 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_real_ppm_two_tile_decode, codestream, 71u);
+  memcpy(codestream_real_ppm_two_tile_decode, codestream, 71u);
   codestream_real_ppm_two_tile_decode[11] = 0x20;
   real_ppm_two_tile_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_real_ppm_two_tile_decode + real_ppm_two_tile_decode_offset,
       real_ppm_two_tile_packet_header_marker,
       sizeof(real_ppm_two_tile_packet_header_marker));
   real_ppm_two_tile_decode_offset += sizeof(real_ppm_two_tile_packet_header_marker);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_real_ppm_two_tile_decode + real_ppm_two_tile_decode_offset,
       tile0_body_only,
       sizeof(tile0_body_only));
   real_ppm_two_tile_decode_offset += sizeof(tile0_body_only);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_real_ppm_two_tile_decode + real_ppm_two_tile_decode_offset,
       tile1_body_only_eoc,
       sizeof(tile1_body_only_eoc));
@@ -6153,19 +6153,19 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_split_real_ppm_decode + split_real_ppm_decode_offset, codestream, 71u);
+  memcpy(codestream_split_real_ppm_decode + split_real_ppm_decode_offset, codestream, 71u);
   split_real_ppm_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_real_ppm_decode + split_real_ppm_decode_offset,
       real_ppm_packet_header_marker_index1,
       sizeof(real_ppm_packet_header_marker_index1));
   split_real_ppm_decode_offset += sizeof(real_ppm_packet_header_marker_index1);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_real_ppm_decode + split_real_ppm_decode_offset,
       real_ppm_packet_header_marker_index0,
       sizeof(real_ppm_packet_header_marker_index0));
   split_real_ppm_decode_offset += sizeof(real_ppm_packet_header_marker_index0);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_real_ppm_decode + split_real_ppm_decode_offset,
       tile_part_with_eoc,
       sizeof(tile_part_with_eoc));
@@ -6192,19 +6192,19 @@ static void test_nanopdf_c_jpx_c_header(void) {
   nanopdf_free(context, decoded_jpx);
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
-  npdf_memcpy_bytes(codestream_split_ppm_decode + split_ppm_decode_offset, codestream, 71u);
+  memcpy(codestream_split_ppm_decode + split_ppm_decode_offset, codestream, 71u);
   split_ppm_decode_offset += 71u;
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_ppm_decode + split_ppm_decode_offset,
       ppm_packet_header_marker_index1,
       sizeof(ppm_packet_header_marker_index1));
   split_ppm_decode_offset += sizeof(ppm_packet_header_marker_index1);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_ppm_decode + split_ppm_decode_offset,
       ppm_packet_header_marker_index0,
       sizeof(ppm_packet_header_marker_index0));
   split_ppm_decode_offset += sizeof(ppm_packet_header_marker_index0);
-  npdf_memcpy_bytes(
+  memcpy(
       codestream_split_ppm_decode + split_ppm_decode_offset,
       tile_part_with_eoc,
       sizeof(tile_part_with_eoc));
@@ -6232,15 +6232,15 @@ static void test_nanopdf_c_jpx_c_header(void) {
   decoded_jpx = NULL;
   decoded_jpx_size = 0u;
 
-  npdf_memcpy_bytes(jp2 + offset, "\x00\x00\x00\x0c" "jP  " "\x0d\x0a\x87\x0a", 12);
+  memcpy(jp2 + offset, "\x00\x00\x00\x0c" "jP  " "\x0d\x0a\x87\x0a", 12);
   offset += 12u;
   jp2[offset++] = 0x00;
   jp2[offset++] = 0x00;
   jp2[offset++] = 0x00;
   jp2[offset++] = (uint8_t)(8u + sizeof(codestream));
-  npdf_memcpy_bytes(jp2 + offset, "jp2c", 4);
+  memcpy(jp2 + offset, "jp2c", 4);
   offset += 4u;
-  npdf_memcpy_bytes(jp2 + offset, codestream, sizeof(codestream));
+  memcpy(jp2 + offset, codestream, sizeof(codestream));
   offset += sizeof(codestream);
   TEST_CHECK(offset == sizeof(jp2));
 
@@ -6267,15 +6267,15 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &tile_data_offset,
       &tile_data_size));
   TEST_CHECK(tile_data_offset == extracted_codestream_size);
-  npdf_memcpy_bytes(codestream_coc_qcc + coc_qcc_offset, codestream, 65u);
+  memcpy(codestream_coc_qcc + coc_qcc_offset, codestream, 65u);
   coc_qcc_offset += 65u;
-  npdf_memcpy_bytes(codestream_coc_qcc + coc_qcc_offset, coc_marker, sizeof(coc_marker));
+  memcpy(codestream_coc_qcc + coc_qcc_offset, coc_marker, sizeof(coc_marker));
   coc_qcc_offset += sizeof(coc_marker);
-  npdf_memcpy_bytes(codestream_coc_qcc + coc_qcc_offset, codestream + 65u, 6u);
+  memcpy(codestream_coc_qcc + coc_qcc_offset, codestream + 65u, 6u);
   coc_qcc_offset += 6u;
-  npdf_memcpy_bytes(codestream_coc_qcc + coc_qcc_offset, qcc_marker, sizeof(qcc_marker));
+  memcpy(codestream_coc_qcc + coc_qcc_offset, qcc_marker, sizeof(qcc_marker));
   coc_qcc_offset += sizeof(qcc_marker);
-  npdf_memcpy_bytes(codestream_coc_qcc + coc_qcc_offset, codestream + 71u, sizeof(codestream) - 71u);
+  memcpy(codestream_coc_qcc + coc_qcc_offset, codestream + 71u, sizeof(codestream) - 71u);
   coc_qcc_offset += sizeof(codestream) - 71u;
   TEST_CHECK(coc_qcc_offset == sizeof(codestream_coc_qcc));
   TEST_CHECK(nanopdf_jpx_parse_header(
@@ -6290,23 +6290,23 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(header.component_qcd[1].num_guard_bits == 1u);
   TEST_CHECK(header.component_qcd[1].step_size_count == 1u);
   TEST_CHECK(header.component_qcd[1].step_sizes[0].exponent == 6u);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, codestream, 71u);
+  memcpy(codestream_metadata + metadata_offset, codestream, 71u);
   metadata_offset += 71u;
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, rgn_marker, sizeof(rgn_marker));
+  memcpy(codestream_metadata + metadata_offset, rgn_marker, sizeof(rgn_marker));
   metadata_offset += sizeof(rgn_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, poc_marker, sizeof(poc_marker));
+  memcpy(codestream_metadata + metadata_offset, poc_marker, sizeof(poc_marker));
   metadata_offset += sizeof(poc_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, crg_marker, sizeof(crg_marker));
+  memcpy(codestream_metadata + metadata_offset, crg_marker, sizeof(crg_marker));
   metadata_offset += sizeof(crg_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, com_marker, sizeof(com_marker));
+  memcpy(codestream_metadata + metadata_offset, com_marker, sizeof(com_marker));
   metadata_offset += sizeof(com_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, tlm_marker, sizeof(tlm_marker));
+  memcpy(codestream_metadata + metadata_offset, tlm_marker, sizeof(tlm_marker));
   metadata_offset += sizeof(tlm_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, plm_marker, sizeof(plm_marker));
+  memcpy(codestream_metadata + metadata_offset, plm_marker, sizeof(plm_marker));
   metadata_offset += sizeof(plm_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, ppm_marker, sizeof(ppm_marker));
+  memcpy(codestream_metadata + metadata_offset, ppm_marker, sizeof(ppm_marker));
   metadata_offset += sizeof(ppm_marker);
-  npdf_memcpy_bytes(codestream_metadata + metadata_offset, codestream + 71u, sizeof(codestream) - 71u);
+  memcpy(codestream_metadata + metadata_offset, codestream + 71u, sizeof(codestream) - 71u);
   metadata_offset += sizeof(codestream) - 71u;
   TEST_CHECK(metadata_offset == sizeof(codestream_metadata));
   TEST_CHECK(nanopdf_jpx_parse_header(
@@ -6421,6 +6421,8 @@ static void test_nanopdf_c_jpx_c_header(void) {
   recon_components[2].height = 1;
   recon_components[2].coeffs = recon2;
   recon_components[2].coeff_count = 2u;
+  /* Samples are wavelet-domain (level-shifted) values: the output adds the
+   * T.800 G.1 DC level shift 2^(bitdepth-1) = 128 for 8-bit unsigned. */
   TEST_CHECK(nanopdf_jpx_reconstruct_pixels(
       context,
       &recon_header,
@@ -6430,12 +6432,12 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &reconstructed_size));
   TEST_CHECK(reconstructed_size == 6u);
   TEST_CHECK(reconstructed_pixels != NULL);
-  TEST_CHECK(reconstructed_pixels[0] == 10u);
-  TEST_CHECK(reconstructed_pixels[1] == 30u);
-  TEST_CHECK(reconstructed_pixels[2] == 50u);
-  TEST_CHECK(reconstructed_pixels[3] == 20u);
-  TEST_CHECK(reconstructed_pixels[4] == 40u);
-  TEST_CHECK(reconstructed_pixels[5] == 60u);
+  TEST_CHECK(reconstructed_pixels[0] == 138u);
+  TEST_CHECK(reconstructed_pixels[1] == 158u);
+  TEST_CHECK(reconstructed_pixels[2] == 178u);
+  TEST_CHECK(reconstructed_pixels[3] == 148u);
+  TEST_CHECK(reconstructed_pixels[4] == 168u);
+  TEST_CHECK(reconstructed_pixels[5] == 188u);
   nanopdf_free(context, reconstructed_pixels);
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
@@ -6451,12 +6453,12 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &reconstructed_pixels,
       &reconstructed_size));
   TEST_CHECK(reconstructed_size == 6u);
-  TEST_CHECK(reconstructed_pixels[0] == 10u);
-  TEST_CHECK(reconstructed_pixels[1] == 35u);
-  TEST_CHECK(reconstructed_pixels[2] == 50u);
-  TEST_CHECK(reconstructed_pixels[3] == 20u);
-  TEST_CHECK(reconstructed_pixels[4] == 35u);
-  TEST_CHECK(reconstructed_pixels[5] == 60u);
+  TEST_CHECK(reconstructed_pixels[0] == 138u);
+  TEST_CHECK(reconstructed_pixels[1] == 163u);
+  TEST_CHECK(reconstructed_pixels[2] == 178u);
+  TEST_CHECK(reconstructed_pixels[3] == 148u);
+  TEST_CHECK(reconstructed_pixels[4] == 163u);
+  TEST_CHECK(reconstructed_pixels[5] == 188u);
   nanopdf_free(context, reconstructed_pixels);
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
@@ -6498,12 +6500,12 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &reconstructed_pixels,
       &reconstructed_size));
   TEST_CHECK(reconstructed_size == 18u);
-  TEST_CHECK(reconstructed_pixels[0] == 1u);
-  TEST_CHECK(reconstructed_pixels[1] == 11u);
-  TEST_CHECK(reconstructed_pixels[2] == 21u);
-  TEST_CHECK(reconstructed_pixels[15] == 6u);
-  TEST_CHECK(reconstructed_pixels[16] == 16u);
-  TEST_CHECK(reconstructed_pixels[17] == 26u);
+  TEST_CHECK(reconstructed_pixels[0] == 129u);
+  TEST_CHECK(reconstructed_pixels[1] == 139u);
+  TEST_CHECK(reconstructed_pixels[2] == 149u);
+  TEST_CHECK(reconstructed_pixels[15] == 134u);
+  TEST_CHECK(reconstructed_pixels[16] == 144u);
+  TEST_CHECK(reconstructed_pixels[17] == 154u);
   nanopdf_free(context, reconstructed_pixels);
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
@@ -6545,10 +6547,10 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &reconstructed_pixels,
       &reconstructed_size));
   TEST_CHECK(reconstructed_size == 12u);
-  TEST_CHECK(reconstructed_pixels[0] == 70u);
-  TEST_CHECK(reconstructed_pixels[3] == 90u);
-  TEST_CHECK(reconstructed_pixels[6] == 90u);
-  TEST_CHECK(reconstructed_pixels[9] == 90u);
+  TEST_CHECK(reconstructed_pixels[0] == 198u);
+  TEST_CHECK(reconstructed_pixels[3] == 218u);
+  TEST_CHECK(reconstructed_pixels[6] == 218u);
+  TEST_CHECK(reconstructed_pixels[9] == 218u);
   nanopdf_free(context, reconstructed_pixels);
 
   codeblock.width = 1;
@@ -6764,20 +6766,23 @@ static void test_nanopdf_c_jpx_c_header(void) {
       header.cod.num_decomp_levels));
   TEST_CHECK(tile_component.coeffs[0] == 3);
   TEST_CHECK(tile_component.coeffs[1] == -2);
-  npdf_memset_bytes(&qcd_params, 0, sizeof(qcd_params));
+  memset(&qcd_params, 0, sizeof(qcd_params));
   qcd_step.exponent = 9;
   qcd_step.mantissa = 0;
   qcd_params.quant_style = 1;
   qcd_params.step_sizes = &qcd_step;
   qcd_params.step_size_count = 1u;
+  /* Inputs are tier-1 doubled-midpoint magnitudes; the output is fixed
+   * point with 8 fractional bits: LL, eps 9, 8-bit -> Delta = 2^(8-9), so
+   * x * (Delta / 2) * 2^8 = 64x. */
   nanopdf_jpx_dequantize_subband(
       &tile_component,
       &tile_component.res_levels[0].subbands[0],
       &qcd_params,
       8,
       header.cod.num_decomp_levels);
-  TEST_CHECK(tile_component.coeffs[0] == 6);
-  TEST_CHECK(tile_component.coeffs[1] == -4);
+  TEST_CHECK(tile_component.coeffs[0] == 192);
+  TEST_CHECK(tile_component.coeffs[1] == -128);
   tile_component.res_levels[0].subbands[0].codeblocks[0].coeffs = NULL;
   tile_component.res_levels[0].subbands[0].codeblocks[0].coeff_count = 0;
   nanopdf_jpx_tile_component_destroy(context, &tile_component);
@@ -6884,7 +6889,7 @@ static void test_nanopdf_c_crypto_vectors(void) {
   nanopdf_sha512_hash((const uint8_t*)"abc", 3, digest);
   TEST_CHECK(bytes_equal(digest, sha512_expected, sizeof(sha512_expected)));
 
-  npdf_memcpy_bytes(data, "Plaintext", 9);
+  memcpy(data, "Plaintext", 9);
   nanopdf_rc4_init(&rc4, rc4_key, sizeof(rc4_key));
   nanopdf_rc4_crypt(&rc4, data, 9);
   TEST_CHECK(bytes_equal(data, rc4_expected, sizeof(rc4_expected)));
@@ -8240,7 +8245,7 @@ static void test_nanopdf_c_incremental_writer(void) {
   nanopdf_text_markup_config markup_config;
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&markup_config, 0, sizeof(markup_config));
+  memset(&markup_config, 0, sizeof(markup_config));
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
   TEST_CHECK(nanopdf_writer_create(context, &writer) == NANOPDF_STATUS_OK);
   TEST_CHECK(nanopdf_writer_begin_page(writer, 160.0, 120.0, &page) ==
@@ -8318,7 +8323,7 @@ static void test_nanopdf_c_incremental_writer(void) {
              NANOPDF_STATUS_OK);
   TEST_CHECK(updated_pdf != NULL);
   TEST_CHECK(updated_pdf_size > initial_pdf_size);
-  TEST_CHECK(npdf_memcmp_bytes(updated_pdf, initial_pdf, initial_pdf_size) == 0);
+  TEST_CHECK(memcmp(updated_pdf, initial_pdf, initial_pdf_size) == 0);
   TEST_CHECK(buffer_contains_text(
       (const uint8_t*)updated_pdf, updated_pdf_size, "/Prev "));
   TEST_CHECK(buffer_contains_text(
@@ -8502,7 +8507,7 @@ static void test_nanopdf_c_writer_link_configs(void) {
              NANOPDF_STATUS_OK);
   TEST_CHECK(updated_pdf != NULL);
   TEST_CHECK(updated_pdf_size > initial_pdf_size);
-  TEST_CHECK(npdf_memcmp_bytes(updated_pdf, initial_pdf, initial_pdf_size) == 0);
+  TEST_CHECK(memcmp(updated_pdf, initial_pdf, initial_pdf_size) == 0);
   TEST_CHECK(buffer_contains_text(
       (const uint8_t*)updated_pdf, updated_pdf_size, "/Prev "));
   TEST_CHECK(buffer_count_text(
@@ -8802,9 +8807,9 @@ static void test_nanopdf_c_writer_page_labels(void) {
   int page_index;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&front_matter, 0, sizeof(front_matter));
-  npdf_memset_bytes(&appendix, 0, sizeof(appendix));
-  npdf_memset_bytes(&parsed_label, 0, sizeof(parsed_label));
+  memset(&front_matter, 0, sizeof(front_matter));
+  memset(&appendix, 0, sizeof(appendix));
+  memset(&parsed_label, 0, sizeof(parsed_label));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -8892,10 +8897,10 @@ static void test_nanopdf_c_writer_named_destinations(void) {
   int page_index;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&intro, 0, sizeof(intro));
-  npdf_memset_bytes(&appendix, 0, sizeof(appendix));
-  npdf_memset_bytes(&parsed_dest_0, 0, sizeof(parsed_dest_0));
-  npdf_memset_bytes(&parsed_dest_1, 0, sizeof(parsed_dest_1));
+  memset(&intro, 0, sizeof(intro));
+  memset(&appendix, 0, sizeof(appendix));
+  memset(&parsed_dest_0, 0, sizeof(parsed_dest_0));
+  memset(&parsed_dest_1, 0, sizeof(parsed_dest_1));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -8989,7 +8994,7 @@ static void test_nanopdf_c_writer_open_action(void) {
   nanopdf_context_options context_options;
   char* open_action = NULL;
 
-  npdf_memset_bytes(&intro, 0, sizeof(intro));
+  memset(&intro, 0, sizeof(intro));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -9112,8 +9117,8 @@ static void test_nanopdf_c_writer_viewer_preferences(void) {
   nanopdf_viewer_preferences parsed_preferences;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&preferences, 0, sizeof(preferences));
-  npdf_memset_bytes(&parsed_preferences, 0, sizeof(parsed_preferences));
+  memset(&preferences, 0, sizeof(preferences));
+  memset(&parsed_preferences, 0, sizeof(parsed_preferences));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -9294,8 +9299,8 @@ static void test_nanopdf_c_writer_output_intents(void) {
   nanopdf_output_intent parsed_output_intent;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&output_intent, 0, sizeof(output_intent));
-  npdf_memset_bytes(&parsed_output_intent, 0, sizeof(parsed_output_intent));
+  memset(&output_intent, 0, sizeof(output_intent));
+  memset(&parsed_output_intent, 0, sizeof(parsed_output_intent));
   nanopdf_default_context_options(&context_options);
 
   output_intent.subtype = "GTS_PDFA1";
@@ -9343,7 +9348,7 @@ static void test_nanopdf_c_writer_output_intents(void) {
   TEST_CHECK(parsed_output_intent.color_components == 3);
   TEST_CHECK(parsed_output_intent.dest_output_profile.size == sizeof(icc_profile) - 1);
   TEST_CHECK(parsed_output_intent.dest_output_profile.data != NULL);
-  TEST_CHECK(npdf_memcmp_bytes(
+  TEST_CHECK(memcmp(
                  parsed_output_intent.dest_output_profile.data,
                  icc_profile,
                  sizeof(icc_profile) - 1) == 0);
@@ -9376,8 +9381,8 @@ static void test_nanopdf_c_writer_mark_info(void) {
   nanopdf_mark_info parsed_mark_info;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&mark_info, 0, sizeof(mark_info));
-  npdf_memset_bytes(&parsed_mark_info, 0, sizeof(parsed_mark_info));
+  memset(&mark_info, 0, sizeof(mark_info));
+  memset(&parsed_mark_info, 0, sizeof(parsed_mark_info));
   nanopdf_default_context_options(&context_options);
   mark_info.marked = 1;
   mark_info.suspects = 0;
@@ -9445,9 +9450,9 @@ static void test_nanopdf_c_signature_writer(void) {
   const uint8_t signature_bytes[] = {0x01, 0x02, 0xa0, 0xff};
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&signature_config, 0, sizeof(signature_config));
-  npdf_memset_bytes(&timestamp_config, 0, sizeof(timestamp_config));
-  npdf_memset_bytes(&placeholder, 0, sizeof(placeholder));
+  memset(&signature_config, 0, sizeof(signature_config));
+  memset(&timestamp_config, 0, sizeof(timestamp_config));
+  memset(&placeholder, 0, sizeof(placeholder));
 
   signature_config.name = "Approval";
   signature_config.page_index = 0;
@@ -9593,8 +9598,8 @@ static void test_nanopdf_c_incremental_signature_writer(void) {
   const uint8_t signature_bytes[] = {0xde, 0xad, 0xbe, 0xef};
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&signature_config, 0, sizeof(signature_config));
-  npdf_memset_bytes(&placeholder, 0, sizeof(placeholder));
+  memset(&signature_config, 0, sizeof(signature_config));
+  memset(&placeholder, 0, sizeof(placeholder));
 
   signature_config.name = "IncrementalApproval";
   signature_config.page_index = 0;
@@ -9631,7 +9636,7 @@ static void test_nanopdf_c_incremental_signature_writer(void) {
              NANOPDF_STATUS_OK);
   TEST_CHECK(prepared_pdf != NULL);
   TEST_CHECK(prepared_pdf_size > initial_pdf_size);
-  TEST_CHECK(npdf_memcmp_bytes(prepared_pdf, initial_pdf, initial_pdf_size) == 0);
+  TEST_CHECK(memcmp(prepared_pdf, initial_pdf, initial_pdf_size) == 0);
   TEST_CHECK(buffer_contains_text(
       (const uint8_t*)prepared_pdf, prepared_pdf_size, "/Prev "));
   TEST_CHECK(buffer_contains_text(
@@ -9728,7 +9733,7 @@ static void test_nanopdf_c_signature_permissions_writer(void) {
   size_t prepared_pdf_size = 0;
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&signature_config, 0, sizeof(signature_config));
+  memset(&signature_config, 0, sizeof(signature_config));
 
   signature_config.name = "Certify";
   signature_config.page_index = 0;
@@ -9796,7 +9801,7 @@ static void test_nanopdf_c_writer_font_resources(void) {
   nanopdf_font_metrics_summary metrics;
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&metrics, 0, sizeof(metrics));
+  memset(&metrics, 0, sizeof(metrics));
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
   TEST_CHECK(nanopdf_writer_create(context, &writer) == NANOPDF_STATUS_OK);
 
@@ -9928,9 +9933,9 @@ static void test_nanopdf_c_writer_security_defaults(void) {
   nanopdf_encryption_algorithm algorithm = NANOPDF_ENCRYPTION_NONE;
 
   nanopdf_default_context_options(&context_options);
-  npdf_memset_bytes(&signature_config, 0xCD, sizeof(signature_config));
-  npdf_memset_bytes(&timestamp_config, 0xCD, sizeof(timestamp_config));
-  npdf_memset_bytes(&encryption_config, 0xCD, sizeof(encryption_config));
+  memset(&signature_config, 0xCD, sizeof(signature_config));
+  memset(&timestamp_config, 0xCD, sizeof(timestamp_config));
+  memset(&encryption_config, 0xCD, sizeof(encryption_config));
 
   nanopdf_default_signature_field_config(&signature_config);
   nanopdf_default_timestamp_config(&timestamp_config);
@@ -10046,7 +10051,7 @@ static uint8_t* create_writer_pdf_with_page_texts(
   copy = (uint8_t*)malloc(pdf_size);
   TEST_CHECK(copy != NULL);
   if (copy) {
-    npdf_memcpy_bytes(copy, pdf_data, pdf_size);
+    memcpy(copy, pdf_data, pdf_size);
   }
   if (out_size) {
     *out_size = pdf_size;
@@ -10513,8 +10518,8 @@ static void test_nanopdf_c_writer_document_id(void) {
   void* pdf_data = NULL;
   size_t pdf_size = 0;
 
-  npdf_memset_bytes(&id1_view, 0, sizeof(id1_view));
-  npdf_memset_bytes(&id2_view, 0, sizeof(id2_view));
+  memset(&id1_view, 0, sizeof(id1_view));
+  memset(&id2_view, 0, sizeof(id2_view));
   id1_view.data = id1_bytes;
   id1_view.size = sizeof(id1_bytes);
   id2_view.data = id2_bytes;
@@ -10568,8 +10573,8 @@ static void test_nanopdf_c_writer_generate_document_id(void) {
   void* pdf_data = NULL;
   size_t pdf_size = 0;
 
-  npdf_memset_bytes(&id1_view, 0, sizeof(id1_view));
-  npdf_memset_bytes(&id2_view, 0, sizeof(id2_view));
+  memset(&id1_view, 0, sizeof(id1_view));
+  memset(&id2_view, 0, sizeof(id2_view));
   id1_view.data = id1_bytes;
   id1_view.size = sizeof(id1_bytes);
   id2_view.data = id2_bytes;
@@ -10786,7 +10791,7 @@ static void test_nanopdf_c_writer_mask_image(void) {
   TEST_CHECK(png_data != NULL);
   TEST_CHECK(png_size > 0);
 
-  npdf_memset_bytes(&mask_config, 0, sizeof(mask_config));
+  memset(&mask_config, 0, sizeof(mask_config));
   mask_config.data.data = mask_bytes;
   mask_config.data.size = sizeof(mask_bytes);
   mask_config.width = 2u;
@@ -10872,7 +10877,7 @@ static void test_nanopdf_c_writer_encryption(void) {
 
     nanopdf_default_context_options(&context_options);
     nanopdf_default_parse_options(&parse_options);
-    npdf_memset_bytes(&encryption_config, 0, sizeof(encryption_config));
+    memset(&encryption_config, 0, sizeof(encryption_config));
 
     encryption_config.algorithm = algorithms[i];
     encryption_config.user_password = "user-secret";
@@ -10975,7 +10980,7 @@ static void test_nanopdf_c_annotation_readback(void) {
   nanopdf_status status = NANOPDF_STATUS_OK;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&annotation, 0, sizeof(annotation));
+  memset(&annotation, 0, sizeof(annotation));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -11041,7 +11046,7 @@ static void test_nanopdf_c_bookmark_readback(void) {
   nanopdf_status status = NANOPDF_STATUS_OK;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&bookmark, 0, sizeof(bookmark));
+  memset(&bookmark, 0, sizeof(bookmark));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);
@@ -11119,8 +11124,8 @@ static void test_nanopdf_c_attachment_readback(void) {
   nanopdf_context_options context_options;
   static const uint8_t k_memory_attachment[] = "attachment payload";
 
-  npdf_memset_bytes(&attachment_config, 0, sizeof(attachment_config));
-  npdf_memset_bytes(&attachment_info, 0, sizeof(attachment_info));
+  memset(&attachment_config, 0, sizeof(attachment_config));
+  memset(&attachment_info, 0, sizeof(attachment_info));
   nanopdf_default_context_options(&context_options);
 
   attachment_config.filename = "payload.txt";
@@ -11162,7 +11167,7 @@ static void test_nanopdf_c_attachment_readback(void) {
              NANOPDF_STATUS_OK);
   TEST_CHECK(attachment_data != NULL);
   TEST_CHECK(attachment_size == sizeof(k_memory_attachment) - 1);
-  TEST_CHECK(npdf_memcmp_bytes(attachment_data, k_memory_attachment, attachment_size) == 0);
+  TEST_CHECK(memcmp(attachment_data, k_memory_attachment, attachment_size) == 0);
 
   if (attachment_data) {
     nanopdf_free(context, attachment_data);
@@ -11199,8 +11204,8 @@ static void test_nanopdf_c_table_extraction(void) {
   nanopdf_table_cell_info cell_info;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&table_info, 0, sizeof(table_info));
-  npdf_memset_bytes(&cell_info, 0, sizeof(cell_info));
+  memset(&table_info, 0, sizeof(table_info));
+  memset(&cell_info, 0, sizeof(cell_info));
   nanopdf_default_context_options(&context_options);
   nanopdf_default_table_extraction_options(&options);
 
@@ -11307,8 +11312,8 @@ static void test_nanopdf_c_pdfa_validation(void) {
   nanopdf_pdfa_violation violation;
   nanopdf_context_options context_options;
 
-  npdf_memset_bytes(&summary, 0, sizeof(summary));
-  npdf_memset_bytes(&violation, 0, sizeof(violation));
+  memset(&summary, 0, sizeof(summary));
+  memset(&violation, 0, sizeof(violation));
   nanopdf_default_context_options(&context_options);
 
   TEST_CHECK(nanopdf_context_create(&context_options, &context) == NANOPDF_STATUS_OK);

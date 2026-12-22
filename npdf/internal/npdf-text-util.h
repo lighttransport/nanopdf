@@ -9,7 +9,7 @@ typedef struct {
   int failed;
 } npdf_buffer;
 __unsafe int npdf_buffer_append(npdf_buffer* b, const void *__sized_by(size) data, size_t size);
-int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable s);
+int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable _Noescape s);
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((format(printf, 2, 3)))
 #endif

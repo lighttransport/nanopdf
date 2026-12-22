@@ -81,21 +81,6 @@ static int npdf_op_eq(const char *_Nullable __null_terminated op, size_t len,
   return 1;
 }
 
-__unsafe static uint8_t *__bidi_indexable npdf_u8_view(
-    uint8_t *_Nullable _Owned p, size_t n) {
-  return NPDF_VIEW(uint8_t *, p, n ? n : 1);
-}
-
-__unsafe static void npdf_copy_cstr(char *_Nullable __null_terminated dst,
-                                    const char *_Nullable __null_terminated src,
-                                    size_t n) {
-  if (!dst) return;
-  char *__bidi_indexable d = NPDF_VIEW(char *, dst, n + 1);
-  const char *__bidi_indexable s = __null_terminated_to_indexable(src ? src : "");
-  if (n > 0) npdf_memcpy_bytes(d, s, n);
-  d[n] = '\0';
-}
-
 static const char *__null_terminated npdf_name_cstr(const npdf_value *v) {
   const char *n = npdf_value_name(v);
   return n ? n : "";
@@ -105,12 +90,16 @@ static const char *__null_terminated npdf_name_cstr(const npdf_value *v) {
 /* color space + bits -> RGB                                           */
 /* ------------------------------------------------------------------ */
 
+/* jpx_channels > 0: the data came from JPXDecode, which yields 8-bit samples
+ * with that many interleaved channels regardless of /BitsPerComponent; with
+ * no /ColorSpace the space follows from the channel count (PDF 7.4.9), and
+ * channels beyond the colour space (alpha) are skipped. */
 __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
                              const uint8_t *__counted_by(raw_size) raw, size_t raw_size,
-                             npdf_image *out) {
+                             int jpx_channels, npdf_image *out) {
   uint32_t width = out->width;
   uint32_t height = out->height;
-  int bits = out->bits_per_component;
+  int bits = jpx_channels > 0 ? 8 : out->bits_per_component;
 
   const npdf_value *cs_v = npdf_value_dict_get_const(image_dict, "ColorSpace");
   npdf_cs_kind cs = CS_DEVICE_RGB;
@@ -204,6 +193,21 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
     }
   }
 
+  if (!cs_v && jpx_channels > 0) {
+    if (jpx_channels >= 4) {
+      cs = CS_DEVICE_CMYK;
+      components = 4;
+    } else if (jpx_channels <= 2) {
+      cs = CS_DEVICE_GRAY;
+      components = 1;
+    } else {
+      cs = CS_DEVICE_RGB;
+      components = 3;
+    }
+  }
+  /* Bytes per pixel in the 8-bit data (JPX may carry extra channels). */
+  int stride = jpx_channels > components && !is_indexed ? jpx_channels : components;
+
   if (bits <= 0 || bits > 16) {
     free(palette_owned);
     return 0;
@@ -262,7 +266,7 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       rgb[i * 3 + 2] = b;
     }
   } else if (bits == 8) {
-    if (raw_size < samples * (size_t)components) {
+    if (raw_size < samples * (size_t)stride) {
       free(_Take(rgb_owner));
       free(palette_owned);
       return 0;
@@ -270,7 +274,7 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
     for (size_t i = 0; i < samples; ++i) {
       double c[4];
       for (int k = 0; k < components; ++k) {
-        double v = raw[i * (size_t)components + k];
+        double v = raw[i * (size_t)stride + k];
         c[k] = decode_lo[k] + v * (decode_hi[k] - decode_lo[k]) / 255.0;
       }
       uint8_t r, g, b;
@@ -291,13 +295,16 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       rgb[i * 3 + 2] = b;
     }
   } else if (bits == 1) {
-    if (raw_size < (samples + 7) / 8) {
+    /* PDF pads every sample row to a whole byte. */
+    size_t row_bytes = ((size_t)width + 7) / 8;
+    if (raw_size < row_bytes * (size_t)height) {
       free(_Take(rgb_owner));
       free(palette_owned);
       return 0;
     }
     for (size_t i = 0; i < samples; ++i) {
-      int bit = (raw[i / 8] >> (7 - (i % 8))) & 1;
+      size_t x = i % width, y = i / width;
+      int bit = (raw[y * row_bytes + x / 8] >> (7 - (x % 8))) & 1;
       double v = bit ? 1.0 : 0.0;
       double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
       uint8_t val = (uint8_t)(c0 * 255.0 + 0.5);
@@ -326,10 +333,13 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
       return 0;
     }
     int samples_per_byte = 8 / bits;
+    size_t row_bytes = ((size_t)width + (size_t)samples_per_byte - 1) /
+                       (size_t)samples_per_byte;
     for (size_t i = 0; i < samples; ++i) {
-      size_t byte = i / samples_per_byte;
+      size_t x = i % width, y = i / width;
+      size_t byte = y * row_bytes + x / (size_t)samples_per_byte;
       if (byte >= raw_size) break;
-      int shift = 8 - bits * ((int)(i % samples_per_byte) + 1);
+      int shift = 8 - bits * ((int)(x % (size_t)samples_per_byte) + 1);
       int sample = (raw[byte] >> shift) & ((1 << bits) - 1);
       double v = sample / (double)((1 << bits) - 1);
       double c0 = decode_lo[0] + v * (decode_hi[0] - decode_lo[0]);
@@ -388,10 +398,33 @@ static int npdf_image_decode(npdf_document *doc, const npdf_value *resolved,
     return 0;
   }
   npdf_decoded_stream dec;
-  npdf_document_decode_stream(doc, resolved, 0, 0, &dec);
+  int dec_w = 0, dec_h = 0, dec_channels = 0;
+  npdf_document_decode_stream_reduced_dct(doc, resolved, 0, 0, 1, &dec_w, &dec_h,
+                                          &dec_channels, &dec);
+  int jpx_channels = 0;
+  {
+    const npdf_value *filter = npdf_value_dict_get_const(dict, "Filter");
+    if (filter && filter->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(filter) > 0) {
+      filter = npdf_value_array_get_const(filter, npdf_value_array_length(filter) - 1);
+    }
+    if (filter && filter->kind == NPDF_VALUE_NAME && npdf_name_cstr(filter) &&
+        strcmp(npdf_name_cstr(filter), "JPXDecode") == 0 && dec_channels > 0) {
+      jpx_channels = dec_channels;
+      out->bits_per_component = 8;
+      if (!cs) {
+        const char *__null_terminated csn = "DeviceRGB";
+        if (dec_channels >= 4) {
+          csn = "DeviceCMYK";
+        } else if (dec_channels <= 2) {
+          csn = "DeviceGray";
+        }
+        snprintf(out->colorspace, sizeof(out->colorspace), "%s", csn);
+      }
+    }
+  }
   int ok = 0;
   if (dec.success && dec.size > 0 && dec.data) {
-    ok = npdf_image_to_rgb(doc, dict, dec.data, dec.size, out);
+    ok = npdf_image_to_rgb(doc, dict, dec.data, dec.size, jpx_channels, out);
   }
   npdf_decoded_stream_destroy(&dec);
   if (!ok) {
@@ -483,7 +516,9 @@ static void npdf_handle_xobject_draw(npdf_document *doc,
     return;
   }
   npdf_value xo;
+  npdf_value_init(&xo);
   if (!npdf_resolve_xobject(doc, resources, name, &xo)) {
+    npdf_value_destroy(&xo);
     return;
   }
   const npdf_value *dict = &xo;
@@ -513,10 +548,10 @@ static void npdf_handle_xobject_draw(npdf_document *doc,
       if (form_data != NULL) {
       const npdf_value *form_res = npdf_value_dict_get_const(dict, "Resources");
       if (form_res && form_res->kind == NPDF_VALUE_DICT) {
-        npdf_collect_content_images(doc, form_data, form_size, form_res, list,
+        npdf_collect_content_images(doc, npdf_bytes_view(form_data, form_size), form_size, form_res, list,
                                     depth + 1);
       } else {
-        npdf_collect_content_images(doc, form_data, form_size, resources, list,
+        npdf_collect_content_images(doc, npdf_bytes_view(form_data, form_size), form_size, resources, list,
                                     depth + 1);
       }
       }
@@ -538,8 +573,11 @@ static void npdf_collect_content_images(npdf_document *doc,
   npdf_parser_init(&p, content, content_size);
   char pending_xobj[64] = "";
   for (;;) {
-    npdf_content_token tok;
+    /* Zeroed so destroying after a failed npdf_content_next only ever frees
+     * NULL: on failure the tokenizer may set `kind` without the payload. */
+    npdf_content_token tok = {0};
     if (!npdf_content_next(&p, &tok)) {
+      npdf_content_token_destroy(&tok);
       break;
     }
     if (tok.kind == NPDF_CTOK_EOF) {
@@ -646,7 +684,7 @@ __unsafe int npdf_page_collect_images(npdf_document *doc, const npdf_value *page
       int got = npdf_xobject_stream_data(doc, contents, &data, &size);
       if (got) {
         if (data != NULL) {
-          npdf_collect_content_images(doc, data, size, resources, &list, 0);
+          npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
         }
       }
       free(data);
@@ -672,7 +710,7 @@ __unsafe int npdf_page_collect_images(npdf_document *doc, const npdf_value *page
           int got = npdf_xobject_stream_data(doc, &cs, &data, &size);
           if (got) {
             if (data != NULL) {
-              npdf_collect_content_images(doc, data, size, resources, &list, 0);
+              npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
             }
           }
           free(data);
@@ -689,7 +727,7 @@ __unsafe int npdf_page_collect_images(npdf_document *doc, const npdf_value *page
         int got = npdf_xobject_stream_data(doc, &ro.value, &data, &size);
         if (got) {
           if (data != NULL) {
-            npdf_collect_content_images(doc, data, size, resources, &list, 0);
+            npdf_collect_content_images(doc, npdf_bytes_view(data, size), size, resources, &list, 0);
           }
         }
         free(data);

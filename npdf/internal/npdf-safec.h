@@ -47,7 +47,7 @@
 #define __unsafe_forge_single(T, P) ((T)(P))
 #endif
 #ifndef __unsafe_forge_bidi_indexable
-#define __unsafe_forge_bidi_indexable(T, P, S) ((T)(P))
+#define __unsafe_forge_bidi_indexable(T, P, S) ((void)(S), (T)(P))
 #endif
 #ifndef __unsafe_forge_terminated_by
 #define __unsafe_forge_terminated_by(T, P, E) ((T)(P))
@@ -121,7 +121,9 @@
   ((T __bidi_indexable)__builtin_unsafe_forge_bidi_indexable( \
       (P), (size_t)(N) * sizeof(*((T)0))))
 #else
-#define NPDF_VIEW(T, P, N) ((T)(P))
+/* Plain C: no bounds, but still evaluate N so sizes computed only for the
+ * view are not reported unused. */
+#define NPDF_VIEW(T, P, N) ((void)(N), (T)(P))
 #endif
 #endif
 

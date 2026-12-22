@@ -56,7 +56,7 @@ __unsafe static uint32_t *__bidi_indexable npdf_ids(line *l) {
                                        l->count ? l->count : 1);
 }
 
-__unsafe static npdf_layout_span *__bidi_indexable npdf_spans(npdf_page_layout *p) {
+__unsafe static npdf_layout_span *__bidi_indexable npdf_spans(const npdf_page_layout *p) {
   return NPDF_VIEW(npdf_layout_span *, p->spans,
                                        p->span_count ? p->span_count : 1);
 }
@@ -128,7 +128,9 @@ __unsafe static int push_line(line *_Unchecked *lines, size_t *_Unchecked count,
   void* q = realloc(*lines, (*count + 1) * sizeof(**lines));
   if (!q) return 0;
   *lines = q;
-  line* l = &npdf_lines_view(lines, *count + 1)[(*count)++];
+  size_t idx = *count;
+  line* l = &npdf_lines_view(lines, idx + 1)[idx];
+  *count = idx + 1;
   npdf_memset_bytes(l, 0, sizeof(*l));
   l->box = empty_rect();
   l->ids = malloc(n * sizeof(*l->ids));
@@ -935,6 +937,8 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
                                       const npdf_rag_options* _Nullable options,
                                       npdf_page_layout* _Owned _Nullable *out) {
   __unsafe {
+  line *_Nullable lines_slot[1] = {NULL};
+  size_t nl_slot[1] = {0};
   if (!out) return 0;
   *out = NULL;
   npdf_rag_options eff;
@@ -949,8 +953,6 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
   if (!npdf_document_get_page(doc, index, &page)) return 0;
   npdf_text_page_data d = {0};
   npdf_page_layout* p = calloc(1, sizeof(*p));
-  line* lines_slot[1] = {NULL};
-  size_t nl_slot[1] = {0};
   sort_span* sort = NULL;
   int ok = 0;
   npdf_buffer raw = {0};
@@ -1053,11 +1055,17 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
   *out = p;
   p = NULL;
   ok = 1;
-done:
-  line *__bidi_indexable lv_done =
-      NPDF_VIEW(line *, lines, nl ? nl : 1);
-  for (size_t i = 0; i < nl; i++) free(lv_done[i].ids);
-  free(lines);
+done:;
+  /* Read the slots, not `lines`/`nl`: an early `goto done` jumps past their
+   * initialization, and the slots are set before the first goto. */
+  line *_Nullable _Unchecked lines_done = lines_slot[0];
+  size_t nl_done = nl_slot[0];
+  if (lines_done) {
+    line *__bidi_indexable lv_done =
+        NPDF_VIEW(line *, lines_done, nl_done ? nl_done : 1);
+    for (size_t i = 0; i < nl_done; i++) free(lv_done[i].ids);
+    free(lines_done);
+  }
   free(sort);
   npdf_page_layout_destroy(p);
   npdf_text_page_data_destroy(&d);

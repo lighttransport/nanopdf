@@ -128,6 +128,14 @@ char* _Nullable _Owned __null_terminated npdf_metadata_to_json(const npdf_metada
 char* _Nullable _Owned __null_terminated npdf_page_layout_to_json(const npdf_page_layout* page);
 char* _Nullable _Owned __null_terminated npdf_page_layout_to_markdown(const npdf_page_layout* page);
 char* _Nullable _Owned __null_terminated npdf_chunk_to_json(const npdf_chunk* chunk);
+/* One detected table (npdf_page_layout.tables) as CSV (RFC 4180, CRLF rows;
+ * a spanned cell's text in its top-left position), HTML (<th> for header
+ * rows, rowspan/colspan), JSON (the layout's table object) or Markdown
+ * (HTML table when cells are merged). Free with npdf_rag_free. */
+char* _Nullable _Owned __null_terminated npdf_table_to_csv(const npdf_table* table);
+char* _Nullable _Owned __null_terminated npdf_table_to_html(const npdf_table* table);
+char* _Nullable _Owned __null_terminated npdf_table_to_json(const npdf_table* table);
+char* _Nullable _Owned __null_terminated npdf_table_to_markdown(const npdf_table* table);
 void npdf_rag_free(void* allocation);
 #ifdef __cplusplus
 }

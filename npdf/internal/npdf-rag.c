@@ -13,22 +13,22 @@ __unsafe static npdf_outline_item *__bidi_indexable npdf_meta_outline_mut(
   return NPDF_VIEW(npdf_outline_item *, m->outline,
                                        m->outline_count ? m->outline_count : 1);
 }
+__unsafe static npdf_page_label *__bidi_indexable npdf_meta_labels_mut(npdf_metadata *m) {
+  return NPDF_VIEW(npdf_page_label *, m->page_labels,
+                   m->page_label_count ? m->page_label_count : 1);
+}
 __unsafe static const npdf_page_label *__bidi_indexable npdf_meta_labels(
     const npdf_metadata *m) {
   return NPDF_VIEW(npdf_page_label *, m->page_labels,
                                        m->page_label_count ? m->page_label_count : 1);
 }
 
-__unsafe static npdf_layout_span *__bidi_indexable npdf_rag_spans(npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_layout_span *, p->spans,
-                                       p->span_count ? p->span_count : 1);
-}
 __unsafe static const npdf_layout_span *__bidi_indexable npdf_rag_spans_const(
     const npdf_page_layout *p) {
   return NPDF_VIEW(const npdf_layout_span *, p->spans,
                                        p->span_count ? p->span_count : 1);
 }
-__unsafe static npdf_layout_block *__bidi_indexable npdf_rag_blocks(npdf_page_layout *p) {
+__unsafe static npdf_layout_block *__bidi_indexable npdf_rag_blocks(const npdf_page_layout *p) {
   return NPDF_VIEW(npdf_layout_block *, p->blocks,
                                        p->block_count ? p->block_count : 1);
 }
@@ -36,11 +36,6 @@ __unsafe static const npdf_layout_block *__bidi_indexable npdf_rag_blocks_const(
     const npdf_page_layout *p) {
   return NPDF_VIEW(const npdf_layout_block *, p->blocks,
                                        p->block_count ? p->block_count : 1);
-}
-__unsafe static uint32_t *__bidi_indexable npdf_rag_span_indices(
-    npdf_layout_block *v) {
-  return NPDF_VIEW(uint32_t *, v->span_indices,
-                                       v->span_count ? v->span_count : 1);
 }
 __unsafe static const uint32_t *__bidi_indexable npdf_rag_span_indices_const(
     const npdf_layout_block *v) {
@@ -53,7 +48,7 @@ __unsafe static const npdf_table *__bidi_indexable npdf_rag_tables_const(
   return NPDF_VIEW(const npdf_table *, p->tables,
                                        p->table_count ? p->table_count : 1);
 }
-__unsafe static npdf_table *__bidi_indexable npdf_rag_tables(npdf_page_layout *p) {
+__unsafe static npdf_table *__bidi_indexable npdf_rag_tables(const npdf_page_layout *p) {
   return NPDF_VIEW(npdf_table *, p->tables,
                                        p->table_count ? p->table_count : 1);
 }
@@ -62,7 +57,7 @@ __unsafe static const npdf_table_cell *__bidi_indexable npdf_rag_cells_const(
   return NPDF_VIEW(const npdf_table_cell *, t->cells,
                                        t->cell_count ? t->cell_count : 1);
 }
-__unsafe static npdf_table_cell *__bidi_indexable npdf_rag_cells(npdf_table *t) {
+__unsafe static npdf_table_cell *__bidi_indexable npdf_rag_cells(const npdf_table *t) {
   return NPDF_VIEW(npdf_table_cell *, t->cells,
                                        t->cell_count ? t->cell_count : 1);
 }
@@ -361,7 +356,7 @@ __unsafe int npdf_document_get_metadata(npdf_document* doc,
            m->producer && m->creation_date && m->modification_date;
   if (ok)
     for (size_t i = 0; i < m->outline_count; i++) {
-      if (!npdf_document_get_outline(doc, (uint32_t)i, &npdf_meta_outline(m)[i])) {
+      if (!npdf_document_get_outline(doc, (uint32_t)i, &npdf_meta_outline_mut(m)[i])) {
         ok = 0;
         break;
       }
@@ -384,7 +379,7 @@ __unsafe int npdf_document_get_metadata(npdf_document* doc,
   if (!m->page_labels) ok = 0;
   if (ok)
     for (size_t i = 0; i < m->page_label_count; i++)
-      if (!npdf_document_get_page_label(doc, (uint32_t)i, &npdf_meta_labels(m)[i])) {
+      if (!npdf_document_get_page_label(doc, (uint32_t)i, &npdf_meta_labels_mut(m)[i])) {
         ok = 0;
         break;
       }
@@ -413,11 +408,11 @@ __unsafe void npdf_metadata_destroy(npdf_metadata* _Owned m) {
   free(m->info_json);
   if (m->outline)
     for (size_t i = 0; i < m->outline_count; i++)
-      npdf_outline_item_destroy(&npdf_meta_outline(m)[i]);
+      npdf_outline_item_destroy(&npdf_meta_outline_mut(m)[i]);
   free(m->outline);
   if (m->page_labels)
     for (size_t i = 0; i < m->page_label_count; i++)
-      npdf_page_label_destroy(&npdf_meta_labels(m)[i]);
+      npdf_page_label_destroy(&npdf_meta_labels_mut(m)[i]);
   free(m->page_labels);
   free(m);
 }
@@ -622,6 +617,96 @@ static void table_markdown(npdf_buffer* b, const npdf_table* t) {
   if (merged) npdf_buffer_puts(b, "</table>\n");
   npdf_buffer_puts(b, "\n");
 }
+/* --- per-table export (parity with the C++ Table::to_csv/html/json/markdown) --- */
+
+/* RFC 4180 field: quoted when it holds a comma, quote or line break. */
+static void csv_field(npdf_buffer* b, const char *_Nullable __null_terminated s) {
+  if (!s) return;
+  const char *__bidi_indexable sv = __unsafe_null_terminated_to_indexable(s);
+  int quote = 0;
+  for (const char *__bidi_indexable p = sv; *p; p++)
+    if (*p == ',' || *p == '"' || *p == '\n' || *p == '\r') quote = 1;
+  if (!quote) {
+    npdf_buffer_puts(b, s);
+    return;
+  }
+  npdf_buffer_puts(b, "\"");
+  for (const char *__bidi_indexable p = sv; *p; p++) {
+    if (*p == '"') npdf_buffer_puts(b, "\"");
+    npdf_buffer_append(b, p, 1);
+  }
+  npdf_buffer_puts(b, "\"");
+}
+
+/* Cell whose top-left position is (row, column), or NULL. */
+static const npdf_table_cell *_Nullable table_cell_at(const npdf_table* t, uint32_t row,
+                                                      uint32_t column) {
+  for (size_t i = 0; i < t->cell_count; i++) {
+    const npdf_table_cell* c = &npdf_rag_cells_const(t)[i];
+    if (c->row == row && c->column == column && c->row_span && c->column_span) return c;
+  }
+  return NULL;
+}
+
+char* _Nullable _Owned __null_terminated npdf_table_to_csv(const npdf_table* t) {
+  if (!t) return NULL;
+  npdf_buffer b = {0};
+  for (uint32_t r = 0; r < t->rows; r++) {
+    for (uint32_t col = 0; col < t->columns; col++) {
+      if (col) npdf_buffer_puts(&b, ",");
+      /* A spanned cell's text goes in its top-left position only. */
+      const npdf_table_cell* c = table_cell_at(t, r, col);
+      if (c) csv_field(&b, c->text);
+    }
+    npdf_buffer_puts(&b, "\r\n");
+  }
+  if (b.failed || !b.data) npdf_buffer_puts(&b, "");
+  return npdf_buffer_take(&b);
+}
+
+char* _Nullable _Owned __null_terminated npdf_table_to_html(const npdf_table* t) {
+  if (!t) return NULL;
+  npdf_buffer b = {0};
+  npdf_buffer_puts(&b, "<table>\n");
+  if (t->caption && t->caption[0]) {
+    npdf_buffer_puts(&b, "<caption>");
+    escaped(&b, t->caption, 1);
+    npdf_buffer_puts(&b, "</caption>\n");
+  }
+  for (uint32_t r = 0; r < t->rows; r++) {
+    npdf_buffer_puts(&b, "<tr>");
+    const char *__null_terminated tag = "td";
+    if (r < t->header_rows) tag = "th";
+    for (size_t i = 0; i < t->cell_count; i++) {
+      const npdf_table_cell* c = &npdf_rag_cells_const(t)[i];
+      if (c->row != r || !c->row_span || !c->column_span) continue;
+      npdf_buffer_printf(&b, "<%s", tag);
+      if (c->row_span > 1) npdf_buffer_printf(&b, " rowspan=\"%u\"", c->row_span);
+      if (c->column_span > 1) npdf_buffer_printf(&b, " colspan=\"%u\"", c->column_span);
+      npdf_buffer_puts(&b, ">");
+      escaped(&b, c->text ? c->text : "", 1);
+      npdf_buffer_printf(&b, "</%s>", tag);
+    }
+    npdf_buffer_puts(&b, "</tr>\n");
+  }
+  npdf_buffer_puts(&b, "</table>\n");
+  return npdf_buffer_take(&b);
+}
+
+char* _Nullable _Owned __null_terminated npdf_table_to_json(const npdf_table* t) {
+  if (!t) return NULL;
+  npdf_buffer b = {0};
+  table_json(&b, t);
+  return npdf_buffer_take(&b);
+}
+
+char* _Nullable _Owned __null_terminated npdf_table_to_markdown(const npdf_table* t) {
+  if (!t) return NULL;
+  npdf_buffer b = {0};
+  table_markdown(&b, t);
+  return npdf_buffer_take(&b);
+}
+
 char* _Nullable _Owned __null_terminated npdf_page_layout_to_markdown(const npdf_page_layout* p) {
   if (!p) return NULL;
   npdf_buffer b = {0};
@@ -685,7 +770,7 @@ static char* _Nullable _Owned __null_terminated margin_key(const char* s) {
   }
   return npdf_buffer_take(&b);
 }
-__unsafe static char* _Nullable _Owned __null_terminated table_header(const npdf_table* t) {
+static char* _Nullable _Owned __null_terminated table_header(const npdf_table* t) {
   npdf_buffer b = {0};
   for (size_t i = 0; i < t->cell_count; i++) {
     const npdf_table_cell* c = &npdf_rag_cells(t)[i];
@@ -922,7 +1007,7 @@ __unsafe static int add_chunk(npdf_chunk* _Unchecked *out, size_t* count, const 
   c->id = npdf_buffer_take(&id);
   return c->id && c->document_id && c->section;
 }
-__unsafe static void row_text(npdf_buffer* b, const npdf_table* t, uint32_t row) {
+static void row_text(npdf_buffer* b, const npdf_table* t, uint32_t row) {
   for (size_t i = 0; i < t->cell_count; i++) {
     const npdf_table_cell* c = &npdf_rag_cells(t)[i];
     if (c->row != row || !c->row_span || !c->column_span) continue;

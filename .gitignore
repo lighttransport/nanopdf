@@ -49,6 +49,12 @@ Thumbs.db
 !data/standardencoding/*.pdf
 !tests/fixtures/signature_docmdp.pdf
 !tests/fixtures/visual/*.pdf
+!tests/fixtures/attachments/*.pdf
+!tests/fixtures/structure/*.pdf
+!tests/fixtures/forms/*.pdf
+!tests/fixtures/jbig2/*.pdf
+!tests/fixtures/jpx/*.pdf
+!fuzz/corpus/*/*.pdf
 canvas_output.*
 svg_output.*
 data/ccitt/

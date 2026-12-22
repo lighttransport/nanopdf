@@ -144,6 +144,27 @@ static void test_column_table_order(void) {
         CHECK(l && r && t && b && d && l < r && r < t && t < b && b < d);
         free(_Take(md));
       }
+      CHECK(page->table_count == 1);
+      if (page->table_count == 1) {
+        const npdf_table* t = &page->tables[0];
+        char* _Owned _Nullable csv = npdf_table_to_csv(t);
+        CHECK(csv && !strcmp(csv, "T,T\r\nT,T\r\n"));
+        if (csv) free(_Take(csv));
+        char* _Owned _Nullable html = npdf_table_to_html(t);
+        CHECK(html && !strncmp(html, "<table>\n", 7) &&
+              strstr(html, ">T</t") && strstr(html, "</tr>\n</table>\n"));
+        if (html) free(_Take(html));
+        char* _Owned _Nullable json = npdf_table_to_json(t);
+        CHECK(json && strstr(json, "\"rows\":2,\"columns\":2") &&
+              strstr(json, "\"cells\":["));
+        if (json) free(_Take(json));
+        char* _Owned _Nullable tmd = npdf_table_to_markdown(t);
+        CHECK(tmd && strstr(tmd, "| T | T |\n| --- | --- |\n"));
+        if (tmd) free(_Take(tmd));
+        char* _Owned _Nullable none = npdf_table_to_csv(NULL);
+        CHECK(!none);
+        if (none) free(_Take(none));
+      }
       npdf_page_layout_destroy(page);
     }
     npdf_document_close(doc);
@@ -152,9 +173,124 @@ static void test_column_table_order(void) {
 
   }
 }
+
+/* CSV quoting (RFC 4180) and HTML escaping through a real ruled table:
+ * cells hold `x,"y"`, `<b>`, `p` and `q`. */
+static char* _Nullable _Owned __null_terminated escape_fixture(size_t* size) {
+  npdf_buffer b = {0};
+  size_t off[11] = {0};
+  npdf_buffer_puts(&b, "%PDF-1.7\n");
+  object(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+  object(&b, off, 2,
+         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] "
+         "/Resources << /Font << /F1 4 0 R >> >> >>");
+  object(&b, off, 3, "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>");
+  object(&b, off, 4,
+         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+         "/Encoding /WinAnsiEncoding >>");
+  stream(&b, off, 5, "",
+         "20 140 m 280 140 l 280 180 l 20 180 l h S 150 140 m 150 180 l S 20 "
+         "160 m 280 160 l S\n"
+         "BT /F1 10 Tf 30 165 Td (x,\"y\") Tj 140 0 Td (<b>) Tj ET\n"
+         "BT /F1 10 Tf 30 145 Td (p) Tj 140 0 Td (q) Tj ET\n");
+  size_t xref = b.size;
+  npdf_buffer_puts(&b, "xref\n0 6\n0000000000 65535 f \n");
+  for (int i = 1; i <= 5; i++)
+    npdf_buffer_printf(&b, "%010zu 00000 n \n", off[i]);
+  npdf_buffer_printf(&b,
+                     "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                     xref);
+  *size = b.size;
+  return npdf_buffer_take(&b);
+}
+static void test_table_export_escaping(void) {
+  __unsafe {
+  size_t size = 0;
+  char* _Owned _Nullable bytes = escape_fixture(&size);
+  if (!bytes) { CHECK(0); return; }
+  npdf_document_out _doc_out = {0};
+  CHECK(npdf_document_open((const uint8_t *)__null_terminated_to_indexable(bytes), size,
+                           &_doc_out));
+  npdf_document* __single _Owned _Nullable doc = _Take(_doc_out.doc);
+  npdf_page_layout* __single _Owned _Nullable page = NULL;
+  if (doc) {
+    CHECK(npdf_document_extract_page_layout(doc, 0, NULL, &page));
+    if (page) {
+      CHECK(page->table_count == 1);
+      if (page->table_count == 1) {
+        char* _Owned _Nullable csv = npdf_table_to_csv(&page->tables[0]);
+        CHECK(csv && !strcmp(csv, "\"x,\"\"y\"\"\",<b>\r\np,q\r\n"));
+        if (csv) free(_Take(csv));
+        char* _Owned _Nullable html = npdf_table_to_html(&page->tables[0]);
+        CHECK(html && strstr(html, ">x,\"y\"</t") && strstr(html, ">&lt;b&gt;</t"));
+        CHECK(html && strstr(html, "<tr><th>x,\"y\"</th><th>&lt;b&gt;</th></tr>"));
+        if (html) free(_Take(html));
+      }
+      npdf_page_layout_destroy(page);
+    }
+    npdf_document_close(doc);
+  }
+  free(_Take(bytes));
+  }
+}
+/* Layout extraction on pages that build no text lines: a zero-size page
+ * bails out early (the cleanup must not touch the never-initialized line
+ * array), and a normal page with no text succeeds with no lines. */
+static void layout_case(const char* _Noescape __null_terminated media_box,
+                        const char* _Noescape __null_terminated content,
+                        int expect_ok) {
+  npdf_buffer b = {0};
+  size_t off[11] = {0};
+  npdf_buffer_puts(&b, "%PDF-1.7\n");
+  object(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+  object(&b, off, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+  npdf_buffer page = {0};
+  npdf_buffer_puts(&page, "<< /Type /Page /Parent 2 0 R /MediaBox ");
+  npdf_buffer_puts(&page, media_box);
+  npdf_buffer_puts(&page,
+                   " /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font "
+                   "/Subtype /Type1 /BaseFont /Helvetica >> >> >> >>");
+  char* _Owned _Nullable page_src = npdf_buffer_take(&page);
+  if (!page_src) {
+    CHECK(0);
+    char* _Owned _Nullable rest = npdf_buffer_take(&b);
+    if (rest) free(_Take(rest));
+    return;
+  }
+  object(&b, off, 3, page_src);
+  free(_Take(page_src));
+  stream(&b, off, 4, "", content);
+  size_t xref = b.size;
+  npdf_buffer_puts(&b, "xref\n0 5\n0000000000 65535 f \n");
+  for (int i = 1; i <= 4; i++) npdf_buffer_printf(&b, "%010zu 00000 n \n", off[i]);
+  npdf_buffer_printf(&b, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", xref);
+  size_t size = b.size;
+  char* _Owned _Nullable bytes = npdf_buffer_take(&b);
+  if (!bytes) { CHECK(0); return; }
+  npdf_document_out _doc_out = {0};
+  CHECK(npdf_document_open((const uint8_t *)__null_terminated_to_indexable(bytes), size,
+                           &_doc_out));
+  npdf_document* __single _Owned _Nullable doc = _Take(_doc_out.doc);
+  if (doc) {
+    npdf_page_layout* __single _Owned _Nullable layout = NULL;
+    int ok = npdf_document_extract_page_layout(doc, 0, NULL, &layout);
+    CHECK(!ok == !expect_ok);
+    CHECK(!layout == !expect_ok);
+    if (layout) npdf_page_layout_destroy(layout);
+    npdf_document_close(doc);
+  }
+  free(_Take(bytes));
+}
+static void test_layout_no_lines(void) {
+  layout_case("[0 0 0 0]", "BT /F1 12 Tf 10 10 Td (zero) Tj ET", 0);
+  layout_case("[0 0 200 200]", "", 1);
+  layout_case("[0 0 200 200]", "0 0 m 100 100 l S", 1);
+}
 int main(void) {
   __unsafe {
   test_column_table_order();
+  test_table_export_escaping();
+  test_layout_no_lines();
   size_t n = 0;
   char* _Owned _Nullable bytes = fixture(&n, 0);
   npdf_document_out _doc_out = {0};

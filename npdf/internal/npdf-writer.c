@@ -25,7 +25,19 @@ typedef struct {
   size_t content_len;
 } npdf_writer_page;
 
+/* An object written verbatim into the incremental update: a new object
+ * (npdf_writer_add_object) or a replacement (npdf_writer_replace_object). */
+typedef struct {
+  uint32_t num;
+  uint16_t gen;
+  uint8_t *_Nullable _Owned body; /* bytes between "N G obj" and "endobj" */
+  size_t body_len;
+} npdf_writer_object;
+
 struct npdf_writer {
+  npdf_writer_object *_Nullable _Owned _Unchecked objects;
+  size_t object_count;
+  size_t object_cap;
   uint8_t *_Nullable _Owned data;
   size_t size;
   size_t cap;
@@ -61,6 +73,12 @@ struct npdf_writer {
 
 __unsafe static uint8_t *__bidi_indexable npdf_w_data(npdf_writer *w) {
   return NPDF_VIEW(uint8_t *, w->data, w->cap ? w->cap : 1);
+}
+__unsafe static const uint8_t *__bidi_indexable npdf_w_existing(npdf_writer *w) {
+  return NPDF_VIEW(const uint8_t *, w->existing_pdf, w->existing_size);
+}
+__unsafe static npdf_writer_object *__bidi_indexable npdf_w_objects(npdf_writer *w) {
+  return NPDF_VIEW(npdf_writer_object *, w->objects, w->object_cap ? w->object_cap : 1);
 }
 __unsafe static npdf_writer_page *__bidi_indexable npdf_w_pages(npdf_writer *w) {
   return NPDF_VIEW(npdf_writer_page *, w->pages, w->page_cap ? w->page_cap : 1);
@@ -140,7 +158,68 @@ __unsafe void npdf_writer_destroy(npdf_writer *_Owned w) {
   free(w->existing_pdf);
   free(w->existing_kids);
   free(w->existing_kids_gen);
+  for (size_t i = 0; i < w->object_count; ++i) free(npdf_w_objects(w)[i].body);
+  free(w->objects);
   free(w);
+}
+
+/* Store (or overwrite) the body of object `num`. */
+__unsafe static int w_put_object(npdf_writer *w, uint32_t num, uint16_t gen,
+                                 const uint8_t *__counted_by(len) body, size_t len) {
+  uint8_t *copy = (uint8_t *)malloc(len ? len : 1);
+  if (!copy) return 0;
+  if (len) npdf_memcpy_bytes(copy, body, len);
+  for (size_t i = 0; i < w->object_count; ++i) {
+    npdf_writer_object *o = &npdf_w_objects(w)[i];
+    if (o->num == num) {
+      free(o->body);
+      o->body = copy;
+      o->body_len = len;
+      o->gen = gen;
+      return 1;
+    }
+  }
+  if (w->object_count >= w->object_cap) {
+    size_t nc = w->object_cap ? w->object_cap * 2 : 8;
+    npdf_writer_object *tmp =
+        (npdf_writer_object *)realloc(w->objects, nc * sizeof(npdf_writer_object));
+    if (!tmp) {
+      free(copy);
+      return 0;
+    }
+    w->objects = tmp;
+    w->object_cap = nc;
+  }
+  npdf_writer_object *o = &npdf_w_objects(w)[w->object_count++];
+  o->num = num;
+  o->gen = gen;
+  o->body = copy;
+  o->body_len = len;
+  return 1;
+}
+
+uint32_t npdf_writer_add_object(npdf_writer *w,
+                                         const uint8_t *__counted_by(len) body, size_t len) {
+  if (!w || !w->has_existing || w->next_obj_id == 0 || w->next_obj_id >= 0x7FFFFFFFu) return 0;
+  uint32_t num = w->next_obj_id;
+  if (!w_put_object(w, num, 0, body, len)) return 0;
+  w->next_obj_id++;
+  return num;
+}
+
+int npdf_writer_replace_object(npdf_writer *w, uint32_t num, uint16_t gen,
+                                        const uint8_t *__counted_by(len) body, size_t len) {
+  if (!w || !w->has_existing || num == 0 || num >= w->next_obj_id) return 0;
+  return w_put_object(w, num, gen, body, len);
+}
+
+const uint8_t *_Nullable __counted_by_or_null(*size) npdf_writer_existing_data(npdf_writer *w,
+                                                                      size_t *size) {
+  *size = 0;
+  if (!w || !w->has_existing) return NULL;
+  const uint8_t *__bidi_indexable r = npdf_w_existing(w);
+  *size = w->existing_size;
+  return r;
 }
 
 
@@ -687,6 +766,25 @@ __unsafe int npdf_writer_load_existing(npdf_writer *w,
   return 1;
 }
 
+int npdf_writer_current_bytes(npdf_writer *w, uint8_t *_Owned _Nullable *out,
+                              size_t *out_size) {
+  if (*out) free(_Take(*out));
+  *out_size = 0;
+  if (!w || !w->has_existing) return 0;
+  if (w->page_count > 0 || w->object_count > 0)
+    return npdf_writer_write_incremental(w, out, out_size);
+  size_t size = w->existing_size;
+  if (size == 0) return 0;
+  const uint8_t *__bidi_indexable src = npdf_w_existing(w);
+  uint8_t *_Owned _Nullable copy = malloc(size);
+  if (!copy) return 0;
+  npdf_memcpy_bytes(copy, src, size);
+  if (*out) free(_Take(*out));
+  *out = copy;
+  *out_size = size;
+  return 1;
+}
+
 __unsafe static void w_write_hex_id(npdf_writer *w,
                                   const uint8_t *__counted_by(len) id, size_t len) {
   static const char *hex = "0123456789ABCDEF";
@@ -703,7 +801,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
                                   size_t *out_size) {
   *out_data = NULL;
   *out_size = 0;
-  if (!w || !w->has_existing || w->page_count == 0) return 0;
+  if (!w || !w->has_existing || (w->page_count == 0 && w->object_count == 0)) return 0;
 
   size_t P = w->page_count;
   size_t F = w->font_count;
@@ -713,7 +811,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
       !npdf_size_add(new_page_objs, new_font_objs, &new_total)) {
     return 0;
   }
-  if (new_total == 0 || new_total > UINT32_MAX - w->next_obj_id) return 0;
+  if (new_total > UINT32_MAX - w->next_obj_id) return 0;
 
   size_t ubytes, sbytes, pbytes;
   if (!npdf_size_mul(new_total, sizeof(uint32_t), &ubytes) ||
@@ -721,9 +819,23 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
       !npdf_size_mul(P, sizeof(uint32_t), &pbytes)) {
     return 0;
   }
-  uint32_t *new_objs = (uint32_t *)malloc(ubytes);
-  size_t *offsets = (size_t *)malloc(sbytes);
-  uint32_t *page_objs = (uint32_t *)malloc(pbytes);
+  uint32_t *new_objs = (uint32_t *)malloc(ubytes ? ubytes : 1);
+  size_t *offsets = (size_t *)malloc(sbytes ? sbytes : 1);
+  uint32_t *page_objs = (uint32_t *)malloc(pbytes ? pbytes : 1);
+  size_t obytes = 0;
+  if (!npdf_size_mul(w->object_count ? w->object_count : 1, sizeof(size_t), &obytes)) {
+    free(new_objs);
+    free(offsets);
+    free(page_objs);
+    return 0;
+  }
+  size_t *obj_offsets = (size_t *)malloc(obytes);
+  if (!obj_offsets) {
+    free(new_objs);
+    free(offsets);
+    free(page_objs);
+    return 0;
+  }
   if (!new_objs || !offsets || !page_objs) {
     free(new_objs);
     free(offsets);
@@ -802,27 +914,48 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     obj_idx += 2;
   }
 
+  /* Objects added or replaced through the object API. */
+  for (size_t i = 0; i < w->object_count; ++i) {
+    const npdf_writer_object *o = &npdf_w_objects(w)[i];
+    obj_offsets[i] = base + w->size;
+    w_printf(w, "%u %u obj\n", o->num, (unsigned)o->gen);
+    if (o->body_len) w_bytes(w, o->body, o->body_len);
+    w_bytes(w, "\nendobj\n", 8);
+  }
+
   /* Re-emit the Pages node with combined kids (existing + new). */
   size_t body_start = 0;
   size_t pages_offset = base + w->size;
-  size_t total_kids = w->existing_kids_count + P;
-  w_printf(w, "%u 0 obj\n<< /Type /Pages /Kids [", w->existing_pages_obj);
-  for (size_t i = 0; i < w->existing_kids_count; ++i) {
-    w_printf(w, "%u %u R ", npdf_w_kids(w)[i], npdf_w_kids_gen(w)[i]);
+  if (P > 0) {
+    size_t total_kids = w->existing_kids_count + P;
+    w_printf(w, "%u 0 obj\n<< /Type /Pages /Kids [", w->existing_pages_obj);
+    for (size_t i = 0; i < w->existing_kids_count; ++i) {
+      w_printf(w, "%u %u R ", npdf_w_kids(w)[i], npdf_w_kids_gen(w)[i]);
+    }
+    for (size_t i = 0; i < P; ++i) {
+      w_printf(w, "%u 0 R ", page_objs[i]);
+    }
+    w_printf(w, "] /Count %zu >>\nendobj\n", total_kids);
   }
-  for (size_t i = 0; i < P; ++i) {
-    w_printf(w, "%u 0 R ", page_objs[i]);
-  }
-  w_printf(w, "] /Count %zu >>\nendobj\n", total_kids);
 
-  /* Build the update body: xref subsections for the redefined Pages object
-   * and for the brand-new objects, then a trailer carrying /Prev + /ID. */
+  /* Build the update body: xref subsections for the redefined Pages object,
+   * each object-API object, and the brand-new page/font objects, then a
+   * trailer carrying /Prev + /ID. */
   size_t xref_offset = base + w->size;
-  w_printf(w, "xref\n%u 1\n", w->existing_pages_obj);
-  w_printf(w, "%010zu 00000 n \n", pages_offset);
-  w_printf(w, "%u %zu\n", w->next_obj_id, new_total);
-  for (size_t i = 0; i < new_total; ++i) {
-    w_printf(w, "%010zu 00000 n \n", offsets[i]);
+  w_printf(w, "xref\n");
+  if (P > 0) {
+    w_printf(w, "%u 1\n", w->existing_pages_obj);
+    w_printf(w, "%010zu 00000 n \n", pages_offset);
+  }
+  for (size_t i = 0; i < w->object_count; ++i) {
+    const npdf_writer_object *o = &npdf_w_objects(w)[i];
+    w_printf(w, "%u 1\n%010zu %05u n \n", o->num, obj_offsets[i], (unsigned)o->gen);
+  }
+  if (new_total > 0) {
+    w_printf(w, "%u %zu\n", w->next_obj_id, new_total);
+    for (size_t i = 0; i < new_total; ++i) {
+      w_printf(w, "%010zu 00000 n \n", offsets[i]);
+    }
   }
   uint32_t new_size = w->next_obj_id + (uint32_t)new_total;
   w_printf(w, "trailer\n<< /Size %u /Root %u %u R", new_size,
@@ -844,6 +977,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     free(new_objs);
     free(offsets);
     free(page_objs);
+    free(obj_offsets);
     return 0;
   }
   npdf_memcpy_bytes(out, w->existing_pdf, w->existing_size);
@@ -852,6 +986,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
   free(new_objs);
   free(offsets);
   free(page_objs);
+  free(obj_offsets);
   *out_data = out;
   *out_size = total;
   return 1;

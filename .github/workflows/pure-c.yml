@@ -1,0 +1,107 @@
+name: Pure C (nanopdf-c)
+
+# Keeps the pure-C library (npdf/) green in its three configurations:
+#   - plain C11 build + tests
+#   - Safe-C build (safecc): 0 errors, 0 warnings, tests run with runtime checks
+#   - libFuzzer smoke run of every harness
+on:
+  push:
+    branches: [main]
+    paths: ['npdf/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+  pull_request:
+    paths: ['npdf/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+  workflow_dispatch:
+
+jobs:
+  c11:
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja and poppler (visual-gate references)
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends ninja-build poppler-utils
+      - name: Configure
+        run: cmake -S . -B build-pure -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build-pure
+      - name: Test
+        run: ctest --test-dir build-pure --output-on-failure
+
+  safe-c:
+    # The Safe C toolchain is not on a package index: set the repository
+    # variable SAFE_C_TOOLCHAIN_URL to a safe-c-linux-x86_64.tar.gz (0.5.25).
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+      SAFE_C_TOOLCHAIN_URL: ${{ vars.SAFE_C_TOOLCHAIN_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip without toolchain
+        if: env.SAFE_C_TOOLCHAIN_URL == ''
+        run: echo "::notice::SAFE_C_TOOLCHAIN_URL is not set; skipping the Safe-C build."
+      - name: Install Ninja and Safe C
+        if: env.SAFE_C_TOOLCHAIN_URL != ''
+        run: |
+          sudo apt-get update && sudo apt-get install --no-install-recommends ninja-build poppler-utils
+          mkdir -p "$RUNNER_TEMP/safe-c"
+          curl -fsSL "$SAFE_C_TOOLCHAIN_URL" | tar -xz -C "$RUNNER_TEMP/safe-c"
+          "$RUNNER_TEMP/safe-c/safe-c-linux-x86_64/bin/safecc" --version
+      - name: Configure
+        if: env.SAFE_C_TOOLCHAIN_URL != ''
+        run: |
+          cmake -S . -B build-safe-c -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_TESTS=ON \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/safe-c.cmake \
+            -DNANOPDF_SAFE_C_TOOLCHAIN="$RUNNER_TEMP/safe-c/safe-c-linux-x86_64" \
+            -DNPDF_HOST_C_COMPILER=/usr/bin/cc
+      - name: Build (no safecc warnings allowed)
+        if: env.SAFE_C_TOOLCHAIN_URL != ''
+        run: |
+          cmake --build build-safe-c 2>&1 | tee build.log
+          if grep -E "(warning|error):" build.log; then
+            echo "::error::Safe-C build produced diagnostics"; exit 1
+          fi
+      - name: Test
+        if: env.SAFE_C_TOOLCHAIN_URL != ''
+        run: ctest --test-dir build-safe-c --output-on-failure
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends ninja-build clang
+      - name: Build fuzzers
+        run: |
+          cmake -S . -B build-fuzz -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_TESTS=OFF \
+            -DNANOPDF_BUILD_FUZZERS=ON
+          cmake --build build-fuzz --target npdf-fuzzers
+      - name: Fuzz 60 s per harness
+        run: |
+          mkdir -p corpus/document corpus/jbig2 corpus/jpx corpus/jpeg artifacts
+          cp data/*.pdf tests/fixtures/visual/*.pdf tests/fixtures/jpx/*.pdf \
+            fuzz/corpus/document/* corpus/document/
+          cp fuzz/corpus/jbig2/* corpus/jbig2/
+          cp fuzz/corpus/jpx/* corpus/jpx/
+          cp fuzz/corpus/jpeg/* corpus/jpeg/
+          for h in document render; do
+            ./build-fuzz/npdf_fuzz_$h corpus/document -max_total_time=60 -timeout=10 \
+              -rss_limit_mb=4096 -max_len=1048576 -artifact_prefix=artifacts/$h-
+          done
+          ./build-fuzz/npdf_fuzz_jbig2 corpus/jbig2 -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -artifact_prefix=artifacts/jbig2-
+          ./build-fuzz/npdf_fuzz_jpx corpus/jpx -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -max_len=65536 -artifact_prefix=artifacts/jpx-
+          ./build-fuzz/npdf_fuzz_jpeg corpus/jpeg -max_total_time=60 -timeout=10 \
+            -rss_limit_mb=4096 -max_len=16384 -artifact_prefix=artifacts/jpeg-
+      - name: Upload findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: artifacts/
+          if-no-files-found: ignore

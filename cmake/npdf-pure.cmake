@@ -22,6 +22,11 @@ function(npdf_configure_c target)
     PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/src/third_party)
   if(NOT MSVC)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    if(NPDF_IS_SAFE_C)
+      # Safe-C keywords (_Owned, _Nullable, [[...]] annotations) are reported as
+      # dialect extensions under -Wpedantic; that is noise, not a safety signal.
+      target_compile_options(${target} PRIVATE -Wno-c23-extensions -Wno-nullability-extension)
+    endif()
     target_link_libraries(${target} PUBLIC m)
     if(NOT EMSCRIPTEN AND NOT NPDF_IS_SAFE_C)
       find_package(OpenMP QUIET)
@@ -138,12 +143,103 @@ else()
   install(FILES npdf/npdf.h npdf/npdf-rag.h DESTINATION include/nanopdf)
   install(DIRECTORY npdf/internal/ DESTINATION include/nanopdf/internal FILES_MATCHING PATTERN "*.h")
   if(NANOPDF_BUILD_TESTS)
-    foreach(test IN ITEMS core vertical_text render text_render color_function writer)
+    foreach(test IN ITEMS core vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write flate)
       add_executable(nanopdf_c11_${test} tests/c/test_nanopdf_${test}.c)
       target_link_libraries(nanopdf_c11_${test} PRIVATE nanopdf-c)
       target_include_directories(nanopdf_c11_${test} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal ${PROJECT_SOURCE_DIR}/src/third_party)
       add_test(NAME nanopdf_c11_${test} COMMAND nanopdf_c11_${test})
       set_tests_properties(nanopdf_c11_${test} PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    endforeach()
+    # Signing test: the CMS side (ncrypto CMS/RSA/X.509 + a test helper) is
+    # test-only code built with the host compiler, like vendored sources.
+    set(_npdf_sign_helper_srcs tests/c/sign_cms_helper.c ncrypto/src/nc_cms.c
+      ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
+      ncrypto/src/nc_x509.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+    if(NPDF_IS_SAFE_C)
+      set(_npdf_sign_helper_objs "")
+      foreach(_src ${_npdf_sign_helper_srcs})
+        get_filename_component(_name ${_src} NAME_WE)
+        set(_abs ${PROJECT_SOURCE_DIR}/${_src})
+        set(_obj ${CMAKE_CURRENT_BINARY_DIR}/npdf_sign_helper_${_name}.o)
+        add_custom_command(OUTPUT ${_obj}
+          COMMAND ${NPDF_HOST_C_COMPILER} -O2 -fPIC -std=c11
+            -I${PROJECT_SOURCE_DIR}/ncrypto/include -I${PROJECT_SOURCE_DIR}/tests/c
+            -c ${_abs} -o ${_obj}
+          DEPENDS ${_abs}
+          COMMENT "Host-CC (sign test helper) ${_src}"
+          VERBATIM)
+        list(APPEND _npdf_sign_helper_objs ${_obj})
+      endforeach()
+      add_library(npdf-sign-test-helper STATIC ${_npdf_sign_helper_objs})
+      set_target_properties(npdf-sign-test-helper PROPERTIES LINKER_LANGUAGE C)
+    else()
+      add_library(npdf-sign-test-helper STATIC ${_npdf_sign_helper_srcs})
+      target_include_directories(npdf-sign-test-helper PRIVATE
+        ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/tests/c)
+    endif()
+    add_executable(nanopdf_c11_sign tests/c/test_nanopdf_sign.c)
+    target_link_libraries(nanopdf_c11_sign PRIVATE npdf-sign-test-helper nanopdf-c)
+    target_include_directories(nanopdf_c11_sign PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/src/third_party ${PROJECT_SOURCE_DIR}/tests/c)
+    add_test(NAME nanopdf_c11_sign COMMAND nanopdf_c11_sign)
+    set_tests_properties(nanopdf_c11_sign PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
+    add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
+    target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
+    target_include_directories(nanopdf_c11_image PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+    add_test(NAME nanopdf_c11_image COMMAND nanopdf_c11_image tests/fixtures/visual/test_image_transform.pdf)
+    set_tests_properties(nanopdf_c11_image PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    # Visual-regression gate (C11 migration W7): poppler references are
+    # rendered into the build tree by a setup test, so the gate needs
+    # pdftoppm at test time; without it the gate is not registered.
+    find_program(NPDF_PDFTOPPM pdftoppm)
+    if(NPDF_PDFTOPPM)
+      set(_npdf_visual_refs ${CMAKE_CURRENT_BINARY_DIR}/visual-refs)
+      set(_npdf_visual_cases blank test_linestyles test_curves test_winding
+        test_transforms test_image_transform test_blendmodes test_softmask
+        test_blendmodes_all test_shadings test_groups)
+      add_test(NAME nanopdf_c11_visual_refs
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_npdf_visual_refs})
+      set_tests_properties(nanopdf_c11_visual_refs PROPERTIES FIXTURES_SETUP npdf_visual_dir)
+      foreach(c IN LISTS _npdf_visual_cases)
+        add_test(NAME nanopdf_c11_visual_ref_${c}
+          COMMAND ${NPDF_PDFTOPPM} -r 150 -f 1 -l 1 -singlefile
+            ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/${c}.pdf ${_npdf_visual_refs}/${c})
+        set_tests_properties(nanopdf_c11_visual_ref_${c} PROPERTIES
+          FIXTURES_REQUIRED npdf_visual_dir FIXTURES_SETUP npdf_visual_refs)
+      endforeach()
+      add_executable(nanopdf_c11_visual tests/c/test_nanopdf_visual.c)
+      target_link_libraries(nanopdf_c11_visual PRIVATE nanopdf-c)
+      target_include_directories(nanopdf_c11_visual PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+      add_test(NAME nanopdf_c11_visual COMMAND nanopdf_c11_visual
+        ${PROJECT_SOURCE_DIR}/tests/fixtures/visual ${_npdf_visual_refs})
+      set_tests_properties(nanopdf_c11_visual PROPERTIES FIXTURES_REQUIRED npdf_visual_refs)
+    endif()
+    # Fuzz-harness replay: run each harness over its seed corpus (and any
+    # checked-in crash reproducers) without libFuzzer. In the Safe-C build
+    # this replays under Safe-C runtime bounds/nullability checks.
+    file(GLOB _npdf_fuzz_pdf_seeds ${PROJECT_SOURCE_DIR}/data/*.pdf
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/*.pdf
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/jbig2/*.pdf
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/jpx/*.pdf
+      ${PROJECT_SOURCE_DIR}/fuzz/corpus/document/*)
+    file(GLOB _npdf_fuzz_jbig2_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jbig2/*)
+    file(GLOB _npdf_fuzz_jpx_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpx/*)
+    file(GLOB _npdf_fuzz_jpeg_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpeg/*)
+    foreach(harness IN ITEMS document render jbig2 jpx jpeg)
+      add_executable(npdf_fuzz_replay_${harness} fuzz/fuzz_${harness}.c fuzz/replay_main.c)
+      target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c)
+      target_include_directories(npdf_fuzz_replay_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+      if(harness STREQUAL "jbig2")
+        set(_seeds ${_npdf_fuzz_jbig2_seeds})
+      elseif(harness STREQUAL "jpx")
+        set(_seeds ${_npdf_fuzz_jpx_seeds})
+      elseif(harness STREQUAL "jpeg")
+        set(_seeds ${_npdf_fuzz_jpeg_seeds})
+      else()
+        set(_seeds ${_npdf_fuzz_pdf_seeds})
+      endif()
+      add_test(NAME npdf_fuzz_replay_${harness} COMMAND npdf_fuzz_replay_${harness} ${_seeds})
     endforeach()
     if(EXISTS ${PROJECT_SOURCE_DIR}/tests/c/test_nanopdf_rag.c)
       add_executable(nanopdf_rag_tests tests/c/test_nanopdf_rag.c)
@@ -159,4 +255,28 @@ else()
       set_tests_properties(nanopdf_c11_render_dcsdd_regression PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     endif()
   endif()
+endif()
+
+# libFuzzer targets (clang only, not with safecc: it ships no fuzzer runtime).
+# cmake -S . -B build-fuzz -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_FUZZERS=ON \
+#   -DCMAKE_C_COMPILER=clang && cmake --build build-fuzz --target npdf-fuzzers
+# ./build-fuzz/npdf_fuzz_document fuzz/corpus/document data/  (see docs/FUZZING.md)
+option(NANOPDF_BUILD_FUZZERS "Build libFuzzer harnesses for the pure-C library" OFF)
+if(NANOPDF_BUILD_FUZZERS)
+  if(NPDF_IS_SAFE_C OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "NANOPDF_BUILD_FUZZERS needs a regular clang (not safecc)")
+  endif()
+  set(_npdf_fuzz_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1)
+  add_library(nanopdf-c-fuzz STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} npdf/internal/npdf-writer.c)
+  npdf_configure_c(nanopdf-c-fuzz)
+  target_compile_options(nanopdf-c-fuzz PRIVATE -fsanitize=fuzzer-no-link ${_npdf_fuzz_flags})
+  add_custom_target(npdf-fuzzers)
+  foreach(harness IN ITEMS document render jbig2 jpx jpeg)
+    add_executable(npdf_fuzz_${harness} fuzz/fuzz_${harness}.c)
+    target_include_directories(npdf_fuzz_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+    target_compile_options(npdf_fuzz_${harness} PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+    target_link_options(npdf_fuzz_${harness} PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+    target_link_libraries(npdf_fuzz_${harness} PRIVATE nanopdf-c-fuzz)
+    add_dependencies(npdf-fuzzers npdf_fuzz_${harness})
+  endforeach()
 endif()

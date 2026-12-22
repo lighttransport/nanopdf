@@ -37,9 +37,9 @@ struct npdf_document {
   int xref_built;
   npdf_imap object_offsets;         /* (obj<<32|gen) -> (body_offset, 0) */
   npdf_imap object_stream_entries;  /* (obj<<32) -> (stream_obj_num, index) */
-  npdf_value *_Nullable _Owned cached_values;
-  size_t cached_count;
   size_t cached_cap;
+  npdf_value *_Nullable _Owned __counted_by_or_null(cached_cap) cached_values;
+  size_t cached_count;
   npdf_value trailer;               /* owned DICT */
   uint32_t size;
   uint32_t root;
@@ -51,27 +51,27 @@ struct npdf_document {
   npdf_flate_context *_Nullable _Owned flate_context; /* reused across stream decodes */
 
   /* document outline (bookmarks), lazily built */
-  npdf_outline_item *_Nullable _Owned outline_items;
-  uint32_t outline_count;
   uint32_t outline_cap;
+  npdf_outline_item *_Nullable _Owned __counted_by_or_null(outline_cap) outline_items;
+  uint32_t outline_count;
   int outline_built;
 
   /* page object-number index (obj num -> 0-based page), lazily built */
-  uint32_t *_Nullable _Owned page_obj_numbers;
-  uint32_t page_obj_count;
   uint32_t page_obj_cap;
+  uint32_t *_Nullable _Owned __counted_by_or_null(page_obj_cap) page_obj_numbers;
+  uint32_t page_obj_count;
   int page_obj_built;
 
   /* named destinations (catalog /Names/Dests name tree), lazily built */
-  npdf_named_destination *_Nullable _Owned named_dests;
-  uint32_t named_dest_count;
   uint32_t named_dest_cap;
+  npdf_named_destination *_Nullable _Owned __counted_by_or_null(named_dest_cap) named_dests;
+  uint32_t named_dest_count;
   int named_dest_built;
 
   /* page labels (catalog /PageLabels number tree), lazily built */
-  npdf_page_label *_Nullable _Owned page_labels;
-  uint32_t page_label_count;
   uint32_t page_label_cap;
+  npdf_page_label *_Nullable _Owned __counted_by_or_null(page_label_cap) page_labels;
+  uint32_t page_label_count;
   int page_label_built;
 
   /* object cache */
@@ -79,11 +79,11 @@ struct npdf_document {
 
   /* object stream cache (LRU of decoded object streams) */
   npdf_imap object_stream_cache; /* stream_obj_num -> cache index */
-  npdf_osc_entry *_Nullable _Owned osc_entries;
-  size_t *_Nullable _Owned osc_order; /* cache indexes, LRU-first */
+  size_t osc_capacity;
+  npdf_osc_entry *_Nullable _Owned __counted_by_or_null(osc_capacity) osc_entries;
+  size_t *_Nullable _Owned __counted_by_or_null(osc_capacity) osc_order; /* cache indexes, LRU-first */
   size_t osc_order_count;
   size_t osc_count;
-  size_t osc_capacity;
 };
 
 #endif /* NPDF_DOCUMENT_IMPL_H_ */

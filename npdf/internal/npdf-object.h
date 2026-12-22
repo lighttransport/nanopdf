@@ -40,9 +40,9 @@ typedef struct npdf_value npdf_value;
 typedef struct npdf_dict_entry npdf_dict_entry;
 
 typedef struct {
-  npdf_dict_entry *_Nullable _Unchecked entries; /* owned array (manual) */
-  size_t count;
   size_t capacity;
+  npdf_dict_entry *_Nullable _Owned __counted_by_or_null(capacity) entries;
+  size_t count;
 } npdf_dict;
 
 struct npdf_value {
@@ -63,9 +63,9 @@ struct npdf_value {
   } str; /* STRING */
   char *_Nullable _Unchecked __null_terminated name; /* owned (manual) */
   struct {
-    npdf_value *_Nullable _Unchecked items; /* owned array (manual) */
-    size_t count;
     size_t capacity;
+    npdf_value *_Nullable _Owned __counted_by_or_null(capacity) items;
+    size_t count;
   } array;
   npdf_dict dict; /* DICT */
   struct {
@@ -89,10 +89,10 @@ struct npdf_dict_entry {
 
 /* --- lifecycle --- */
 
-void npdf_value_init(npdf_value *v);
-void npdf_value_destroy(npdf_value *v);
+void npdf_value_init(npdf_value *_Empties v);
+void npdf_value_destroy(npdf_value *_Empties v);
 /* Move ownership from src to dst; src is left empty. */
-void npdf_value_move(npdf_value *dst, npdf_value *src);
+void npdf_value_move(npdf_value *dst, npdf_value *_Empties src);
 /* Deep copy src into dst (dst must be uninitialized/empty). Returns 1 on
  * success, 0 on OOM. */
 int npdf_value_copy(npdf_value *dst, const npdf_value *src);
@@ -145,7 +145,7 @@ int npdf_value_dict_append_owned(npdf_value *v, char *_Owned __null_terminated k
                                  npdf_value *value);
 npdf_value *_Nullable npdf_value_dict_get(npdf_value *v, const char *__null_terminated key);
 const npdf_value *_Nullable npdf_value_dict_get_const(const npdf_value *v,
-                                            const char *__null_terminated key);
+                                            const char *__null_terminated _Noescape key);
 size_t npdf_value_dict_length(const npdf_value *v);
 const npdf_dict_entry *_Nullable __bidi_indexable npdf_value_dict_entries(
     const npdf_value *v);

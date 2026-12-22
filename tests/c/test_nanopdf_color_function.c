@@ -26,7 +26,10 @@ static int parse_value(const char *src, npdf_value *out) {
 
 static npdf_function *_Nullable _Owned compile_function_dict(const char *src) {
   npdf_value v;
-  if (!parse_value(src, &v)) return NULL;
+  if (!parse_value(src, &v)) {
+    npdf_value_destroy(&v);
+    return NULL;
+  }
   npdf_function *_Owned _Nullable fn = npdf_function_parse(NULL, &v);
   npdf_value_destroy(&v);
   return fn;
@@ -35,7 +38,10 @@ static npdf_function *_Nullable _Owned compile_function_dict(const char *src) {
 static npdf_function *_Nullable _Owned compile_function_stream(
     const char *dict_src, const uint8_t *__counted_by(size) data, size_t size) {
   npdf_value dict, stream;
-  if (!parse_value(dict_src, &dict)) return NULL;
+  if (!parse_value(dict_src, &dict)) {
+    npdf_value_destroy(&dict);
+    return NULL;
+  }
   uint8_t *_Nullable copy = (uint8_t *)malloc(size ? size : 1);
   if (!copy) { npdf_value_destroy(&dict); return NULL; }
   if (size) npdf_memcpy_bytes(copy, data, size);
@@ -51,7 +57,7 @@ static npdf_function *_Nullable _Owned compile_function_stream(
   }
   npdf_value_destroy(&dict);
   npdf_value_init(&stream);
-  __unsafe {
+  {
     npdf_value_set_stream(&stream, _Take(heap_dict), _Take(copy), size);
   }
   npdf_function *_Owned _Nullable fn = npdf_function_parse(NULL, &stream);
@@ -116,6 +122,26 @@ static void test_functions(void) {
     double in = .25, out = 0;
     npdf_function_eval(fn, &in, &out); CHECK(near(out, 1));
     in = .75; npdf_function_eval(fn, &in, &out); CHECK(near(out, -1));
+  }
+  if (fn) {
+    npdf_function_destroy(fn);
+  }
+
+  /* Stack operators: `2 copy` on (x y) gives (x y x y); `3 1 roll` on
+   * (a b c) gives (c a b), `3 -1 roll` gives (b c a). Both were wrong
+   * (copy indexed a moving top, roll rotated the wrong way). */
+  static const uint8_t stackops[] =
+      "{ 2 copy mul 3 1 roll 5 6 7 3 -1 roll }";
+  fn = compile_function_stream(
+      "<< /FunctionType 4 /Domain [0 1 0 1] "
+      "/Range [0 1 0 1 0 1 0 10 0 10 0 10] >>",
+      stackops, sizeof(stackops) - 1);
+  CHECK(fn != NULL);
+  if (fn) {
+    double in[2] = {0.5, 0.25}, out[6] = {0};
+    npdf_function_eval(fn, in, out);
+    CHECK(near(out[0], 0.125) && near(out[1], 0.5) && near(out[2], 0.25));
+    CHECK(near(out[3], 6) && near(out[4], 7) && near(out[5], 5));
   }
   if (fn) {
     npdf_function_destroy(fn);

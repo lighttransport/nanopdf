@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * npdf-dct.h — Pure C11 DCTDecode (JPEG) decoder via stb_image
+ * npdf-dct.h — Pure C11 DCTDecode (JPEG) decoder (npdf-jpeg.c)
  */
 #ifndef NANOPDF_DCT_H_
 #define NANOPDF_DCT_H_

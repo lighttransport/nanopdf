@@ -8,8 +8,9 @@
 
 #include "npdf-safemath.h"
 
-__unsafe static npdf_content_element *__bidi_indexable npdf_ctok_elements(npdf_content_token *t) {
-  return NPDF_VIEW(npdf_content_element *, t->elements, t->elem_cap);
+static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
+    npdf_content_token *t) {
+  return t->elements;
 }
 
 static int npdf_ctok_is_ws(uint8_t c) {
@@ -21,7 +22,7 @@ static int npdf_ctok_is_delim(uint8_t c) {
          c == '{' || c == '}' || c == '/' || c == '%';
 }
 
-__unsafe void npdf_content_token_destroy(npdf_content_token *t) {
+__unsafe void npdf_content_token_destroy(npdf_content_token *_Empties t) {
   if (!t) {
     return;
   }
@@ -58,8 +59,8 @@ __unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind k
       npdf_memcpy_bytes(grown, t->elements, t->elem_count * sizeof(npdf_content_element));
     }
     free(t->elements);
-    t->elements = grown;
     t->elem_cap = new_cap;
+    t->elements = grown;
   }
   npdf_content_element *elems = npdf_ctok_elements(t);
   size_t i = t->elem_count++;
@@ -389,9 +390,9 @@ __unsafe static int npdf_ctok_number(npdf_parser *p, double *out_value,
 
 __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
   t->kind = NPDF_CTOK_ARRAY;
-  t->elements = NULL;
   t->elem_count = 0;
   t->elem_cap = 0;
+  t->elements = NULL;
   for (;;) {
     /* skip whitespace */
     for (;;) {
@@ -426,12 +427,12 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
       npdf_memset_bytes(&sub, 0, sizeof(sub));
       if (!npdf_ctok_string(p, &sub)) {
         npdf_content_token_destroy(&sub);
-        return 0;
+        goto fail;
       }
       if (!npdf_array_push_elem(t, NPDF_CTOK_STRING, 0, sub.str,
                                 sub.str_len)) {
         free(sub.str);
-        return 0;
+        goto fail;
       }
       sub.str = NULL;
       continue;
@@ -442,11 +443,11 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
       int is_integer;
       int64_t integer;
       if (!npdf_ctok_number(p, &number, &is_integer, &integer))
-        return 0;
+        goto fail;
       (void)is_integer;
       (void)integer;
       if (!npdf_array_push_elem(t, NPDF_CTOK_NUMBER, number, NULL, 0))
-        return 0;
+        goto fail;
       continue;
     }
     /* Unknown element: skip to keep the array well-formed. */
@@ -462,6 +463,13 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
       return 1;
     }
   }
+fail:
+  /* Free the elements parsed so far: callers drop the token on failure. */
+  npdf_content_token_destroy(t);
+  t->elem_count = 0;
+  t->elem_cap = 0;
+  t->elements = NULL;
+  return 0;
 }
 
 __unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {

@@ -8,23 +8,18 @@
 
 #include "npdf-safemath.h"
 
-__unsafe static npdf_value *__bidi_indexable npdf_array_items(npdf_value *v) {
-  return NPDF_VIEW(npdf_value *, v->array.items, v->array.capacity);
+/* Checked views of the counted value-tree arrays (bounds = capacity). */
+static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
+  return v->array.items;
 }
-__unsafe static const npdf_value *__bidi_indexable npdf_array_items_const(const npdf_value *v) {
-  return NPDF_VIEW(const npdf_value *, v->array.items, v->array.capacity);
+static const npdf_value *_Nullable __bidi_indexable npdf_array_items_const(const npdf_value *v) {
+  return v->array.items;
 }
-__unsafe static npdf_dict_entry *__bidi_indexable npdf_dict_entries_ptr(npdf_value *v) {
-  return NPDF_VIEW(npdf_dict_entry *, v->dict.entries, v->dict.capacity);
+static npdf_dict_entry *_Nullable __bidi_indexable npdf_dict_entries_ptr(npdf_value *v) {
+  return v->dict.entries;
 }
-__unsafe static const npdf_dict_entry *__bidi_indexable npdf_dict_entries_const_ptr(const npdf_value *v) {
-  return NPDF_VIEW(const npdf_dict_entry *, v->dict.entries, v->dict.capacity);
-}
-__unsafe static uint8_t *__bidi_indexable npdf_str_data(npdf_value *v) {
-  return NPDF_VIEW(uint8_t *, v->str.data, v->str.size + 1);
-}
-__unsafe static const uint8_t *__bidi_indexable npdf_str_data_const(const npdf_value *v) {
-  return NPDF_VIEW(const uint8_t *, v->str.data, v->str.size + 1);
+static const npdf_dict_entry *_Nullable __bidi_indexable npdf_dict_entries_const_ptr(const npdf_value *v) {
+  return v->dict.entries;
 }
 
 static uint32_t npdf_dict_key_hash(const char *__null_terminated key) {
@@ -82,7 +77,7 @@ __unsafe static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
  * programmatically-built values cannot overflow the C stack. */
 #define NPDF_MAX_VALUE_DEPTH 256
 
-__unsafe static void npdf_value_destroy_impl(npdf_value *v, int depth) {
+__unsafe static void npdf_value_destroy_impl(npdf_value *_Empties v, int depth) {
   switch (v->kind) {
     case NPDF_VALUE_STRING:
       free(v->str.data);
@@ -100,11 +95,11 @@ __unsafe static void npdf_value_destroy_impl(npdf_value *v, int depth) {
             npdf_value_destroy_impl(&npdf_array_items(v)[i], depth + 1);
           }
         }
-        free(v->array.items);
-        v->array.items = NULL;
+        free(_Take(v->array.items));
       }
       v->array.count = 0;
       v->array.capacity = 0;
+      v->array.items = NULL;
       break;
     case NPDF_VALUE_DICT:
       if (v->dict.entries) {
@@ -114,11 +109,11 @@ __unsafe static void npdf_value_destroy_impl(npdf_value *v, int depth) {
             npdf_value_destroy_impl(&npdf_dict_entries_ptr(v)[i].value, depth + 1);
           }
         }
-        free(v->dict.entries);
-        v->dict.entries = NULL;
+        free(_Take(v->dict.entries));
       }
       v->dict.count = 0;
       v->dict.capacity = 0;
+      v->dict.entries = NULL;
       break;
     case NPDF_VALUE_STREAM:
       if (v->stream.dict) {
@@ -138,7 +133,9 @@ __unsafe static void npdf_value_destroy_impl(npdf_value *v, int depth) {
   v->flags = 0;
 }
 
-void npdf_value_init(npdf_value *v) {
+/* Overwrites whatever *v holds (possibly uninitialized memory): the one place
+ * an npdf_value is made empty without being destroyed. */
+__unsafe void npdf_value_init(npdf_value *_Empties v) {
   v->kind = NPDF_VALUE_UNDEFINED;
   v->is_integer = 0;
   v->object_number = 0;
@@ -150,12 +147,12 @@ void npdf_value_init(npdf_value *v) {
   v->str.data = NULL;
   v->str.size = 0;
   v->name = NULL;
-  v->array.items = NULL;
   v->array.count = 0;
   v->array.capacity = 0;
-  v->dict.entries = NULL;
+  v->array.items = NULL;
   v->dict.count = 0;
   v->dict.capacity = 0;
+  v->dict.entries = NULL;
   v->stream.dict = NULL;
   v->stream.data = NULL;
   v->stream.size = 0;
@@ -163,22 +160,21 @@ void npdf_value_init(npdf_value *v) {
   v->ref.generation = 0;
 }
 
-void npdf_value_destroy(npdf_value *v) {
-  if (!v) {
-    return;
+__unsafe void npdf_value_destroy(npdf_value *_Empties v) {
+  if (v) {
+    npdf_value_destroy_impl(v, 0);
+    npdf_value_init(v);
   }
-  npdf_value_destroy_impl(v, 0);
-  npdf_value_init(v);
 }
 
 /* Clear any owned payload without resetting the caller's stack frame. */
-static void npdf_value_destroy_payload(npdf_value *v) {
+static void npdf_value_destroy_payload(npdf_value *_Empties v) {
   npdf_value_destroy_impl(v, 0);
 }
 
 static int npdf_value_copy_impl(npdf_value *dst, const npdf_value *src, int depth);
 
-__unsafe void npdf_value_move(npdf_value *dst, npdf_value *src) {
+__unsafe void npdf_value_move(npdf_value *dst, npdf_value *_Empties src) {
   *dst = *src;
   npdf_memset_bytes(src, 0, sizeof(*src));
   src->kind = NPDF_VALUE_UNDEFINED;
@@ -212,14 +208,16 @@ __unsafe static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *s
         if (!npdf_size_mul(src->array.count, sizeof(npdf_value), &bytes)) {
           return 0;
         }
-        dst->array.items = (npdf_value *)calloc(1, bytes);
-        if (!dst->array.items) {
+        npdf_value *_Owned _Nullable items = calloc(1, bytes);
+        if (!items) {
           return 0;
         }
+        if (dst->array.items) free(_Take(dst->array.items));
         dst->array.capacity = src->array.count;
+        dst->array.items = items;
         for (size_t i = 0; i < src->array.count; ++i) {
           npdf_value_init(&npdf_array_items(dst)[i]);
-          if (!npdf_value_copy_impl(&npdf_array_items(dst)[i], &npdf_array_items(src)[i],
+          if (!npdf_value_copy_impl(&npdf_array_items(dst)[i], &npdf_array_items_const(src)[i],
                                     depth + 1)) {
             return 0;
           }
@@ -234,7 +232,7 @@ __unsafe static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *s
         return 0;
       }
       for (size_t i = 0; i < src->dict.count; ++i) {
-        const npdf_dict_entry *e = &npdf_dict_entries_ptr(src)[i];
+        const npdf_dict_entry *e = &npdf_dict_entries_const_ptr(src)[i];
         npdf_dict_entry *de = &npdf_dict_entries_ptr(dst)[dst->dict.count];
         size_t klen = strlen(e->key);
         de->key = (char *)malloc(klen + 1);
@@ -413,18 +411,18 @@ void npdf_value_set_array(npdf_value *v) {
   npdf_value_destroy_payload(v);
   v->kind = NPDF_VALUE_ARRAY;
   v->is_integer = 0;
-  v->array.items = NULL;
   v->array.count = 0;
   v->array.capacity = 0;
+  v->array.items = NULL;
 }
 
 void npdf_value_set_dict(npdf_value *v) {
   npdf_value_destroy_payload(v);
   v->kind = NPDF_VALUE_DICT;
   v->is_integer = 0;
-  v->dict.entries = NULL;
   v->dict.count = 0;
   v->dict.capacity = 0;
+  v->dict.entries = NULL;
 }
 
 __unsafe void npdf_value_set_stream(npdf_value *v, npdf_value *_Nullable _Owned dict, uint8_t *_Nullable _Owned data,
@@ -488,14 +486,18 @@ npdf_value *_Nullable npdf_value_array_get(npdf_value *v, size_t index) {
   if (v->kind != NPDF_VALUE_ARRAY || index >= v->array.count) {
     return NULL;
   }
-  return &npdf_array_items(v)[index];
+  npdf_value *_Nullable __bidi_indexable items = npdf_array_items(v);
+  if (!items) return NULL;
+  return &items[index];
 }
 
 const npdf_value *_Nullable npdf_value_array_get_const(const npdf_value *v, size_t index) {
   if (v->kind != NPDF_VALUE_ARRAY || index >= v->array.count) {
     return NULL;
   }
-  return &npdf_array_items_const(v)[index];
+  const npdf_value *_Nullable __bidi_indexable items = npdf_array_items_const(v);
+  if (!items) return NULL;
+  return &items[index];
 }
 
 size_t npdf_value_array_length(const npdf_value *v) {
@@ -513,7 +515,7 @@ __unsafe int npdf_value_dict_set(npdf_value *v, const char *__null_terminated ke
   for (size_t i = 0; i < v->dict.count; ++i) {
     npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[i];
     int match = 0;
-    __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
+    { match = (e->key && strcmp(e->key, key) == 0); }
     if (e->key_hash == key_hash && match) {
       npdf_value_destroy(&e->value);
       npdf_value_move(&e->value, value);
@@ -543,7 +545,7 @@ __unsafe int npdf_value_dict_set_owned(npdf_value *v, char *_Owned __null_termin
   for (size_t i = 0; i < v->dict.count; ++i) {
     npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[i];
     int match = 0;
-    __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
+    { match = (e->key && strcmp(e->key, key) == 0); }
     if (e->key_hash == key_hash && match) {
       npdf_value_destroy(&e->value);
       npdf_value_move(&e->value, value);
@@ -579,8 +581,10 @@ npdf_value *_Nullable npdf_value_dict_get(npdf_value *v, const char *__null_term
     return NULL;
   }
   uint32_t key_hash = npdf_dict_key_hash(key);
+  npdf_dict_entry *_Nullable __bidi_indexable entries = npdf_dict_entries_ptr(v);
+  if (!entries) return NULL;
   for (size_t i = 0; i < v->dict.count; ++i) {
-    npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[i];
+    npdf_dict_entry *e = &entries[i];
     int match = 0;
     __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
     if (e->key_hash == key_hash && match) {
@@ -591,13 +595,15 @@ npdf_value *_Nullable npdf_value_dict_get(npdf_value *v, const char *__null_term
 }
 
 const npdf_value *_Nullable npdf_value_dict_get_const(const npdf_value *v,
-                                            const char *__null_terminated key) {
+                                            const char *__null_terminated _Noescape key) {
   if (v->kind != NPDF_VALUE_DICT) {
     return NULL;
   }
   uint32_t key_hash = npdf_dict_key_hash(key);
+  const npdf_dict_entry *_Nullable __bidi_indexable entries = npdf_dict_entries_const_ptr(v);
+  if (!entries) return NULL;
   for (size_t i = 0; i < v->dict.count; ++i) {
-    const npdf_dict_entry *e = &npdf_dict_entries_const_ptr(v)[i];
+    const npdf_dict_entry *e = &entries[i];
     int match = 0;
     __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
     if (e->key_hash == key_hash && match) {
@@ -670,6 +676,9 @@ const uint8_t *_Nullable npdf_value_stream_data(const npdf_value *v) {
   if (v->kind != NPDF_VALUE_STREAM) {
     return NULL;
   }
+  /* An empty stream has no first byte: return NULL rather than a single-
+   * element pointer to a zero-length buffer (paired with size 0 by callers). */
+  if (v->stream.size == 0) return NULL;
   __unsafe { return v->stream.data; }
 }
 

@@ -68,11 +68,12 @@ int main(void) {
           fwrite(npdf_bytes_view(tdata, tsize), 1, tsize, stdout);
           printf("\n");
           CHECK(npdf_value_string_size(t) == 11);
-          __unsafe { CHECK(npdf_memcmp_bytes((const void *)tdata, "Writer Test", 11) == 0); }
+          CHECK(tsize == 11 &&
+                npdf_memcmp_bytes(npdf_bytes_view(tdata, tsize), "Writer Test", 11) == 0);
         }
       }
-      npdf_value_destroy(&info);
     }
+    npdf_value_destroy(&info);
 
     /* render and verify geometry */
     npdf_value page;

@@ -1,0 +1,71 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 7 0 R 8 0 R] >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << >> /Annots [4 0 R 6 0 R 7 0 R 9 0 R 10 0 R] >>
+endobj
+4 0 obj
+<< /FT /Tx /T (name) /V (old) /Type /Annot /Subtype /Widget /Rect [10 10 100 30] /P 3 0 R >>
+endobj
+5 0 obj
+<< /T (addr) /FT /Tx /Kids [6 0 R] >>
+endobj
+6 0 obj
+<< /T (city) /Parent 5 0 R /Type /Annot /Subtype /Widget /Rect [10 40 100 60] >>
+endobj
+7 0 obj
+<< /FT /Btn /T (agree) /V /Off /AS /Off /Type /Annot /Subtype /Widget /Rect [10 70 20 80] /AP << /N << /Yes 11 0 R /Off 12 0 R >> >> >>
+endobj
+8 0 obj
+<< /FT /Btn /Ff 49152 /T (color) /V /Off /Kids [9 0 R 10 0 R] >>
+endobj
+9 0 obj
+<< /Parent 8 0 R /Type /Annot /Subtype /Widget /Rect [10 90 20 100] /AS /Off /AP << /N << /Red 13 0 R /Off 12 0 R >> >> >>
+endobj
+10 0 obj
+<< /Parent 8 0 R /Type /Annot /Subtype /Widget /Rect [30 90 40 100] /AS /Off /AP << /N << /Blue 13 0 R /Off 12 0 R >> >> >>
+endobj
+11 0 obj
+<< /Length 0 >>
+stream
+
+endstream
+endobj
+12 0 obj
+<< /Length 0 >>
+stream
+
+endstream
+endobj
+13 0 obj
+<< /Length 0 >>
+stream
+
+endstream
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000015 00000 n 
+0000000114 00000 n 
+0000000195 00000 n 
+0000000300 00000 n 
+0000000408 00000 n 
+0000000461 00000 n 
+0000000557 00000 n 
+0000000708 00000 n 
+0000000788 00000 n 
+0000000926 00000 n 
+0000001066 00000 n 
+0000001116 00000 n 
+0000001166 00000 n 
+trailer
+<< /Size 14 /Root 1 0 R /ID [<00112233445566778899AABBCCDDEEFF> <00112233445566778899AABBCCDDEEFF>] >>
+startxref
+1216
+%%EOF

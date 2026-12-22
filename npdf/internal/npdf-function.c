@@ -317,8 +317,6 @@ __unsafe npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nul
     f->n_out_dim = n_out;
     /* decode sample table (may be filtered) */
     if (v->kind == NPDF_VALUE_STREAM) {
-      const uint8_t *stream_data = NULL;
-      size_t stream_size = 0;
       npdf_decoded_stream ds;
       npdf_zero_decoded_stream_ds(&ds);
       if (doc) {
@@ -450,11 +448,7 @@ __unsafe npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nul
       }
       if (doc) npdf_decoded_stream_destroy(&ds);
     }
-    if (!ps) {
-      npdf_function_destroy(f);
-      npdf_value_destroy(&scratch);
-      return NULL;
-    }
+    if (!ps) goto parse_fail; /* (frees the parsed Domain/Range too) */
     if (n_in <= 0) {
       double *_Owned _Nullable d1 = (double *)malloc(2 * sizeof(double));
       if (!d1) goto parse_fail;
@@ -474,9 +468,7 @@ __unsafe npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nul
       n_out = 1;
     }
   } else {
-    npdf_function_destroy(f);
-    npdf_value_destroy(&scratch);
-    return NULL;
+    goto parse_fail; /* unsupported FunctionType: Domain/Range may be parsed */
   }
 
   /* Publish parsed state: each count and all of its dependent counted
@@ -719,9 +711,6 @@ __unsafe static void eval_type3(const npdf_function *f,
   const double *__bidi_indexable in_v =
       NPDF_VIEW(const double *, in,
                                     (size_t)(f->n_in ? f->n_in : 1));
-  double *__bidi_indexable out_v =
-      NPDF_VIEW(double *, out,
-                                    (size_t)(f->n_out ? f->n_out : 1));
   double x = in_v[0];
   if (f->domain) {
     if (x < f->domain[0]) x = f->domain[0];
@@ -1059,7 +1048,9 @@ __unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
     } else if (len == 4 && ps_name_is(name, len, "copy", (int)sizeof("copy") - 1)) {
       int n = (int)ps_pop(st);
       if (n > 0 && n <= st->top) {
-        for (int k = 0; k < n; ++k) ps_push(st, st->s[st->top - n + k]);
+        /* ps_push moves top, so index from a fixed base. */
+        int base = st->top - n;
+        for (int k = 0; k < n; ++k) ps_push(st, st->s[base + k]);
       }
     } else if (len == 5 && ps_name_is(name, len, "index", (int)sizeof("index") - 1)) {
       int n = (int)ps_pop(st);
@@ -1069,10 +1060,11 @@ __unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
       int n = (int)ps_pop(st);
       if (n > 1 && j != 0 && st->top >= n) {
         j = ((j % n) + n) % n;
+        /* One step of `n 1 roll`: the top element moves to the bottom of
+         * the n window and the others move up (a b c 3 1 roll -> c a b). */
         for (int r = 0; r < j; ++r) {
           double t = st->s[st->top - 1];
-          for (int k = n - 1; k > 0; --k)
-            st->s[st->top - 1 - k] = st->s[st->top - 1 - k + 1];
+          for (int k = st->top - 1; k > st->top - n; --k) st->s[k] = st->s[k - 1];
           st->s[st->top - n] = t;
         }
       }
@@ -1143,4 +1135,23 @@ void npdf_function_eval(const npdf_function *fn, const double *in,
     case 4: eval_type4(fn, in, out); break;
     default: break;
   }
+}
+
+void npdf_function_eval_n(const npdf_function *fn,
+                          const double *__counted_by(in_count) in, size_t in_count,
+                          double *__counted_by(out_count) out, size_t out_count) {
+  for (size_t j = 0; j < out_count; ++j) out[j] = 0.0;
+  if (!fn) return;
+  size_t ni = fn->n_in > 0 ? (size_t)fn->n_in : 1;
+  size_t no = fn->n_out > 0 ? (size_t)fn->n_out : 1;
+  /* Scratch sized by the function so evaluators never index past it. */
+  double *_Owned _Nullable sin = calloc(ni, sizeof(double));
+  double *_Owned _Nullable sout = calloc(no, sizeof(double));
+  if (sin && sout) {
+    for (size_t i = 0; i < ni && i < in_count; ++i) sin[i] = in[i];
+    npdf_function_eval(fn, sin, sout);
+    for (size_t j = 0; j < no && j < out_count; ++j) out[j] = sout[j];
+  }
+  if (sin) free(sin);
+  if (sout) free(sout);
 }

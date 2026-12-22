@@ -225,7 +225,7 @@ int npdf_document_get_outline(npdf_document *doc, uint32_t index,
 int npdf_document_load_object(npdf_document *doc,
                               uint32_t obj_num, uint16_t gen,
                               npdf_resolved_object *out);
-void npdf_resolved_object_destroy(npdf_resolved_object *result);
+void npdf_resolved_object_destroy(npdf_resolved_object *_Empties result);
 
 /* Decode a STREAM value through its filter chain. Returns owned bytes. */
 int npdf_document_decode_stream(npdf_document *doc,

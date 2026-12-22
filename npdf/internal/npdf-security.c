@@ -221,7 +221,7 @@ static void npdf_md5_final(npdf_sec_md5 *ctx, uint8_t out[16]) {
   }
 }
 
-static void npdf_md5_hash(const uint8_t *data, size_t len, uint8_t out[16]) {
+static void npdf_md5_hash(const uint8_t *__counted_by(len) data, size_t len, uint8_t out[16]) {
   npdf_sec_md5 ctx;
   npdf_md5_init(&ctx);
   npdf_md5_update(&ctx, data, len);
@@ -292,10 +292,12 @@ __unsafe static const npdf_dict_entry *__bidi_indexable npdf_dict_entries_bidi(
   return NPDF_VIEW(const npdf_dict_entry *, e, count ? count : 1);
 }
 
-__unsafe static void npdf_copy_nt(void *dst, const char *__null_terminated src, size_t n) {
+/* Copy the first n bytes of a terminated string (n <= strlen(src)). */
+static void npdf_copy_nt(void *__sized_by(n) dst, const char *__null_terminated src,
+                         size_t n) {
+  if (n == 0) return; /* empty password: nothing to copy (no 0-length view) */
   const char *__bidi_indexable s = __null_terminated_to_indexable(src);
-  char *__bidi_indexable d = NPDF_VIEW(char *, dst, n);
-  npdf_memcpy_bytes(d, s, n);
+  npdf_memcpy_bytes(dst, s, n);
 }
 
 static void pad_password(const char *password, uint8_t out[32]) {
@@ -595,7 +597,7 @@ static int compute_encryption_key_r6(npdf_security *sec, const char *password,
 /* ---------------------------------------------------------------- */
 
 static void copy_string_field(const npdf_value *dict, const char *key,
-                              uint8_t *out, size_t out_cap, size_t *out_len) {
+                              uint8_t *__counted_by(out_cap) out, size_t out_cap, size_t *out_len) {
   *out_len = 0;
   const npdf_value *v = npdf_value_dict_get_const(dict, key);
   if (v && v->kind == NPDF_VALUE_STRING) {

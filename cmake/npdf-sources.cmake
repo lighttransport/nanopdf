@@ -12,21 +12,32 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-security.c npdf/internal/npdf-document.c
   npdf/internal/npdf-text-util.c npdf/internal/npdf-font.c
   npdf/internal/npdf-text.c npdf/internal/npdf-layout.c
-  npdf/internal/npdf-rag.c)
+  npdf/internal/npdf-rag.c npdf/internal/npdf-attachments.c
+  npdf/internal/npdf-structure.c
+  npdf/internal/npdf-forms.c
+  npdf/internal/npdf-annot-write.c
+  npdf/internal/npdf-sign.c)
+# Image codecs ported from PDFium/OpenJPEG-style C (JBIG2, JPX) are nanopdf
+# code but NOT yet Safe-C-annotated ("pending Safe-C port"); they build with
+# the host compiler in safe-c mode, like vendored code. Safe-C callers see only
+# the annotated npdf-*-api.h entry points. Fuzzed (fuzz/) as mitigation.
+set(NPDF_CODEC_SOURCES_PENDING_SAFE_C
+  npdf/internal/npdf-codec.c npdf/internal/npdf-jbig2.c npdf/internal/npdf-jpx.c)
 set(NPDF_READER_SOURCES_VENDORED
   ncrypto/src/nc_aes.c ncrypto/src/nc_hash.c src/third_party/miniz.c)
 set(NPDF_READER_SOURCES ${NPDF_READER_SOURCES_OWNED} ${NPDF_READER_SOURCES_VENDORED})
 
 set(NPDF_RASTER_SOURCES_OWNED
   npdf/internal/npdf-ccitt.c npdf/internal/npdf-cff.c
-  npdf/internal/npdf-image.c npdf/internal/npdf-dct.c
+  npdf/internal/npdf-image.c npdf/internal/npdf-dct.c npdf/internal/npdf-jpeg.c
   npdf/internal/npdf-color.c
   npdf/internal/npdf-function.c npdf/internal/npdf-type1.c
-  npdf/internal/npdf-render.c)
-# npdf-truetype.c instantiates the vendored stb_truetype implementation
-# (header marked safe-c legacy); compile it with the host C compiler like the
-# other vendored sources.
+  npdf/internal/npdf-render.c
+  # Instantiates stb_truetype (legacy-pragma header). Builds under safecc as
+  # long as stbtt__buf::data stays unannotated: a __counted_by on it crashes
+  # Safe C 0.5.25 (issues/safe-c/001, local draft).
+  npdf/internal/npdf-truetype.c)
 set(NPDF_RASTER_SOURCES_VENDORED
-  npdf/internal/npdf-truetype.c
+  ${NPDF_CODEC_SOURCES_PENDING_SAFE_C}
   src/third_party/ttf_parse.c src/third_party/rasterize.c)
 set(NPDF_RASTER_SOURCES ${NPDF_RASTER_SOURCES_OWNED} ${NPDF_RASTER_SOURCES_VENDORED})

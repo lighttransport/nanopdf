@@ -244,7 +244,8 @@ __unsafe static void end_marked(text_context* c) {
   }
   free(text);
 }
-static int process(text_context*, const uint8_t*, size_t, const npdf_value*,
+static int process(text_context*, const uint8_t *_Nullable __counted_by(size), size_t size,
+                   const npdf_value*,
                    unsigned);
 __unsafe static int form(text_context* c, const npdf_value* res, const char* name,
                 unsigned depth) {
@@ -309,7 +310,7 @@ done:
   npdf_value_destroy(&rs);
   return ok;
 }
-__unsafe static int process(text_context* c, const uint8_t* data, size_t size,
+__unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_by(size) data, size_t size,
                    const npdf_value* res, unsigned depth) {
   npdf_parser p;
   const uint8_t *__bidi_indexable data_view =
@@ -622,7 +623,8 @@ __unsafe int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
   }
   npdf_text_page_data_destroy(&d);
   *len = b.size;
-  *out = __null_terminated_to_indexable(npdf_buffer_take(&b));
+  /* bounds include the NUL so an empty page ("") is still one element */
+  *out = __unsafe_null_terminated_to_indexable(npdf_buffer_take(&b));
   return *out != NULL;
 }
 __unsafe int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,

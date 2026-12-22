@@ -361,9 +361,11 @@ static int lzw_get_code(LZWDecoder *dec, int code_size) {
 
 __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size,
                                    const npdf_decode_params *_Nullable params, npdf_decode_result *out) {
-  (void)params;
   npdf_decode_result error_result = {0};
   error_result.success = 0;
+  /* /EarlyChange (default 1): widen the code one entry early, as TIFF LZW
+   * encoders do; 0 widens when the table is full (ISO 32000-1 7.4.4.3). */
+  const int early = params ? (params->early_change ? 1 : 0) : 1;
 
   if (!data || size == 0) {
     error_result.error = "LZWDecode: empty input";
@@ -523,7 +525,7 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       output = tmp;
       out_cap = new_cap;
     }
-    __unsafe { npdf_memcpy_single(&output[out_pos], string_ptr, (size_t)string_len); }
+    { npdf_memcpy_single(&output[out_pos], string_ptr, (size_t)string_len); }
     out_pos += (size_t)string_len;
 
     if (old_code != -1) {
@@ -540,13 +542,13 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
           error_result.error = "out of memory";
           return npdf_move_result(out, &error_result);
         }
-        { uint8_t *_Unchecked dc = NULL; __unsafe { dc = dict[old_code]; } npdf_memcpy_single(entry, dc, base_len); }
+        { uint8_t *_Unchecked dc = NULL; { dc = dict[old_code]; } npdf_memcpy_single(entry, dc, base_len); }
         { if (string_ptr) { const uint8_t one = string_ptr[0]; entry[base_len] = one; } }
         dict[next_code] = entry;
         dict_len[next_code] = (int)(base_len + 1);
         next_code++;
 
-        if (next_code == (1 << code_size) && next_code < MAX_CODES) {
+        if (next_code + early >= (1 << code_size) && code_size < 12) {
           code_size++;
         }
       }
@@ -561,9 +563,28 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
   free(dict);
   free(dict_len);
 
+  if (!params || params->predictor <= 1 ||
+      !(params->predictor == 2 || (params->predictor >= 10 && params->predictor <= 15))) {
+    /* No (or an unknown) predictor: the LZW output as is, like FlateDecode. */
+    npdf_take_result(out, _Take(output), out_pos);
+    return out->success;
+  }
+  npdf_decode_result pred = {0};
   {
-  npdf_take_result(out, _Take(output), out_pos); return out->success;
-}
+    const uint8_t *__bidi_indexable ov =
+        NPDF_VIEW(const uint8_t *, output, out_pos ? out_pos : 1);
+    if (params->predictor == 2)
+      (void)npdf_decode_predictor_tiff(ov, out_pos, params, &pred);
+    else
+      (void)npdf_decode_predictor_png(ov, out_pos, params, &pred);
+  }
+  free(_Take(output));
+  if (!pred.success) {
+    npdf_free(&pred);
+    pred.success = 0;
+    pred.error = "LZWDecode: predictor failed";
+  }
+  return npdf_move_result(out, &pred);
 }
 
 /* ============================================================

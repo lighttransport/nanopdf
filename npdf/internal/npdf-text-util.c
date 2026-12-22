@@ -49,10 +49,10 @@ __unsafe int npdf_buffer_append(npdf_buffer* b, const void *__sized_by(size) dat
   }
   return 1;
 }
-__unsafe int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable s) {
+__unsafe int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable _Noescape s) {
   const char *__null_terminated use = s ? s : "";
   size_t n = strlen(use);
-  const void *p = NPDF_VIEW(const void *, use, n);
+  const char *p = NPDF_VIEW(const char *, use, n);
   return npdf_buffer_append(b, p, n);
 }
 __unsafe int npdf_buffer_printf(npdf_buffer* b, const char *__null_terminated fmt, ...) {
