@@ -16,12 +16,14 @@
 #include "npdf-cff.h"
 #include "npdf-fallback-font.h"
 #include "npdf-color.h"
+#include "npdf-jpeg-write.h"
 #include "npdf-content.h"
 #include "npdf-font.h"
 #include "npdf-function.h"
 #include "npdf-annot-appearance.h"
 #include "npdf-layers.h"
 #include "npdf-stroke.h"
+#include "npdf-vector.h"
 #include "npdf-safemath.h"
 #include "npdf-sfnt.h"
 #include "npdf-type1.h"
@@ -52,15 +54,16 @@ __unsafe static int npdf_stbtt_init_font(stbtt_fontinfo *info,
  * math) prevents 32-bit size_t wraparound on wasm32. 100 MP RGB = 300 MB. */
 #define NPDF_FB_MAX_PIXELS 100000000UL
 #define NPDF_FB_MAX_DIM 65536u
+/* Pixels along a side of a tiling pattern's cell. */
+#define NPDF_TILE_SIDE_MAX 2048.0
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
 static double clamp01(double v) {
-  if (v < 0) return 0;
-  if (v > 1) return 1;
-  return v;
+  /* Not a number gives 0. */
+  return v > 0 ? (v < 1 ? v : 1) : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -511,6 +514,11 @@ typedef struct npdf_clip_mask npdf_clip_mask;
 struct npdf_clip_mask {
   size_t refs;
   int graded; /* some pixels are neither 0 nor 255 */
+  /* When exporting vectors there are no pixels, but a number in the output,
+   * and for clips the box around them (NaN: unknown). */
+  uint32_t vector_id;
+  int vector_is_box; /* the clip is just that box */
+  double vector_box[4];
   size_t pixel_count;
   uint8_t pixels[] __counted_by(pixel_count);
 };
@@ -536,6 +544,7 @@ typedef struct {
   int advance;
   int ready;
   int glyph;
+  uint32_t vector_id; /* the outline's number in an export */
 } npdf_t1_cached_glyph;
 
 /* A Type 3 font: glyphs are content streams (9.6.5), decoded on first use. */
@@ -793,6 +802,10 @@ typedef struct {
    * (the offscreen passes re-enter npdf_render_draw_xobject). */
   int group_offscreen_depth;
   int group_inline_once;
+  int tile_depth; /* tiling patterns inside of tiling patterns */
+  /* Set when exporting: what would be painted is written there instead, and
+   * the framebuffer has a size but no pixels. */
+  npdf_vector* _Nullable _Unchecked vec;
 } npdf_renderer;
 
 static npdf_cached_font *_Nullable __bidi_indexable npdf_cached_fonts(
@@ -928,17 +941,36 @@ static void npdf_flatten_cubic(npdf_path* p, double x0, double y0, double x1,
   npdf_flatten_cubic(p, x0123, y0123, x123, y123, x23, y23, x3, y3, depth + 1);
 }
 
+/* Append a curve as it is, for npdf_vector_path. */
+static int npdf_subpath_add_curve(npdf_subpath* sp, npdf_pt p1, npdf_pt p2,
+                                  npdf_pt p3) {
+  return npdf_subpath_add(sp, NAN, 0) && npdf_subpath_add(sp, p1.x, p1.y) &&
+         npdf_subpath_add(sp, p2.x, p2.y) && npdf_subpath_add(sp, p3.x, p3.y);
+}
+
 /* Add a cubic Bézier segment to the current path. Control points are in user
- * space; they are transformed by the current CTM and flattened. */
-static void npdf_path_curve(npdf_renderer* r, double ax, double ay, double bx,
-                            double by, double cx, double cy) {
+ * space; they are transformed by the current CTM and flattened. The first one
+ * is the current point if `from_current` (v operator). */
+static void npdf_path_curve(npdf_renderer* r, int from_current, double ax,
+                            double ay, double bx, double by, double cx,
+                            double cy) {
   if (r->path.count == 0 || !r->path.has_cur) return;
   double x0 = r->path.cur.x, y0 = r->path.cur.y;
   double x1, y1, x2, y2, x3, y3;
   npdf_ud(r, ax, ay, &x1, &y1);
   npdf_ud(r, bx, by, &x2, &y2);
   npdf_ud(r, cx, cy, &x3, &y3);
-  npdf_flatten_cubic(&r->path, x0, y0, x1, y1, x2, y2, x3, y3, 0);
+  if (from_current) {
+    x1 = x0;
+    y1 = y0;
+  }
+  npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(&r->path);
+  if (r->vec && items) {
+    const npdf_pt p1 = {x1, y1}, p2 = {x2, y2}, p3 = {x3, y3};
+    npdf_subpath_add_curve(&items[r->path.count - 1], p1, p2, p3);
+  } else {
+    npdf_flatten_cubic(&r->path, x0, y0, x1, y1, x2, y2, x3, y3, 0);
+  }
   r->path.cur.x = x3;
   r->path.cur.y = y3;
 }
@@ -953,7 +985,9 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
                                  npdf_pixel_format format, uint8_t* storage,
                                  size_t storage_capacity, uint8_t*_Unchecked _Nullable *out,
                                  uint32_t* out_width, uint32_t* out_height,
-                                 size_t* out_size) {
+                                 size_t* out_size,
+                                 npdf_vector* _Nullable _Unchecked vec,
+                                 const npdf_export_options* _Nullable _Unchecked options) {
   if (!out || !out_width || !out_height || !out_size) return 0;
   *out = NULL;
   if (!page_dict || page_dict->kind != NPDF_VALUE_DICT ||
@@ -1075,8 +1109,15 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     return 0;
   }
 
-  if (!npdf_fb_prepare(&r.fb, r.view.fw, r.view.fh, (uint32_t)format, storage,
-                       storage_capacity)) {
+  if (vec) {
+    r.vec = vec;
+    r.fb.w = r.view.fw;
+    r.fb.h = r.view.fh;
+    r.fb.channels = 3;
+  }
+  if (vec ? !npdf_vector_init(vec, options, mb[2] * scale, mb[3] * scale)
+          : !npdf_fb_prepare(&r.fb, r.view.fw, r.view.fh, (uint32_t)format, storage,
+                             storage_capacity)) {
     npdf_renderer_release(&r);
     npdf_layers_destroy(&layers);
     if (res_owned_used) npdf_value_destroy(&res_owned);
@@ -1087,6 +1128,9 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     context->bytes = 0;
   }
   const npdf_gstate initial_gs = r.gs;
+  const double page_base[6] = {r.gs.a, r.gs.b, r.gs.c, r.gs.d, r.gs.e, r.gs.f};
+  for (int i = 0; i < 6; ++i) r.pattern_base[i] = page_base[i];
+  r.pattern_base_set = 1;
   npdf_decoded_stream contents;
   if (npdf_page_decode_contents(doc, page_dict, &contents, NULL))
     npdf_render_process(&r, contents.data, contents.size, r.resources, 0);
@@ -1234,7 +1278,7 @@ __unsafe int npdf_render_context_region(npdf_render_context* c, uint32_t index,
     }
   }
   int ok = npdf_page_render_impl(c, c->doc, &page, scale, format, NULL, 0, out,
-                                 width, height, size);
+                                 width, height, size, NULL, NULL);
   npdf_value_destroy(&page);
   return ok;
 }
@@ -1255,7 +1299,7 @@ int npdf_render_context_into(npdf_render_context* c, const npdf_value* page,
   int ok = 0;
   __unsafe {
     ok = npdf_page_render_impl(c, c->doc, page, scale, format, storage,
-                               capacity, out, width, height, size);
+                               capacity, out, width, height, size, NULL, NULL);
   }
   return ok;
 }
@@ -1265,7 +1309,8 @@ __unsafe int npdf_page_render_ex(npdf_document* doc, const npdf_value* page_dict
                         uint32_t* out_width, uint32_t* out_height,
                         size_t* out_size) {
   return npdf_page_render_impl(NULL, doc, page_dict, scale, format, NULL, 0,
-                               out, out_width, out_height, out_size);
+                               out, out_width, out_height, out_size, NULL,
+                               NULL);
 }
 
 int npdf_page_render_into_ex(npdf_document* doc, const npdf_value* page_dict,
@@ -1279,7 +1324,7 @@ int npdf_page_render_into_ex(npdf_document* doc, const npdf_value* page_dict,
   }
   return npdf_page_render_impl(NULL, doc, page_dict, scale, format, buffer,
                                buffer_capacity, out, out_width, out_height,
-                               out_size);
+                               out_size, NULL, NULL);
 }
 
 int npdf_page_render(npdf_document* doc, const npdf_value* page_dict,
@@ -1287,6 +1332,25 @@ int npdf_page_render(npdf_document* doc, const npdf_value* page_dict,
                      uint32_t* out_height, size_t* out_size) {
   return npdf_page_render_ex(doc, page_dict, scale, NPDF_PIXEL_FORMAT_RGB, out,
                              out_width, out_height, out_size);
+}
+
+__unsafe int npdf_export_page(npdf_document* doc, uint32_t index,
+                              const npdf_export_options* _Nullable options,
+                              npdf_flate_out* out) {
+  npdf_value page;
+  npdf_vector vec;
+  npdf_memset_bytes(&vec, 0, sizeof(vec));
+  npdf_value_init(&page);
+  if (!doc || !out || !npdf_document_get_page(doc, index, &page)) return 0;
+  uint8_t* __single _Unchecked _Nullable none = NULL;
+  uint32_t w = 0, h = 0;
+  size_t size = 0;
+  int ok = npdf_page_render_impl(NULL, doc, &page, 1.0, NPDF_PIXEL_FORMAT_RGB,
+                                 NULL, 0, &none, &w, &h, &size, &vec, options) &&
+           npdf_vector_finish(&vec, out);
+  npdf_vector_destroy(&vec);
+  npdf_value_destroy(&page);
+  return ok;
 }
 
 /* interpret one content stream */
@@ -1514,6 +1578,719 @@ static void npdf_render_put(npdf_renderer* r, size_t pixel,
         (uint8_t)(alpha * c[k] + (1.0 - alpha) * fb[at + (size_t)k] + 0.5);
 }
 
+/* ------------------------------------------------------------------ */
+/* vector export (npdf-export.h)                                       */
+/* ------------------------------------------------------------------ */
+
+static void npdf_render_draw_xobject(npdf_renderer* r, const char* name,
+                                     const npdf_value* resources, int depth);
+static void npdf_render_draw_shading(npdf_renderer* r, const char* name,
+                                     const npdf_value* resources, int pattern);
+static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const char* name,
+                                            const npdf_value* resources);
+static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out, int glyph,
+                                   int code, const double m[6]);
+static void npdf_soft_draw(npdf_renderer* r, const npdf_value* group_ref,
+                           uint8_t* target, size_t size);
+
+/* Pictures larger than this are thinned out. */
+#define NPDF_VEC_IMAGE_PIXELS_MAX ((size_t)16 << 20)
+
+__unsafe static void npdf_vec_buffer_free(npdf_buffer* b) {
+  free(b->data);
+  npdf_memset_bytes(b, 0, sizeof(*b));
+}
+
+/* User space, or what `m` maps to it, to device space. */
+static void npdf_vec_device(const npdf_renderer* r, const double m[6],
+                            double out[6]) {
+  const double s = r->view.scale;
+  out[0] = s * m[0];
+  out[1] = -s * m[1];
+  out[2] = s * m[2];
+  out[3] = -s * m[3];
+  out[4] = s * (m[4] - r->view.x0);
+  out[5] = s * (r->view.y1 - m[5]);
+}
+
+/* The output, when there is one. */
+static npdf_vector* npdf_vec_of(const npdf_renderer* r) {
+  __unsafe { return r->vec; }
+}
+
+static npdf_vector_paint npdf_vec_paint(const npdf_renderer* r, double opacity) {
+  npdf_vector_paint p = {0};
+  p.clip = r->clip_mask ? r->clip_mask->vector_id : 0;
+  p.mask = r->soft_mask ? r->soft_mask->vector_id : 0;
+  p.opacity = opacity * r->gs.group_opacity;
+  p.blend = r->gs.blend_mode;
+  return p;
+}
+
+static void npdf_vec_color(const npdf_renderer* r, int stroke, uint8_t rgb[3]) {
+  rgb[0] = (uint8_t)(clamp01(stroke ? r->gs.stroke_r : r->gs.fill_r) * 255);
+  rgb[1] = (uint8_t)(clamp01(stroke ? r->gs.stroke_g : r->gs.fill_g) * 255);
+  rgb[2] = (uint8_t)(clamp01(stroke ? r->gs.stroke_b : r->gs.fill_b) * 255);
+}
+
+static void npdf_vec_path(const npdf_path* path, int stroke,
+                          const double* _Nullable __counted_by_or_null(6) m,
+                          npdf_buffer* d) {
+  const npdf_subpath* _Nullable __bidi_indexable items = npdf_path_items(path);
+  for (size_t i = 0; items && i < path->count; ++i) {
+    const npdf_pt* _Nullable __bidi_indexable pts = npdf_subpath_pts(&items[i]);
+    const size_t n = items[i].count;
+    if (!pts || n == 0 || (n == 1 && !(stroke && items[i].closed))) continue;
+    npdf_vector_path(d, pts, n, items[i].closed, m, m ? 6 : 3);
+    /* A canvas leaves lines of no length out; with caps they are dots. */
+    int dot = stroke;
+    for (size_t k = 1; dot && k < n; ++k)
+      dot = pts[k].x == pts[0].x && pts[k].y == pts[0].y;
+    if (dot) npdf_buffer_puts(d, "h.001");
+  }
+}
+
+/* What a clip lets through at most; the whole surface without one. */
+static void npdf_vec_bounds(const npdf_renderer* r, double box[4]) {
+  box[0] = box[1] = 0;
+  box[2] = r->fb.w;
+  box[3] = r->fb.h;
+  if (!r->clip_mask) return;
+  for (int i = 0; i < 4; ++i) box[i] = r->clip_mask->vector_box[i];
+}
+
+__unsafe static void npdf_vec_set_clip(npdf_renderer* r, uint32_t id, int is_box,
+                                       const double box[4]) {
+  npdf_clip_mask* next = npdf_clip_create(0);
+  if (!next) return;
+  next->vector_id = id;
+  next->vector_is_box = is_box;
+  for (int i = 0; i < 4; ++i) next->vector_box[i] = box[i];
+  npdf_clip_release(r->clip_mask);
+  r->clip_mask = next;
+}
+
+static void npdf_vec_clip(npdf_renderer* r, int even_odd) {
+  double now[4], box[4];
+  npdf_vec_bounds(r, now);
+  const uint32_t parent = r->clip_mask ? r->clip_mask->vector_id : 0;
+  if (npdf_path_box(&r->path, box)) {
+    if (box[0] <= now[0] && box[1] <= now[1] && box[2] >= now[2] &&
+        box[3] >= now[3])
+      return; /* clips nothing */
+    box[0] = fmax(box[0], now[0]);
+    box[1] = fmax(box[1], now[1]);
+    box[2] = fmax(box[0], fmin(box[2], now[2]));
+    box[3] = fmax(box[1], fmin(box[3], now[3]));
+    const int whole = !r->clip_mask || r->clip_mask->vector_is_box;
+    npdf_vec_set_clip(
+        r, npdf_vector_clip_box(npdf_vec_of(r), box, whole ? 0 : parent), whole, box);
+    return;
+  }
+  box[0] = box[1] = INFINITY;
+  box[2] = box[3] = -INFINITY;
+  const npdf_subpath* _Nullable __bidi_indexable items = npdf_path_items(&r->path);
+  for (size_t i = 0; items && i < r->path.count; ++i) {
+    const npdf_pt* _Nullable __bidi_indexable pts = npdf_subpath_pts(&items[i]);
+    for (size_t k = 0; pts && k < items[i].count; ++k) {
+      if (isnan(pts[k].x)) continue; /* marks a curve */
+      box[0] = fmin(box[0], pts[k].x);
+      box[1] = fmin(box[1], pts[k].y);
+      box[2] = fmax(box[2], pts[k].x);
+      box[3] = fmax(box[3], pts[k].y);
+    }
+  }
+  box[0] = fmin(now[2], fmax(box[0], now[0]));
+  box[1] = fmin(now[3], fmax(box[1], now[1]));
+  box[2] = fmax(box[0], fmin(box[2], now[2]));
+  box[3] = fmax(box[1], fmin(box[3], now[3]));
+  npdf_buffer d = {0};
+  npdf_vec_path(&r->path, 0, NULL, &d);
+  npdf_vec_set_clip(r, npdf_vector_clip(npdf_vec_of(r), &d, even_odd, parent), 0, box);
+  npdf_vec_buffer_free(&d);
+}
+
+static void npdf_vec_fill(npdf_renderer* r, int even_odd) {
+  uint8_t rgb[3];
+  double box[4];
+  npdf_vec_color(r, 0, rgb);
+  const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  npdf_vector_scope scope;
+  if (npdf_path_box(&r->path, box)) {
+    npdf_vector_begin(npdf_vec_of(r), &paint, 0, &scope);
+    npdf_vector_fill_box(npdf_vec_of(r), box, rgb);
+    npdf_vector_end(npdf_vec_of(r), 0, &scope);
+    return;
+  }
+  npdf_buffer d = {0};
+  npdf_vec_path(&r->path, 0, NULL, &d);
+  if (d.size) {
+    npdf_vector_begin(npdf_vec_of(r), &paint, 0, &scope);
+    npdf_vector_fill(npdf_vec_of(r), &d, even_odd, rgb);
+    npdf_vector_end(npdf_vec_of(r), 0, &scope);
+  }
+  npdf_vec_buffer_free(&d);
+}
+
+/* The lines themselves, in a color. */
+static void npdf_vec_stroke_plain(npdf_renderer* r,
+                                           const npdf_vector_paint* paint,
+                                           const uint8_t rgb[3]) {
+  const double user[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, 0, 0};
+  double m[6], back[6] = {0};
+  npdf_vec_device(r, user, m);
+  m[4] = m[5] = 0;
+  const double det = m[0] * m[3] - m[1] * m[2];
+  const double x = hypot(m[0], m[1]), y = hypot(m[2], m[3]);
+  /* A pen that stays round needs no coordinate system of its own. */
+  const int round = fabs(m[0] * m[2] + m[1] * m[3]) <= 1e-4 * x * y &&
+                    fabs(x - y) <= 1e-4 * fmax(x, y);
+  const int own = !round && fabs(det) > 1e-9 * fmax(x, y) * fmax(x, y);
+  if (own) {
+    back[0] = m[3] / det;
+    back[1] = -m[1] / det;
+    back[2] = -m[2] / det;
+    back[3] = m[0] / det;
+  }
+  npdf_buffer d = {0};
+  npdf_vec_path(&r->path, 1, own ? back : NULL, &d);
+  if (d.size) {
+    npdf_vector_scope scope;
+    const npdf_pen pen = r->gs.pen;
+    npdf_vector_begin(npdf_vec_of(r), paint, 0, &scope);
+    npdf_vector_stroke(npdf_vec_of(r), &d, &pen,
+                       own ? pen.width : pen.width * fmax(x, y),
+                       own ? m : NULL, rgb);
+    npdf_vector_end(npdf_vec_of(r), 0, &scope);
+  }
+  npdf_vec_buffer_free(&d);
+}
+
+__unsafe static void npdf_vec_stroke(npdf_renderer* r,
+                                     const npdf_value* _Nullable resources) {
+  uint8_t rgb[3] = {0, 0, 0};
+  if (r->path.count == 0) return;
+  if (!r->gs.stroke_pattern_valid || !resources) {
+    npdf_vec_color(r, 1, rgb);
+    const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.stroke_opacity);
+    npdf_vec_stroke_plain(r, &paint, rgb);
+    return;
+  }
+  /* Lines cannot clip, but can be a mask, within the current one. */
+  npdf_clip_mask* next = npdf_clip_create(0);
+  if (!next) return;
+  npdf_vector_scope scope;
+  npdf_vector_paint paint = {0};
+  paint.mask = r->soft_mask ? r->soft_mask->vector_id : 0;
+  paint.opacity = 1;
+  next->vector_id = npdf_vector_mask_begin(r->vec, 0, rgb, NULL, &scope);
+  npdf_vec_stroke_plain(r, &paint, rgb);
+  npdf_vector_mask_end(r->vec, &scope);
+  npdf_clip_mask* saved = r->soft_mask;
+  const double fill_opacity = r->gs.fill_opacity;
+  r->soft_mask = next;
+  r->gs.fill_opacity = r->gs.stroke_opacity;
+  npdf_render_draw_tiling_pattern(r, r->gs.stroke_pattern, resources);
+  npdf_render_draw_shading(r, r->gs.stroke_pattern, resources, 1);
+  r->gs.fill_opacity = fill_opacity;
+  npdf_clip_release(r->soft_mask);
+  r->soft_mask = saved;
+}
+
+__unsafe static void npdf_vec_group(npdf_renderer* r, const char* name,
+                                    const npdf_value* resources, int depth) {
+  npdf_vector_scope scope;
+  const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  const double fill = r->gs.fill_opacity, stroke = r->gs.stroke_opacity;
+  const double group = r->gs.group_opacity;
+  const int mode = r->gs.blend_mode;
+  npdf_clip_mask* clip = r->clip_mask;
+  npdf_clip_mask* soft = r->soft_mask;
+  npdf_vector_begin(r->vec, &paint, 1, &scope);
+  r->gs.fill_opacity = r->gs.stroke_opacity = r->gs.group_opacity = 1.0;
+  r->gs.blend_mode = 0;
+  r->clip_mask = NULL;
+  r->soft_mask = NULL;
+  r->group_inline_once = 1;
+  npdf_render_draw_xobject(r, name, resources, depth);
+  r->group_inline_once = 0;
+  npdf_clip_release(r->clip_mask);
+  npdf_clip_release(r->soft_mask);
+  r->clip_mask = clip;
+  r->soft_mask = soft;
+  r->gs.fill_opacity = fill;
+  r->gs.stroke_opacity = stroke;
+  r->gs.group_opacity = group;
+  r->gs.blend_mode = mode;
+  npdf_vector_end(r->vec, 1, &scope);
+}
+
+/* A soft mask; the caller has set the graphics state up. `nothing` stands in
+ * for the pixels it would be drawn to. */
+static void npdf_vec_mask(npdf_renderer* r, npdf_clip_mask* out,
+                                   const npdf_value* group_ref, int luminosity,
+                                   const uint8_t back[3], const uint8_t table[256],
+                                   uint8_t* nothing) {
+  int plain = 1;
+  for (int i = 0; i < 256; ++i) plain = plain && table[i] == i;
+  npdf_vector_scope scope;
+  out->vector_id =
+      npdf_vector_mask_begin(npdf_vec_of(r), luminosity, back, plain ? NULL : table, &scope);
+  npdf_soft_draw(r, group_ref, nothing, 1);
+  npdf_vector_mask_end(npdf_vec_of(r), &scope);
+}
+
+/* --- images --- */
+
+typedef struct {
+  const uint8_t* _Nullable _Unchecked pixels;
+  size_t size, stride;
+  uint32_t w, h;
+  int n, bpc;
+  const npdf_color_space* _Nullable _Unchecked cs;
+  double dmin[8], dmax[8];
+  int keyed; /* hide samples between these */
+  double key_min[8], key_max[8];
+  int stencil, inverted;
+  const uint8_t* _Nullable _Unchecked mask;
+  size_t mask_size, mask_stride;
+  uint32_t mask_w, mask_h;
+  int mask_bpc, mask_stencil, mask_inverted;
+  int photo; /* stored as a JPEG */
+} npdf_vec_image_source;
+
+/* Whether the image is a JPEG file that shows the same on its own. */
+static int npdf_vec_plain_jpeg(const npdf_renderer* r,
+                                        const npdf_value* xo,
+                                        const npdf_value* dict,
+                                        const npdf_color_space* _Nullable cs,
+                                        int64_t bpc) {
+  static const char* const others[] = {"DecodeParms", "Decode", "Mask", "SMask",
+                                       "ImageMask", "F"};
+  const npdf_value* f = npdf_value_dict_get_const(dict, "Filter");
+  int encrypted = 0;
+  __unsafe { encrypted = npdf_document_has_encryption(r->doc); }
+  if (!cs || bpc != 8 || !f || encrypted ||
+      (f->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(f) != 1) ||
+      !npdf_stream_last_filter_is(dict, "DCTDecode") || !npdf_value_stream_data(xo))
+    return 0;
+  for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i)
+    if (npdf_value_dict_get_const(dict, others[i])) return 0;
+  return (cs->n_comps == 1 || cs->n_comps == 3) &&
+         (cs->kind == NPDF_CS_GRAY || cs->kind == NPDF_CS_RGB ||
+          cs->kind == NPDF_CS_ICCBASED);
+}
+
+/* The image as RGBA, `w` by `h` with samples repeated or skipped. Returns
+ * whether any of it is transparent. */
+static int npdf_vec_image_rgba(const npdf_vec_image_source* s, uint32_t w,
+                                        uint32_t h, uint8_t* out, size_t size) {
+  const uint8_t* __bidi_indexable px = NULL;
+  const uint8_t* _Nullable __bidi_indexable mask = NULL;
+  int indexed = 0;
+  __unsafe {
+    px = npdf_bytes_view(s->pixels, s->size);
+    if (s->mask) mask = npdf_bytes_view(s->mask, s->mask_size);
+    indexed = s->cs && s->cs->kind == NPDF_CS_INDEXED;
+  }
+  uint8_t* __bidi_indexable to = npdf_mut_bytes_view(out, size);
+  uint32_t last[8] = {0};
+  uint8_t rgb[3] = {0, 0, 0};
+  int have_last = 0, clear = 0;
+  const double maxval = s->bpc >= 16 ? 65535.0 : (double)((1u << s->bpc) - 1u);
+  const double mask_max = (double)((1u << s->mask_bpc) - 1u);
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint32_t iy = (uint32_t)((uint64_t)y * s->h / h);
+    for (uint32_t x = 0; x < w; ++x) {
+      const size_t base = (size_t)((uint64_t)x * s->w / w) * (size_t)s->n;
+      uint32_t v[8] = {0};
+      int same = have_last, keyed = s->keyed;
+      for (int i = 0; i < s->n; ++i) {
+        v[i] = npdf_image_sample(px, s->size, s->stride, iy, base + (size_t)i, s->bpc);
+        same = same && v[i] == last[i];
+        if (v[i] < s->key_min[i] || v[i] > s->key_max[i]) keyed = 0;
+      }
+      if (!same) {
+        double comps[8] = {0}, red, green, blue;
+        for (int i = 0; i < s->n; ++i) {
+          last[i] = v[i];
+          comps[i] = indexed
+                         ? v[i]
+                         : clamp01(s->dmin[i] + v[i] / maxval * (s->dmax[i] - s->dmin[i]));
+        }
+        if (!s->cs) return 1;
+        __unsafe { npdf_color_to_rgb(s->cs, comps, s->n, &red, &green, &blue); }
+        rgb[0] = (uint8_t)(clamp01(red) * 255 + 0.5);
+        rgb[1] = (uint8_t)(clamp01(green) * 255 + 0.5);
+        rgb[2] = (uint8_t)(clamp01(blue) * 255 + 0.5);
+        have_last = 1;
+      }
+      uint8_t alpha = keyed ? 0 : 255;
+      if (mask && !keyed) {
+        const uint32_t a = npdf_image_sample(
+            mask, s->mask_size, s->mask_stride,
+            (uint32_t)((uint64_t)y * s->mask_h / h),
+            (size_t)((uint64_t)x * s->mask_w / w), s->mask_bpc);
+        alpha = s->mask_stencil ? ((a != 0) == s->mask_inverted ? 255 : 0)
+                                : (uint8_t)(a / mask_max * 255 + 0.5);
+      }
+      uint8_t* __bidi_indexable p = to + ((size_t)y * w + x) * 4;
+      p[0] = rgb[0];
+      p[1] = rgb[1];
+      p[2] = rgb[2];
+      p[3] = alpha;
+      if (alpha != 255) clear = 1;
+    }
+  }
+  return clear;
+}
+
+/* Define RGBA pixels as an image. They are overwritten. */
+__unsafe static uint32_t npdf_vec_define_rgba(npdf_renderer* r, uint8_t* rgba,
+                                              uint32_t w, uint32_t h, int clear,
+                                              int photo) {
+  const uint8_t none[3] = {0, 0, 0};
+  const size_t pixels = (size_t)w * h;
+  npdf_flate_out file = {0};
+  int jpeg = 0, ok = 0;
+  uint8_t* __bidi_indexable p = npdf_mut_bytes_view(rgba, pixels * 4);
+  if (!clear)
+    for (size_t i = 0; i < pixels; ++i)
+      for (size_t k = 0; k < 3; ++k) p[i * 3 + k] = p[i * 4 + k];
+  const size_t size = pixels * (clear ? 4 : 3);
+  const uint8_t* __bidi_indexable data = npdf_bytes_view(rgba, size);
+  if (photo && !clear && w < 65536 && h < 65536)
+    ok = jpeg = npdf_jpeg_encode(data, size, (int)w, (int)h, 3, 90, 0, &file);
+  if (!ok) ok = npdf_vector_png(data, size, w, h, clear ? 4 : 3, none, &file);
+  uint32_t id = 0;
+  if (ok && file.data)
+    id = npdf_vector_image(r->vec, file.data, file.size, jpeg, w, h);
+  free(file.data);
+  return id;
+}
+
+/* What tells apart uses of a stencil mask, whose color is in the picture. */
+static uint32_t npdf_vec_stencil_color(const npdf_renderer* r, int stencil) {
+  uint8_t rgb[3];
+  npdf_vec_color(r, 0, rgb);
+  return stencil ? 1u << 24 | (uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2] : 0;
+}
+
+/* Draw a picture where the unit square is. */
+static void npdf_vec_place_image(npdf_renderer* r, const npdf_vector_picture* p) {
+  if (!p->id) return;
+  double ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f}, m[6];
+  const double unit[6] = {1.0 / p->w, 0, 0, -1.0 / p->h, 0, 1};
+  npdf_matrix_concat(ctm, unit);
+  npdf_vec_device(r, ctm, m);
+  npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  /* An image's own soft mask replaces the current one (11.6.5.3). */
+  if (p->own_mask) paint.mask = 0;
+  npdf_vector_scope scope;
+  npdf_vector_begin(npdf_vec_of(r), &paint, 0, &scope);
+  /* Like the renderer and others, do not blur a few large pixels. */
+  npdf_vector_draw_image(npdf_vec_of(r), p->id, p->w, p->h, m,
+                         hypot(m[0], m[1]) >= 3 && hypot(m[2], m[3]) >= 3);
+  npdf_vector_end(npdf_vec_of(r), 0, &scope);
+}
+
+/* Draw an image where the unit square is; as the file it is stored as, if
+ * `as_is`. */
+__unsafe static void npdf_vec_image(npdf_renderer* r, const npdf_vec_image_source* s,
+                                    const npdf_value* xo, int as_is, uint32_t w,
+                                    uint32_t h) {
+  uint32_t id = 0;
+  if (r->vec->failed) return;
+  if (as_is) {
+    const size_t size = npdf_value_stream_size(xo);
+    id = npdf_vector_image(r->vec, npdf_bytes_view(npdf_value_stream_data(xo), size),
+                           size, 1, w, h);
+  } else if (s->stencil) {
+    uint8_t rgb[3];
+    npdf_flate_out png = {0};
+    npdf_vec_color(r, 0, rgb);
+    w = s->w;
+    h = s->h;
+    const size_t row = ((size_t)w + 7) / 8, size = row * h;
+    uint8_t* bits = (uint8_t*)malloc(size);
+    if (!bits || s->stride != row || s->size < size) {
+      free(bits);
+      return;
+    }
+    const uint8_t* __bidi_indexable from = npdf_bytes_view(s->pixels, size);
+    for (size_t i = 0; i < size; ++i)
+      bits[i] = s->inverted ? from[i] : (uint8_t)~from[i];
+    if (npdf_vector_png(npdf_bytes_view(bits, size), size, w, h, 0, rgb, &png) && png.data)
+      id = npdf_vector_image(r->vec, png.data, png.size, 0, w, h);
+    free(png.data);
+    free(bits);
+  } else {
+    w = s->mask && s->mask_w > s->w ? s->mask_w : s->w;
+    h = s->mask && s->mask_h > s->h ? s->mask_h : s->h;
+    while ((size_t)w * h > NPDF_VEC_IMAGE_PIXELS_MAX) {
+      w = (w + 1) / 2;
+      h = (h + 1) / 2;
+    }
+    const size_t size = (size_t)w * h * 4;
+    uint8_t* rgba = (uint8_t*)malloc(size);
+    if (!rgba) return;
+    int clear = npdf_vec_image_rgba(s, w, h, rgba, size);
+    id = npdf_vec_define_rgba(r, rgba, w, h, clear, s->photo);
+    free(rgba);
+  }
+  const npdf_vector_picture p = {npdf_vec_stencil_color(r, s->stencil), id, w, h,
+                                 s->mask && !s->mask_stencil};
+  npdf_vector_remember(r->vec, xo->object_number, &p);
+  npdf_vec_place_image(r, &p);
+}
+
+/* --- shadings and patterns --- */
+
+/* An axial gradient, or a radial one if `circles` is given, in the current
+ * coordinate system. Returns 0 if neither format can express it. */
+static int npdf_vec_gradient(npdf_renderer* r,
+                                      const npdf_value* _Nullable circles,
+                                      const double axis[6],
+                                      const npdf_color_space* cs,
+                                      npdf_function* fn, const double t[2],
+                                      int ext0, int ext1,
+                                      const double* _Nullable box) {
+  double c[6];
+  for (int i = 0; i < 6; ++i) {
+    c[i] = axis[i];
+    if (circles) {
+      const npdf_value* v = npdf_value_array_get_const(circles, (size_t)i);
+      c[i] = v ? npdf_value_as_real(v) : 0;
+    }
+    if (!isfinite(c[i])) return 0;
+  }
+  if (circles && (c[2] < 0 || c[5] < 0 || c[2] == c[5] ||
+                  hypot(c[3] - c[0], c[4] - c[1]) > fabs(c[5] - c[2])))
+    return 0;
+  double ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f}, m[6];
+  npdf_vec_device(r, ctm, m);
+  if (!(fabs(m[0] * m[3] - m[1] * m[2]) > 1e-12)) return 0;
+  uint8_t rgb[257 * 3];
+  const int n = cs->n_comps >= 1 && cs->n_comps <= 8 ? cs->n_comps : 3;
+  for (int i = 0; i < 257; ++i) {
+    const double in[1] = {t[0] + (t[1] - t[0]) * i / 256};
+    double out[8] = {0}, red, green, blue;
+    npdf_function_eval_n(fn, in, 1, out, 8);
+    npdf_color_to_rgb(cs, out, n, &red, &green, &blue);
+    rgb[i * 3] = (uint8_t)(clamp01(red) * 255 + 0.5);
+    rgb[i * 3 + 1] = (uint8_t)(clamp01(green) * 255 + 0.5);
+    rgb[i * 3 + 2] = (uint8_t)(clamp01(blue) * 255 + 0.5);
+  }
+  npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  if (box) {
+    const double* __bidi_indexable b = npdf_double_view(box, 4);
+    const npdf_pt corners[4] = {{b[0], b[1]}, {b[2], b[1]}, {b[2], b[3]}, {b[0], b[3]}};
+    npdf_buffer d = {0};
+    npdf_vector_path(&d, corners, 4, 1, m, 3);
+    paint.clip = npdf_vector_clip(npdf_vec_of(r), &d, 0, paint.clip);
+    npdf_vec_buffer_free(&d);
+  }
+  npdf_vector_scope scope;
+  npdf_vector_begin(npdf_vec_of(r), &paint, 0, &scope);
+  npdf_vector_gradient(npdf_vec_of(r), circles != NULL, c, m, rgb, ext0, ext1);
+  npdf_vector_end(npdf_vec_of(r), 0, &scope);
+  return 1;
+}
+
+/* Other shadings become a picture: painted by the renderer, over white and over
+ * black to learn what is transparent. */
+__unsafe static void npdf_vec_raster_shading(npdf_renderer* r, const char* name,
+                                             const npdf_value* resources,
+                                             int pattern) {
+  double box[4];
+  npdf_vec_bounds(r, box);
+  const double left = floor(box[0]), top = floor(box[1]);
+  const double width = ceil(box[2]) - left, height = ceil(box[3]) - top;
+  if (!(width >= 1 && height >= 1) || r->vec->failed) return;
+  const double k = fmin(2, sqrt(4e6 / (width * height)));
+  const uint32_t w = (uint32_t)fmax(1, ceil(width * k));
+  const uint32_t h = (uint32_t)fmax(1, ceil(height * k));
+  const size_t pixels = (size_t)w * h, size = pixels * 3;
+  uint8_t* white = (uint8_t*)malloc(size);
+  uint8_t* black = (uint8_t*)calloc(size, 1);
+  uint8_t* rgba = (uint8_t*)malloc(pixels * 4);
+  if (white && black && rgba) {
+    npdf_memset_bytes(white, 255, size);
+    npdf_vector* _Unchecked vec = r->vec;
+    npdf_clip_mask* clip = r->clip_mask;
+    npdf_clip_mask* soft = r->soft_mask;
+    const npdf_gstate gs = r->gs;
+    const npdf_view view = r->view;
+    const uint32_t fb_w = r->fb.w, fb_h = r->fb.h;
+    r->vec = NULL;
+    r->clip_mask = NULL;
+    r->soft_mask = NULL;
+    r->gs.fill_opacity = r->gs.group_opacity = 1;
+    r->gs.blend_mode = 0;
+    r->view.x0 += left / view.scale;
+    r->view.y1 -= top / view.scale;
+    r->view.scale *= k;
+    r->fb.w = w;
+    r->fb.h = h;
+    r->fb.size = size;
+    r->fb.pixels = NPDF_VIEW(uint8_t*, white, size);
+    npdf_render_draw_shading(r, name, resources, pattern);
+    r->fb.size = size;
+    r->fb.pixels = NPDF_VIEW(uint8_t*, black, size);
+    npdf_render_draw_shading(r, name, resources, pattern);
+    r->fb.size = 0;
+    r->fb.pixels = NULL;
+    r->fb.w = fb_w;
+    r->fb.h = fb_h;
+    r->view = view;
+    r->gs = gs;
+    r->clip_mask = clip;
+    r->soft_mask = soft;
+    r->vec = vec;
+    int clear = 0, any = 0;
+    for (size_t i = 0; i < pixels; ++i) {
+      const int through = (white[i * 3] - black[i * 3] + white[i * 3 + 1] -
+                           black[i * 3 + 1] + white[i * 3 + 2] - black[i * 3 + 2]) / 3;
+      const int alpha = 255 - (through < 0 ? 0 : through);
+      for (size_t c = 0; c < 3; ++c)
+        rgba[i * 4 + c] = alpha ? (uint8_t)fmin(255, black[i * 3 + c] * 255.0 / alpha) : 0;
+      rgba[i * 4 + 3] = (uint8_t)alpha;
+      if (alpha) any = 1;
+      if (alpha != 255) clear = 1;
+    }
+    const uint32_t id = any ? npdf_vec_define_rgba(r, rgba, w, h, clear, 0) : 0;
+    if (id) {
+      const double m[6] = {1 / k, 0, 0, 1 / k, left, top};
+      const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+      npdf_vector_scope scope;
+      npdf_vector_begin(r->vec, &paint, 0, &scope);
+      npdf_vector_draw_image(r->vec, id, w, h, m, 0);
+      npdf_vector_end(r->vec, 0, &scope);
+    }
+  }
+  free(white);
+  free(black);
+  free(rgba);
+}
+
+/* Cover the clip with a tiling pattern, whose cell stays vectors. */
+__unsafe static void npdf_vec_tiling(npdf_renderer* r, const double box[4],
+                                     double xstep, double ystep,
+                                     const double matrix[6],
+                                     const npdf_value* _Nullable resources,
+                                     const uint8_t* __counted_by(size) content,
+                                     size_t size) {
+  const double w = box[2] - box[0], h = box[3] - box[1];
+  if (r->vec->failed || !isfinite(xstep + ystep + w + h) || xstep > 1e6 || ystep > 1e6)
+    return;
+  double base[6] = {1, 0, 0, 1, 0, 0}, m[6];
+  if (r->pattern_base_set)
+    for (int i = 0; i < 6; ++i) base[i] = r->pattern_base[i];
+  const double flip[6] = {1, 0, 0, -1, box[0], box[3]};
+  npdf_matrix_concat(base, matrix);
+  npdf_matrix_concat(base, flip);
+  npdf_vec_device(r, base, m);
+  if (!(fabs(m[0] * m[3] - m[1] * m[2]) > 1e-12)) return;
+  const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  npdf_vector_scope object, cell;
+  npdf_vector_begin(r->vec, &paint, 0, &object);
+  uint32_t id = npdf_vector_pattern_begin(r->vec, m, xstep, ystep, &cell);
+  /* Cells larger than the step show in their neighbors too. */
+  const int across = (int)fmin(3, fmax(1, ceil(w / xstep - 0.01)));
+  const int down = (int)fmin(3, fmax(1, ceil(h / ystep - 0.01)));
+  for (int i = 0; i < across * down; ++i) {
+    npdf_renderer tr;
+    npdf_memset_bytes(&tr, 0, sizeof(tr));
+    npdf_gstate_default(&tr.gs);
+    npdf_path_init(&tr.path);
+    tr.doc = r->doc;
+    tr.layers = r->layers;
+    tr.resources = resources;
+    tr.tile_depth = r->tile_depth + 1;
+    tr.vec = r->vec;
+    tr.view.x0 = box[0] + i % across * xstep;
+    tr.view.y1 = box[3] - i / across * ystep;
+    tr.view.scale = 1;
+    tr.fb.w = tr.view.fw = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(xstep));
+    tr.fb.h = tr.view.fh = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(ystep));
+    tr.fb.channels = 3;
+    tr.cs_gray = npdf_cs_register(&tr, npdf_color_resolve_name(r->doc, "DeviceGray"));
+    tr.cs_rgb = npdf_cs_register(&tr, npdf_color_resolve_name(r->doc, "DeviceRGB"));
+    tr.cs_cmyk = npdf_cs_register(&tr, npdf_color_resolve_name(r->doc, "DeviceCMYK"));
+    tr.gs.fill_cs = tr.cs_gray;
+    tr.gs.stroke_cs = tr.cs_gray;
+    npdf_value_init(&tr.pending_cs_obj);
+    npdf_matrix_identity(tr.text_matrix);
+    tr.gs.text_hscale = 1;
+    const double x = -(i % across) * xstep, y = -(i / across) * ystep;
+    const double edge[4] = {fmax(0, x), fmax(0, y), fmin(xstep, x + w), fmin(ystep, y + h)};
+    if (edge[0] > 0 || edge[1] > 0 || edge[2] < xstep || edge[3] < ystep)
+      npdf_vec_set_clip(&tr, npdf_vector_clip_box(tr.vec, edge, 0), 1, edge);
+    if (edge[2] > edge[0] && edge[3] > edge[1])
+      npdf_render_process(&tr, content, size, tr.resources, 0);
+    npdf_renderer_release(&tr);
+  }
+  npdf_vector_pattern_end(r->vec, id, &cell);
+  npdf_vector_end(r->vec, 0, &object);
+}
+
+/* --- text --- */
+
+static void npdf_vec_run_flush(npdf_renderer* r, npdf_vector_run* run) {
+  uint8_t rgb[3];
+  if (!run->count) return;
+  npdf_vec_color(r, 0, rgb);
+  const npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
+  npdf_vector_scope scope;
+  npdf_vector_begin(npdf_vec_of(r), &paint, 0, &scope);
+  npdf_vector_run_flush(npdf_vec_of(r), run, rgb);
+  npdf_vector_end(npdf_vec_of(r), 0, &scope);
+}
+
+/* Add a glyph; `m` takes font units to device space. */
+__unsafe static void npdf_vec_glyph(npdf_renderer* r, npdf_vector_run* run,
+                                    npdf_t1_cached_glyph* cg, int code,
+                                    const double m[6]) {
+  static const double font_units[6] = {1, 0, 0, 1, 0, 0};
+  if (!cg->vector_id) {
+    npdf_path outline;
+    npdf_buffer d = {0};
+    npdf_path_init(&outline);
+    npdf_render_glyph_path(r, &outline, cg->glyph, code, font_units);
+    npdf_vec_path(&outline, 0, NULL, &d);
+    cg->vector_id = d.size ? npdf_vector_glyph(r->vec, &d) : UINT32_MAX;
+    npdf_vec_buffer_free(&d);
+    npdf_path_destroy(&outline);
+  }
+  if (cg->vector_id == UINT32_MAX || r->vec->failed) return;
+  if (!npdf_vector_run_add(run, cg->vector_id, m)) {
+    npdf_vec_run_flush(r, run);
+    npdf_vector_run_add(run, cg->vector_id, m);
+  }
+}
+
+/* The text a glyph stands for, shown at (x, y) in text space; `width` is not
+ * yet scaled horizontally. */
+static void npdf_vec_text(npdf_renderer* r,
+                                   const uint8_t* __counted_by(size) utf8,
+                                   size_t size, double x, double y, double width) {
+  const double* tm = r->text_matrix;
+  const double em = r->gs.font_size;
+  if (r->hidden_from || em == 0) return;
+  double ctm[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f}, m[6];
+  const double text[6] = {tm[0] * em * r->gs.text_hscale,
+                          tm[1] * em * r->gs.text_hscale,
+                          tm[2] * em,
+                          tm[3] * em,
+                          x + tm[2] * r->gs.text_rise,
+                          y + tm[3] * r->gs.text_rise};
+  npdf_matrix_concat(ctm, text);
+  npdf_vec_device(r, ctm, m);
+  const double dir[2] = {m[0], m[1]}, up[2] = {m[2], m[3]};
+  npdf_vector_text(npdf_vec_of(r), utf8, size, m[4], m[5], dir, up, width / em);
+}
+
+
 /* Paint a stencil mask in the fill color. Bitmap fonts draw every glyph this
  * way, mostly far smaller than stored, so pixels are averaged. */
 static void npdf_render_draw_stencil(npdf_renderer* r,
@@ -1632,6 +2409,14 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
   if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) {
     return;
   }
+  if (r->vec) {
+    npdf_vector_picture known;
+    if (npdf_vector_recall(r->vec, xo->object_number,
+                           npdf_vec_stencil_color(r, is_imagemask), &known)) {
+      npdf_vec_place_image(r, &known);
+      return;
+    }
+  }
   double displayed_u =
       hypot(corner_x[1] - corner_x[0], corner_y[1] - corner_y[0]);
   double displayed_v =
@@ -1682,6 +2467,12 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
     return;
   }
 
+  int jpeg_as_is = 0;
+  if (r->vec) {
+    /* All pixels; or just a look at a file that goes out as it is. */
+    jpeg_as_is = npdf_vec_plain_jpeg(r, xo, dict, cs, bpc);
+    dct_reduction = jpeg_as_is ? 8 : 1;
+  }
   int decoded_width = 0, decoded_height = 0, decoded_channels = 0;
   int dec_owned = 1;
   npdf_decoded_stream dec = {0};
@@ -1849,6 +2640,43 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
 
   size_t smask_stride = npdf_image_stride(smask_iw, 1, (size_t)smask_bpc);
   double smask_max = (double)((1u << smask_bpc) - 1u);
+
+  if (r->vec) {
+    npdf_vec_image_source src;
+    npdf_memset_bytes(&src, 0, sizeof(src));
+    src.pixels = px;
+    src.size = dec.size;
+    src.stride = stride;
+    src.w = sample_iw;
+    src.h = sample_ih;
+    src.n = n;
+    src.bpc = (int)bpc;
+    src.cs = cs;
+    src.stencil = is_imagemask;
+    src.inverted = dmin[0] > dmax[0];
+    for (int i = 0; i < n; ++i) {
+      src.dmin[i] = dmin[i];
+      src.dmax[i] = dmax[i];
+      src.key_min[i] = have_mask ? key_min[i] : 0;
+      src.key_max[i] = have_mask ? key_max[i] : 0;
+    }
+    src.keyed = have_mask;
+    if (have_smask) {
+      src.mask = smv;
+      src.mask_size = smdec.size;
+      src.mask_stride = smask_stride;
+      src.mask_w = smask_iw;
+      src.mask_h = smask_ih;
+      src.mask_bpc = smask_bpc;
+      src.mask_stencil = smask_stencil;
+      src.mask_inverted = smask_inverted;
+    }
+    src.photo = npdf_stream_last_filter_is(dict, "DCTDecode");
+    if (!is_imagemask || decoded_channels == 0)
+      npdf_vec_image(r, &src, xo, jpeg_as_is, iw, ih);
+    dst_y1 = dst_y0; /* done */
+    is_imagemask = 0;
+  }
 
   /* Rasterize destination pixels and inverse-map their centers into the
    * source image. The previous source-driven loop touched every embedded
@@ -2092,14 +2920,14 @@ __unsafe static void npdf_shading_paint_row(npdf_shading_job* job, uint32_t py) 
       }
     }
     if (job->type != 1) {
-      if (t < job->t0) {
+      if (t < 0) {
         if (!job->ext0) continue;
-        t = job->t0;
-      } else if (t > job->t1) {
+        t = 0;
+      } else if (t > 1) {
         if (!job->ext1) continue;
-        t = job->t1;
+        t = 1;
       }
-      in[0] = t;
+      in[0] = job->t0 + t * (job->t1 - job->t0);
       ninputs = 1;
     }
     double out[8] = {0};
@@ -2665,7 +3493,9 @@ __unsafe static void npdf_render_draw_shading(npdf_renderer* r, const char* name
     const npdf_value* sdict = npdf_value_stream_dict_const(&shading_val);
     const npdf_value* st = sdict ? npdf_value_dict_get_const(sdict, "ShadingType") : NULL;
     int stype = st && st->kind == NPDF_VALUE_NUMBER ? (int)npdf_value_as_integer(st) : 0;
-    if (sdict && stype >= 4 && stype <= 7) {
+    if (sdict && stype >= 4 && stype <= 7 && r->vec) {
+      npdf_vec_raster_shading(r, name, resources, pattern);
+    } else if (sdict && stype >= 4 && stype <= 7) {
       npdf_render_draw_mesh(r, &shading_val, sdict, stype, resources);
     }
     goto cleanup;
@@ -2769,6 +3599,15 @@ __unsafe static void npdf_render_draw_shading(npdf_renderer* r, const char* name
   double len2 = dx_axis * dx_axis + dy_axis * dy_axis;
   if (type == 2 && len2 <= 0) goto cleanup;
   if (!fn) goto cleanup;
+  if (r->vec) {
+    const double c[6] = {x0, y0, x1, y1, 0, 0};
+    const double box[4] = {bx0, by0, bx1, by1};
+    const double t[2] = {t0, t1};
+    if (type == 1 || !cs_reg || !npdf_vec_gradient(r, type == 3 ? coords_v : NULL, c, cs_reg, fn, t, ext0,
+                                        ext1, has_bbox ? box : NULL))
+      npdf_vec_raster_shading(r, name, resources, pattern);
+    goto cleanup;
+  }
 
   double opacity = r->gs.fill_opacity * r->gs.group_opacity;
   uint32_t y_start = 0, y_end = r->fb.h, x_start = 0, x_end = r->fb.w;
@@ -2900,7 +3739,7 @@ cleanup:
 __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const char* name,
                                            const npdf_value* resources) {
   if (!r || !name || !name[0] || !resources ||
-      resources->kind != NPDF_VALUE_DICT)
+      resources->kind != NPDF_VALUE_DICT || r->tile_depth >= 3)
     return;
   const npdf_value* pats = npdf_value_dict_get_const(resources, "Pattern");
   npdf_value pats_owned;
@@ -3000,14 +3839,25 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
     return;
   }
 
+  if (r->vec) {
+    const double box[4] = {bx0, by0, bx1, by1};
+    npdf_vec_tiling(r, box, xstep, ystep, matrix, res,
+                    npdf_bytes_view(dec.data, dec.size), dec.size);
+    npdf_decoded_stream_destroy(&dec);
+    npdf_value_destroy(&res_owned);
+    npdf_value_destroy(&pat_owned);
+    npdf_value_destroy(&pats_owned);
+    return;
+  }
+
   /* tile dimensions */
   double scale = r->view.scale;
-  int tile_w = (int)ceil((bx1 - bx0) * scale);
-  int tile_h = (int)ceil((by1 - by0) * scale);
+  /* Large tiles are drawn at a lower resolution, not cut off. */
+  scale = fmin(scale, NPDF_TILE_SIDE_MAX / fmax(bx1 - bx0, by1 - by0));
+  int tile_w = (int)fmin(NPDF_TILE_SIDE_MAX, ceil((bx1 - bx0) * scale));
+  int tile_h = (int)fmin(NPDF_TILE_SIDE_MAX, ceil((by1 - by0) * scale));
   if (tile_w < 1) tile_w = 1;
   if (tile_h < 1) tile_h = 1;
-  if (tile_w > 1024) tile_w = 1024;
-  if (tile_h > 1024) tile_h = 1024;
 
   /* render tile */
   uint8_t* tile = (uint8_t*)calloc((size_t)tile_w * tile_h * 3, 1);
@@ -3026,6 +3876,7 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
   npdf_path_init(&tr.path);
   tr.doc = r->doc;
   tr.layers = r->layers;
+  tr.tile_depth = r->tile_depth + 1;
   tr.resources = res;
   tr.view.x0 = bx0;
   tr.view.y0 = by0;
@@ -3051,6 +3902,9 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
   npdf_renderer_release(&tr);
 
   /* stamp tile across clip/page region */
+  double base[6] = {1, 0, 0, 1, 0, 0};
+  if (r->pattern_base_set)
+    for (int i = 0; i < 6; ++i) base[i] = r->pattern_base[i];
   double detm = matrix[0] * matrix[3] - matrix[1] * matrix[2];
   double opacity = r->gs.fill_opacity * r->gs.group_opacity;
   uint32_t y_start = 0, y_end = r->fb.h, x_start = 0, x_end = r->fb.w;
@@ -3074,12 +3928,12 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
       /* fb -> user space */
       double page_x = r->view.x0 + ((double)px + 0.5) / r->view.scale;
       double page_y = r->view.y1 - ((double)py + 0.5) / r->view.scale;
-      double det = r->gs.a * r->gs.d - r->gs.b * r->gs.c;
+      double det = base[0] * base[3] - base[1] * base[2];
       if (fabs(det) < 1e-15) continue;
-      double rel_x = page_x - r->gs.e;
-      double rel_y = page_y - r->gs.f;
-      double ux = (r->gs.d * rel_x - r->gs.c * rel_y) / det;
-      double uy = (-r->gs.b * rel_x + r->gs.a * rel_y) / det;
+      double rel_x = page_x - base[4];
+      double rel_y = page_y - base[5];
+      double ux = (base[3] * rel_x - base[2] * rel_y) / det;
+      double uy = (-base[1] * rel_x + base[0] * rel_y) / det;
       /* inverse pattern matrix -> pattern space */
       double pcx = ux, pcy = uy;
       if (fabs(detm) > 1e-15) {
@@ -3224,6 +4078,10 @@ static void npdf_render_paint_outline(npdf_renderer* r, npdf_outline* outline,
 
 /* Paint the current path's inside in the fill color. */
 static void npdf_render_fill_plain(npdf_renderer* r, int even_odd) {
+  if (r->vec) {
+    npdf_vec_fill(r, even_odd);
+    return;
+  }
   const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255),
                             (uint8_t)(clamp01(r->gs.fill_g) * 255),
                             (uint8_t)(clamp01(r->gs.fill_b) * 255)};
@@ -3282,6 +4140,10 @@ __unsafe static void npdf_render_clip_outline(npdf_renderer* r,
 __unsafe static void npdf_render_stroke(npdf_renderer* r,
                                const npdf_value* _Nullable resources) {
   if (r->hidden_from) return;
+  if (r->vec) {
+    npdf_vec_stroke(r, resources);
+    return;
+  }
   npdf_outline outline = {0};
   npdf_pen pen = r->gs.pen;
   const double k = r->view.scale;
@@ -3420,6 +4282,12 @@ __unsafe static int npdf_render_group_offscreen(npdf_renderer* r, const npdf_val
   npdf_value_destroy(&group_owned);
   double alpha = r->gs.fill_opacity * r->gs.group_opacity;
   int mode = r->gs.blend_mode;
+  if (r->vec) {
+    if (!transparency || (alpha >= 1.0 && mode == 0 && !isolated && !r->soft_mask))
+      return 0;
+    npdf_vec_group(r, name, resources, depth);
+    return 1;
+  }
   /* Inline drawing is exact for an opaque, Normal, non-isolated group. Each
    * level draws its contents twice, so nesting is capped. */
   if (!transparency || (alpha >= 1.0 && mode == 0 && !isolated && !r->soft_mask) ||
@@ -4502,6 +5370,9 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
     if (!used) break;
     i += used;
     if (visible) npdf_render_type3_glyph(r, t, code, *pen_x, *pen_y);
+    if (r->vec && !r->in_type3 && !unmapped && unicode && text_len)
+      npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y,
+                    npdf_font_width(semantic, code) / 1000 * r->gs.font_size);
     double advance =
         (npdf_font_width(semantic, code) / 1000 * r->gs.font_size +
          r->gs.text_spacing + (code == 32 && used == 1 ? r->gs.text_word : 0)) *
@@ -4530,7 +5401,9 @@ __unsafe static void npdf_render_fill(npdf_renderer* r, int even_odd,
 static void npdf_render_end_path(npdf_renderer* r);
 
 /* Curve from the subpath's last point, in device space. */
-static int npdf_glyph_curve(npdf_subpath* sp, npdf_pt p1, npdf_pt p2, npdf_pt p3) {
+static int npdf_glyph_curve(npdf_subpath* sp, int exact, npdf_pt p1, npdf_pt p2,
+                            npdf_pt p3) {
+  if (exact) return npdf_subpath_add_curve(sp, p1, p2, p3);
   const npdf_pt *_Nullable __bidi_indexable pts = npdf_subpath_pts(sp);
   if (!pts || sp->count == 0) return 0;
   const npdf_pt p0 = pts[sp->count - 1];
@@ -4561,6 +5434,7 @@ __unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
                                             int glyph, int code,
                                             const double m[6]) {
   if (out->count > NPDF_GLYPH_CONTOURS_MAX) return;
+  const int exact = r->vec != NULL;
   if (r->font_is_type1) {
     npdf_t1_outline g;
     if (npdf_type1_glyph_outline_for_code(r->type1, code, &g) != 0) return;
@@ -4586,7 +5460,7 @@ __unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
             ctl[1] = p;
             if (held++ == 0) ctl[0] = p;
           } else if (held > 0) {
-            npdf_glyph_curve(sp, ctl[0], ctl[1], p);
+            npdf_glyph_curve(sp, exact, ctl[0], ctl[1], p);
             held = 0;
           } else if (k <= end) {
             npdf_subpath_add(sp, p.x, p.y);
@@ -4620,9 +5494,9 @@ __unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
     } else if (sp && v.type == STBTT_vcurve) {
       npdf_pt c1 = {(last.x + 2 * q.x) / 3, (last.y + 2 * q.y) / 3};
       npdf_pt c2 = {(p.x + 2 * q.x) / 3, (p.y + 2 * q.y) / 3};
-      npdf_glyph_curve(sp, c1, c2, p);
+      npdf_glyph_curve(sp, exact, c1, c2, p);
     } else if (sp && v.type == STBTT_vcubic) {
-      npdf_glyph_curve(sp, q, npdf_glyph_point(m, v.cx1, v.cy1), p);
+      npdf_glyph_curve(sp, exact, q, npdf_glyph_point(m, v.cx1, v.cy1), p);
     }
     last = p;
   }
@@ -4708,6 +5582,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
   const int outlined = mode != 0 || r->gs.fill_pattern_valid;
   npdf_path run;
   npdf_path_init(&run);
+  npdf_vector_run vrun = {0};
   for (size_t i = 0; i < len;) {
     uint32_t code;
     const char* unicode;
@@ -4769,7 +5644,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
           cg->w = gx1 - cg->gx0;
           cg->h = gy1 - cg->gy0;
           cg->advance = outline.advance;
-          if (cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
+          if (!r->vec && cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
               (size_t)cg->w * cg->h <= 1024 * 1024) {
             size_t bitmap_size = (size_t)cg->w * cg->h;
             uint8_t* bitmap = (uint8_t*)calloc(bitmap_size, 1);
@@ -4793,7 +5668,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         cg->h = gy1 - cg->gy0;
         int lsb;
         stbtt_GetGlyphHMetrics(&r->font_info, glyph, &cg->advance, &lsb);
-        if (cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
+        if (!r->vec && cg->w > 0 && cg->h > 0 && cg->w < 4096 && cg->h < 4096 &&
             (size_t)cg->w * cg->h <= 1024 * 1024) {
           size_t bitmap_size = (size_t)cg->w * cg->h;
           uint8_t* bitmap = (uint8_t*)malloc(bitmap_size);
@@ -4830,7 +5705,12 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         det *= fit;
       }
     }
-    if (!blank && fabs(det) > 1e-12 &&
+    if (r->vec && !outlined) {
+      if (!blank && !r->hidden_from && fabs(det) > 1e-12 && cg->w > 0 && cg->h > 0) {
+        const double place[6] = {a * scale, b * scale, -c * scale, -d * scale, dx, dy};
+        npdf_vec_glyph(r, &vrun, cg, (int)code, place);
+      }
+    } else if (!blank && fabs(det) > 1e-12 &&
         (outlined || (!cg->pixels && cg->w > 0 && cg->h > 0))) {
       const double place[6] = {a * scale, b * scale, -c * scale, -d * scale, dx, dy};
       npdf_render_glyph_path(r, &run, glyph, (int)code, place);
@@ -4894,6 +5774,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     double width = npdf_font_width(r->semantic, code) / 1000 * r->gs.font_size;
     if (!r->semantic->has_widths && !r->semantic->composite)
       width = cg->advance / upem * r->gs.font_size;
+    if (r->vec && !unmapped && unicode && text_len)
+      npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y, width);
     double advance = (width + r->gs.text_spacing +
                       (code == 32 && consumed == 1 ? r->gs.text_word : 0)) *
                      r->gs.text_hscale;
@@ -4906,6 +5788,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
       *pen_y += r->text_matrix[1] * advance;
     }
   }
+  if (r->vec) npdf_vec_run_flush(r, &vrun);
   npdf_render_text_run(r, &run);
   npdf_path_destroy(&run);
 }
@@ -4939,6 +5822,10 @@ static void npdf_fill_and_stroke(npdf_renderer* r, int even_odd,
 
 __unsafe static void npdf_render_apply_clip(npdf_renderer* r, int even_odd) {
   double box[4];
+  if (r->vec) {
+    npdf_vec_clip(r, even_odd);
+    return;
+  }
   if (!npdf_path_box(&r->path, box)) {
     npdf_outline outline = {0};
     outline.w = r->fb.w;
@@ -5118,7 +6005,7 @@ __unsafe static npdf_clip_mask* npdf_soft_make(npdf_renderer* r,
                                                const npdf_value* group_ref,
                                                const npdf_value* group,
                                                int luminosity) {
-  size_t pixels = (size_t)r->fb.w * r->fb.h, size = pixels * 3;
+  size_t pixels = r->vec ? 0 : (size_t)r->fb.w * r->fb.h, size = pixels * 3;
   uint8_t back[3], table[256];
   npdf_clip_mask* out = npdf_clip_create(pixels);
   uint8_t* first = (uint8_t*)malloc(size ? size : 1);
@@ -5137,7 +6024,7 @@ __unsafe static npdf_clip_mask* npdf_soft_make(npdf_renderer* r,
   npdf_clip_mask* saved_soft = r->soft_mask;
   int saved_type3 = r->in_type3, saved_hidden = r->hidden_from;
   int saved_offscreen = r->group_offscreen_depth;
-  r->clip_mask = npdf_clip_whole(saved_clip);
+  r->clip_mask = r->vec ? NULL : npdf_clip_whole(saved_clip);
   r->soft_mask = NULL;
   r->in_type3 = 0;
   r->hidden_from = 0;
@@ -5151,10 +6038,11 @@ __unsafe static npdf_clip_mask* npdf_soft_make(npdf_renderer* r,
   r->soft_mask_depth++;
 
   npdf_pixel_rect rc;
-  int any = npdf_render_form_rect(r, npdf_value_stream_dict_const(group), &rc);
+  if (r->vec) npdf_vec_mask(r, out, group_ref, luminosity, back, table, first);
+  int any = !r->vec && npdf_render_form_rect(r, npdf_value_stream_dict_const(group), &rc);
   double level = luminosity ? 0.3 * back[0] + 0.59 * back[1] + 0.11 * back[2] : 0;
   uint8_t* __bidi_indexable result = out->pixels;
-  npdf_memset_bytes(result, table[(int)(level + 0.5)], pixels);
+  if (pixels) npdf_memset_bytes(result, table[(int)(level + 0.5)], pixels);
   if (any) {
     for (uint32_t y = rc.y0; y < rc.y1; ++y) {
       size_t row = (size_t)y * r->fb.w;
@@ -5303,6 +6191,7 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
 
   for (;;) {
     npdf_content_token tok;
+    if (r->vec && r->vec->failed) break;
     if (!npdf_content_next(&p, &tok)) break;
     if (tok.kind == NPDF_CTOK_EOF) {
       break;
@@ -5539,19 +6428,18 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             break;
           case 'c':
             if (arg_count >= 6) {
-              npdf_path_curve(r, args[0], args[1], args[2], args[3], args[4],
-                              args[5]);
+              npdf_path_curve(r, 0, args[0], args[1], args[2], args[3],
+                              args[4], args[5]);
             }
             break;
           case 'v':
             if (arg_count >= 4 && r->path.has_cur) {
-              npdf_path_curve(r, r->path.cur.x, r->path.cur.y, args[0], args[1],
-                              args[2], args[3]);
+              npdf_path_curve(r, 1, 0, 0, args[0], args[1], args[2], args[3]);
             }
             break;
           case 'y':
             if (arg_count >= 4 && r->path.has_cur) {
-              npdf_path_curve(r, args[0], args[1], r->path.cur.x, r->path.cur.y,
+              npdf_path_curve(r, 0, args[0], args[1], args[2], args[3],
                               args[2], args[3]);
             }
             break;
@@ -5818,7 +6706,10 @@ __unsafe static double npdf_render_measure_code(
   r->gs.text_render = 3;
   r->gs.font_size = 1;
   r->gs.text_hscale = 1;
+  npdf_vector* _Unchecked vec = r->vec; /* nor is it text of the page */
+  r->vec = NULL;
   npdf_render_show_text(r, &code, 1, &pen_x, &pen_y);
+  r->vec = vec;
   r->gs.text_render = mode;
   r->gs.font_size = size;
   r->gs.text_hscale = hscale;

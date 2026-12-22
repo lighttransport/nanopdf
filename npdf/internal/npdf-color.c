@@ -37,7 +37,8 @@ static double srgb_gamma(double v) {
 }
 
 static double clamp01_color(double v) {
-  return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+  /* Not a number gives 0. */
+  return v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
 }
 
 static void xyz_to_srgb(double x, double y, double z, double *r, double *g,
