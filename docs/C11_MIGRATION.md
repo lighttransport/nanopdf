@@ -78,7 +78,8 @@ The highest-risk, highest-value phase.
   corpus (CC-MAIN, UNSAFE-DOCS, SafeDocs) with zero crashes under ASan/UBSan.
 
 **Status: implemented** in `npdf/internal/npdf-{object,parser,imap,xref→document}` plus the
-standard security handler (`npdf-security.c`, RC4/AES-128/AES-256, empty-password auth).
+standard security handler (`npdf-security.c`, RC4/AES-128/AES-256 R5+R6, streams and
+strings, empty-password auth; incremental updates of encrypted files are refused).
 `nanopdf-c` builds as a pure-C11 library (no C++ linkage; AES/SHA from `ncrypto`). The
 `nanopdf_differential` test loads every `data/*.pdf` with both cores and asserts equal page
 counts + first-page dimensions; 13/16 corpus PDFs compare exactly, the rest are encrypted

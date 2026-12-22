@@ -73,6 +73,8 @@ size_t npdf_document_xref_count(const npdf_document *doc);
 /* Root /Info catalog object numbers from the trailer (0 if absent). */
 uint32_t npdf_document_root_object(const npdf_document *doc);
 uint32_t npdf_document_info_object(const npdf_document *doc);
+/* Whether the file has an /Encrypt dictionary, decryptable or not. */
+int npdf_document_has_encryption(const npdf_document *doc);
 uint32_t npdf_document_encrypt_object(const npdf_document *doc);
 
 /* Borrowed trailer dictionary (NULL if none). Valid for doc lifetime. */

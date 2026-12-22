@@ -646,6 +646,12 @@ __unsafe int npdf_writer_load_existing(npdf_writer *w,
   npdf_document *doc = NULL;
   if (!npdf_document_open(data, size, &_doc_out)) return 0;
   doc = _doc_out.doc;
+  /* Appended objects would have to be encrypted, which is not implemented;
+   * plain ones would read back as garbage. */
+  if (npdf_document_has_encryption(doc)) {
+    npdf_document_close(doc);
+    return 0;
+  }
 
   npdf_value trailer;
   npdf_value_init(&trailer);
