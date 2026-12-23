@@ -36,6 +36,14 @@ __unsafe static void free_images(npdf_image *_Owned _Nullable imgs, uint32_t n) 
   free(imgs);
 }
 
+/* Checking a password is slow by design, so an encrypted input goes through only
+ * one of the edits. */
+static int load_for(unsigned edit, npdf_writer *w, const uint8_t *__counted_by(size) data,
+                    size_t size) {
+  if (npdf_writer_load_existing(w, data, size)) return 1;
+  return size % 4u == edit && npdf_writer_load_existing_password(w, data, size, "usr");
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   npdf_document_out opened = {0};
   int ok = npdf_document_open_password(data, size, "usr", &opened);
@@ -88,7 +96,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
       name[k] = '\0';
       npdf_writer *_Owned _Nullable w = npdf_writer_create();
       if (w) {
-        if (npdf_writer_load_existing(w, data, size) &&
+        if (load_for(0u, w, data, size) &&
             npdf_writer_set_field_value(w, name, "Yes")) {
           uint8_t *__single _Owned _Nullable upd = NULL;
           size_t upd_size = 0;
@@ -105,7 +113,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     npdf_writer *_Owned _Nullable w = npdf_writer_create();
     if (w) {
       size_t n = strlen(fdf);
-      if (npdf_writer_load_existing(w, data, size))
+      if (load_for(1u, w, data, size))
         npdf_writer_import_fdf(w, npdf_bytes_view(__null_terminated_to_indexable(fdf), n), n,
                                NULL, NULL);
       npdf_writer_destroy(w);
@@ -129,7 +137,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
       o.contents_capacity = 64;
       uint8_t *__single _Owned _Nullable out = NULL;
       size_t out_size = 0, br[4] = {0, 0, 0, 0};
-      if (npdf_writer_load_existing(w, data, size))
+      if (load_for(2u, w, data, size))
         npdf_writer_prepare_signature_ex(w, &o, &out, &out_size, br);
       free(out);
       npdf_writer_destroy(w);
@@ -141,7 +149,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     if (aw) {
       const double rect[4] = {10, 10, 60, 40};
       const double rgb[3] = {1, 0, 0};
-      if (npdf_writer_load_existing(aw, data, size) &&
+      if (load_for(3u, aw, data, size) &&
           npdf_writer_add_annotation(aw, 0, "Highlight", rect, rgb, "fuzz")) {
         npdf_writer_remove_annotation(aw, 0, 0);
         uint8_t *__single _Owned _Nullable signed_pdf = NULL;
@@ -164,6 +172,32 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
       }
       npdf_writer_destroy(aw);
     }
+  }
+
+  uint32_t destinations = npdf_document_named_destination_count(doc);
+  for (uint32_t i = 0; i < destinations && i < 8u; i++) {
+    npdf_named_destination d = {0};
+    npdf_document_get_named_destination(doc, i, &d);
+    npdf_named_destination_destroy(&d);
+  }
+  uint32_t labels = npdf_document_page_label_count(doc);
+  for (uint32_t i = 0; i < labels && i < 8u; i++) {
+    npdf_page_label l = {0};
+    npdf_document_get_page_label(doc, i, &l);
+    npdf_page_label_destroy(&l);
+  }
+  for (uint32_t i = 0; i < npdf_document_page_count(doc) && i < FUZZ_MAX_PAGES; i++) {
+    npdf_value page;
+    npdf_value_init(&page);
+    if (npdf_document_get_page(doc, i, &page)) {
+      uint32_t count = npdf_page_annotation_count(doc, &page);
+      for (uint32_t k = 0; k < count && k < 16u; k++) {
+        npdf_annotation a = {0};
+        npdf_page_get_annotation(doc, &page, k, &a);
+        npdf_annotation_destroy(&a);
+      }
+    }
+    npdf_value_destroy(&page);
   }
 
   (void)npdf_document_is_tagged(doc);

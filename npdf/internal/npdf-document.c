@@ -94,35 +94,19 @@ __unsafe static char *_Owned _Nullable __null_terminated npdf_terminated_view(
   return __unsafe_forge_null_terminated(char *, p);
 }
 
-__unsafe static char *_Owned _Nullable __null_terminated npdf_alloc_terminated_str(size_t n) {
-  char *_Owned _Nullable b = (char *)malloc(n ? n : 1);
+/* A terminated copy. The terminated view is made last: making it from memory that
+ * is not written yet would look for the end in whatever was there before. */
+__unsafe static char *_Owned _Nullable __null_terminated npdf_new_string(
+    const void *_Nullable _Unchecked src, size_t len) {
+  char *_Owned _Nullable b = (char *)malloc(len + 1);
   if (!b) return NULL;
+  npdf_store_string(b, (const uint8_t *)src, len);
   return __unsafe_forge_null_terminated(char *, b);
-}
-
-__unsafe static void npdf_store_unchecked(char *_Nullable _Unchecked dst,
-                                         const void *_Nullable _Unchecked src,
-                                         size_t len) {
-  if (!dst) return;
-  char *__bidi_indexable d = NPDF_VIEW(char *, dst, len + 1);
-  const char *__bidi_indexable s = NPDF_VIEW(const char *, src, len);
-  if (s && len > 0) npdf_memcpy_bytes(d, s, len);
-  d[len] = '\0';
 }
 
 __unsafe static size_t npdf_unchecked_strlen(const void *_Nullable _Unchecked s) {
   if (!s) return 0;
   return strlen((const char *)s);
-}
-
-__unsafe static void npdf_store_terminated(char *_Nullable _Unchecked dst,
-                                           const char *_Nullable __null_terminated src) {
-  if (!dst) return;
-  size_t len = src ? strlen(src) : 0;
-  char *__bidi_indexable d = NPDF_VIEW(char *, dst, len + 1);
-  const char *__bidi_indexable s = NPDF_VIEW(const char *, src, len);
-  if (s && len > 0) npdf_memcpy_bytes(d, s, len);
-  d[len] = '\0';
 }
 
 __unsafe static const uint8_t *__bidi_indexable npdf_stream_bytes(
@@ -1041,7 +1025,8 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
         size_t sample_len = remaining < 256 ? remaining : 256;
         /* Look for /Type /Catalog within the first 256 bytes. */
         for (size_t i = 0; i + 13 < sample_len; ++i) {
-          if (npdf_memcmp_bytes(begin + body_offset + i, "/Type /Catalog", 14) == 0) {
+          if (npdf_memcmp_bytes(begin + body_offset + i, "/Type /Catalog", 14) == 0 ||
+              npdf_memcmp_bytes(begin + body_offset + i, "/Type/Catalog", 13) == 0) {
             catalog_obj = obj_num;
             break;
           }
@@ -2229,6 +2214,12 @@ int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf
 int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t size,
                                 const char *__null_terminated password,
                                 npdf_document_out *out) {
+  return npdf_document_open_secured(data, size, password, NULL, out);
+}
+int npdf_document_open_secured(const uint8_t *__counted_by(size) data, size_t size,
+                               const char *__null_terminated password,
+                               const npdf_security *_Nullable known,
+                               npdf_document_out *out) {
   if (!out) {
     return 0;
   }
@@ -2280,7 +2271,10 @@ int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t s
      * the same-owner rule. npdf_security holds no pointers, so the copy is
      * a plain data move. */
     npdf_security sec_init;
-    npdf_security_init(&sec_init, doc, password);
+    if (known && npdf_document_has_encryption(doc))
+      sec_init = *known;
+    else
+      npdf_security_init(&sec_init, doc, password);
     doc->security = sec_init;
   }
 
@@ -3052,7 +3046,7 @@ int npdf_document_get_outline(npdf_document *doc, uint32_t index,
 /* named destinations                                                  */
 /* ------------------------------------------------------------------ */
 
-__unsafe void npdf_named_destination_destroy(npdf_named_destination *d) {
+__unsafe void npdf_named_destination_destroy(npdf_named_destination *_Empties d) {
   if (!d) {
     return;
   }
@@ -3094,11 +3088,10 @@ __unsafe static int npdf_named_dest_append(npdf_document *doc, const char *__nul
   nd->page_index = 0xFFFFFFFF;
   {
     size_t nlen = strlen(name);
-    nd->name = npdf_alloc_terminated_str(nlen + 1);
+    nd->name = npdf_new_string(__null_terminated_to_indexable(name), nlen);
     if (!nd->name) {
       return 0;
     }
-    npdf_store_terminated((char *)__null_terminated_to_indexable(nd->name), name);
   }
   nd->page_index = page;
   doc->named_dest_count++;
@@ -3217,12 +3210,10 @@ int npdf_document_get_named_destination(npdf_document *doc, uint32_t index,
     return 1;
   }
   size_t nlen = npdf_unchecked_strlen(__null_terminated_to_indexable(src->name));
-  out->name = npdf_alloc_terminated_str(nlen + 1);
+  out->name = npdf_new_string(__null_terminated_to_indexable(src->name), nlen);
   if (!out->name) {
     return 0;
   }
-  npdf_store_unchecked((char *)__null_terminated_to_indexable(out->name),
-                       __null_terminated_to_indexable(src->name), nlen);
   out->page_index = src->page_index;
   return 1;
 }
@@ -3231,7 +3222,7 @@ int npdf_document_get_named_destination(npdf_document *doc, uint32_t index,
 /* page labels                                                         */
 /* ------------------------------------------------------------------ */
 
-__unsafe void npdf_page_label_destroy(npdf_page_label *label) {
+__unsafe void npdf_page_label_destroy(npdf_page_label *_Empties label) {
   if (!label) {
     return;
   }
@@ -3283,9 +3274,7 @@ __unsafe static int npdf_page_label_append(npdf_document *doc, uint32_t page_ind
     const npdf_value *p = npdf_value_dict_get_const(dict, "P");
     if (p && p->kind == NPDF_VALUE_STRING) {
       size_t len = npdf_value_string_size(p);
-      pl->prefix = npdf_alloc_terminated_str(len + 1);
-      npdf_store_string((char *)__null_terminated_to_indexable(pl->prefix),
-                        npdf_value_string_data(p), len);
+      pl->prefix = npdf_new_string(npdf_value_string_data(p), len);
     }
     const npdf_value *st = npdf_value_dict_get_const(dict, "St");
     if (st && st->kind == NPDF_VALUE_NUMBER) {
@@ -3397,12 +3386,10 @@ int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
   out->page_index = src->page_index;
   if (src->prefix) {
     size_t plen = npdf_unchecked_strlen(__null_terminated_to_indexable(src->prefix));
-    out->prefix = npdf_alloc_terminated_str(plen + 1);
+    out->prefix = npdf_new_string(__null_terminated_to_indexable(src->prefix), plen);
     if (!out->prefix) {
       return 0;
     }
-    npdf_store_unchecked((char *)__null_terminated_to_indexable(out->prefix),
-                         __null_terminated_to_indexable(src->prefix), plen);
   }
   return 1;
 }
@@ -3411,7 +3398,7 @@ int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
 /* page annotations                                                    */
 /* ------------------------------------------------------------------ */
 
-__unsafe void npdf_annotation_destroy(npdf_annotation *a) {
+__unsafe void npdf_annotation_destroy(npdf_annotation *_Empties a) {
   if (!a) {
     return;
   }
@@ -3520,9 +3507,7 @@ static void npdf_annotation_from_dict(npdf_document *doc, const npdf_value *dict
   const npdf_value *contents = npdf_value_dict_get_const(dict, "Contents");
   if (contents && contents->kind == NPDF_VALUE_STRING) {
     size_t len = npdf_value_string_size(contents);
-    out->contents = npdf_alloc_terminated_str(len + 1);
-    npdf_store_string((char *)__null_terminated_to_indexable(out->contents),
-                      npdf_value_string_data(contents), len);
+    out->contents = npdf_new_string(npdf_value_string_data(contents), len);
   }
 
   const npdf_value *flags = npdf_value_dict_get_const(dict, "F");

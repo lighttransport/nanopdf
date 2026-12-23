@@ -60,7 +60,7 @@ typedef struct {
   size_t cf_count;
 } npdf_encrypt_dict;
 
-typedef struct {
+typedef struct npdf_security {
   int authenticated;
   int owner; /* by the owner password */
   npdf_enc_algorithm algorithm;
@@ -86,7 +86,7 @@ const npdf_security *npdf_document_security(const npdf_document *doc);
 int npdf_security_decrypt_stream(const npdf_security *sec,
                                  const uint8_t *__counted_by(size) data,
                                  size_t size, uint32_t obj_num, uint16_t gen,
-                                 const char *__null_terminated crypt_filter_name,
+                                 const char *__null_terminated _Noescape crypt_filter_name,
                                  uint8_t *_Owned _Nullable *out,
                                  size_t *out_size);
 
@@ -100,7 +100,7 @@ int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
  * passwords keep working. `serial` tells several pieces in one object apart. */
 int npdf_security_encrypt(const npdf_security *sec, const uint8_t *__counted_by(size) data,
                           size_t size, uint32_t obj_num, uint16_t gen,
-                          const char *__null_terminated crypt_filter_name, uint64_t serial,
+                          const char *__null_terminated _Noescape crypt_filter_name, uint64_t serial,
                           uint8_t *_Owned _Nullable *out, size_t *out_size);
 int npdf_security_encrypt_strings(const npdf_security *sec, npdf_value *v,
                                   uint32_t obj_num, uint16_t gen);

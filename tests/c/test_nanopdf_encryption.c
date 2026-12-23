@@ -130,13 +130,12 @@ static void check_file(const char *__null_terminated name, uint64_t want,
       if (hash_out) *hash_out = hash;
       CHECK(metadata_is_plain(doc), name);
     }
-    int encrypted = npdf_document_has_encryption(doc);
     npdf_document_close(doc);
-    /* Appending to an encrypted file is refused, not written in the clear. */
+    /* A file that needs a password cannot be changed without it. */
     npdf_writer *_Owned _Nullable w = npdf_writer_create();
     if (w) {
-      CHECK(npdf_writer_load_existing(w, npdf_bytes_view(file.data, file.size),
-                                      file.size) == !encrypted,
+      CHECK(npdf_writer_load_existing(w, npdf_bytes_view(file.data, file.size), file.size) ==
+                expect,
             name);
       npdf_writer_destroy(w);
     }

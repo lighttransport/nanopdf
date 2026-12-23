@@ -66,7 +66,7 @@ static int annot_open(npdf_writer *w, uint8_t *_Owned _Nullable *bytes,
   if (!got) return 0;
   const uint8_t *b = *bytes;
   npdf_document_out opened = {0};
-  int ok = npdf_document_open(npdf_bytes_view(b, size), size, &opened);
+  int ok = npdf_writer_open_revision(w, npdf_bytes_view(b, size), size, &opened);
   npdf_document *_Owned _Nullable d = _Take(opened.doc);
   if (!d) return 0;
   if (!ok) {

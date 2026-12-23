@@ -665,7 +665,7 @@ static int form_edit(npdf_writer *w, const char *_Nullable __null_terminated _No
   }
   if (!bytes) return 0;
   npdf_document_out opened = {0};
-  int ok = npdf_document_open(npdf_bytes_view(bytes, size), size, &opened);
+  int ok = npdf_writer_open_revision(w, npdf_bytes_view(bytes, size), size, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (doc) {
     if (ok && entries) {
