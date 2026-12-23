@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "npdf.h"
+#include "npdf-render.h"
 #include "npdf-sign-pkcs12.h"
 #include "sign_cms_helper.h"
 
@@ -43,7 +44,7 @@ static int read_file(const char *path, npdf_font_blob *out) {
   return 1;
 }
 
-static void save(const char *_Nullable dir, const char *name,
+static void save(const char *_Nullable dir, const char *__null_terminated _Noescape name,
                  const uint8_t *__counted_by(size) data, size_t size) {
   if (!dir) return;
   char path[1024];
@@ -306,8 +307,107 @@ static void check_sign(const char *_Nullable dir) {
   free(_Take(font.data));
 }
 
+/* The same box on pages that are turned or cropped looks the same everywhere. */
+static void check_page_geometry(const char *_Nullable dir) {
+  npdf_font_blob pdf = {0}, p12 = {0};
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t size = 0;
+  if (!read_file("tests/fixtures/forms/page-geometry.pdf", &pdf) || !pdf.data ||
+      !read_file("tests/fixtures/forms/signer.p12", &p12) || !p12.data) {
+    CHECK(!"fixture");
+    free(_Take(pdf.data));
+    free(_Take(p12.data));
+    return;
+  }
+  uint8_t *__single _Owned _Nullable first = NULL;
+  size_t first_size = 0;
+  for (uint32_t k = 0; k < 9; ++k) {
+    npdf_document_out opened = {0};
+    CHECK(npdf_document_open(pdf.data, pdf.size, &opened));
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    npdf_writer *_Owned _Nullable w = npdf_writer_create();
+    if (!doc || !w) {
+      if (doc) npdf_document_close(doc);
+      if (w) npdf_writer_destroy(w);
+      break;
+    }
+    npdf_page_view view = {0};
+    CHECK(npdf_document_page_view(doc, k, &view));
+    CHECK(!npdf_document_page_view(doc, 9, &(npdf_page_view){0}));
+    npdf_document_close(doc);
+    CHECK(view.width == 300 && view.height == 200);
+    CHECK(view.rotation == (k < 8 ? (int)(k / 2) * 90 : 0));
+    npdf_signature_options o = {0};
+    o.field_name = "s";
+    o.page_index = k;
+    o.reason = "Approved";
+    o.signing_time = "D:20260102030405Z";
+    const double shown[4] = {20, 30, 170, 80};
+    for (int i = 0; i < 4; i += 2) {
+      const double *m = view.to_page;
+      o.rect[i] = m[0] * shown[i] + m[2] * shown[i + 1] + m[4];
+      o.rect[i + 1] = m[1] * shown[i] + m[3] * shown[i + 1] + m[5];
+    }
+    CHECK(npdf_writer_load_existing(w, pdf.data, pdf.size));
+    CHECK(npdf_writer_sign_pkcs12(w, &o, p12.data, p12.size, "test", &out, &size) ==
+          NPDF_SIGN_OK);
+    npdf_writer_destroy(w);
+    if (!out) continue;
+    char file[32];
+    snprintf(file, sizeof(file), "geometry-%u", (unsigned)k);
+    save(dir, file, npdf_bytes_view(out, size), size);
+    npdf_document_out signed_out = {0};
+    CHECK(npdf_document_open(npdf_bytes_view(out, size), size, &signed_out));
+    npdf_document *_Owned _Nullable signed_doc = _Take(signed_out.doc);
+    npdf_render_context *_Owned _Nullable c = NULL;
+    if (signed_doc) c = npdf_render_context_create(signed_doc, 0);
+    if (c) {
+      uint8_t *__single _Owned _Nullable pixels = NULL;
+      uint32_t pw = 0, ph = 0;
+      size_t n = 0;
+      CHECK(npdf_render_context_page(c, k, 1, 1000, NPDF_PIXEL_FORMAT_RGB, &pixels, &pw, &ph,
+                                     &n));
+      CHECK(pw == 300 && ph == 200 && n == 180000);
+      if (pixels && n == 180000) {
+        const uint8_t *__bidi_indexable v = npdf_bytes_view(pixels, n);
+        size_t inside = 0, outside = 0, other = 0;
+        for (size_t y = 0; y < 200; ++y)
+          for (size_t x = 0; x < 300; ++x)
+            if (v[(y * 300 + x) * 3] < 128) {
+              if (x >= 20 && x < 170 && y >= 30 && y < 80) ++inside;
+              else ++outside;
+            }
+        CHECK(inside > 200 && outside == 0);
+        if (first && first_size == n) {
+          const uint8_t *__bidi_indexable f = npdf_bytes_view(first, n);
+          for (size_t i = 0; i < n; ++i)
+            if (abs((int)v[i] - (int)f[i]) > 96) ++other;
+          /* the last page has units of its own, and so smaller text */
+          if (k < 8 && other > 60) {
+            fprintf(stderr, "page %u: %zu samples differ\n", (unsigned)k, other);
+            CHECK(!"looks the same");
+          }
+        }
+      }
+      if (k == 0) {
+        free(first);
+        first = _Take(pixels);
+        first_size = n;
+      }
+      free(pixels);
+      npdf_render_context_destroy(c);
+    }
+    if (signed_doc) npdf_document_close(signed_doc);
+  }
+  free(out);
+  free(first);
+  free(_Take(pdf.data));
+  free(_Take(p12.data));
+}
+
 int main(int argc, char **argv) {
   check_fdf();
+  check_page_geometry(argc > 1 ? argv[1] : NULL);
   check_sign(argc > 1 ? argv[1] : NULL);
   if (failures) fprintf(stderr, "%d failure(s)\n", failures);
   return failures ? 1 : 0;

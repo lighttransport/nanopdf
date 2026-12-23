@@ -7407,3 +7407,56 @@ static void npdf_render_annotations(npdf_renderer* r, npdf_document* doc,
   npdf_value_destroy(&acroform);
   npdf_value_destroy(&annots);
 }
+
+int npdf_document_page_view(npdf_document* doc, uint32_t page_index, npdf_page_view* view) {
+  npdf_memset_bytes(view, 0, sizeof(*view));
+  npdf_value page;
+  npdf_value_init(&page);
+  if (!npdf_document_get_page(doc, page_index, &page)) {
+    npdf_value_destroy(&page);
+    return 0;
+  }
+  /* As in npdf_page_render_core. */
+  double box[4] = {0, 0, 595, 842};
+  const npdf_value* v = npdf_value_dict_get_const(&page, "CropBox");
+  if (!v) v = npdf_value_dict_get_const(&page, "MediaBox");
+  if (v && v->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(v) >= 4) {
+    double given[4] = {0, 0, 0, 0};
+    int ok = 1;
+    for (size_t i = 0; i < 4; ++i) {
+      const npdf_value* n = npdf_value_array_get_const(v, i);
+      if (!n || n->kind != NPDF_VALUE_NUMBER) {
+        ok = 0;
+        break;
+      }
+      given[i] = npdf_value_as_real(n);
+    }
+    for (size_t i = 0; ok && i < 4; ++i) box[i] = given[i];
+  }
+  double unit = npdf_dict_number(&page, "UserUnit", 1);
+  if (!(unit > 0 && unit <= 75000)) unit = 1;
+  double angle = fmod(npdf_dict_number(&page, "Rotate", 0), 360);
+  npdf_value_destroy(&page);
+  if (angle < 0) angle += 360;
+  double w = (box[2] - box[0]) * unit, h = (box[3] - box[1]) * unit;
+  if (!isfinite(w) || !isfinite(h) || w <= 0 || h <= 0) return 0;
+  const double s = 1 / unit;
+  view->width = w;
+  view->height = h;
+  if (angle == 90 || angle == 270) {
+    const double sign = angle == 90 ? s : -s;
+    view->width = h;
+    view->height = w;
+    view->to_page[1] = view->to_page[2] = sign;
+    view->to_page[4] = angle == 90 ? box[0] : box[2];
+    view->to_page[5] = angle == 90 ? box[1] : box[3];
+  } else {
+    const double sign = angle == 180 ? -s : s;
+    view->to_page[0] = sign;
+    view->to_page[3] = -sign;
+    view->to_page[4] = angle == 180 ? box[2] : box[0];
+    view->to_page[5] = angle == 180 ? box[1] : box[3];
+  }
+  view->rotation = angle == 90 ? 90 : angle == 180 ? 180 : angle == 270 ? 270 : 0;
+  return 1;
+}

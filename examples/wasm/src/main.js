@@ -37,6 +37,7 @@ import {
   describeTrust,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
+import { boxToRect, createBoxPlacer, pagePreview } from './signature-box.js';
 import { addSignatureTimestamp, signPdf, signatureNeedsFont } from './signing.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
@@ -1574,12 +1575,13 @@ function ensureSignOverlay() {
   el.setAttribute('aria-modal', 'true');
   el.setAttribute('aria-label', 'Sign PDF');
   el.innerHTML = `
-    <div class="organize-panel" style="width:460px;max-width:92vw;">
+    <div class="organize-panel">
       <div class="organize-header">
         <div class="organize-title">Sign PDF</div>
         <button id="sign-cancel">Cancel</button>
       </div>
-      <div style="padding:18px 20px;display:flex;flex-direction:column;gap:12px;">
+      <div class="sign-body">
+      <div class="sign-fields">
         <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:#444;">
           Certificate (.p12 / .pfx)
           <input type="file" id="sign-p12" accept=".p12,.pfx,application/x-pkcs12" />
@@ -1601,7 +1603,7 @@ function ensureSignOverlay() {
         </label>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#444;">
           <input type="checkbox" id="sign-visible" checked />
-          Visible signature on current page (bottom-left)
+          Visible signature
         </label>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#444;">
           <input type="checkbox" id="sign-tsa" />
@@ -1613,6 +1615,12 @@ function ensureSignOverlay() {
           <span style="font-size:11px;color:#999;">The TSA must allow browser (CORS) requests; many don't. If it fails, signing falls back to no timestamp.</span>
         </label>
         <div id="sign-status" style="font-size:13px;color:#666;min-height:18px;"></div>
+      </div>
+      <div id="sign-place" class="sign-place">
+        <label>Page <input type="number" id="sign-page" min="1" step="1" /> of <span id="sign-page-count"></span></label>
+        <div id="sign-preview"></div>
+        <div>Drag the box to where the signature should show, and its corner to change the size.</div>
+      </div>
       </div>
       <div class="organize-footer">
         <button class="primary" id="sign-go">Sign &amp; download</button>
@@ -1633,10 +1641,32 @@ function ensureSignOverlay() {
     e.preventDefault();
     doSign();
   });
+  signPlacer = createBoxPlacer(el.querySelector('#sign-preview'));
+  el.querySelector('#sign-visible').addEventListener('change', showSignPlace);
+  el.querySelector('#sign-page').addEventListener('change', showSignPlace);
   el.querySelector('#sign-tsa').addEventListener('change', (e) => {
     el.querySelector('#sign-tsa-url-row').style.display = e.target.checked ? 'flex' : 'none';
   });
   return el;
+}
+
+let signPlacer = null;   // the box on the page preview in the Sign dialog
+let signPage = 0;
+
+// Show the chosen page with the box for the visible signature.
+function showSignPlace() {
+  const visible = document.getElementById('sign-visible').checked;
+  document.getElementById('sign-place').classList.toggle('hidden', !visible);
+  const input = document.getElementById('sign-page');
+  const page = Math.round(Number(input.value)) - 1;
+  if (page >= 0 && page < totalPages) signPage = page;
+  input.value = String(signPage + 1);
+  if (!visible) return;
+  const preview = pagePreview(Module, signPage, 900);
+  if (preview) signPlacer.show(preview);
+  else signPlacer.reset();
+  document.getElementById('sign-preview').style.visibility = preview ? '' : 'hidden';
+  if (!preview) setSignStatus('This page has no area to show a signature on.', '#c80');
 }
 
 function setSignStatus(msg, color) {
@@ -1661,6 +1691,12 @@ function openSign() {
   setSignStatus('');
   el.classList.remove('hidden');
   signTrigger = document.activeElement;
+  signPlacer.reset();
+  signPage = currentPage;
+  el.querySelector('#sign-page').value = String(currentPage + 1);
+  el.querySelector('#sign-page').max = String(totalPages);
+  el.querySelector('#sign-page-count').textContent = String(totalPages);
+  showSignPlace();
   // Focus the first focusable control so keyboard users land inside the dialog.
   const first = el.querySelector('input, select, textarea, button');
   if (first) first.focus();
@@ -1708,9 +1744,12 @@ async function signAndDownload() {
   const wantTsa = document.getElementById('sign-tsa').checked && !!tsaUrl;
   setSignStatus('Signing…');
 
-  // Signature rectangle: bottom-left of the current page (page points).
-  const x = 36, y = 36, w = 200, h = 48;
-
+  const page = visible ? signPage : currentPage;
+  if (visible && !signPlacer.page) {
+    setSignStatus('Choose another page for the visible signature.', '#c33');
+    return;
+  }
+  const rect = visible ? boxToRect(signPlacer.box, signPlacer.page) : null;
   const baseName = fileName.replace(/\.pdf$/i, '');
 
   try {
@@ -1737,7 +1776,7 @@ async function signAndDownload() {
     if (lockedPdfBytes && !hasSignatures()) passOnLockedOriginal();
     const { pdf, request, missing } = signPdf(Module, {
       p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
-      page: currentPage, rect: visible ? { x, y, width: w, height: h } : null, timestamp: wantTsa,
+      page, rect, timestamp: wantTsa,
     });
     let signed = pdf;
     if (wantTsa) {
