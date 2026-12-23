@@ -3,6 +3,7 @@
  * timestamp): sign with RSA + SHA-256, verify what is common. */
 #include "ncrypto/nc_cms.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -568,6 +569,7 @@ static int imprint_matches(nc_cms_verify_info* info, span tst, span a, span b) {
     return 0;
   n = digest_of(alg, name);
   if (!n) return unsupported(info, "digest algorithm not supported");
+  if (n == NC_SHA1_LEN) info->weak = 1;
   digest_spans(n, a, b, got);
   return span_is(want, got, n);
 }
@@ -606,9 +608,17 @@ static int find_signer(span certificates, span sid, nc_x509_cert* cert, span* de
 static const char kOwnContent[] =
     "signatures of something other than the content are not supported";
 
+/* What checking trust needs of a signature. */
+typedef struct {
+  span certificates;
+  span signer;    /* its certificate */
+  span signature; /* the value */
+  span token;     /* the timestamp in it */
+} cms_parts;
+
 static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
                       uint8_t* cert_out, size_t cert_cap, size_t* cert_len,
-                      int nested) {
+                      cms_parts* parts, int nested) {
   static const span none = {NULL, 0};
   nc_der_reader r = enter(cms), sd, si, encap;
   span ci, oid, body, signed_data, skip, encap_info, type, content = {NULL, 0};
@@ -620,6 +630,7 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
   size_t hlen;
   int rc, has_attributes, has_cert, own_content;
 
+  memset(parts, 0, sizeof(*parts));
   if (!next_is(&r, NC_ASN1_SEQUENCE, &ci)) {
     fail(info, "not a CMS signature");
     return 1;
@@ -679,8 +690,11 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
         next_is(&r, NC_ASN1_GENERALIZEDTIME, &skip))
       copy_text(info->signing_time, sizeof(info->signing_time), skip);
   }
+  parts->certificates = certificates;
+  parts->signature = signature;
   has_cert = find_signer(certificates, sid, &cert, &cert_der);
   if (has_cert) {
+    parts->signer = cert_der;
     nc_x509_subject_cn(&cert, info->signer_cn, sizeof(info->signer_cn));
     if (cert_len) {
       *cert_len = cert_der.n;
@@ -690,6 +704,7 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
 
   hlen = digest_of(digest_alg, info->digest_algorithm);
   if (!hlen) return unsupported(info, "digest algorithm not supported");
+  if (hlen == NC_SHA1_LEN) info->weak = 1;
 
   /* What is signed: the content itself, or a timestamp's statement about it. */
   own_content = 0;
@@ -758,9 +773,11 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
   if (!nested && more.n &&
       attribute_value(more, kOidTimestampToken, sizeof(kOidTimestampToken), &value) == 1) {
     nc_cms_verify_info* ts = (nc_cms_verify_info*)calloc(1, sizeof(*ts));
+    cms_parts unused;
     info->has_timestamp = 1;
+    parts->token = value;
     if (ts) {
-      verify_der(ts, value, signature, none, NULL, 0, NULL, 1);
+      verify_der(ts, value, signature, none, NULL, 0, NULL, &unused, 1);
       if (ts->is_timestamp) {
         memcpy(info->timestamp_time, ts->signing_time, sizeof(info->timestamp_time));
         memcpy(info->timestamp_authority, ts->signer_cn, sizeof(info->timestamp_authority));
@@ -778,6 +795,7 @@ int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_l
   nc_buf der;
   const uint8_t* p = cms_der;
   span cms, first, second;
+  cms_parts parts;
   int changed = 0, rc = 1;
   if (cert_len) *cert_len = 0;
   if (!info) return 1;
@@ -790,7 +808,7 @@ int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_l
   if (cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
     cms.p = der.data;
     cms.n = der.len;
-    rc = verify_der(info, cms, first, second, cert, cert_cap, cert_len, 0);
+    rc = verify_der(info, cms, first, second, cert, cert_cap, cert_len, &parts, 0);
   } else {
     fail(info, "not a CMS signature");
   }
@@ -803,4 +821,134 @@ int nc_cms_verify_signed_data(nc_cms_verify_info* info, const uint8_t* cms_der,
                               size_t content_len) {
   return nc_cms_verify(info, cms_der, cms_len, content, content_len, NULL, 0, NULL, 0,
                        NULL);
+}
+
+/* ---- trust ---------------------------------------------------------------- */
+
+#define MAX_CHAIN 16
+
+/* The certificates of a signature, the signer's first, leaving out what cannot
+ * be read. */
+static int chain_of(const cms_parts* parts, const uint8_t** ders, size_t* lens) {
+  nc_der_reader r = enter(parts->certificates);
+  int n = 0;
+  if (!parts->signer.n) return 0;
+  ders[n] = parts->signer.p;
+  lens[n++] = parts->signer.n;
+  while (r.p < r.end && n < MAX_CHAIN) {
+    const uint8_t* start = r.p;
+    nc_x509_cert c;
+    uint8_t tag = nc_der_read(&r, NULL, NULL);
+    if (!r.ok) break;
+    if (tag != NC_ASN1_SEQUENCE || start == parts->signer.p ||
+        nc_x509_parse(&c, start, (size_t)(r.p - start)) != 0)
+      continue;
+    ders[n] = start;
+    lens[n++] = (size_t)(r.p - start);
+  }
+  return n;
+}
+
+static int chain_is_trusted(const cms_parts* parts, const nc_trust_store* roots, int64_t at,
+                            char* root_cn, size_t cn_cap, char* reason, size_t cap) {
+  const uint8_t* ders[MAX_CHAIN];
+  size_t lens[MAX_CHAIN];
+  nc_verify_result res;
+  int n = chain_of(parts, ders, lens);
+  if (nc_x509_verify_chain(&res, ders, lens, n, roots, NULL, at) == 0 && res.ok) {
+    if (root_cn) snprintf(root_cn, cn_cap, "%s", res.root_cn);
+    return 1;
+  }
+  snprintf(reason, cap, "%s", res.error);
+  return 0;
+}
+
+/* The time a verified token proves, if its authority is trusted at @at; else 0. */
+static int64_t proven_time(const nc_cms_verify_info* token, const cms_parts* parts,
+                           const nc_trust_store* roots, int64_t at, char* root_cn,
+                           size_t cn_cap, char* reason, size_t cap) {
+  nc_x509_cert cert;
+  int64_t t;
+  if (!token->is_timestamp || !token->signature_valid || !token->digest_valid) {
+    snprintf(reason, cap, "the timestamp is not valid");
+    return 0;
+  }
+  if (token->weak) {
+    snprintf(reason, cap, "the timestamp uses SHA-1");
+    return 0;
+  }
+  if (nc_x509_parse(&cert, parts->signer.p, parts->signer.n) != 0 || !cert.for_timestamps) {
+    snprintf(reason, cap, "the timestamp's certificate is not meant for timestamps");
+    return 0;
+  }
+  if (!chain_is_trusted(parts, roots, at, root_cn, cn_cap, reason, cap)) return 0;
+  t = nc_x509_time(NC_ASN1_GENERALIZEDTIME, (const uint8_t*)token->signing_time,
+                   strlen(token->signing_time));
+  if (t <= 0 || t > at) {
+    snprintf(reason, cap, "the timestamp's time is not possible");
+    return 0;
+  }
+  return t;
+}
+
+int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t cms_len,
+                       const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
+                       const uint8_t* roots, size_t roots_len, int64_t at) {
+  static const span none = {NULL, 0};
+  nc_cms_verify_info* info;
+  nc_trust_store store;
+  cms_parts parts;
+  span first, second, cms;
+  const uint8_t* p = cms_der;
+  nc_buf der;
+  int changed = 0;
+
+  if (!trust) return 0;
+  memset(trust, 0, sizeof(*trust));
+  trust->time = at;
+  first.p = a;
+  first.n = a_len;
+  second.p = b;
+  second.n = b_len;
+  if (at <= 0 || nc_trust_store_parse(&store, roots, roots_len) != 0) {
+    snprintf(trust->reason, sizeof(trust->reason), "no trusted certificates are given");
+    return 0;
+  }
+  info = (nc_cms_verify_info*)calloc(1, sizeof(*info));
+  nc_buf_init(&der);
+  if (info && cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
+    cms.p = der.data;
+    cms.n = der.len;
+    verify_der(info, cms, first, second, NULL, 0, NULL, &parts, 0);
+  }
+  if (!info || !info->signature_valid || !info->digest_valid) {
+    snprintf(trust->reason, sizeof(trust->reason), "the signature is not valid");
+  } else if (info->is_timestamp) {
+    trust->checked = 1;
+    trust->proven_time =
+        proven_time(info, &parts, &store, at, trust->root_cn, sizeof(trust->root_cn),
+                    trust->reason, sizeof(trust->reason));
+    trust->trusted = trust->proven_time != 0;
+  } else {
+    trust->checked = 1;
+    if (parts.token.n) {
+      nc_cms_verify_info* token = (nc_cms_verify_info*)calloc(1, sizeof(*token));
+      cms_parts token_parts;
+      if (token) {
+        verify_der(token, parts.token, parts.signature, none, NULL, 0, NULL, &token_parts, 1);
+        trust->proven_time =
+            proven_time(token, &token_parts, &store, at, NULL, 0, trust->timestamp_reason,
+                        sizeof(trust->timestamp_reason));
+        if (trust->proven_time) trust->time = trust->proven_time;
+        free(token);
+      }
+    }
+    trust->trusted =
+        chain_is_trusted(&parts, &store, trust->time, trust->root_cn, sizeof(trust->root_cn),
+                         trust->reason, sizeof(trust->reason));
+  }
+  nc_buf_free(&der);
+  free(info);
+  nc_trust_store_free(&store);
+  return trust->trusted;
 }

@@ -96,6 +96,9 @@ static const uint8_t kHashSha384[] = {0x60, 0x86, 0x48, 0x01, 0x65,
 static const uint8_t kHashSha512[] = {0x60, 0x86, 0x48, 0x01, 0x65,
                                       0x03, 0x04, 0x02, 0x03};
 static const uint8_t kOidKeyId[] = {0x55, 0x1D, 0x0E};
+static const uint8_t kOidExtKeyUsage[] = {0x55, 0x1D, 0x25};
+static const uint8_t kOidTimeStamping[] = {0x2B, 0x06, 0x01, 0x05,
+                                           0x05, 0x07, 0x03, 0x08};
 static const uint8_t kOidSan[] = {0x55, 0x1D, 0x11};
 static const uint8_t kOidBasicConstraints[] = {0x55, 0x1D, 0x13};
 
@@ -240,7 +243,8 @@ static void parse_spki(const uint8_t* b, const uint8_t* e, nc_x509_cert* c) {
     /* Reject implausibly large moduli: they would overflow the fixed-size
        bignum during verification (see NC_RSA_MAX_MODULUS_BYTES). */
     c->rsa_pub.valid = !nc_bi_is_zero(&c->rsa_pub.n) &&
-                       c->rsa_pub.modulus_bytes <= NC_RSA_MAX_MODULUS_BYTES;
+                       c->rsa_pub.modulus_bytes <= NC_RSA_MAX_MODULUS_BYTES &&
+                       nc_bi_bitlen(&c->rsa_pub.e) <= 64; /* longer is slow */
     c->key_type = NC_KEY_RSA;
   } else if (is_ec && curve) {
     c->key_type = NC_KEY_EC;
@@ -282,6 +286,14 @@ static void parse_extensions(const uint8_t* b, const uint8_t* e,
           c->san_count++;
         }
       }
+    } else if (OIDEQ(ob, oe, kOidExtKeyUsage)) {
+      nc_der_reader kr = der_enter(vb, ve);
+      const uint8_t *kb, *ke;
+      if (read_tl(&kr, &kb, &ke) != 0x30) continue;
+      kr = der_enter(kb, ke);
+      while (kr.ok && kr.p < kr.end)
+        if (read_tl(&kr, &kb, &ke) == 0x06 && OIDEQ(kb, ke, kOidTimeStamping))
+          c->for_timestamps = 1;
     } else if (OIDEQ(ob, oe, kOidKeyId)) {
       nc_der_reader kr = der_enter(vb, ve);
       const uint8_t *kb, *ke;
@@ -421,6 +433,10 @@ int nc_x509_subject_cn(const nc_x509_cert* c, char* out, size_t outcap) {
   }
   out[0] = 0;
   return 0;
+}
+
+int64_t nc_x509_time(uint8_t tag, const uint8_t* value, size_t len) {
+  return parse_time(tag, value, value + len);
 }
 
 int nc_x509_self_issued(const nc_x509_cert* c) {
@@ -769,11 +785,7 @@ int nc_trust_store_load(nc_trust_store* s, const char* path) {
   FILE* f;
   char* pem = NULL;
   size_t pem_len = 0, pem_cap = 0;
-  uint8_t** ders = NULL;
-  size_t* der_lens = NULL;
-  int n, i;
-  nc_x509_cert* roots = NULL;
-  int root_count = 0;
+  int rc;
 
   memset(s, 0, sizeof(*s));
 
@@ -814,10 +826,36 @@ int nc_trust_store_load(nc_trust_store* s, const char* path) {
   }
   fclose(f);
   if (!pem) return -1;
-  pem[pem_len] = 0;
-
-  n = pem_to_certs(pem, pem_len, &ders, &der_lens);
+  rc = nc_trust_store_parse(s, (const uint8_t*)pem, pem_len);
   free(pem);
+  return rc;
+}
+
+int nc_trust_store_parse(nc_trust_store* s, const uint8_t* data, size_t len) {
+  uint8_t** ders = NULL;
+  size_t* der_lens = NULL;
+  int n = 0, i;
+  nc_x509_cert* roots = NULL;
+  int root_count = 0;
+
+  memset(s, 0, sizeof(*s));
+  if (!data || !len) return -1;
+  if (data[0] == 0x30) { /* one certificate in DER */
+    ders = (uint8_t**)malloc(sizeof(*ders));
+    der_lens = (size_t*)malloc(sizeof(*der_lens));
+    if (ders && der_lens && (ders[0] = (uint8_t*)malloc(len)) != NULL) {
+      memcpy(ders[0], data, len);
+      der_lens[0] = len;
+      n = 1;
+    }
+  } else {
+    char* pem = (char*)malloc(len + 1);
+    if (!pem) return -1;
+    memcpy(pem, data, len);
+    pem[len] = 0;
+    n = pem_to_certs(pem, len, &ders, &der_lens);
+    free(pem);
+  }
   if (n <= 0) {
     free(ders);
     free(der_lens);
@@ -947,6 +985,7 @@ int nc_x509_verify_chain(nc_verify_result* res, const uint8_t* const* der_chain,
       if (names_eq(root, cur) && nc_x509_verify_signature(cur, root)) {
         if (now_epoch && root->not_after && now_epoch > root->not_after)
           continue;
+        nc_x509_subject_cn(root, res->root_cn, sizeof(res->root_cn));
         res->ok = 1;
         return 0;
       }

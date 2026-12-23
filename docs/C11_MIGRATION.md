@@ -386,8 +386,11 @@ added objects access to embedded fonts.
 `npdf_signature_verify` (`npdf-sign-verify.h`, in `nanopdf-c-sign`) checks a signature with
 the key of the signer's certificate: RSA (PKCS#1, PSS) and ECDSA (P-256, P-384), SHA-1 to
 SHA-512, timestamps in signatures and for documents. The gap in the signed range may hold
-only the signature. It does not judge the certificate, which it returns. The web viewer
-uses it for "Validate" and, with that certificate, for "Check trust". Test
+only the signature. `npdf_signature_check_trust` follows the certificate to a given list of
+trusted ones. Certificates must have been valid when it was signed if a trusted timestamp
+proves that time, in the signature or a later one for the document (which also vouches for
+older timestamps); else now. Revocation is not checked. The web viewer uses them for
+"Validate" and "Check trust". Test
 `nanopdf_c11_sign_verify` (files signed by OpenSSL and forgeries,
 `scripts/gen-signature-fixtures.py`), harness `fuzz_cms`. The C++
 `validate_signature()` still compares digests only.

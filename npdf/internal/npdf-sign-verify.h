@@ -52,11 +52,40 @@ typedef struct {
 
 /* Check the signature that a /ByteRange belongs to. `pdf` is the file as it is
  * stored: for an encrypted one, not a decrypted copy. The signature is read from
- * the gap in the range, which may hold nothing else. Trust in the certificate, its
- * validity period and revocation are not checked. */
+ * the gap in the range, which may hold nothing else. For the certificate, see
+ * npdf_signature_check_trust. */
 npdf_signature_status npdf_signature_verify(const uint8_t *__counted_by(size) pdf, size_t size,
                                             const size_t byte_range[4],
                                             npdf_signature_check *result);
+
+typedef struct {
+  size_t byte_range[4];
+} npdf_signature_range;
+
+typedef struct {
+  int checked; /* the signature is valid and there are certificates to compare with */
+  int trusted;
+  int proven;   /* `time` is from trusted timestamps, otherwise it is `now` */
+  int64_t time; /* when the certificates had to be valid, in seconds since 1970 */
+  char root[256];             /* the trusted certificate it leads to */
+  char reason[192];           /* why it is not trusted */
+  char timestamp_reason[192]; /* why a timestamp does not prove the time */
+} npdf_signature_trust;
+
+/* Does the signer's certificate lead to one of `roots` (PEM text, or a single
+ * certificate in DER)? Certificates must have been valid when the document was signed,
+ * if that is proven by a timestamp in the signature or by a later timestamp for the
+ * document; else at `now`. The time that the signer claims proves nothing. Timestamps
+ * must be trusted by `roots` as well.
+ *
+ * `all` are the /ByteRanges of all signatures and timestamps in the document, in any
+ * order; without them, only a timestamp in the signature itself counts. Revocation is
+ * not checked. Returns result->trusted. */
+int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t size,
+                               const size_t byte_range[4],
+                               const npdf_signature_range *_Nullable __counted_by(count) all,
+                               size_t count, const uint8_t *__counted_by(roots_size) roots,
+                               size_t roots_size, int64_t now, npdf_signature_trust *result);
 
 #ifdef __cplusplus
 }

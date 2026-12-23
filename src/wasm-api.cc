@@ -4271,6 +4271,14 @@ int nanopdf_set_signed_original(uint8_t* data, size_t size) {
   return 1;
 }
 
+// The /ByteRange of a signature, which must have four numbers.
+static npdf_signature_range signed_range(const nanopdf::SignatureField& sig) {
+  npdf_signature_range range;
+  for (int i = 0; i < 4; ++i)
+    range.byte_range[i] = static_cast<size_t>(std::min<uint64_t>(sig.byte_range[i], SIZE_MAX));
+  return range;
+}
+
 // Check signature `sig` of the viewed document: against the file it came from if that
 // was encrypted.
 static std::unique_ptr<npdf_signature_check> check_signature(
@@ -4282,12 +4290,9 @@ static std::unique_ptr<npdf_signature_check> check_signature(
                                         : "the field is not signed");
     return check;
   }
-  const uint8_t* data = g_signed_data ? g_signed_data : g_pdf_data;
-  const size_t size = g_signed_data ? g_signed_size : g_pdf_size;
-  size_t range[4];
-  for (int i = 0; i < 4; ++i)
-    range[i] = static_cast<size_t>(std::min<uint64_t>(sig.byte_range[i], SIZE_MAX));
-  npdf_signature_verify(data, size, range, check.get());
+  npdf_signature_verify(g_signed_data ? g_signed_data : g_pdf_data,
+                        g_signed_data ? g_signed_size : g_pdf_size,
+                        signed_range(sig).byte_range, check.get());
   return check;
 }
 
@@ -4383,11 +4388,6 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
                     json_escape(std::string("signature not valid: ") + check->reason) + "\"}";
     return g_text_buffer.c_str();
   }
-  const std::vector<uint8_t> signer(check->certificate,
-                                    check->certificate + check->certificate_size);
-  chain.erase(std::remove(chain.begin(), chain.end(), signer), chain.end());
-  chain.insert(chain.begin(), signer);
-
   std::string json = "{\"certCount\":" + std::to_string(chain.size());
 
   // No CA bundle supplied: integrity is checked elsewhere, trust is not.
@@ -4397,30 +4397,25 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
     return g_text_buffer.c_str();
   }
 
-  nanopdf::x509::TrustStore store;
-  std::string pem(reinterpret_cast<const char*>(ca_pem), ca_len);
-  for (const auto& der : nanopdf::cms::pem_to_certs(pem)) {
-    auto c = nanopdf::x509::parse(der.data(), der.size());
-    if (c.parsed) store.roots.push_back(std::move(c));
-  }
-  store.loaded = !store.roots.empty();
-  json += ",\"rootCount\":" + std::to_string(store.roots.size());
-  if (!store.loaded) {
-    json += ",\"trustChecked\":false,"
-            "\"error\":\"no valid certificates in the CA bundle\"}";
-    g_text_buffer = json;
-    return g_text_buffer.c_str();
-  }
-
-  // Hostname check is irrelevant for document signing -> pass empty.
-  int64_t now = static_cast<int64_t>(std::time(nullptr));
-  auto vr = nanopdf::x509::verify_chain(chain, store, "", now);
-  json += ",\"trustChecked\":true";
-  json += ",\"trusted\":" + std::string(vr.ok ? "true" : "false");
-  if (!vr.subject_cn.empty())
-    json += ",\"anchorCN\":\"" + json_escape(vr.subject_cn) + "\"";
-  if (!vr.ok && !vr.error.empty())
-    json += ",\"error\":\"" + json_escape(vr.error) + "\"";
+  std::vector<npdf_signature_range> all;
+  for (const auto& other : g_pdf->catalog.signature_fields)
+    if (other.byte_range.size() == 4) all.push_back(signed_range(other));
+  auto trust = std::make_unique<npdf_signature_trust>();
+  npdf_signature_check_trust(g_signed_data ? g_signed_data : g_pdf_data,
+                             g_signed_data ? g_signed_size : g_pdf_size,
+                             signed_range(sig).byte_range, all.data(), all.size(), ca_pem, ca_len,
+                             static_cast<int64_t>(std::time(nullptr)), trust.get());
+  const std::time_t when = static_cast<std::time_t>(trust->time);
+  char date[16] = "";
+  if (const std::tm* utc = std::gmtime(&when)) std::strftime(date, sizeof(date), "%Y-%m-%d", utc);
+  json += ",\"trustChecked\":" + std::string(trust->checked ? "true" : "false");
+  json += ",\"trusted\":" + std::string(trust->trusted ? "true" : "false");
+  json += ",\"timeProven\":" + std::string(trust->proven ? "true" : "false");
+  json += ",\"judgedAt\":\"" + std::string(date) + "\"";
+  if (trust->root[0]) json += ",\"rootCN\":\"" + json_escape(trust->root) + "\"";
+  if (trust->reason[0]) json += ",\"error\":\"" + json_escape(trust->reason) + "\"";
+  if (trust->timestamp_reason[0])
+    json += ",\"timestampError\":\"" + json_escape(trust->timestamp_reason) + "\"";
   json += "}";
   g_text_buffer = json;
   return g_text_buffer.c_str();

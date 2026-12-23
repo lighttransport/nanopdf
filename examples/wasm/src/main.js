@@ -34,6 +34,7 @@ import {
   unlockPdf,
   withWasmBytes,
   describeSignature,
+  describeTrust,
 } from './viewer-utils.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
@@ -5648,16 +5649,7 @@ function checkSignatureTrust(index) {
         target.className = 'signature-validation error';
         return;
       }
-      const parts = [];
-      if (r.trusted) {
-        parts.push('Trust: chain valid');
-        if (r.anchorCN) parts.push(`Anchor: ${r.anchorCN}`);
-      } else {
-        parts.push('Trust: NOT trusted');
-        if (r.error) parts.push(r.error);
-      }
-      if (typeof r.certCount === 'number') parts.push(`${r.certCount} cert(s) in signature`);
-      target.textContent = parts.join(' | ');
+      target.textContent = describeTrust(r).join(' | ');
       target.className = `signature-validation ${r.trusted ? 'success' : 'error'}`;
     } catch (e) {
       if (target) { target.textContent = 'Trust check error: ' + e.message; target.className = 'signature-validation error'; }

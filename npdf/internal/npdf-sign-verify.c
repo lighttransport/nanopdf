@@ -54,6 +54,34 @@ static int read_gap(const uint8_t *__counted_by(size) pdf, size_t size, size_t f
   return n > 0;
 }
 
+typedef struct {
+  uint8_t *_Owned _Nullable __counted_by(size) data;
+  size_t size;
+} cms_blob;
+
+typedef enum { LOAD_OK, LOAD_NO_MEMORY, LOAD_BAD_RANGE, LOAD_BAD_GAP } load_status;
+
+/* The signature that `byte_range` leaves out, into the empty `out`. */
+static load_status load_signature(const uint8_t *__counted_by(size) pdf, size_t size,
+                                  const size_t byte_range[4], cms_blob *out) {
+  const size_t first = byte_range[1], second = byte_range[2], rest = byte_range[3];
+  if (byte_range[0] != 0 || first > size || second > size || first >= second ||
+      rest > size - second)
+    return LOAD_BAD_RANGE;
+  const size_t cap = (second - first) / 2 + 1;
+  uint8_t *_Owned _Nullable __bidi_indexable data = (uint8_t *)malloc(cap);
+  size_t n = 0;
+  if (!data) return LOAD_NO_MEMORY;
+  if (!read_gap(pdf, size, first, second, data, cap, &n)) {
+    free(data);
+    return LOAD_BAD_GAP;
+  }
+  free(_Take(out->data));
+  out->data = _Take(data);
+  out->size = n;
+  return LOAD_OK;
+}
+
 /* Text of a plain C struct: ends in 0 within its array. */
 static void copy_name(char *__counted_by(size) to, const char *__counted_by(size) from,
                       size_t size) {
@@ -83,19 +111,17 @@ npdf_signature_status npdf_signature_verify(const uint8_t *__counted_by(size) pd
                                             const size_t byte_range[4],
                                             npdf_signature_check *result) {
   *result = (npdf_signature_check){0};
-  const size_t start = byte_range[0], first = byte_range[1];
-  const size_t second = byte_range[2], rest = byte_range[3];
-  if (start != 0 || first > size || second > size || first >= second || rest > size - second)
-    return finish(result, NPDF_SIGNATURE_INVALID, "the signed range does not fit the file");
-
-  const size_t cap = (second - first) / 2 + 1;
-  uint8_t *__bidi_indexable cms = (uint8_t *)malloc(cap);
-  if (!cms) return finish(result, NPDF_SIGNATURE_UNKNOWN, "out of memory");
-  size_t cms_size = 0;
-  if (!read_gap(pdf, size, first, second, cms, cap, &cms_size)) {
-    free(cms);
-    return finish(result, NPDF_SIGNATURE_INVALID,
-                  "the unsigned part of the file holds more than the signature");
+  const size_t first = byte_range[1], second = byte_range[2], rest = byte_range[3];
+  cms_blob cms = {0};
+  const load_status loaded = load_signature(pdf, size, byte_range, &cms);
+  if (loaded != LOAD_OK || !cms.data) {
+    free(_Take(cms.data));
+    if (loaded == LOAD_BAD_RANGE)
+      return finish(result, NPDF_SIGNATURE_INVALID, "the signed range does not fit the file");
+    if (loaded == LOAD_BAD_GAP)
+      return finish(result, NPDF_SIGNATURE_INVALID,
+                    "the unsigned part of the file holds more than the signature");
+    return finish(result, NPDF_SIGNATURE_UNKNOWN, "out of memory");
   }
 
   /* Line ends after the signed part are not content. */
@@ -104,9 +130,8 @@ npdf_signature_status npdf_signature_verify(const uint8_t *__counted_by(size) pd
   result->covers_file = end == size;
 
   nc_cms_verify_info info = {0};
-  int parsed = run_check(&info, cms, cms_size, pdf, first,
-                         pdf + second, rest, result);
-  free(cms);
+  int parsed = run_check(&info, cms.data, cms.size, pdf, first, pdf + second, rest, result);
+  free(_Take(cms.data));
   result->content_unchanged = info.digest_valid;
   result->key_matches = info.signature_valid;
   result->is_timestamp = info.is_timestamp;
@@ -120,11 +145,97 @@ npdf_signature_status npdf_signature_verify(const uint8_t *__counted_by(size) pd
   copy_name(result->digest, info.digest_algorithm, sizeof(result->digest));
   copy_name(result->key, info.key_algorithm, sizeof(result->key));
   copy_name(result->reason, info.error, sizeof(result->reason));
-  result->weak = npdf_memcmp_bytes(result->digest, "SHA-1", 6) == 0;
+  result->weak = info.weak;
 
   if (parsed && info.signature_valid && info.digest_valid)
     result->status = NPDF_SIGNATURE_VALID;
   else
     result->status = !parsed || info.unsupported ? NPDF_SIGNATURE_UNKNOWN : NPDF_SIGNATURE_INVALID;
   return result->status;
+}
+
+__unsafe static void run_trust(nc_cms_trust_info *info,
+                               const uint8_t *__counted_by(cms_size) cms, size_t cms_size,
+                               const uint8_t *__counted_by(a_size) a, size_t a_size,
+                               const uint8_t *__counted_by(b_size) b, size_t b_size,
+                               const uint8_t *__counted_by(roots_size) roots, size_t roots_size,
+                               int64_t at) {
+  nc_cms_check_trust(info, cms, cms_size, a, a_size, b, b_size, roots, roots_size, at);
+}
+
+static int trust_at(const uint8_t *__counted_by(size) pdf, size_t size, const size_t range[4],
+                    const uint8_t *__counted_by(roots_size) roots, size_t roots_size, int64_t at,
+                    nc_cms_trust_info *info) {
+  cms_blob cms = {0};
+  *info = (nc_cms_trust_info){0};
+  if (load_signature(pdf, size, range, &cms) == LOAD_OK && cms.data)
+    run_trust(info, cms.data, cms.size, pdf, range[1], pdf + range[2], range[3], roots,
+              roots_size, at);
+  free(_Take(cms.data));
+  return info->trusted;
+}
+
+/* Timestamps looked at, latest first: enough for one every year for decades. */
+#define MAX_TIMESTAMPS 64
+
+int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t size,
+                               const size_t byte_range[4],
+                               const npdf_signature_range *_Nullable __counted_by(count) all,
+                               size_t count, const uint8_t *__counted_by(roots_size) roots,
+                               size_t roots_size, int64_t now, npdf_signature_trust *result) {
+  *result = (npdf_signature_trust){0};
+  result->time = now;
+  npdf_signature_check *check = (npdf_signature_check *)malloc(sizeof(*check));
+  if (!check) return 0;
+  if (npdf_signature_verify(pdf, size, byte_range, check) != NPDF_SIGNATURE_VALID) {
+    snprintf(result->reason, sizeof(result->reason), "the signature is not valid");
+    free(check);
+    return 0;
+  }
+
+  /* What a timestamp for the document covers existed at its time, earlier timestamps
+   * included: those need only have been good then. */
+  nc_cms_trust_info info = {0};
+  int64_t at = now;
+  size_t covered = size; /* everything before existed at `at` */
+  size_t last = (size_t)-1;
+  for (int k = 0; all && k < MAX_TIMESTAMPS; ++k) {
+    size_t best = count, end = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t to = all[i].byte_range[1];
+      if (to >= last || to <= end || to < byte_range[2]) continue;
+      best = i;
+      end = to;
+    }
+    if (best == count) break;
+    last = end;
+    size_t range[4];
+    for (int i = 0; i < 4; ++i) range[i] = all[best].byte_range[i];
+    if (range[2] > covered) continue;
+    if (npdf_signature_verify(pdf, size, range, check) != NPDF_SIGNATURE_VALID ||
+        !check->is_timestamp)
+      continue;
+    if (trust_at(pdf, size, range, roots, roots_size, at, &info) && info.proven_time > 0) {
+      at = info.proven_time;
+      covered = range[1];
+      result->proven = 1;
+    } else {
+      copy_name(result->timestamp_reason, info.reason, sizeof(result->timestamp_reason));
+    }
+  }
+  free(check);
+
+  trust_at(pdf, size, byte_range, roots, roots_size, at, &info);
+  result->checked = info.checked;
+  result->trusted = info.trusted;
+  result->time = info.proven_time > 0 ? info.proven_time : at;
+  if (info.proven_time > 0) result->proven = 1;
+  copy_name(result->root, info.root_cn, sizeof(result->root));
+  copy_name(result->reason, info.reason, sizeof(result->reason));
+  if (result->proven)
+    result->timestamp_reason[0] = 0;
+  else if (info.timestamp_reason[0])
+    copy_name(result->timestamp_reason, info.timestamp_reason,
+              sizeof(result->timestamp_reason));
+  return result->trusted;
 }

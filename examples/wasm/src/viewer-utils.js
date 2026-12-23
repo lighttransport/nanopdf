@@ -584,3 +584,20 @@ export function describeSignature(result) {
   if (methods.length) parts.push(methods.join(', '));
   return parts;
 }
+
+// What nanopdf_verify_trust() found, as short statements.
+export function describeTrust(result) {
+  const parts = [];
+  if (result.trusted) {
+    parts.push(`Trusted through: ${result.rootCN || 'no name'}`);
+  } else {
+    parts.push('NOT trusted');
+    if (result.error) parts.push(result.error);
+  }
+  parts.push(result.timeProven
+    ? `Certificates judged on the day of signing or of a timestamp, ${result.judgedAt}`
+    : 'Certificates judged as of today: no trusted timestamp shows when it was signed');
+  if (result.timestampError) parts.push(`Timestamp not used: ${result.timestampError}`);
+  parts.push('Not checked: whether a certificate was revoked');
+  return parts;
+}
