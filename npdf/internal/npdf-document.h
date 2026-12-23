@@ -57,6 +57,13 @@ typedef struct {
  * Open a PDF document from a memory buffer (borrowed). Returns 1 on success.
  */
 int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf_document_out *out);
+/* The same for a file that needs a password: `password` is UTF-8, and may be the
+ * user's or the owner's. A wrong one opens the document too, but then
+ * npdf_document_is_encrypted() holds and its contents cannot be read. Ask for a
+ * password when that is so after npdf_document_open(). */
+int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t size,
+                                const char *__null_terminated password,
+                                npdf_document_out *out);
 void npdf_document_close(npdf_document *_Owned doc);
 /* SHA-256 of the original input, hex encoded (65-byte output). */
 void npdf_document_fingerprint(const npdf_document *doc,
@@ -64,6 +71,8 @@ void npdf_document_fingerprint(const npdf_document *doc,
 
 int npdf_document_version_major(const npdf_document *doc);
 int npdf_document_version_minor(const npdf_document *doc);
+/* Whether the contents cannot be read: the file needs another password, or uses
+ * an unknown scheme. */
 int npdf_document_is_encrypted(const npdf_document *doc);
 /* Trailer /Size as an upper bound on object numbers. */
 size_t npdf_document_size(const npdf_document *doc);
@@ -83,6 +92,10 @@ uint32_t npdf_document_root_object(const npdf_document *doc);
 uint32_t npdf_document_info_object(const npdf_document *doc);
 /* Whether the file has an /Encrypt dictionary, decryptable or not. */
 int npdf_document_has_encryption(const npdf_document *doc);
+/* What the author allows, as bits of /P (ISO 32000-1, table 22); everything if
+ * the file is not encrypted or was opened with the owner password. This library
+ * leaves it to the application to keep to it. */
+uint32_t npdf_document_permissions(const npdf_document *doc);
 uint32_t npdf_document_encrypt_object(const npdf_document *doc);
 
 /* Borrowed trailer dictionary (NULL if none). Valid for doc lifetime. */

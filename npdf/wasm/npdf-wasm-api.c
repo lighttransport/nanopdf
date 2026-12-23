@@ -366,6 +366,44 @@ EMSCRIPTEN_KEEPALIVE int nanopdf_load_pdf_owned(uint8_t* _Nullable _Owned data, 
   }
 }
 
+/* 1 if the loaded file needs a password: ask for one, then call
+ * nanopdf_unlock(). */
+EMSCRIPTEN_KEEPALIVE int nanopdf_needs_password(void) {
+  npdf_document *doc = state_document();
+  return doc && npdf_document_is_encrypted(doc);
+}
+
+/* Open the loaded file again with a password (UTF-8). Returns the number of
+ * pages, 0 if the password is wrong; the file stays loaded then. */
+EMSCRIPTEN_KEEPALIVE int nanopdf_unlock(const char *__null_terminated password) {
+  const uint8_t *pdf = state_pdf();
+  if (!pdf || !password) {
+    set_error("no document loaded");
+    return 0;
+  }
+  npdf_document_out opened = {0};
+  npdf_document_open_password(npdf_bytes_view(pdf, g_pdf_size), g_pdf_size, password, &opened);
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  if (!doc) {
+    set_error("C11 PDF parser failed");
+    return 0;
+  }
+  if (npdf_document_is_encrypted(doc)) {
+    npdf_document_close(doc);
+    set_error("wrong password");
+    return 0;
+  }
+  int pages = (int)npdf_document_page_count(doc);
+  state_close_rag();
+#ifndef NPDF_NO_RENDER
+  state_close_render();
+#endif
+  state_close_document();
+  state_set_document(_Take(doc));
+  set_error("");
+  return pages;
+}
+
 #ifndef NPDF_NO_RENDER
 /* Register a substitute font for the loaded document, before rendering it:
  * there are no font files here. `face` is an npdf_fallback_face. */

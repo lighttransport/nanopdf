@@ -52,11 +52,18 @@ CASES = {
     "aes-256-r6-clear-metadata": ["", "own", "256", "--cleartext-metadata", "--"],
     "owner-r6": ["usr", "", "256", "--allow-insecure", "--"],
     "locked-r6": ["usr", "own", "256", "--"],
+    "locked-rc4-40-r2": ["usr", "own", "40", "--"],
+    "locked-rc4-128-r3": ["usr", "own", "128", "--use-aes=n", "--"],
+    "locked-aes-128-r4": ["usr", "own", "128", "--use-aes=y", "--"],
+    "locked-aes-256-r5": ["usr", "own", "256", "--force-R5", "--"],
+    # "caf\u00e9\u20ac": PDFDocEncoding up to revision 4, then UTF-8
+    "accents-aes-128-r4": [b"caf\xe9\xa0", "own", "128", "--use-aes=y", "--"],
+    "accents-r6": ["caf\u00e9\u20ac".encode(), "own", "256", "--"],
 }
 for name, enc in CASES.items():
     for objstm in (("", "disable"), ("-objstm", "generate")):
         if objstm[0] and name not in ("aes-128-r4", "aes-256-r6"):
             continue
-        subprocess.run(["qpdf", "--allow-weak-crypto", "--static-id", "--static-aes-iv",
+        subprocess.run(["qpdf", "--allow-weak-crypto", "--password-mode=bytes", "--static-id", "--static-aes-iv",
                         "--object-streams=" + objstm[1], "--encrypt", *enc, plain,
                         os.path.join(out, name + objstm[0] + ".pdf")], check=True)

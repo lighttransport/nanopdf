@@ -196,17 +196,27 @@ __unsafe char *_Nullable _Owned __null_terminated npdf_utf16(const uint8_t *__co
   if (i < n) npdf_buffer_puts(&b, "\xef\xbf\xbd");
   return npdf_buffer_take(&b);
 }
+/* PDFDocEncoding from 128 to 159 */
+static const uint16_t special[32] = {
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192,  0x2044,
+    0x2039, 0x203a, 0x2212, 0x2030, 0x201e, 0x201c, 0x201d, 0x2018,
+    0x2019, 0x201a, 0x2122, 0xfb01, 0xfb02, 0x141,  0x152,  0x160,
+    0x178,  0x17d,  0x131,  0x142,  0x153,  0x161,  0x17e,  0xfffd};
+
+int npdf_pdfdoc_byte(uint32_t cp) {
+  if (cp < 128 || (cp > 160 && cp < 256)) return (int)cp;
+  if (cp == 0x20ac) return 160;
+  for (int i = 0; i < 31; ++i)
+    if (special[i] == cp) return 128 + i;
+  return -1;
+}
+
 __unsafe char *_Nullable _Owned __null_terminated npdf_pdf_string(const uint8_t *__counted_by(n) s, size_t n) {
   const uint8_t *__bidi_indexable sp = NPDF_VIEW(const uint8_t *, s, n);
   if (n >= 2 && sp[0] == 0xfe && sp[1] == 0xff)
     return npdf_utf16(sp + 2, n - 2, 0);
   if (n >= 2 && sp[0] == 0xff && sp[1] == 0xfe)
     return npdf_utf16(sp + 2, n - 2, 1);
-  static const uint16_t special[32] = {
-      0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192,  0x2044,
-      0x2039, 0x203a, 0x2212, 0x2030, 0x201e, 0x201c, 0x201d, 0x2018,
-      0x2019, 0x201a, 0x2122, 0xfb01, 0xfb02, 0x141,  0x152,  0x160,
-      0x178,  0x17d,  0x131,  0x142,  0x153,  0x161,  0x17e,  0xfffd};
   npdf_buffer b = {0};
   if (n >= 3 && npdf_memcmp_bytes(sp, "\xef\xbb\xbf", 3) == 0) {
     return npdf_utf8_clean(sp + 3, n - 3);

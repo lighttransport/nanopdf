@@ -16,6 +16,8 @@ __attribute__((format(printf, 2, 3)))
 __unsafe int npdf_buffer_printf(npdf_buffer* b, const char *__null_terminated fmt, ...);
 int npdf_buffer_json(npdf_buffer* b, const char *__null_terminated _Noescape _Nullable s);
 char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* b);
+/* The PDFDocEncoding byte for a character, -1 if it has none. */
+int npdf_pdfdoc_byte(uint32_t cp);
 size_t npdf_utf8_encode(uint32_t cp, char out[4]);
 /* The next character of UTF-8 text, U+FFFD for a malformed one; 0 at the end. */
 uint32_t npdf_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos);

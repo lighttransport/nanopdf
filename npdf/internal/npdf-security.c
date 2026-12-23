@@ -3,7 +3,7 @@
  *
  * Implements the PDF Standard security handler: /Encrypt dictionary parsing,
  * file encryption key derivation (Algorithms 2, 2.A, 2.B of ISO 32000),
- * empty-password authentication, per-object key derivation and stream
+ * password authentication, per-object key derivation and stream
  * decryption (RC4-40/128, AES-128-CBC, AES-256-CBC).
  *
  * MD5 and RC4 are provided inline (the Phase-1 npdf-crypto scaffold is not
@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "npdf-ncrypto-legacy.h"
+#include "npdf-text-util.h"
 
 __unsafe static void npdf_sha256(const uint8_t* data, size_t len,
                                  uint8_t out[NC_SHA256_LEN]) {
@@ -300,28 +301,33 @@ static void npdf_copy_nt(void *__sized_by(n) dst, const char *__null_terminated 
   npdf_memcpy_bytes(dst, s, n);
 }
 
-static void pad_password(const char *password, uint8_t out[32]) {
-  size_t len = 0;
-  if (password) {
-    len = strlen(password);
-    if (len > 32) len = 32;
-    npdf_copy_nt(out, password, len);
+/* The bytes up to revision 4 take for a password: PDFDocEncoding, or the UTF-8
+ * ones as they are. Returns 0 if a character is not in PDFDocEncoding. */
+static int pad_password(const char *__null_terminated password, int as_is, uint8_t out[32]) {
+  uint8_t s[128] = {0}; /* enough for the 32 characters that count */
+  size_t size = strlen(password), len = 0;
+  if (size > sizeof(s)) size = sizeof(s);
+  npdf_copy_nt(s, password, size);
+  for (size_t pos = 0; pos < size && len < 32;) {
+    int c = 0;
+    if (as_is)
+      c = s[pos++];
+    else
+      c = npdf_pdfdoc_byte(npdf_utf8_next(s, size, &pos));
+    if (c < 0) return 0;
+    out[len++] = (uint8_t)c;
   }
-  if (len < 32) {
-    npdf_memcpy_bytes(out + len, PDF_PADDING, 32 - len);
-  }
+  for (size_t i = len; i < 32; ++i) out[i] = PDF_PADDING[i - len];
+  return 1;
 }
 
 /* Algorithm 6/7: compute the user key for a given password. */
-static void compute_user_key(const char *password,
+static void compute_user_key(const uint8_t padded[32],
                              const uint8_t *__counted_by(32) owner_key,
                              uint32_t permissions,
                              const uint8_t *__counted_by(file_id_len) file_id,
                              size_t file_id_len, int key_bits, int revision,
                              int encrypt_metadata, uint8_t out_user_key[32]) {
-  uint8_t padded[32];
-  pad_password(password, padded);
-
   /* hash_data = padded password + owner key + P (LE) [+ file id + 0xFFFFFFFF
    * for R>=4]. */
   uint8_t hash_data[32 + 48 + 4 + 64 + 4];
@@ -389,9 +395,9 @@ static void compute_user_key(const char *password,
   }
 }
 
-static int verify_user_password(const npdf_security *sec, const char *password) {
+static int verify_user_password(const npdf_security *sec, const uint8_t padded[32]) {
   uint8_t computed[32];
-  compute_user_key(password, sec->dict.o, sec->dict.permissions, sec->file_id,
+  compute_user_key(padded, sec->dict.o, sec->dict.permissions, sec->file_id,
                    sec->file_id_len, sec->dict.key_bits, sec->dict.revision,
                    sec->dict.encrypt_metadata, computed);
   if (sec->dict.u_len < 16) {
@@ -404,10 +410,7 @@ static int verify_user_password(const npdf_security *sec, const char *password) 
 }
 
 /* Algorithm 2: file encryption key from the user password. */
-static void compute_encryption_key(npdf_security *sec, const char *password) {
-  uint8_t padded[32];
-  pad_password(password, padded);
-
+static void compute_encryption_key(npdf_security *sec, const uint8_t padded[32]) {
   uint8_t hash_data[32 + 48 + 4 + 64 + 4];
   size_t hlen = 0;
   for (size_t _i = 0; _i < 32; ++_i) hash_data[hlen + _i] = padded[_i];
@@ -444,6 +447,59 @@ static void compute_encryption_key(npdf_security *sec, const char *password) {
 
   npdf_memcpy_bytes(sec->file_key, digest, (size_t)key_len_bytes);
   sec->file_key_len = (size_t)key_len_bytes;
+}
+
+/* Algorithm 7: the padded user password, which the owner password `padded`
+ * encrypts in /O. */
+static void user_from_owner(const npdf_security *sec, const uint8_t padded[32],
+                            uint8_t out[32]) {
+  uint8_t digest[16], key[16];
+  size_t n = (size_t)(sec->dict.key_bits / 8);
+  if (n > 16) n = 16;
+  npdf_md5_hash(padded, 32, digest);
+  if (sec->dict.revision >= 3)
+    for (int i = 0; i < 50; ++i) npdf_md5_hash(digest, 16, digest);
+  npdf_memcpy_bytes(out, sec->dict.o, 32);
+  for (int round = sec->dict.revision >= 3 ? 19 : 0; round >= 0; --round) {
+    npdf_sec_rc4 rc4;
+    for (size_t k = 0; k < n; ++k) key[k] = (uint8_t)(digest[k] ^ round);
+    npdf_rc4_init(&rc4, key, n);
+    npdf_rc4_crypt(&rc4, out, 32);
+  }
+}
+
+/* Up to revision 4: check a password and find the file key. */
+static int authenticate_v4(npdf_security *sec, const uint8_t padded[32]) {
+  uint8_t user[32];
+  sec->owner = 0;
+  if (sec->dict.o_len >= 32) {
+    user_from_owner(sec, padded, user);
+    sec->owner = verify_user_password(sec, user);
+  }
+  if (!sec->owner) {
+    npdf_memcpy_bytes(user, padded, 32);
+    if (!verify_user_password(sec, user)) return 0;
+  }
+  compute_encryption_key(sec, user);
+  return 1;
+}
+
+static int authenticate_v5(npdf_security *sec, const char *__null_terminated password,
+                           int owner);
+
+static int authenticate(npdf_security *sec, const char *__null_terminated password) {
+  if (sec->dict.version >= 5) {
+    /* The hashes are slow by design: begin with the likely one. */
+    sec->owner = 0;
+    if (!password[0] && authenticate_v5(sec, password, 0)) return 1;
+    sec->owner = authenticate_v5(sec, password, 1);
+    if (!password[0]) return sec->owner;
+    return sec->owner || authenticate_v5(sec, password, 0);
+  }
+  uint8_t padded[32];
+  for (int as_is = 0; as_is < 2; ++as_is)
+    if (pad_password(password, as_is, padded) && authenticate_v4(sec, padded)) return 1;
+  return 0;
 }
 
 /* Hash used for validation and key derivation: Algorithm 2.B of ISO 32000-2
@@ -675,7 +731,8 @@ static npdf_enc_algorithm algorithm_for_v(const npdf_encrypt_dict *d) {
   return NPDF_ENC_NONE;
 }
 
-int npdf_security_init(npdf_security *sec, npdf_document *doc) {
+int npdf_security_init(npdf_security *sec, npdf_document *doc,
+                       const char *__null_terminated password) {
   npdf_memset_bytes(sec, 0, sizeof(*sec));
   sec->authenticated = 1; /* no encryption */
   sec->algorithm = NPDF_ENC_NONE;
@@ -724,31 +781,14 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc) {
     return 0;
   }
 
-  if (sec->dict.version >= 5) {
+  sec->authenticated =
+      authenticate(sec, password) || (password[0] && authenticate(sec, ""));
+  if (!sec->authenticated && sec->dict.version == 4 && sec->dict.key_bits != 128) {
+    sec->dict.key_bits = 128; /* some files state a length that is not used */
     sec->authenticated =
-        authenticate_v5(sec, "", 0) || authenticate_v5(sec, "", 1);
-    return sec->authenticated;
+        authenticate(sec, password) || (password[0] && authenticate(sec, ""));
   }
-
-  if (verify_user_password(sec, "")) {
-    compute_encryption_key(sec, "");
-    sec->authenticated = 1;
-    return 1;
-  }
-
-  /* Fallback for AES: some PDFs have non-standard U; compute the key and
-   * assume authentication, matching the C++ core. Decryption fails naturally
-   * if the key is wrong. */
-  if (sec->algorithm == NPDF_ENC_AES_128) {
-    compute_encryption_key(sec, "");
-    if (sec->file_key_len > 0) {
-      sec->authenticated = 1;
-      return 1;
-    }
-  }
-
-  sec->authenticated = 0;
-  return 0;
+  return sec->authenticated;
 }
 
 static const npdf_crypt_filter *_Nullable find_filter(const npdf_security *sec,

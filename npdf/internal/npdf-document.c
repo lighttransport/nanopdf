@@ -2278,6 +2278,12 @@ static int npdf_open_parse_header(const uint8_t *__counted_by(size) addr, size_t
 }
 
 int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf_document_out *out) {
+  return npdf_document_open_password(data, size, "", out);
+}
+
+int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t size,
+                                const char *__null_terminated password,
+                                npdf_document_out *out) {
   if (!out) {
     return 0;
   }
@@ -2329,7 +2335,7 @@ int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf
      * the same-owner rule. npdf_security holds no pointers, so the copy is
      * a plain data move. */
     npdf_security sec_init;
-    npdf_security_init(&sec_init, doc);
+    npdf_security_init(&sec_init, doc, password);
     doc->security = sec_init;
   }
 
@@ -2414,6 +2420,13 @@ int npdf_document_is_encrypted(const npdf_document *doc) {
     return 0;
   }
   return !(doc->security.authenticated && doc->security.file_key_len > 0);
+}
+
+uint32_t npdf_document_permissions(const npdf_document *doc) {
+  if (!npdf_document_has_encryption(doc) ||
+      (doc->security.authenticated && doc->security.owner))
+    return UINT32_MAX;
+  return doc->security.dict.permissions;
 }
 
 size_t npdf_document_size(const npdf_document *doc) { return doc->size; }
