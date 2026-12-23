@@ -234,6 +234,7 @@ static int g_next_stamp_id = 0;
 struct DocumentInfo {
   std::vector<uint8_t> data;
   nanopdf::Pdf* pdf;
+  npdf_document* c11 = nullptr;  // on the same bytes; null if it cannot be opened
   std::vector<PageInfo> pages;
 };
 
@@ -243,6 +244,228 @@ static int g_next_doc_id = 0;
 // Working document pages (for concatenation/editing)
 static std::vector<PageInfo> g_working_pages;
 static std::map<int, std::vector<Annotation>> g_page_annotations;  // Page index -> annotations
+
+// ============================================================
+// Pages as they are shown
+// ============================================================
+
+// Widths, heights and coordinates in this interface are those of the page as it is shown:
+// cropped to its CropBox, turned by /Rotate and scaled by /UserUnit, in points from the
+// lower left corner. For most pages these are the page's own coordinates.
+struct ShownPage {
+  double width = 612, height = 792;
+  double box[4] = {0, 0, 612, 792};       // the shown part, in the page's own coordinates
+  int rotation = 0;                       // clockwise: 0, 90, 180 or 270
+  double unit = 1;                        // points for one unit of the page
+  double m[6] = {1, 0, 0, 1, 0, 0};       // from shown to the page's own coordinates
+
+  bool plain() const {
+    return m[0] == 1 && m[1] == 0 && m[2] == 0 && m[3] == 1 && m[4] == 0 && m[5] == 0;
+  }
+  void to_page(double* x, double* y) const {
+    const double px = m[0] * *x + m[2] * *y + m[4];
+    *y = m[1] * *x + m[3] * *y + m[5];
+    *x = px;
+  }
+  void to_shown(double* x, double* y) const {
+    const double det = m[0] * m[3] - m[1] * m[2];
+    const double dx = *x - m[4], dy = *y - m[5];
+    *x = (m[3] * dx - m[2] * dy) / det;
+    *y = (m[0] * dy - m[1] * dx) / det;
+  }
+  // The same for a rectangle, given by its lower left corner and size.
+  void rect(bool shown, double* x, double* y, double* w, double* h) const {
+    if (plain()) return;
+    double x0 = *x, y0 = *y, x1 = *x + *w, y1 = *y + *h;
+    if (shown) {
+      to_shown(&x0, &y0);
+      to_shown(&x1, &y1);
+    } else {
+      to_page(&x0, &y0);
+      to_page(&x1, &y1);
+    }
+    *x = std::min(x0, x1);
+    *y = std::min(y0, y1);
+    *w = std::fabs(x1 - x0);
+    *h = std::fabs(y1 - y0);
+  }
+};
+
+static ShownPage shown_page(const nanopdf::Page& page, npdf_document* c11, int page_index) {
+  ShownPage shown;
+  npdf_page_view view = {};
+  if (c11 && page_index >= 0 &&
+      npdf_document_page_view(c11, static_cast<uint32_t>(page_index), &view)) {
+    // From the top left to the lower left corner.
+    const double* t = view.to_page;
+    const double m[6] = {t[0], t[1], -t[2], -t[3],
+                         t[4] + t[2] * view.height, t[5] + t[3] * view.height};
+    std::copy(m, m + 6, shown.m);
+    shown.width = view.width;
+    shown.height = view.height;
+    shown.rotation = view.rotation;
+    shown.unit = 1 / std::max(std::fabs(t[0]), std::fabs(t[1]));
+    double x0 = 0, y0 = 0, x1 = view.width, y1 = view.height;
+    shown.to_page(&x0, &y0);
+    shown.to_page(&x1, &y1);
+    const double box[4] = {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
+    std::copy(box, box + 4, shown.box);
+    return shown;
+  }
+  double* b = shown.box;
+  for (const auto* box : {&page.crop_box, &page.media_box}) {
+    if (box->size() < 4 || (*box)[0] == (*box)[2] || (*box)[1] == (*box)[3]) continue;
+    b[0] = std::min((*box)[0], (*box)[2]);
+    b[1] = std::min((*box)[1], (*box)[3]);
+    b[2] = std::max((*box)[0], (*box)[2]);
+    b[3] = std::max((*box)[1], (*box)[3]);
+    break;
+  }
+  shown.width = b[2] - b[0];
+  shown.height = b[3] - b[1];
+  int rotation = static_cast<int>(std::fmod(page.rotate, 360.0));
+  if (rotation < 0) rotation += 360;
+  double m[6] = {1, 0, 0, 1, b[0], b[1]};
+  if (rotation == 90) {
+    const double turned[6] = {0, 1, -1, 0, b[2], b[1]};
+    std::copy(turned, turned + 6, m);
+  } else if (rotation == 180) {
+    const double turned[6] = {-1, 0, 0, -1, b[2], b[3]};
+    std::copy(turned, turned + 6, m);
+  } else if (rotation == 270) {
+    const double turned[6] = {0, -1, 1, 0, b[0], b[3]};
+    std::copy(turned, turned + 6, m);
+  } else {
+    rotation = 0;
+  }
+  if (rotation == 90 || rotation == 270) std::swap(shown.width, shown.height);
+  shown.rotation = rotation;
+  std::copy(m, m + 6, shown.m);
+  return shown;
+}
+
+// A page of the viewed document, which must have it.
+static ShownPage viewed_page(int page_index) {
+  return shown_page(g_pdf->catalog.pages[page_index], g_c11_pdf, page_index);
+}
+
+// The C++ reader does not see a rotation that a page inherits: take it from the C one.
+static void adopt_rotation(nanopdf::Pdf* pdf, npdf_document* c11) {
+  if (!c11) return;
+  for (size_t i = 0; i < pdf->catalog.pages.size(); ++i) {
+    npdf_page_view view = {};
+    if (npdf_document_page_view(c11, static_cast<uint32_t>(i), &view))
+      pdf->catalog.pages[i].rotate = view.rotation;
+  }
+}
+
+// Open with the C reader, which leaves files that it cannot open, or not without a
+// password, to the C++ one: then null. The bytes must outlive the document.
+static npdf_document* open_c11(const uint8_t* data, size_t size) {
+  npdf_document_out opened = {};
+  const int ok = npdf_document_open(data, size, &opened);
+  if (opened.doc && (!ok || npdf_document_is_encrypted(opened.doc))) {
+    npdf_document_close(opened.doc);
+    opened.doc = nullptr;
+  }
+  return opened.doc;
+}
+
+static void adopt_rotation(nanopdf::Pdf* pdf, const uint8_t* data, size_t size) {
+  npdf_document* c11 = open_c11(data, size);
+  adopt_rotation(pdf, c11);
+  if (c11) npdf_document_close(c11);
+}
+
+static nanopdf::TextQuad to_shown(const ShownPage& shown, nanopdf::TextQuad q) {
+  if (shown.plain()) return q;
+  shown.to_shown(&q.x1, &q.y1);
+  shown.to_shown(&q.x2, &q.y2);
+  shown.to_shown(&q.x3, &q.y3);
+  shown.to_shown(&q.x4, &q.y4);
+  shown.rect(true, &q.x, &q.y, &q.width, &q.height);
+  return q;
+}
+
+// The text of a page of the viewed document, put into lines as it is shown.
+static std::unique_ptr<nanopdf::TextPage> shown_text(int page_index) {
+  auto text = nanopdf::extract_text_layout(*g_pdf, g_pdf->catalog.pages[page_index]);
+  const ShownPage shown = viewed_page(page_index);
+  if (!text || (shown.plain() && shown.width == text->page_width &&
+                shown.height == text->page_height))
+    return text;
+  std::vector<nanopdf::TextChar> chars = std::move(text->chars);
+  for (nanopdf::TextChar& ch : chars) {
+    ch.quad = to_shown(shown, ch.quad);
+    ch.x = ch.quad.x;
+    ch.y = ch.quad.y;
+    ch.width = ch.quad.width;
+    ch.height = ch.quad.height;
+    ch.font_size *= shown.unit;
+    ch.char_spacing *= shown.unit;
+    ch.word_spacing *= shown.unit;
+    // The page is turned clockwise, and angles are counterclockwise.
+    ch.rotation = std::remainder(ch.rotation - shown.rotation, 360.0);
+    ch.rotation = ch.rotation == -180 ? 180 : ch.rotation + 0.0;  // not -0
+    double* m = ch.matrix;
+    double e = m[4], f = m[5], ax = m[0] + e, ay = m[1] + f, bx = m[2] + e, by = m[3] + f;
+    shown.to_shown(&e, &f);
+    shown.to_shown(&ax, &ay);
+    shown.to_shown(&bx, &by);
+    const double turned[6] = {ax - e, ay - f, bx - e, by - f, e, f};
+    std::copy(turned, turned + 6, m);
+    ch.line_index = ch.word_index = -1;
+  }
+  return nanopdf::extract_text_layout_with_collector(chars, shown.width, shown.height,
+                                                     nanopdf::TextLayoutOptions());
+}
+
+static std::vector<nanopdf::TextSearchResult> search_shown(int page_index,
+                                                           const std::string& query,
+                                                           bool case_sensitive) {
+  const auto& page = g_pdf->catalog.pages[page_index];
+  const ShownPage shown = viewed_page(page_index);
+  std::vector<nanopdf::TextSearchResult> results;
+  if (shown.rotation != 0 && !query.empty()) {
+    // The library reads the lines of the page before it is turned.
+    const auto text_page = shown_text(page_index);
+    const auto fold = [&](std::string t) {
+      for (char& c : t)
+        if (!case_sensitive && c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+      return t;
+    };
+    const std::string original = text_page ? text_page->get_text() : std::string();
+    const std::string text = fold(original), wanted = fold(query);
+    for (size_t at = 0; (at = text.find(wanted, at)) != std::string::npos; at += wanted.size()) {
+      const auto found = text_page->select_text_range(at, wanted.size());
+      nanopdf::TextSearchResult result;
+      result.char_index = at;
+      result.length = wanted.size();
+      result.x = found.bounds.x;
+      result.y = found.bounds.y;
+      result.width = found.bounds.width;
+      result.height = found.bounds.height;
+      for (const auto& segment : found.segments) result.quads.push_back(segment.quad);
+      if (!found.segments.empty()) result.writing_mode = found.segments[0].writing_mode;
+      // Whole UTF-8 characters.
+      const auto inside = [&](size_t k) {
+        return k < original.size() && (static_cast<unsigned char>(original[k]) & 0xC0) == 0x80;
+      };
+      size_t from = at > 30 ? at - 30 : 0, to = std::min(at + wanted.size() + 30, original.size());
+      while (inside(from)) ++from;
+      while (inside(to)) ++to;
+      result.context = original.substr(from, to - from);
+      results.push_back(std::move(result));
+    }
+    if (!results.empty()) return results;
+  }
+  results = nanopdf::search_text_on_page(*g_pdf, page, query, case_sensitive);
+  for (auto& result : results) {
+    shown.rect(true, &result.x, &result.y, &result.width, &result.height);
+    for (auto& quad : result.quads) quad = to_shown(shown, quad);
+  }
+  return results;
+}
 
 extern "C" {
 
@@ -309,6 +532,7 @@ void nanopdf_shutdown() {
 
   // Clean up loaded documents
   for (auto& kv : g_documents) {
+    if (kv.second.c11) npdf_document_close(kv.second.c11);
     if (kv.second.pdf) {
       delete kv.second.pdf;
     }
@@ -327,20 +551,18 @@ void nanopdf_shutdown() {
 // PDF Loading (for viewing)
 // ============================================================
 
-// The C11 reader beside the C++ one, on the same bytes. Files it cannot open, or
-// not without a password, are left to the C++ reader.
-static void open_c11_document() {
-  npdf_document_out opened = {};
-  const int ok = npdf_document_open(g_pdf_data, g_pdf_size, &opened);
-  if (opened.doc && (!ok || npdf_document_is_encrypted(opened.doc))) {
-    npdf_document_close(opened.doc);
-    opened.doc = nullptr;
-  }
-  g_c11_pdf = opened.doc;
-  for (int face = 0; g_c11_pdf && face < NPDF_FACE_COUNT; ++face) {
+static void set_fallback_fonts(npdf_document* doc) {
+  for (int face = 0; doc && face < NPDF_FACE_COUNT; ++face) {
     const std::vector<uint8_t>& font = g_fallback_fonts[face];
-    if (!font.empty()) npdf_fallback_font_set(g_c11_pdf, face, font.data(), font.size());
+    if (!font.empty()) npdf_fallback_font_set(doc, face, font.data(), font.size());
   }
+}
+
+// The C11 reader beside the C++ one, on the same bytes.
+static void open_c11_document() {
+  g_c11_pdf = open_c11(g_pdf_data, g_pdf_size);
+  set_fallback_fonts(g_c11_pdf);
+  adopt_rotation(g_pdf, g_c11_pdf);
 }
 
 // Use a TrueType or OpenType font for text whose font is not in the PDF, in this and
@@ -485,11 +707,7 @@ float nanopdf_get_page_width(int page_index) {
     return 0.0f;
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  if (page.media_box.size() >= 4) {
-    return static_cast<float>(page.media_box[2] - page.media_box[0]);
-  }
-  return 612.0f;
+  return static_cast<float>(viewed_page(page_index).width);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -499,11 +717,7 @@ float nanopdf_get_page_height(int page_index) {
     return 0.0f;
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  if (page.media_box.size() >= 4) {
-    return static_cast<float>(page.media_box[3] - page.media_box[1]);
-  }
-  return 792.0f;
+  return static_cast<float>(viewed_page(page_index).height);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -514,8 +728,8 @@ int nanopdf_has_rendering() {
 // After a page was drawn: give the document the built-in fonts that visible text lacked.
 // True if there were any, and the page should be drawn again. Others stay reported as
 // missing.
-static bool supply_builtin_fonts() {
-  const uint32_t missing = npdf_fallback_font_take_missing(g_c11_pdf);
+static bool supply_builtin_fonts(npdf_document* doc) {
+  const uint32_t missing = npdf_fallback_font_take_missing(doc);
   uint32_t left = missing;
 #ifdef NANOPDF_EMBED_FONTS
   // By npdf_fallback_face.
@@ -531,14 +745,14 @@ static bool supply_builtin_fonts() {
       std::vector<uint8_t> font;
       if (strcmp(entry.base_name, kNames[face]) == 0 &&
           nanopdf::embedded_fonts::decompress_font(&entry, font) &&
-          npdf_fallback_font_set(g_c11_pdf, face, font.data(), font.size())) {
+          npdf_fallback_font_set(doc, face, font.data(), font.size())) {
         g_fallback_fonts[face] = std::move(font);
         left &= ~(1u << face);
       }
     }
   }
 #endif
-  npdf_fallback_font_note_missing(g_c11_pdf, left);
+  npdf_fallback_font_note_missing(doc, left);
   return left != missing;
 }
 
@@ -558,27 +772,10 @@ static bool render_page_with_c11(int page_index, int width, float dpi) {
     g_last_error = "C11 page lookup failed";
     return false;
   }
-  const npdf_value* box = npdf_value_dict_get_const(&page, "CropBox");
-  if (!box) box = npdf_value_dict_get_const(&page, "MediaBox");
-  double page_width = 0.0;
-  double page_height = 0.0;
-  if (box && box->kind == NPDF_VALUE_ARRAY &&
-      npdf_value_array_length(box) >= 4) {
-    const npdf_value* x0 = npdf_value_array_get(
-        const_cast<npdf_value*>(box), 0);
-    const npdf_value* y0 = npdf_value_array_get(
-        const_cast<npdf_value*>(box), 1);
-    const npdf_value* x1 = npdf_value_array_get(
-        const_cast<npdf_value*>(box), 2);
-    const npdf_value* y1 = npdf_value_array_get(
-        const_cast<npdf_value*>(box), 3);
-    if (x0 && y0 && x1 && y1 && x0->kind == NPDF_VALUE_NUMBER &&
-        y0->kind == NPDF_VALUE_NUMBER && x1->kind == NPDF_VALUE_NUMBER &&
-        y1->kind == NPDF_VALUE_NUMBER) {
-      page_width = npdf_value_as_real(x1) - npdf_value_as_real(x0);
-      page_height = npdf_value_as_real(y1) - npdf_value_as_real(y0);
-    }
-  }
+  npdf_page_view view = {};
+  npdf_document_page_view(g_c11_pdf, static_cast<uint32_t>(page_index), &view);
+  const double page_width = view.width;
+  const double page_height = view.height;
   double scale = width > 0 && page_width > 0.0
                      ? static_cast<double>(width) / page_width
                      : (dpi > 0.0f ? static_cast<double>(dpi) / 72.0 : 1.0);
@@ -609,7 +806,7 @@ static bool render_page_with_c11(int page_index, int width, float dpi) {
              g_c11_pdf, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
              g_render_buffer.data(), g_render_buffer.size(), &pixels,
              &output_width, &output_height, &output_size) != 0;
-  } while (ok && supply_builtin_fonts());
+  } while (ok && supply_builtin_fonts(g_c11_pdf));
   npdf_value_destroy(&page);
   if (!ok || pixels != g_render_buffer.data() ||
       output_size != static_cast<size_t>(output_width) * output_height * 4u) {
@@ -717,7 +914,54 @@ static bool render_page_with_selected_backend(const nanopdf::Pdf& pdf,
         };
   }
 
+  // They draw the page's own coordinates from (0,0) to the size of the MediaBox, and then
+  // turn the picture. So let that reach the far corner of the shown part, and cut it out.
+  const ShownPage shown =
+      shown_page(page, can_reuse_backend ? g_c11_pdf : nullptr, page_index);
+  const double scale = render_dpi / 72.0 * shown.unit;
+  options.dpi = static_cast<float>(72.0 * scale);
+  const double reach[2] = {std::max(shown.box[2], 1.0), std::max(shown.box[3], 1.0)};
+  const bool whole = shown.box[0] == 0 && shown.box[1] == 0;
+  if (!whole && (reach[0] * scale > 16384 || reach[1] * scale > 16384 ||
+                 reach[0] * scale * reach[1] * scale > 64e6)) {
+    g_last_error = "The shown part of the page is too far out to draw";
+    return false;
+  }
+  // The page is the caller's own, and only const here.
+  auto& drawn = const_cast<nanopdf::Page&>(page);
+  std::vector<double> media_box = {0, 0, reach[0], reach[1]};
+  drawn.media_box.swap(media_box);
   auto result = backend->render_page(pdf, page, options);
+  drawn.media_box.swap(media_box);
+  if (result.success && !whole) {
+    double left = shown.box[0], top = reach[1] - shown.box[3];
+    if (shown.rotation == 90) {
+      left = shown.box[1];
+      top = shown.box[0];
+    } else if (shown.rotation == 180) {
+      left = reach[0] - shown.box[2];
+      top = shown.box[1];
+    } else if (shown.rotation == 270) {
+      left = reach[1] - shown.box[3];
+      top = reach[0] - shown.box[2];
+    }
+    const long x0 = std::lround(left * scale), y0 = std::lround(top * scale);
+    const long w = std::max(1L, std::lround(shown.width * render_dpi / 72.0));
+    const long h = std::max(1L, std::lround(shown.height * render_dpi / 72.0));
+    std::vector<uint8_t> cut(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 255);
+    const long from = std::max(0L, -x0);
+    const long to = std::min(w, static_cast<long>(result.width) - x0);
+    for (long y = 0; y < h && from < to; ++y) {
+      if (y + y0 < 0 || y + y0 >= static_cast<long>(result.height)) continue;
+      memcpy(&cut[static_cast<size_t>(y * w + from) * 4],
+             &result.pixels[(static_cast<size_t>(y + y0) * result.width +
+                             static_cast<size_t>(from + x0)) * 4],
+             static_cast<size_t>(to - from) * 4);
+    }
+    result.pixels = std::move(cut);
+    result.width = static_cast<uint32_t>(w);
+    result.height = static_cast<uint32_t>(h);
+  }
   if (result.interrupted) {
     g_last_render_interrupted = true;
     return false;  // not an error; caller keeps its current bitmap
@@ -900,6 +1144,7 @@ int nanopdf_render_revision_page(unsigned int byte_len, int page_index,
     return 0;
   }
 
+  adopt_rotation(&rev_pdf, g_pdf_data, byte_len);
   const auto& page = rev_pdf.catalog.pages[page_index];
   return render_page_with_selected_backend(rev_pdf, page, page_index, width, height, dpi)
              ? 1
@@ -1125,8 +1370,7 @@ const char* nanopdf_extract_text_layout(int page_index) {
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
 
   if (!text_page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
@@ -1217,8 +1461,7 @@ const char* nanopdf_get_text_in_rect(int page_index, double x1, double y1, doubl
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
 
   if (!text_page) {
     g_text_buffer = "";
@@ -1238,8 +1481,7 @@ const char* nanopdf_find_text(int page_index, const char* search_term) {
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto results = nanopdf::search_text_on_page(*g_pdf, page, search_term, false);
+  auto results = search_shown(page_index, search_term, false);
 
   std::string json = "[";
   for (size_t i = 0; i < results.size(); ++i) {
@@ -1289,8 +1531,7 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
   bool first = true;
   int total = 0;
   for (int page_idx : pages) {
-    const auto& page = g_pdf->catalog.pages[page_idx];
-    auto matches = nanopdf::search_text_on_page(*g_pdf, page, search, case_sensitive != 0);
+    auto matches = search_shown(page_idx, search, case_sensitive != 0);
     for (auto& match : matches) {
       if (!fuzzy && match.fuzzy) continue;
       if (!first) json += ",";
@@ -1316,8 +1557,7 @@ const char* nanopdf_select_text_range(int page_index, int start, int length) {
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
   if (!text_page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
@@ -1340,8 +1580,7 @@ const char* nanopdf_select_text_points(int page_index, double start_x,
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
   if (!text_page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
@@ -1373,8 +1612,7 @@ const char* nanopdf_select_text_rect(int page_index, double x1, double y1,
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
   if (!text_page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
@@ -1418,6 +1656,8 @@ int nanopdf_doc_load(const uint8_t* data, size_t size) {
     delete doc.pdf;
     return -1;
   }
+  doc.c11 = open_c11(doc.data.data(), doc.data.size());
+  adopt_rotation(doc.pdf, doc.c11);
 
   // Store page info
   for (size_t i = 0; i < doc.pdf->catalog.pages.size(); i++) {
@@ -1426,15 +1666,11 @@ int nanopdf_doc_load(const uint8_t* data, size_t size) {
     pinfo.source_doc_id = g_next_doc_id;
     pinfo.source_page_index = static_cast<int>(i);
 
-    if (page.media_box.size() >= 4) {
-      pinfo.width = page.media_box[2] - page.media_box[0];
-      pinfo.height = page.media_box[3] - page.media_box[1];
-    } else {
-      pinfo.width = 612.0;
-      pinfo.height = 792.0;
-    }
+    const ShownPage shown = shown_page(page, doc.c11, static_cast<int>(i));
+    pinfo.width = shown.width;
+    pinfo.height = shown.height;
 
-    pinfo.rotation = 0;
+    pinfo.rotation = 0;  // beyond the page's own
     pinfo.crop_x = 0;
     pinfo.crop_y = 0;
     pinfo.crop_w = pinfo.width;
@@ -1480,6 +1716,7 @@ EMSCRIPTEN_KEEPALIVE
 void nanopdf_doc_close(int doc_id) {
   auto it = g_documents.find(doc_id);
   if (it != g_documents.end()) {
+    if (it->second.c11) npdf_document_close(it->second.c11);
     if (it->second.pdf) {
       delete it->second.pdf;
     }
@@ -2035,95 +2272,52 @@ static std::string render_source_page_to_image(
     return "";
   }
 
-  const auto& page = doc.pdf->catalog.pages[source_page_index];
-
-  // Calculate render dimensions
-  int render_width = static_cast<int>(pinfo.width * render_scale);
-  int render_height = static_cast<int>(pinfo.height * render_scale);
-
-  if (render_width <= 0 || render_height <= 0) {
-    return "";
-  }
-
-#ifdef NANOPDF_USE_THORVG
-  nanopdf::ThorVGBackend backend;
-  if (!backend.initialize(static_cast<uint32_t>(render_width),
-                          static_cast<uint32_t>(render_height))) {
-    return "";
-  }
-
-  nanopdf::ThorVGRenderOptions options;
-  options.dpi = 72.0f * render_scale;
-
-  auto result = backend.render_page(*doc.pdf, page, options);
-  if (!result.success || result.pixels.empty()) {
-    return "";
-  }
-
-  // Convert RGBA to RGB for PDF embedding (PDF doesn't handle RGBA well in XObjects)
-  std::vector<uint8_t> rgb_data;
-  rgb_data.reserve(result.width * result.height * 3);
-  for (size_t i = 0; i < result.pixels.size(); i += 4) {
-    // Pre-multiply alpha onto white background
-    float alpha = result.pixels[i + 3] / 255.0f;
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 0] * alpha + 255 * (1 - alpha)));
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 1] * alpha + 255 * (1 - alpha)));
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 2] * alpha + 255 * (1 - alpha)));
-  }
-
-  // Create ImageData
+  if (pinfo.width <= 0 || pinfo.height <= 0) return "";
   nanopdf::ImageData img;
-  img.raw_data = std::move(rgb_data);
-  img.width = static_cast<int>(result.width);
-  img.height = static_cast<int>(result.height);
   img.channels = 3;
   img.format = nanopdf::ImageFormat::Unknown;
 
-  // Add to writer and return name
+  if (doc.c11 && g_render_backend_c11) {
+    uint8_t* pixels = nullptr;
+    uint32_t width = 0, height = 0;
+    size_t size = 0;
+    int ok = 0;
+    do {
+      std::free(pixels);
+      pixels = nullptr;
+      npdf_render_context* context = npdf_render_context_create(doc.c11, 0);
+      if (!context) break;
+      ok = npdf_render_context_page(context, static_cast<uint32_t>(source_page_index),
+                                    render_scale, 8192, NPDF_PIXEL_FORMAT_RGB, &pixels, &width,
+                                    &height, &size);
+      npdf_render_context_destroy(context);
+    } while (ok && supply_builtin_fonts(doc.c11));
+    // For nanopdf_take_missing_fonts.
+    if (g_c11_pdf)
+      npdf_fallback_font_note_missing(g_c11_pdf, npdf_fallback_font_take_missing(doc.c11));
+    if (ok && pixels) img.raw_data.assign(pixels, pixels + size);
+    std::free(pixels);
+    img.width = static_cast<int>(width);
+    img.height = static_cast<int>(height);
+  }
+  if (img.raw_data.empty()) {
+    const auto& page = doc.pdf->catalog.pages[source_page_index];
+    if (!render_page_with_selected_backend(
+            *doc.pdf, page, source_page_index, static_cast<int>(pinfo.width * render_scale),
+            static_cast<int>(pinfo.height * render_scale), 72.0f * render_scale))
+      return "";
+    img.raw_data.reserve(g_render_buffer.size() / 4 * 3);
+    for (size_t i = 0; i + 3 < g_render_buffer.size(); i += 4) {
+      const float alpha = g_render_buffer[i + 3] / 255.0f;
+      for (size_t c = 0; c < 3; ++c)
+        img.raw_data.push_back(
+            static_cast<uint8_t>(g_render_buffer[i + c] * alpha + 255 * (1 - alpha)));
+    }
+    img.width = static_cast<int>(g_render_width);
+    img.height = static_cast<int>(g_render_height);
+    release_render_buffer_storage();
+  }
   return writer->add_image(img, nanopdf::ImageCompression::DCT);
-
-#elif defined(NANOPDF_USE_BLEND2D)
-  nanopdf::Blend2DBackend backend;
-  if (!backend.initialize(static_cast<uint32_t>(render_width),
-                          static_cast<uint32_t>(render_height))) {
-    return "";
-  }
-
-  nanopdf::RenderOptions options;
-  options.dpi = 72.0f * render_scale;
-
-  auto result = backend.render_page(*doc.pdf, page, options);
-  if (!result.success || result.pixels.empty()) {
-    return "";
-  }
-
-  // Convert RGBA to RGB
-  std::vector<uint8_t> rgb_data;
-  rgb_data.reserve(result.width * result.height * 3);
-  for (size_t i = 0; i < result.pixels.size(); i += 4) {
-    float alpha = result.pixels[i + 3] / 255.0f;
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 0] * alpha + 255 * (1 - alpha)));
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 1] * alpha + 255 * (1 - alpha)));
-    rgb_data.push_back(static_cast<uint8_t>(result.pixels[i + 2] * alpha + 255 * (1 - alpha)));
-  }
-
-  nanopdf::ImageData img;
-  img.raw_data = std::move(rgb_data);
-  img.width = static_cast<int>(result.width);
-  img.height = static_cast<int>(result.height);
-  img.channels = 3;
-  img.format = nanopdf::ImageFormat::Unknown;
-
-  return writer->add_image(img, nanopdf::ImageCompression::DCT);
-
-#else
-  (void)writer;
-  (void)doc;
-  (void)source_page_index;
-  (void)pinfo;
-  (void)render_scale;
-  return "";
-#endif
 }
 
 // Export working document to PDF
@@ -2151,6 +2345,7 @@ int nanopdf_export_pdf() {
   std::string std_font = g_writer->add_standard_font(nanopdf::StandardFont::Helvetica);
 
   // Pre-render all source pages to images
+  for (auto& kv : g_documents) set_fallback_fonts(kv.second.c11);
   std::vector<std::string> page_images(g_working_pages.size());
   for (size_t i = 0; i < g_working_pages.size(); i++) {
     const auto& pinfo = g_working_pages[i];
@@ -2160,6 +2355,10 @@ int nanopdf_export_pdf() {
         page_images[i] = render_source_page_to_image(
             g_writer, doc_it->second, pinfo.source_page_index, pinfo,
             g_export_render_scale);
+        if (page_images[i].empty()) {
+          g_last_error = "Page " + std::to_string(i + 1) + " could not be drawn";
+          return 0;
+        }
       }
     }
   }
@@ -2220,15 +2419,15 @@ int nanopdf_export_pdf() {
       if (!img_name.empty()) {
         builder.save_state();
 
-        // Handle rotation
+        // Handle rotation, which is clockwise
         if (rotation == 90) {
-          builder.concat_matrix(0, 1, -1, 0, page_w, 0);
+          builder.concat_matrix(0, -1, 1, 0, 0, page_h);
           builder.draw_image(img_name, 0, 0, page_h, page_w);
         } else if (rotation == 180) {
           builder.concat_matrix(-1, 0, 0, -1, page_w, page_h);
           builder.draw_image(img_name, 0, 0, page_w, page_h);
         } else if (rotation == 270) {
-          builder.concat_matrix(0, -1, 1, 0, 0, page_h);
+          builder.concat_matrix(0, 1, -1, 0, page_w, 0);
           builder.draw_image(img_name, 0, 0, page_h, page_w);
         } else {
           // No rotation
@@ -2236,12 +2435,6 @@ int nanopdf_export_pdf() {
         }
 
         builder.restore_state();
-      } else if (pinfo.source_doc_id >= 0) {
-        // Fallback: show placeholder if rendering failed
-        builder.begin_text();
-        builder.set_font(std_font, 12);
-        builder.show_text_at(10, page_h - 20, "[Page content - rendering unavailable]");
-        builder.end_text();
       }
 
       // Draw annotations
@@ -2680,9 +2873,8 @@ const char* nanopdf_batch_find_text(const char* search_term, const char* page_in
   int total_matches = 0;
 
   for (int page_idx : pages) {
-    const auto& page = g_pdf->catalog.pages[page_idx];
     std::vector<nanopdf::TextSearchResult> matches =
-        nanopdf::search_text_on_page(*g_pdf, page, search, false);
+        search_shown(page_idx, search, false);
 
     if (!matches.empty()) {
       if (!first_page) json += ",";
@@ -2751,8 +2943,7 @@ const char* nanopdf_batch_extract_text_layout(const char* page_indices) {
     if (!first_page) json += ",";
     first_page = false;
 
-    const auto& page = g_pdf->catalog.pages[page_idx];
-    auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+      auto text_page = shown_text(page_idx);
 
     json += "{\"page\":" + std::to_string(page_idx);
 
@@ -3089,6 +3280,7 @@ const char* nanopdf_get_form_fields() {
           double y0 = std::min(widget->rect[1], widget->rect[3]);
           double w = std::abs(widget->rect[2] - widget->rect[0]);
           double h = std::abs(widget->rect[3] - widget->rect[1]);
+          if (widget_page >= 0) viewed_page(widget_page).rect(true, &x0, &y0, &w, &h);
           json += ",\"rect\":{";
           json += "\"x\":" + std::to_string(x0) + ",";
           json += "\"y\":" + std::to_string(y0) + ",";
@@ -3691,7 +3883,7 @@ int nanopdf_edit_load(const uint8_t* data, size_t size) {
   return 1;
 }
 
-// Add a text-markup annotation over a rectangle (page points, lower-left origin).
+// Add a text-markup annotation over a rectangle of a page of the viewed document.
 // markup_type: 0=highlight, 1=underline, 2=squiggly, 3=strikeout.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_edit_add_markup(int page_index, int markup_type,
@@ -3706,7 +3898,15 @@ int nanopdf_edit_add_markup(int page_index, int markup_type,
     case 3: cfg.type = nanopdf::MarkupType::StrikeOut; break;
     default: cfg.type = nanopdf::MarkupType::Highlight; break;
   }
-  cfg.quads.push_back(nanopdf::quad_from_rect(x, y, w, h));
+  nanopdf::QuadPoints quad = nanopdf::quad_from_rect(x, y, w, h);
+  if (g_pdf && page_index >= 0 && page_index < static_cast<int>(g_pdf->catalog.pages.size())) {
+    const ShownPage shown = viewed_page(page_index);
+    shown.to_page(&quad.x1, &quad.y1);
+    shown.to_page(&quad.x2, &quad.y2);
+    shown.to_page(&quad.x3, &quad.y3);
+    shown.to_page(&quad.x4, &quad.y4);
+  }
+  cfg.quads.push_back(quad);
   cfg.r = r; cfg.g = g; cfg.b = b; cfg.alpha = a;
   return g_edit_writer->add_text_markup_to_existing_page(page_index, cfg) ? 1 : 0;
 }
@@ -3716,8 +3916,11 @@ EMSCRIPTEN_KEEPALIVE
 int nanopdf_edit_add_note(int page_index, float x, float y, float w, float h,
                           const char* contents) {
   if (!g_edit_writer) { g_last_error = "Edit writer not initialized"; return 0; }
+  double left = x, bottom = y, width = w, height = h;
+  if (g_pdf && page_index >= 0 && page_index < static_cast<int>(g_pdf->catalog.pages.size()))
+    viewed_page(page_index).rect(false, &left, &bottom, &width, &height);
   return g_edit_writer->add_text_annotation_to_existing_page(
-             page_index, x, y, w, h, contents ? contents : "") ? 1 : 0;
+             page_index, left, bottom, width, height, contents ? contents : "") ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -3818,7 +4021,7 @@ const char* nanopdf_sign_page_view(int page, int max_pixels) {
                                   &g_sign_page, &width, &height, &size))
       width = height = 0;
     npdf_render_context_destroy(context);
-  } while (width && supply_builtin_fonts());
+  } while (width && supply_builtin_fonts(g_c11_pdf));
   const double* m = view.to_page;
   char json[512];
   snprintf(json, sizeof(json),
@@ -4062,6 +4265,7 @@ int nanopdf_merge_add_pdf_pages(const uint8_t* data, size_t size,
     g_last_error = "Could not parse PDF input";
     return 0;
   }
+  adopt_rotation(&source, data, size);
   const int page_count = static_cast<int>(source.catalog.pages.size());
   for (int index : indices) {
     if (index >= page_count) {
@@ -4714,8 +4918,7 @@ const char* nanopdf_page_to_markdown(int page_index) {
     return g_text_buffer.c_str();
   }
 
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
 
   if (!text_page) {
     g_text_buffer = "";
@@ -4737,8 +4940,7 @@ const char* nanopdf_extract_tables(int page_index, int format) {
       page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
     return g_text_buffer.c_str();
   }
-  const auto& page = g_pdf->catalog.pages[page_index];
-  auto text_page = nanopdf::extract_text_layout(*g_pdf, page);
+  auto text_page = shown_text(page_index);
   if (!text_page) return g_text_buffer.c_str();
 
   auto tables = nanopdf::extract_tables(*text_page);

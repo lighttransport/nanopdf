@@ -162,8 +162,8 @@ let lastClickedPage = 0;
 
 // ---- Annotation state ----
 // annotations[pageIndex] = array of annotation objects. Geometry is stored in
-// PDF page points with a bottom-left origin so it survives zoom/rotation and
-// maps 1:1 to the nanopdf_annot_* export API.
+// points of the page as it is shown (cropped and turned) with a bottom-left origin,
+// so it survives zoom/rotation and maps 1:1 to the nanopdf_annot_* export API.
 let annotations = {};
 let annotTool = 'select';        // select | highlight | text | rect | oval | line | arrow | ink | redact | link | image
 let annotColorHex = '#ffd54a';
@@ -485,6 +485,19 @@ async function drawWithFonts(draw) {
     result = draw();
   }
   return { result, lacking: lastMissingFonts !== 0 };
+}
+
+function exportWorkPages() {
+  const ok = Module._nanopdf_export_pdf();
+  handleMissingFonts();
+  return ok;
+}
+
+function confirmLostText() {
+  return window.confirm(
+    'Some text cannot be shown, because its font is not in the PDF and none could be loaded. ' +
+    'The pages are saved as pictures, so that text would be lost from the saved file. ' +
+    'Save anyway?');
 }
 
 let fontNoticeVersion = -1; // the document for which the notice was dismissed
@@ -2074,9 +2087,11 @@ async function exportOrganizedViaWork(model) {
       if (wi < 0) throw new Error(wasmLastError() || 'Failed to add page');
       if (e.rot % 360 !== 0) Module._nanopdf_work_rotate_page(wi, ((e.rot % 360) + 360) % 360);
     }
-    if (Module._nanopdf_export_pdf() !== 1) {
+    const { result, lacking } = await drawWithFonts(exportWorkPages);
+    if (result !== 1) {
       throw new Error(wasmLastError() || 'Export failed');
     }
+    if (lacking && !confirmLostText()) throw new Error('not saved, a font is missing');
     return copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
   } finally {
     Module._nanopdf_doc_close(docId);
@@ -6108,9 +6123,14 @@ async function exportViaWasm(pages, { protect, suffix }) {
       }
     }
 
-    const exportResult = Module._nanopdf_export_pdf();
+    // The pages become pictures, so text whose font is missing would be lost.
+    const { result: exportResult, lacking } = await drawWithFonts(exportWorkPages);
     if (exportResult !== 1) {
       throw new Error(wasmLastError() || 'Export failed');
+    }
+    if (lacking && !confirmLostText()) {
+      setOperationStatus('Not saved: a font is missing', true);
+      return false;
     }
 
     const outPtr = Module._nanopdf_export_get_buffer();
