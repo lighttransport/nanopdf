@@ -2,7 +2,7 @@
  * npdf-security.h — Pure C11 standard security handler (port of pdf-security.cc)
  *
  * Handles PDF encryption: /Encrypt dictionary parsing, file encryption key
- * derivation (Algorithms 2, 2.A, 2.B), empty-password authentication, and
+ * derivation (Algorithms 2, 2.A, 2.B), password authentication, and
  * stream and string decryption (RC4-40/128, AES-128-CBC, AES-256-CBC).
  */
 #ifndef NANOPDF_SECURITY_H_
@@ -62,6 +62,7 @@ typedef struct {
 
 typedef struct {
   int authenticated;
+  int owner; /* by the owner password */
   npdf_enc_algorithm algorithm;
   uint8_t file_key[32];
   size_t file_key_len;
@@ -70,9 +71,11 @@ typedef struct {
   npdf_encrypt_dict dict;
 } npdf_security;
 
-/* Parse /Encrypt and authenticate with the empty password. Returns 1 when the
- * document is unencrypted or authentication succeeded. */
-int npdf_security_init(npdf_security *sec, npdf_document *doc);
+/* Parse /Encrypt and authenticate with `password` (UTF-8), as the owner's or
+ * the user's, or else with the empty one. Returns 1 when the document is
+ * unencrypted or authentication succeeded. */
+int npdf_security_init(npdf_security *sec, npdf_document *doc,
+                       const char *__null_terminated password);
 
 /* Decrypt a stream's bytes for obj_num/gen with the given crypt filter name
  * ("" uses /StmF). Allocates *out (free() it). Returns 1

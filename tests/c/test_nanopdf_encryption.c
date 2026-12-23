@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Every scheme of the standard security handler, opened with the empty
- * password: streams and strings must read as in the unencrypted original.
+ * password or a given one: streams and strings must read as in the unencrypted original.
  * Fixtures: scripts/gen-encryption-fixtures.py.
  */
 #include <stdio.h>
@@ -142,6 +142,33 @@ static void check_file(const char *__null_terminated name, uint64_t want,
   free(_Take(file.data));
 }
 
+/* A file that needs a password: only the right ones open it. */
+static void check_password(const char *__null_terminated name,
+                           const char *__null_terminated user, uint64_t want) {
+  static const char *const tries[] = {"", "wrong", "us", "own"};
+  buffer file = {0};
+  CHECK(read_fixture(name, &file), name);
+  if (!file.data) return;
+  for (int i = 0; i < 5; ++i) {
+    npdf_document_out opened = {0};
+    int ok = npdf_document_open_password(npdf_bytes_view(file.data, file.size),
+                                         file.size, i < 4 ? tries[i] : user, &opened);
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    CHECK(ok && doc, name);
+    if (!doc) continue;
+    CHECK(npdf_document_has_encryption(doc), name);
+    CHECK(npdf_document_is_encrypted(doc) == (i < 3), name);
+    if (i >= 3) {
+      CHECK(page_hash(doc) == want && title_is_plain(doc) && metadata_is_plain(doc),
+            name);
+      /* the owner may do anything, the user what /P says */
+      CHECK((npdf_document_permissions(doc) == UINT32_MAX) == (i == 3), name);
+    }
+    npdf_document_close(doc);
+  }
+  free(_Take(file.data));
+}
+
 int main(void) {
   uint64_t plain = 0;
   check_file("plain", 0, 1, &plain);
@@ -157,6 +184,14 @@ int main(void) {
   check_file("aes-256-r6-clear-metadata", plain, 1, NULL);
   check_file("owner-r6", plain, 1, NULL);
   check_file("locked-r6", plain, 0, NULL);
+  check_file("locked-aes-128-r4", plain, 0, NULL);
+  check_password("locked-rc4-40-r2", "usr", plain);
+  check_password("locked-rc4-128-r3", "usr", plain);
+  check_password("locked-aes-128-r4", "usr", plain);
+  check_password("locked-aes-256-r5", "usr", plain);
+  check_password("locked-r6", "usr", plain);
+  check_password("accents-aes-128-r4", "caf\u00e9\u20ac", plain);
+  check_password("accents-r6", "caf\u00e9\u20ac", plain);
   if (failures) return 1;
   printf("encryption: OK\n");
   return 0;

@@ -37,7 +37,7 @@ __unsafe static void free_images(npdf_image *_Owned _Nullable imgs, uint32_t n) 
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   npdf_document_out opened = {0};
-  int ok = npdf_document_open(data, size, &opened);
+  int ok = npdf_document_open_password(data, size, "usr", &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (!doc) return 0;
   if (!ok) {
