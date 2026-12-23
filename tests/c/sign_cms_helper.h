@@ -24,6 +24,12 @@ size_t sign_helper_cms_pdf(const uint8_t* pdf, size_t size, const size_t br[4], 
 /* Common name the verified certificate must have (default: the helper's). */
 void sign_helper_expect_signer(const char* cn);
 int sign_helper_verify_pdf(const uint8_t* pdf, size_t size, const size_t br[4]);
+/* Answer a timestamp request as an authority would, at `time` ("YYYYMMDDhhmmssZ").
+ * Returns the size of the response, 0 on failure. */
+size_t sign_helper_timestamp(const uint8_t* request, size_t len, const char* time,
+                             uint8_t* out, size_t cap);
+/* The certificate that issued the one for timestamps (PEM). Returns its size. */
+size_t sign_helper_root(uint8_t* out, size_t cap);
 #ifdef __cplusplus
 }
 #endif

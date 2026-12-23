@@ -9,6 +9,7 @@
 #include <stdlib.h>
 
 #include "npdf-sign-verify.h"
+#include "npdf-timestamp.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
@@ -34,6 +35,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     npdf_signature_fetch fetches[4];
     npdf_signature_fetches(file, total, range, NULL, 0, check->certificate,
                            check->certificate_size, data, size, INT64_C(1900000000), fetches, 4);
+    /* The input as the answer of a timestamp authority (seed timestamp-response). */
+    for (size_t i = 3; i < total - 3; ++i) file[i] = '0';
+    if (npdf_timestamp_embed(file, total, range, data, size, 5) != NPDF_TIMESTAMP_OK)
+      npdf_timestamp_embed(file, total, range, data, size, 0);
   }
   free(file);
   free(check);

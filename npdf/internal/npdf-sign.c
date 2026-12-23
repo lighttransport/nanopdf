@@ -51,7 +51,7 @@ static int sign_set_int(npdf_value *dict, const char *__null_terminated key, int
 
 /* The /Sig dictionary body, written by hand so /ByteRange and /Contents have
  * fixed widths. Returns the new object number or 0. */
-__unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity,
+__unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity, int timestamp,
                                            const char *_Nullable __null_terminated reason,
                                            const char *_Nullable __null_terminated location,
                                            const char *_Nullable __null_terminated signer_name,
@@ -72,7 +72,9 @@ __unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity,
   npdf_buffer b = {0};
   uint32_t num = 0;
   if (ok) {
-    npdf_buffer_puts(&b, "<</Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached ");
+    npdf_buffer_puts(&b, timestamp ? "<</Type /DocTimeStamp" : "<</Type /Sig");
+    npdf_buffer_puts(&b, " /Filter /Adobe.PPKLite /SubFilter ");
+    npdf_buffer_puts(&b, timestamp ? "/ETSI.RFC3161 " : "/adbe.pkcs7.detached ");
     npdf_buffer_puts(&b, kByteRangeMark);
     npdf_buffer_puts(&b, " /Contents <");
     for (size_t i = 0; i < capacity * 2; i++) npdf_buffer_append(&b, "0", 1);
@@ -425,10 +427,22 @@ static int sign_new_field(npdf_writer *w, npdf_document *doc, uint32_t sig_num,
 
 static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
                             const npdf_signature_options *o) {
+  int is_sig = 0;
+  if (o->timestamp) {
+    /* The first free name. */
+    char name[32];
+    for (uint32_t i = 1; i <= npdf_document_form_field_count(doc) + 1; i++) {
+      snprintf(name, sizeof(name), "Timestamp%u", (unsigned)i);
+      if (sign_find_field(doc, name, &is_sig)) continue;
+      if (o->page_index >= npdf_document_page_count(doc)) return 0;
+      const uint32_t num = sign_add_sig_dict(w, o->contents_capacity, 1, NULL, NULL, NULL, NULL);
+      return num && sign_new_field(w, doc, num, name, o);
+    }
+    return 0;
+  }
   const char *_Nullable __null_terminated name = NULL;
   __unsafe { name = o->field_name; }
   if (!name || !name[0]) return 0;
-  int is_sig = 0;
   uint32_t field_num = sign_find_field(doc, name, &is_sig);
   /* Check first: a failure must not leave objects behind in the writer. */
   if (field_num) {
@@ -438,7 +452,7 @@ static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
   }
   uint32_t sig_num = 0;
   __unsafe {
-    sig_num = sign_add_sig_dict(w, o->contents_capacity, o->reason, o->location,
+    sig_num = sign_add_sig_dict(w, o->contents_capacity, o->timestamp, o->reason, o->location,
                                 o->signer_name, o->signing_time);
   }
   if (!sig_num) return 0;
@@ -539,6 +553,15 @@ int npdf_writer_prepare_signature(
   o.signer_name = signer_name;
   o.signing_time = signing_time;
   o.contents_capacity = contents_capacity;
+  return npdf_writer_prepare_signature_ex(w, &o, out, out_size, byte_range);
+}
+
+int npdf_writer_prepare_timestamp(npdf_writer *w, size_t contents_capacity,
+                                  uint8_t *_Owned _Nullable *out, size_t *out_size,
+                                  size_t byte_range[4]) {
+  npdf_signature_options o = {0};
+  o.timestamp = 1;
+  o.contents_capacity = contents_capacity ? contents_capacity : 16384;
   return npdf_writer_prepare_signature_ex(w, &o, out, out_size, byte_range);
 }
 
