@@ -437,8 +437,10 @@ are signed are refused. Test
 layers. `nanopdf_unlock_pdf` in `src/wasm-api.cc` makes a decrypted copy in memory with
 `npdf_shrink_password` (`remove_encryption`), as the C++ reader takes no owner passwords and
 any password for AES-128. Crash recovery stores the locked original only; exports are
-protected with the same password by default, and other saves say that they are not. Locked
-files that are signed cannot be opened there yet. Both modules need `-sSTACK_SIZE=5MB`:
+protected with the same password by default, and other saves say that they are not. Of
+locked files that are signed, the signatures are checked against the locked original
+(`nanopdf_set_signed_original`), as `npdf_shrink` with `allow_signed` voids them in the
+copy; the viewer says so when the copy is saved. Both modules need `-sSTACK_SIZE=5MB`:
 Emscripten's 64 KB are too little for the renderer. Tests `examples/wasm/test`.
 
 **Cut-off files (done):** of a file that ends too early, every page whose object is still

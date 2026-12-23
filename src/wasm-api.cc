@@ -65,6 +65,9 @@ static nanopdf::Pdf* g_pdf = nullptr;
 static npdf_document* g_c11_pdf = nullptr;
 static uint8_t* g_pdf_data = nullptr;
 static size_t g_pdf_size = 0;
+// The bytes that signatures are for, if g_pdf_data is a decrypted copy.
+static uint8_t* g_signed_data = nullptr;
+static size_t g_signed_size = 0;
 static std::string g_last_error;
 // Set true when the most recent render was cancelled by its time budget rather
 // than failing. Lets the JS viewer tell "scrolled away / too slow" apart from a
@@ -167,6 +170,9 @@ static void close_viewing_document() {
   free(g_pdf_data);
   g_pdf_data = nullptr;
   g_pdf_size = 0;
+  free(g_signed_data);
+  g_signed_data = nullptr;
+  g_signed_size = 0;
 }
 
 // ============================================================
@@ -2303,6 +2309,7 @@ int nanopdf_unlock_pdf(const uint8_t* data, size_t size, const char* password) {
   options.keep_streams = 1;
   options.keep_fonts = 1;
   options.remove_encryption = 1;
+  options.allow_signed = 1;  // see nanopdf_set_signed_original()
   npdf_shrink_report report = {};
   uint8_t* plain = nullptr;
   size_t plain_size = 0;
@@ -4247,6 +4254,22 @@ const char* nanopdf_get_signatures() {
   return g_text_buffer.c_str();
 }
 
+// After loading a decrypted copy: the encrypted file it was made from, which is what
+// its signatures are checked against. Takes over `data` from malloc.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_set_signed_original(uint8_t* data, size_t size) {
+  free(g_signed_data);
+  g_signed_data = nullptr;
+  g_signed_size = 0;
+  if (!g_pdf || !data || size == 0) {
+    free(data);
+    return 0;
+  }
+  g_signed_data = data;
+  g_signed_size = size;
+  return 1;
+}
+
 // Validate a specific signature by index
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_validate_signature(int sig_index) {
@@ -4265,12 +4288,22 @@ const char* nanopdf_validate_signature(int sig_index) {
   }
 
   const auto& sig = g_pdf->catalog.signature_fields[sig_index];
-  auto result = nanopdf::validate_signature(*g_pdf, sig);
+  // Only the bytes of the document matter here, not its objects.
+  nanopdf::Pdf original;
+  original.data = g_signed_data;
+  original.data_size = g_signed_size;
+  const nanopdf::Pdf& source = g_signed_data ? original : *g_pdf;
+  auto result = nanopdf::validate_signature(source, sig);
+  // Later additions, such as notes, are not covered.
+  const bool covers_all = sig.byte_range.size() == 4 &&
+      static_cast<uint64_t>(sig.byte_range[2]) +
+          static_cast<uint64_t>(sig.byte_range[3]) >= source.data_size;
 
   std::string json = "{";
   json += "\"success\":" + std::string(result.success ? "true" : "false");
   json += ",\"integrityValid\":" + std::string(result.integrity_valid ? "true" : "false");
   json += ",\"signatureValid\":" + std::string(result.signature_valid ? "true" : "false");
+  json += ",\"coversWholeFile\":" + std::string(covers_all ? "true" : "false");
   if (!result.signer_name.empty())
     json += ",\"signerName\":\"" + json_escape(result.signer_name) + "\"";
   if (!result.signing_time.empty())

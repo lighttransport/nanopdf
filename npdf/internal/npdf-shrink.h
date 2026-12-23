@@ -24,6 +24,8 @@ typedef struct {
                      * packed and nothing is merged; the options above don't apply */
   int keep_fonts;   /* leave characters in embedded fonts that no page uses */
   int remove_encryption; /* the output opens without a password */
+  int allow_signed; /* take signed files too: the signatures stay in the output, but are
+                     * only good for the input */
 } npdf_shrink_options;
 
 typedef struct {
@@ -50,7 +52,7 @@ typedef struct {
  * remove_encryption is set.
  *
  * Refuses, with a reason in `report`, files that need a password, signed files (a
- * signature would break) and files with an object that cannot be read. `options` and
+ * signature would break; see allow_signed) and files with an object that cannot be read. `options` and
  * `report` may be NULL. Returns 1 on success; the caller frees *out. */
 int npdf_shrink(const uint8_t *__counted_by(size) data, size_t size,
                 const npdf_shrink_options *_Nullable options,

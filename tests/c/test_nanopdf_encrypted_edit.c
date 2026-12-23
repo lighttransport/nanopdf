@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "npdf.h"
+#include "npdf-shrink.h"
 #include "npdf-sign-pkcs12.h"
 #include "sign_cms_helper.h"
 
@@ -182,6 +183,29 @@ static int edit(npdf_writer *w, const char *__null_terminated name,
   return ok;
 }
 
+/* A plain copy to look at, only if asked for: its signature is void. */
+static void check_unlocked(const char *__null_terminated name,
+                           const uint8_t *__counted_by(size) data, size_t size) {
+  npdf_shrink_options opt = {0};
+  opt.keep_streams = opt.keep_fonts = opt.remove_encryption = 1;
+  for (int allowed = 0; allowed < 2; ++allowed) {
+    uint8_t *__single _Owned _Nullable plain = NULL;
+    size_t plain_size = 0;
+    opt.allow_signed = allowed;
+    CHECK(npdf_shrink_password(data, size, "usr", &opt, &plain, &plain_size, NULL) == allowed);
+    if (plain) {
+      npdf_document_out opened = {0};
+      CHECK(npdf_document_open(npdf_bytes_view(plain, plain_size), plain_size, &opened));
+      npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+      if (doc) {
+        CHECK(!npdf_document_has_encryption(doc) && npdf_document_page_count(doc) > 0);
+        npdf_document_close(doc);
+      }
+    }
+    free(plain);
+  }
+}
+
 static void check_file(const char *__null_terminated name,
                        const uint8_t *__counted_by(font_size) font, size_t font_size,
                        const uint8_t *__counted_by(p12_size) p12, size_t p12_size,
@@ -234,6 +258,7 @@ static void check_file(const char *__null_terminated name,
       char file[64];
       snprintf(file, sizeof(file), "%s-signed", name);
       save(dir, file, v, sealed_size);
+      check_unlocked(name, v, sealed_size);
     }
     free(sealed);
   }

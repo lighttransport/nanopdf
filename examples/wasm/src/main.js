@@ -5436,6 +5436,11 @@ function loadOutline() {
   }
 }
 
+function hasSignatures() {
+  return !!signatureData && Array.isArray(signatureData.signatures) &&
+    signatureData.signatures.some((sig) => sig.signaturePresent);
+}
+
 function loadSignatureInfo() {
   signatureData = null;
   if (!Module || !Module._nanopdf_get_signatures) return;
@@ -5444,6 +5449,13 @@ function loadSignatureInfo() {
     const sigStr = Module.UTF8ToString(sigPtr);
     const data = JSON.parse(sigStr);
     signatureData = data.error ? null : data;
+    // The signatures are for the file as it came, not for the decrypted copy.
+    if (lockedPdfBytes && hasSignatures()) {
+      withWasmBytes(Module, lockedPdfBytes,
+        (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
+        { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free,
+          label: 'signed PDF', transferOwnership: true });
+    }
   } catch (e) {
     console.error('Signature parse error:', e);
     signatureData = null;
@@ -5604,6 +5616,7 @@ function validateSignature(index) {
       result.integrityValid ? 'Integrity OK' : 'Integrity failed',
       result.signatureValid ? 'PKCS#7 parsed' : 'PKCS#7 not verified'
     ];
+    if (result.coversWholeFile === false) parts.push('The file was added to after signing');
     if (result.signerName) parts.push(`Signer: ${result.signerName}`);
     if (result.signingTime) parts.push(`Time: ${result.signingTime}`);
     if (result.digestAlgorithm) parts.push(`Digest: ${result.digestAlgorithm}`);
@@ -5782,7 +5795,8 @@ function downloadNamedPdf(pdfBytes, filename) {
   if (lockedPdfBytes && !mentionsEncryption(pdfBytes)) {
     // After what the caller has to say.
     setTimeout(() => setOperationStatus(
-      'Saved without a password, although the original has one', 'info', 8000), 0);
+      'Saved without a password, although the original has one' +
+        (hasSignatures() ? '. Its signatures are no longer valid' : ''), 'info', 8000), 0);
   }
 }
 
