@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * fuzz_cms.c - libFuzzer harness for checking signatures: the input is the CMS
- * signature of a small file.
+ * signature of a small file. Its certificates are not signed, so with a good
+ * signature (seeds good-*) changes in them also reach the check for trust, where the
+ * input doubles as the list of trusted certificates.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,7 +15,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   const size_t total = 2 * size + 6;
   uint8_t *__bidi_indexable file = (uint8_t *)malloc(total);
   npdf_signature_check *check = (npdf_signature_check *)malloc(sizeof(*check));
-  if (file && check) {
+  npdf_signature_trust *trust = (npdf_signature_trust *)malloc(sizeof(*trust));
+  if (file && check && trust) {
     static const char kHex[] = "0123456789abcdef";
     file[0] = file[1] = 'a';
     file[2] = '<';
@@ -25,8 +28,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     file[total - 2] = file[total - 1] = 'b';
     const size_t range[4] = {0, 2, total - 2, 2};
     npdf_signature_verify(file, total, range, check);
+    npdf_signature_check_trust(file, total, range, NULL, 0, data, size, INT64_C(1900000000),
+                               trust);
   }
   free(file);
   free(check);
+  free(trust);
   return 0;
 }

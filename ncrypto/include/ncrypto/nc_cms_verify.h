@@ -30,6 +30,7 @@ typedef struct {
   char key_algorithm[16];      /* "RSA", "RSA-PSS" or "ECDSA" */
   int is_timestamp;      /* itself an RFC 3161 token over the content */
   int timestamp_valid;   /* the timestamp is for this signature and valid */
+  int weak;              /* depends on SHA-1 */
 } nc_cms_verify_info;
 
 /* Verify @cms_der (DER or BER, zero padding may follow) over the detached
@@ -46,6 +47,27 @@ typedef struct {
 int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_len,
                   const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
                   uint8_t* cert, size_t cert_cap, size_t* cert_len);
+
+typedef struct {
+  int checked;      /* the signature is good and there are roots to compare with */
+  int trusted;
+  int64_t time;     /* when the certificates had to be valid (seconds since 1970) */
+  int64_t proven_time; /* when it existed according to a trusted timestamp, or 0 */
+  char root_cn[256];   /* the trusted certificate */
+  char reason[192];    /* why it is not trusted */
+  char timestamp_reason[192]; /* why its timestamp proves nothing, if it has one */
+} nc_cms_trust_info;
+
+/* Does the certificate of the signature, checked as by nc_cms_verify, lead to one
+ * in @roots (PEM, any number, or one in DER)? The certificates must have been valid
+ * at the time of signing if a timestamp in the signature proves it; the timestamp's
+ * own at @at, which is now or when the signature is known to have existed. Without a
+ * trusted timestamp they must be valid at @at: the time that the signer claims is not
+ * used. For an RFC 3161 token, the certificate must be meant for timestamps.
+ * Revocation is not checked. Returns trust->trusted. */
+int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t cms_len,
+                       const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
+                       const uint8_t* roots, size_t roots_len, int64_t at);
 
 #ifdef __cplusplus
 }

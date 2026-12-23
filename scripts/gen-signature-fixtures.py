@@ -2,7 +2,10 @@
 """Write tests/fixtures/signatures/*.pdf: small PDFs signed by OpenSSL in
 different ways, and forgeries. Needs the openssl program; keys are thrown away.
 
-Usage: gen-signature-fixtures.py [output directory]
+Usage: gen-signature-fixtures.py [output directory [kinds|trust|fuzz]]
+
+"trust" are the files about when certificates were valid, with a root of their own
+(trust-root.pem); "kinds" the rest; "fuzz" is a seed for fuzz_cms. Each run makes new keys.
 """
 import hashlib
 import os
@@ -10,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-    os.path.dirname(__file__), "..", "tests", "fixtures", "signatures")
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "tests", "fixtures", "signatures"))
 
 
 def pdf(text, subfilter="adbe.pkcs7.detached", kind="Sig", capacity=2300):
@@ -62,7 +65,7 @@ def write(path, data):
         f.write(data)
 
 
-def main():
+def main(which):
     os.makedirs(OUT, exist_ok=True)
     out = os.path.abspath(OUT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -77,36 +80,53 @@ def main():
         days = ["-days", "36500"]
         run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
             "-subj", "/CN=Test Root", "-config", "ext.cnf", "-extensions", "ca", *days)
-        write(os.path.join(out, "test-root.pem"), open("ca.pem", "rb").read())
+        if which != "fuzz":
+            root = "test-root.pem" if which == "kinds" else "trust-root.pem"
+            write(os.path.join(out, root), open("ca.pem", "rb").read())
 
-        def certificate(name, title, *key, section="leaf"):
+        def certificate(name, title, *key, section="leaf", valid=days):
             run("genpkey", *key, "-out", name + ".key")
             run("req", "-new", "-key", name + ".key", "-subj", "/CN=" + title,
                 "-config", "ext.cnf", "-out", name + ".csr")
             run("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-extfile", "ext.cnf", "-extensions", section,
-                "-out", name + ".pem", *days)
+                "-out", name + ".pem", *valid)
 
         rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
         ec = ("-algorithm", "EC", "-pkeyopt")
-        certificate("rsa", "RSA Signer", *rsa)
-        certificate("p256", "P-256 Signer", *ec, "ec_paramgen_curve:P-256")
-        certificate("p384", "P-384 Signer", *ec, "ec_paramgen_curve:P-384")
-        certificate("p521", "P-521 Signer", *ec, "ec_paramgen_curve:P-521")
-        certificate("tsa", "Test Timestamps", *rsa, section="tsa")
-        certificate("mallory", "Mallory", *rsa)
-
         def sign(content, who, digest, *options):
             write("content", content)
             return run("cms", "-sign", "-binary", "-in", "content", "-signer", who + ".pem",
                        "-inkey", who + ".key", "-md", digest, "-outform", "DER", "-nosmimecap",
                        *options)
 
-        def token(content):
+        def token(content, who="tsa"):
             write("stamped", content)
             run("ts", "-query", "-data", "stamped", "-sha256", "-cert", "-out", "query")
-            return run("ts", "-reply", "-queryfile", "query", "-signer", "tsa.pem", "-inkey",
-                       "tsa.key", "-config", "ext.cnf", "-section", "ts", "-token_out")
+            return run("ts", "-reply", "-queryfile", "query", "-signer", who + ".pem", "-inkey",
+                       who + ".key", "-config", "ext.cnf", "-section", "ts", "-token_out")
+
+        if which == "fuzz":  # for the content in fuzz/fuzz_cms.c
+            certificate("p256", "P-256 Signer", "-algorithm", "EC", "-pkeyopt",
+                        "ec_paramgen_curve:P-256")
+            certificate("rsa", "RSA Signer", "-algorithm", "RSA", "-pkeyopt",
+                        "rsa_keygen_bits:1024")
+            certificate("tsa", "Test Timestamps", "-algorithm", "RSA", "-pkeyopt",
+                        "rsa_keygen_bits:1024", section="tsa")
+            write(os.path.join(out, "good-p256"), sign(b"aabb", "p256", "sha256"))
+            cms = sign(b"aabb", "rsa", "sha256", "-certfile", "ca.pem")
+            write(os.path.join(out, "good-timestamped"), add_timestamp(cms, token(cms[-128:])))
+            return
+        if which == "trust":
+            certificate("tsa", "Test Timestamps", *rsa, section="tsa")
+            trust_files(certificate, sign, token, run, out)
+            return
+        certificate("rsa", "RSA Signer", *rsa)
+        certificate("p256", "P-256 Signer", *ec, "ec_paramgen_curve:P-256")
+        certificate("p384", "P-384 Signer", *ec, "ec_paramgen_curve:P-384")
+        certificate("p521", "P-521 Signer", *ec, "ec_paramgen_curve:P-521")
+        certificate("tsa", "Test Timestamps", *rsa, section="tsa")
+        certificate("mallory", "Mallory", *rsa)
 
         def save(name, data):
             write(os.path.join(out, name + ".pdf"), data)
@@ -173,6 +193,74 @@ def main():
              embed(file.replace(b"(document", b"(DOCUMENT"), first, second, stamp))
 
 
+def until(year):
+    return ["-not_before", "20260101000000Z", "-not_after", "%d0101000000Z" % year]
+
+
+def trust_files(certificate, sign, token, run, out):
+    """The signer's certificate ends in 2030 (so make these before), that of one
+    timestamp authority in 2035, others in a hundred years."""
+    rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    certificate("short", "Short Signer", *rsa, valid=until(2030))
+    certificate("tsa-short", "Short Timestamps", *rsa, section="tsa", valid=until(2035))
+    certificate("old", "Expired Signer", *rsa,
+                valid=["-not_before", "20100101000000Z", "-not_after", "20110101000000Z"])
+
+    def save(name, data):
+        write(os.path.join(out, name + ".pdf"), data)
+
+    def signed(text, who, stamp):
+        file, first, second = pdf(text, capacity=4000)
+        cms = sign(file[:first] + file[second:], who, "sha256")
+        if stamp:
+            cms = add_timestamp(cms, stamp(cms[-256:]))
+        return embed(file, first, second, cms)
+
+    def fake_token(value):
+        """A timestamp made with a certificate that is not meant for it."""
+        info = split(split(token(value))[0][1])
+        encap = split(split(split(info[1][1])[0][1])[2][1])
+        return run("cms", "-sign", "-binary", "-nodetach", "-signer", "short.pem", "-inkey",
+                   "short.key", "-md", "sha256", "-outform", "DER", "-nosmimecap",
+                   "-econtent_type", "1.2.840.113549.1.9.16.1.4", data=split(encap[1][1])[0][1])
+
+    save("trust-no-timestamp", signed("no timestamp", "short", None))
+    save("trust-timestamp", signed("timestamp", "short", token))
+    save("trust-expired-before", signed("expired before", "old", token))
+    save("trust-fake-timestamp", signed("fake timestamp", "short", fake_token))
+    short = signed("short timestamp", "short", lambda value: token(value, "tsa-short"))
+    save("trust-short-timestamp", short)
+    save("trust-renewed", add_document_timestamp(short, token))
+    save("trust-later-timestamp",
+         add_document_timestamp(signed("later timestamp", "short", None), token))
+
+
+def add_document_timestamp(data, token, capacity=2600):
+    """Append an update with a timestamp for everything before it."""
+    previous = int(data[data.rindex(b"startxref") + 9:].split()[0])
+    objects = {
+        1: b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 7 0 R] /SigFlags 3 >> >>",
+        7: b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Timestamp1) /Rect [0 0 0 0]"
+           b" /P 3 0 R /V 8 0 R >>",
+        8: b"<< /Type /DocTimeStamp /Filter /Adobe.PPKLite /SubFilter /ETSI.RFC3161"
+           b" /ByteRange [" + b" " * 40 + b"]\n/Contents <" + b"0" * (2 * capacity) + b"> >>",
+    }
+    out, offsets = data, {}
+    for number, body in objects.items():
+        offsets[number] = len(out)
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n1 1\n%010d 00000 n \n7 2\n%010d 00000 n \n%010d 00000 n \n" % (
+        offsets[1], offsets[7], offsets[8])
+    out += b"trailer << /Size 9 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        previous, xref)
+    first = out.index(b"/Contents <", offsets[8]) + 10
+    second = first + 2 * capacity + 2
+    numbers = b"0 %d %d %d" % (first, second, len(out) - second)
+    out = out.replace(b"[" + b" " * 40 + b"]", b"[" + numbers.ljust(40) + b"]")
+    return embed(out, first, second, token(out[:first] + out[second:]))
+
+
 def tlv(tag, body):
     n = len(body)
     size = bytes([n]) if n < 128 else bytes([0x82, n >> 8, n & 255])
@@ -218,4 +306,5 @@ def add_timestamp(cms, token):
 
 
 if __name__ == "__main__":
-    main()
+    for part in sys.argv[2:] or ["kinds", "trust"]:
+        main(part)

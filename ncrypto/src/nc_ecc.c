@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0
- * ECDSA signature verification over NIST P-256 / P-384, ported from the C++
+ * ECDSA signature verification over NIST P-256 / P-384, after the C++
  * implementation in src/ecc.cc. Prime-field short-Weierstrass curves with
- * Jacobian projective point arithmetic and Fermat-based modular inversion.
+ * Jacobian projective point arithmetic in Montgomery form and Fermat-based modular
+ * inversion.
  * Verification only; not constant-time. */
 
 #include "ncrypto/nc_ecc.h"
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "ncrypto/nc_bigint.h"
 
@@ -55,20 +57,6 @@ static void madd(nc_bigint* r, const nc_bigint* a, const nc_bigint* b,
   nc_bi_mod(r, &t, m);
 }
 
-/* (a - b) mod m, for any a,b >= 0. */
-static void msub(nc_bigint* r, const nc_bigint* a, const nc_bigint* b,
-                 const nc_bigint* m) {
-  nc_bigint am, bm, t;
-  nc_bi_mod(&am, a, m);
-  nc_bi_mod(&bm, b, m);
-  if (nc_bi_cmp(&am, &bm) >= 0) {
-    nc_bi_sub(r, &am, &bm);
-  } else {
-    nc_bi_add(&t, &am, m);
-    nc_bi_sub(r, &t, &bm);
-  }
-}
-
 /* Modular inverse via Fermat: a^(m-2) mod m (m prime). */
 static void minv(nc_bigint* r, const nc_bigint* a, const nc_bigint* m) {
   nc_bigint two, e, am;
@@ -79,150 +67,260 @@ static void minv(nc_bigint* r, const nc_bigint* a, const nc_bigint* m) {
 }
 
 /* ----------------------------------------------------------------------------
+ * Field elements: values below p times 2^(32 n) (Montgomery form)
+ * ------------------------------------------------------------------------- */
+
+#define MAX_LIMBS 12 /* P-384 */
+
+typedef struct {
+  uint32_t v[MAX_LIMBS];
+} fe;
+
+typedef struct {
+  uint32_t p[MAX_LIMBS];
+  int n;
+  uint32_t inv; /* -1/p mod 2^32 */
+  fe one, a;
+} field;
+
+/* r = t - p if t >= p; @carry is a bit above t. */
+static void reduce_once(fe* r, const uint32_t* t, uint32_t carry, const field* f) {
+  uint32_t d[MAX_LIMBS];
+  uint64_t borrow = 0;
+  int i;
+  for (i = 0; i < f->n; ++i) {
+    uint64_t x = (uint64_t)t[i] - f->p[i] - borrow;
+    d[i] = (uint32_t)x;
+    borrow = (x >> 32) & 1;
+  }
+  for (i = 0; i < f->n; ++i) r->v[i] = borrow > carry ? t[i] : d[i];
+}
+
+static void fmul(fe* r, const fe* a, const fe* b, const field* f) {
+  uint32_t t[MAX_LIMBS + 2] = {0};
+  const int n = f->n;
+  int i, j;
+  for (i = 0; i < n; ++i) {
+    uint64_t c = 0;
+    uint32_t m;
+    for (j = 0; j < n; ++j) {
+      c += (uint64_t)a->v[j] * b->v[i] + t[j];
+      t[j] = (uint32_t)c;
+      c >>= 32;
+    }
+    c += t[n];
+    t[n] = (uint32_t)c;
+    t[n + 1] = (uint32_t)(c >> 32);
+    m = t[0] * f->inv;
+    c = ((uint64_t)m * f->p[0] + t[0]) >> 32;
+    for (j = 1; j < n; ++j) {
+      c += (uint64_t)m * f->p[j] + t[j];
+      t[j - 1] = (uint32_t)c;
+      c >>= 32;
+    }
+    c += t[n];
+    t[n - 1] = (uint32_t)c;
+    t[n] = t[n + 1] + (uint32_t)(c >> 32);
+  }
+  reduce_once(r, t, t[n], f);
+}
+
+static void fadd(fe* r, const fe* a, const fe* b, const field* f) {
+  uint32_t t[MAX_LIMBS];
+  uint64_t c = 0;
+  int i;
+  for (i = 0; i < f->n; ++i) {
+    c += (uint64_t)a->v[i] + b->v[i];
+    t[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  reduce_once(r, t, (uint32_t)c, f);
+}
+
+static void fsub(fe* r, const fe* a, const fe* b, const field* f) {
+  uint64_t borrow = 0, c = 0;
+  uint32_t mask;
+  int i;
+  for (i = 0; i < f->n; ++i) {
+    uint64_t x = (uint64_t)a->v[i] - b->v[i] - borrow;
+    r->v[i] = (uint32_t)x;
+    borrow = (x >> 32) & 1;
+  }
+  mask = (uint32_t)0 - (uint32_t)borrow;
+  for (i = 0; i < f->n; ++i) {
+    c += (uint64_t)r->v[i] + (f->p[i] & mask);
+    r->v[i] = (uint32_t)c;
+    c >>= 32;
+  }
+}
+
+static int fis_zero(const fe* a, const field* f) {
+  uint32_t any = 0;
+  int i;
+  for (i = 0; i < f->n; ++i) any |= a->v[i];
+  return any == 0;
+}
+
+static int feq(const fe* a, const fe* b, const field* f) {
+  return memcmp(a->v, b->v, (size_t)f->n * sizeof(a->v[0])) == 0;
+}
+
+static void trim(nc_bigint* a) {
+  while (a->len > 0 && a->limb[a->len - 1] == 0) a->len--;
+}
+
+/* @x must be below p. */
+static void to_fe(fe* r, const nc_bigint* x, const field* f) {
+  nc_bigint t, p;
+  int i;
+  nc_bi_zero(&t);
+  for (i = 0; i < f->n; ++i) {
+    t.limb[i] = 0;
+    t.limb[i + f->n] = i < x->len ? x->limb[i] : 0;
+    p.limb[i] = f->p[i];
+  }
+  t.len = 2 * f->n;
+  p.len = f->n;
+  trim(&t);
+  nc_bi_mod(&t, &t, &p);
+  for (i = 0; i < f->n; ++i) r->v[i] = i < t.len ? t.limb[i] : 0;
+}
+
+static void from_fe(nc_bigint* r, const fe* a, const field* f) {
+  fe one = {{1}}, t;
+  int i;
+  fmul(&t, a, &one, f);
+  nc_bi_zero(r);
+  for (i = 0; i < f->n; ++i) r->limb[i] = t.v[i];
+  r->len = f->n;
+  trim(r);
+}
+
+static void field_init(field* f, const nc_ec_curve* c) {
+  nc_bigint one;
+  int i;
+  f->n = c->p.len;
+  f->inv = 1;
+  for (i = 0; i < f->n; ++i) f->p[i] = c->p.limb[i];
+  for (i = 0; i < 5; ++i) f->inv *= 2u - f->p[0] * f->inv;
+  f->inv = (uint32_t)0 - f->inv;
+  nc_bi_set_u32(&one, 1);
+  to_fe(&f->one, &one, f);
+  to_fe(&f->a, &c->a, f);
+}
+
+/* ----------------------------------------------------------------------------
  * Jacobian point arithmetic
  * ------------------------------------------------------------------------- */
 
 typedef struct {
-  nc_bigint X, Y, Z;
-  int inf;
+  fe X, Y, Z; /* Z = 0: point at infinity */
 } Jac;
 
-static void jac_set_inf(Jac* p) {
-  nc_bi_zero(&p->X);
-  nc_bi_zero(&p->Y);
-  nc_bi_zero(&p->Z);
-  p->inf = 1;
+static void jac_double(Jac* r, const Jac* P, const field* f) {
+  fe YY, S, M, t, u, X3, Y3, Z3;
+  fmul(&YY, &P->Y, &P->Y, f);
+  fmul(&S, &P->X, &YY, f);
+  fadd(&S, &S, &S, f);
+  fadd(&S, &S, &S, f); /* S = 4*X*Y^2 */
+  fmul(&t, &P->Z, &P->Z, f);
+  fmul(&t, &t, &t, f);
+  fmul(&t, &t, &f->a, f);
+  fmul(&u, &P->X, &P->X, f);
+  fadd(&M, &u, &u, f);
+  fadd(&M, &M, &u, f);
+  fadd(&M, &M, &t, f); /* M = 3*X^2 + a*Z^4 */
+  fmul(&X3, &M, &M, f);
+  fsub(&X3, &X3, &S, f);
+  fsub(&X3, &X3, &S, f); /* X3 = M^2 - 2*S */
+  fmul(&Z3, &P->Y, &P->Z, f);
+  fadd(&Z3, &Z3, &Z3, f); /* Z3 = 2*Y*Z */
+  fmul(&t, &YY, &YY, f);
+  fadd(&t, &t, &t, f);
+  fadd(&t, &t, &t, f);
+  fadd(&t, &t, &t, f); /* 8*Y^4 */
+  fsub(&u, &S, &X3, f);
+  fmul(&Y3, &M, &u, f);
+  fsub(&Y3, &Y3, &t, f); /* Y3 = M*(S - X3) - 8*Y^4 */
+  r->X = X3;
+  r->Y = Y3;
+  r->Z = Z3;
 }
 
-static Jac jac_double(const Jac* P, const nc_ec_curve* c) {
-  Jac r;
-  const nc_bigint* p = &c->p;
-  nc_bigint k2, k3, k4, k8;
-  nc_bigint YY, S, ZZ, Z4, M, X3, YYYY, Y3, Z3, t1, t2;
-  if (P->inf || nc_bi_is_zero(&P->Y)) {
-    jac_set_inf(&r);
-    return r;
+static void jac_add(Jac* r, const Jac* P, const Jac* Q, const field* f) {
+  fe Z1Z1, Z2Z2, U1, U2, S1, S2, H, R, HH, HHH, t, X3, Y3, Z3;
+  if (fis_zero(&P->Z, f)) {
+    *r = *Q;
+    return;
   }
-  nc_bi_set_u32(&k2, 2);
-  nc_bi_set_u32(&k3, 3);
-  nc_bi_set_u32(&k4, 4);
-  nc_bi_set_u32(&k8, 8);
-
-  mmul(&YY, &P->Y, &P->Y, p);              /* YY = Y^2 */
-  mmul(&t1, &P->X, &YY, p);                /* X*Y^2 */
-  mmul(&S, &k4, &t1, p);                   /* S = 4*X*Y^2 */
-  mmul(&ZZ, &P->Z, &P->Z, p);             /* Z^2 */
-  mmul(&Z4, &ZZ, &ZZ, p);                  /* Z^4 */
-  mmul(&t1, &P->X, &P->X, p);              /* X^2 */
-  mmul(&t1, &k3, &t1, p);                  /* 3*X^2 */
-  mmul(&t2, &c->a, &Z4, p);                /* a*Z^4 */
-  madd(&M, &t1, &t2, p);                   /* M = 3X^2 + a*Z^4 */
-  mmul(&t1, &M, &M, p);                    /* M^2 */
-  mmul(&t2, &k2, &S, p);                   /* 2S */
-  msub(&X3, &t1, &t2, p);                  /* X3 = M^2 - 2S */
-  mmul(&YYYY, &YY, &YY, p);               /* Y^4 */
-  msub(&t1, &S, &X3, p);                   /* S - X3 */
-  mmul(&t1, &M, &t1, p);                   /* M*(S-X3) */
-  mmul(&t2, &k8, &YYYY, p);                /* 8*Y^4 */
-  msub(&Y3, &t1, &t2, p);                  /* Y3 = M(S-X3) - 8Y^4 */
-  mmul(&t1, &P->Y, &P->Z, p);             /* Y*Z */
-  mmul(&Z3, &k2, &t1, p);                  /* Z3 = 2YZ */
-
-  nc_bi_copy(&r.X, &X3);
-  nc_bi_copy(&r.Y, &Y3);
-  nc_bi_copy(&r.Z, &Z3);
-  r.inf = 0;
-  return r;
+  if (fis_zero(&Q->Z, f)) {
+    *r = *P;
+    return;
+  }
+  fmul(&Z1Z1, &P->Z, &P->Z, f);
+  fmul(&Z2Z2, &Q->Z, &Q->Z, f);
+  fmul(&U1, &P->X, &Z2Z2, f); /* U1 = X1*Z2^2 */
+  fmul(&U2, &Q->X, &Z1Z1, f); /* U2 = X2*Z1^2 */
+  fmul(&t, &Z2Z2, &Q->Z, f);
+  fmul(&S1, &P->Y, &t, f); /* S1 = Y1*Z2^3 */
+  fmul(&t, &Z1Z1, &P->Z, f);
+  fmul(&S2, &Q->Y, &t, f); /* S2 = Y2*Z1^3 */
+  if (feq(&U1, &U2, f)) {
+    if (feq(&S1, &S2, f))
+      jac_double(r, P, f);
+    else
+      memset(r, 0, sizeof(*r)); /* P + (-P) */
+    return;
+  }
+  fsub(&H, &U2, &U1, f);
+  fsub(&R, &S2, &S1, f);
+  fmul(&HH, &H, &H, f);
+  fmul(&HHH, &HH, &H, f);
+  fmul(&U1, &U1, &HH, f);
+  fmul(&X3, &R, &R, f);
+  fsub(&X3, &X3, &HHH, f);
+  fsub(&X3, &X3, &U1, f);
+  fsub(&X3, &X3, &U1, f); /* X3 = R^2 - H^3 - 2*U1*H^2 */
+  fsub(&t, &U1, &X3, f);
+  fmul(&Y3, &R, &t, f);
+  fmul(&t, &S1, &HHH, f);
+  fsub(&Y3, &Y3, &t, f); /* Y3 = R*(U1*H^2 - X3) - S1*H^3 */
+  fmul(&t, &P->Z, &Q->Z, f);
+  fmul(&Z3, &H, &t, f); /* Z3 = H*Z1*Z2 */
+  r->X = X3;
+  r->Y = Y3;
+  r->Z = Z3;
 }
 
-static Jac jac_add(const Jac* P, const Jac* Q, const nc_ec_curve* c) {
-  Jac r;
-  const nc_bigint* p = &c->p;
-  nc_bigint k2;
-  nc_bigint Z1Z1, Z2Z2, U1, U2, S1, S2, H, R, HH, HHH, U1HH, X3, Y3, Z3, t1, t2;
-  if (P->inf) {
-    r = *Q;
-    return r;
-  }
-  if (Q->inf) {
-    r = *P;
-    return r;
-  }
-  nc_bi_set_u32(&k2, 2);
-
-  mmul(&Z1Z1, &P->Z, &P->Z, p);
-  mmul(&Z2Z2, &Q->Z, &Q->Z, p);
-  mmul(&U1, &P->X, &Z2Z2, p);              /* U1 = X1*Z2^2 */
-  mmul(&U2, &Q->X, &Z1Z1, p);              /* U2 = X2*Z1^2 */
-  mmul(&t1, &Z2Z2, &Q->Z, p);             /* Z2^3 */
-  mmul(&S1, &P->Y, &t1, p);                /* S1 = Y1*Z2^3 */
-  mmul(&t1, &Z1Z1, &P->Z, p);             /* Z1^3 */
-  mmul(&S2, &Q->Y, &t1, p);                /* S2 = Y2*Z1^3 */
-
-  if (nc_bi_cmp(&U1, &U2) == 0) {
-    if (nc_bi_cmp(&S1, &S2) != 0) {
-      jac_set_inf(&r);  /* P + (-P) = O */
-      return r;
-    }
-    return jac_double(P, c);
-  }
-
-  msub(&H, &U2, &U1, p);
-  msub(&R, &S2, &S1, p);
-  mmul(&HH, &H, &H, p);
-  mmul(&HHH, &HH, &H, p);
-  mmul(&U1HH, &U1, &HH, p);
-  mmul(&t1, &R, &R, p);                    /* R^2 */
-  msub(&t1, &t1, &HHH, p);                 /* R^2 - H^3 */
-  mmul(&t2, &k2, &U1HH, p);                /* 2*U1*H^2 */
-  msub(&X3, &t1, &t2, p);                  /* X3 = R^2 - H^3 - 2*U1*H^2 */
-  msub(&t1, &U1HH, &X3, p);                /* U1*H^2 - X3 */
-  mmul(&t1, &R, &t1, p);                   /* R*(U1*H^2 - X3) */
-  mmul(&t2, &S1, &HHH, p);                 /* S1*H^3 */
-  msub(&Y3, &t1, &t2, p);                  /* Y3 = R*(U1*H^2-X3) - S1*H^3 */
-  mmul(&t1, &P->Z, &Q->Z, p);             /* Z1*Z2 */
-  mmul(&Z3, &H, &t1, p);                   /* Z3 = H*Z1*Z2 */
-
-  nc_bi_copy(&r.X, &X3);
-  nc_bi_copy(&r.Y, &Y3);
-  nc_bi_copy(&r.Z, &Z3);
-  r.inf = 0;
-  return r;
+static int bit(const nc_bigint* k, int i) {
+  return i / 32 < k->len ? (int)(k->limb[i / 32] >> (i % 32)) & 1 : 0;
 }
 
-/* k*P via left-to-right double-and-add over the big-endian bits of k. */
-static Jac jac_mul(const nc_bigint* k, const Jac* P, const nc_ec_curve* c) {
-  Jac R;
-  uint8_t kb[256];
-  int klen, b;
-  size_t i;
-  int started = 0;
-  klen = nc_bi_to_bytes(k, kb, 0);
-  jac_set_inf(&R);
-  if (klen <= 0) return R;
-  for (i = 0; i < (size_t)klen; ++i) {
-    for (b = 7; b >= 0; --b) {
-      if (started) R = jac_double(&R, c);
-      if ((kb[i] >> b) & 1) {
-        if (started) {
-          R = jac_add(&R, P, c);
-        } else {
-          R = *P;
-          started = 1;
-        }
-      }
-    }
+/* u*G + v*Q, both in one pass over the bits. */
+static void jac_mul2(Jac* r, const nc_bigint* u, const Jac* G, const nc_bigint* v,
+                     const Jac* Q, const field* f) {
+  Jac sum;
+  int i;
+  jac_add(&sum, G, Q, f);
+  memset(r, 0, sizeof(*r));
+  for (i = 32 * f->n; i-- > 0;) {
+    const int take = bit(u, i) | bit(v, i) << 1;
+    jac_double(r, r, f);
+    if (take) jac_add(r, r, take == 1 ? G : take == 2 ? Q : &sum, f);
   }
-  return R;
 }
 
-/* Affine x-coordinate of a Jacobian point; returns 0 if point at infinity. */
-static int jac_affine_x(const Jac* P, const nc_ec_curve* c, nc_bigint* x) {
-  nc_bigint zinv, zinv2;
-  if (P->inf || nc_bi_is_zero(&P->Z)) return 0;
-  minv(&zinv, &P->Z, &c->p);
-  mmul(&zinv2, &zinv, &zinv, &c->p);
-  mmul(x, &P->X, &zinv2, &c->p);
+/* Affine x-coordinate; returns 0 for the point at infinity. */
+static int jac_affine_x(const Jac* P, const nc_ec_curve* c, const field* f, nc_bigint* x) {
+  nc_bigint z, zi;
+  fe i, t;
+  if (fis_zero(&P->Z, f)) return 0;
+  from_fe(&z, &P->Z, f);
+  minv(&zi, &z, &c->p);
+  to_fe(&i, &zi, f);
+  fmul(&t, &i, &i, f);
+  fmul(&t, &t, &P->X, f);
+  from_fe(x, &t, f);
   return 1;
 }
 
@@ -294,8 +392,9 @@ int nc_ecdsa_verify(const nc_ec_curve* curve, const uint8_t* pub,
                     const uint8_t* r_be, size_t r_len, const uint8_t* s_be,
                     size_t s_len) {
   size_t fb;
-  nc_bigint Qx, Qy, r, s, z, w, u1, u2, zn, rn, x, v, one;
-  Jac G, Q, Ru1, Ru2, R;
+  nc_bigint Qx, Qy, r, s, z, w, u1, u2, zn, rn, x, v;
+  field f;
+  Jac G, Q, R;
 
   if (!curve || !curve->valid) return 0;
   fb = curve->field_bytes;
@@ -356,21 +455,16 @@ int nc_ecdsa_verify(const nc_ec_curve* curve, const uint8_t* pub,
   mmul(&u1, &zn, &w, &curve->n);
   mmul(&u2, &rn, &w, &curve->n);
 
-  nc_bi_set_u32(&one, 1);
-  nc_bi_copy(&G.X, &curve->gx);
-  nc_bi_copy(&G.Y, &curve->gy);
-  nc_bi_copy(&G.Z, &one);
-  G.inf = 0;
-  nc_bi_copy(&Q.X, &Qx);
-  nc_bi_copy(&Q.Y, &Qy);
-  nc_bi_copy(&Q.Z, &one);
-  Q.inf = 0;
+  field_init(&f, curve);
+  to_fe(&G.X, &curve->gx, &f);
+  to_fe(&G.Y, &curve->gy, &f);
+  G.Z = f.one;
+  to_fe(&Q.X, &Qx, &f);
+  to_fe(&Q.Y, &Qy, &f);
+  Q.Z = f.one;
+  jac_mul2(&R, &u1, &G, &u2, &Q, &f);
 
-  Ru1 = jac_mul(&u1, &G, curve);
-  Ru2 = jac_mul(&u2, &Q, curve);
-  R = jac_add(&Ru1, &Ru2, curve);
-
-  if (!jac_affine_x(&R, curve, &x)) return 0;
+  if (!jac_affine_x(&R, curve, &f, &x)) return 0;
   mod_m(&v, &x, &curve->n);
   return nc_bi_cmp(&v, &r) == 0 ? 1 : 0;
 }

@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import {
-  mentionsEncryption, describeSignature, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
+  mentionsEncryption, describeSignature, describeTrust, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
 } from '../src/viewer-utils.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
@@ -116,6 +116,34 @@ test('signatures are checked with the key of the signer', async () => {
   assert.equal(check('timestamped').timestampValid, true);
   assert.equal(check('timestamp-of-another').timestampValid, false);
   assert.equal(check('document-timestamp').isTimestamp, true);
+});
+
+test('certificates are judged at the time of signing if that is proven', async () => {
+  const Module = await start();
+  const realNow = Date.now;
+  const trust = (name, year) => {
+    assert.ok(load(Module, fixture(`signatures/${name}.pdf`)) > 0);
+    Date.now = () => Date.UTC(year, 0, 1);
+    try {
+      return withWasmBytes(Module, fixture('signatures/trust-root.pem'), (ptr, size) =>
+        JSON.parse(readWasmString(Module, Module._nanopdf_verify_trust(0, ptr, size))));
+    } finally {
+      Date.now = realNow;
+    }
+  };
+  // The signer's certificate ends in 2030, that of one timestamp in 2035.
+  const now = trust('trust-no-timestamp', 2029);
+  assert.deepEqual([now.trusted, now.timeProven, now.judgedAt], [true, false, '2029-01-01']);
+  assert.equal(trust('trust-no-timestamp', 2031).trusted, false);
+  const proven = trust('trust-timestamp', 2031);
+  assert.deepEqual([proven.trusted, proven.timeProven, proven.rootCN], [true, true, 'Test Root']);
+  assert.match(proven.judgedAt, /^202\d-/);
+  assert.match(describeTrust(proven)[0], /^Trusted through: Test Root/);
+  const fake = trust('trust-fake-timestamp', 2031);
+  assert.equal(fake.trusted, false);
+  assert.match(describeTrust(fake).join(), /^NOT trusted.*not meant for timestamps/);
+  assert.equal(trust('trust-short-timestamp', 2036).trusted, false);
+  assert.equal(trust('trust-renewed', 2036).trusted, true);
 });
 
 test('PDFs that open without a password are left as they are', async () => {

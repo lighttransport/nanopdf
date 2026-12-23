@@ -65,11 +65,15 @@ typedef struct {
   size_t san_len[NC_X509_MAX_SAN];
   int san_count;
   int is_ca;
+  int for_timestamps;        /* extendedKeyUsage timeStamping */
 } nc_x509_cert;
 
 /* Parse a DER certificate. Returns 0 on success (c->parsed set), -1 on failure.
  * @der must outlive @c. */
 int nc_x509_parse(nc_x509_cert* c, const uint8_t* der, size_t len);
+
+/* Seconds since 1970 of a UTCTime or GeneralizedTime value; 0 if malformed. */
+int64_t nc_x509_time(uint8_t tag, const uint8_t* value, size_t len);
 
 /* Subject commonName into @out (NUL-terminated); returns its length or 0. */
 int nc_x509_subject_cn(const nc_x509_cert* c, char* out, size_t outcap);
@@ -105,12 +109,15 @@ typedef struct {
 /* Load the system CA bundle (@path NULL -> autodetect common locations).
  * Returns 0 on success. Call nc_trust_store_free when done. */
 int nc_trust_store_load(nc_trust_store* s, const char* path);
+/* The same from PEM text (or a single DER certificate) in memory. */
+int nc_trust_store_parse(nc_trust_store* s, const uint8_t* data, size_t len);
 void nc_trust_store_free(nc_trust_store* s);
 
 typedef struct {
   int ok;
   char error[192];
   char subject_cn[256];
+  char root_cn[256];         /* the root that it leads to */
 } nc_verify_result;
 
 /* Verify a server cert chain (@der_chain[0] = leaf; rest = intermediates, any
