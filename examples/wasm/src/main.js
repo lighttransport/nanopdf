@@ -1,6 +1,7 @@
 import './style.css';
 import createModule from 'nanopdf-wasm';
 import wasmUrl from 'nanopdf-wasm-bin';
+import { createFontSupply, describeMissingFonts, takeMissingFonts } from './fallback-fonts.js';
 import { fetchJapaneseFont, loadStandardFonts, loadCDNCJKFonts } from './font-loader.js';
 import {
   annotLabel,
@@ -58,6 +59,9 @@ let renderBackend = 1; // 0 = LightVG, 1 = ThorVG, 2 = nanopdf-c
 let renderBackends = { c11: false, lightvg: false, thorvg: false };
 let fullRendererStandardFontsPromise = null;
 let fullRendererCjkFontsPromise = null;
+let fontSupply = null; // fonts for the nanopdf-c renderer
+let fontRedrawTimer = 0;
+let lastMissingFonts = 0; // that the last page drawn lacked
 let pendingPageScrollPlacement = null;
 let pendingSeamlessOffset = null;
 let pendingSeamlessPreview = null;
@@ -433,6 +437,99 @@ function activeRasterModule(pageIndex = -1) {
     : Module;
 }
 
+// Call after drawing with nanopdf-c. If text was left out because its font is not in the
+// PDF, get a font and draw what is on screen again; if there is none, say so.
+function handleMissingFonts() {
+  lastMissingFonts = takeMissingFonts(Module);
+  if (lastMissingFonts) loadMissingFonts(lastMissingFonts);
+}
+
+async function loadMissingFonts(missing, options) {
+  const version = renderDocumentVersion;
+  fontSupply ??= createFontSupply(Module, FONTS_BASE);
+  const { loaded, failed } = await fontSupply.load(missing, options);
+  if (!isCurrentDocumentVersion(version)) return failed;
+  if (loaded && !fontRedrawTimer) {
+    fontRedrawTimer = setTimeout(() => {
+      fontRedrawTimer = 0;
+      if (totalPages > 0) redrawEverything();
+    }, 0);
+  }
+  if (failed) showFontNotice(failed);
+  return failed;
+}
+
+function redrawEverything() {
+  adjacentPreviewRenderKeys.prev = '';
+  adjacentPreviewRenderKeys.next = '';
+  lastMainFullRenderKey = '';
+  resetThumbnailCache();
+  cancelThumbnailWork();
+  if (activeSidebarTab === 'thumbs') setupThumbnailObserver();
+  organizeThumbCache = {};
+  if (document.getElementById('organize-overlay')?.classList.contains('hidden') === false) {
+    renderOrganizeGrid();
+  }
+  if (document.getElementById('sign-overlay')?.classList.contains('hidden') === false) {
+    showSignPlace();
+  }
+  renderCurrentPage({ forceFull: true });
+}
+
+// For pictures that are drawn once and kept, such as prints: draw, and once more with the
+// fonts that turned out to be needed. `lacking` is true if text is still missing.
+async function drawWithFonts(draw) {
+  let result = draw();
+  if (lastMissingFonts) {
+    await loadMissingFonts(lastMissingFonts);
+    result = draw();
+  }
+  return { result, lacking: lastMissingFonts !== 0 };
+}
+
+let fontNoticeVersion = -1; // the document for which the notice was dismissed
+
+function showFontNotice(faces) {
+  if (fontNoticeVersion === renderDocumentVersion) return;
+  let el = document.getElementById('font-notice');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'font-notice';
+    el.className = 'recovery-banner';
+    el.setAttribute('role', 'status');
+    document.body.appendChild(el);
+  }
+  const { text, action, cdn } = describeMissingFonts(faces);
+  const button = (label, primary, onClick) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = primary ? 'recovery-btn primary' : 'recovery-btn';
+    b.textContent = label;
+    b.addEventListener('click', () => onClick(b));
+    return b;
+  };
+  const message = document.createElement('span');
+  message.className = 'recovery-msg';
+  message.textContent = text;
+  el.replaceChildren(message,
+    button(action, true, async (b) => {
+      b.disabled = true;
+      b.textContent = 'Loading…';
+      const failed = await loadMissingFonts(faces, { cdn, retry: true });
+      if (failed) setStatus('The font could not be loaded', true);
+      else hideFontNotice();
+    }),
+    button('Dismiss', false, () => {
+      fontNoticeVersion = renderDocumentVersion;
+      hideFontNotice();
+    }));
+  el.classList.remove('hidden');
+}
+
+function hideFontNotice() {
+  document.getElementById('font-notice')?.classList.add('hidden');
+}
+
 function renderRasterPageIntoImageData(pageIndex, width, height, dpi, budgetMs = 0) {
   const raster = activeRasterModule(pageIndex);
   let result = renderPageIntoImageData(raster, pageIndex, width, height, dpi, budgetMs);
@@ -447,6 +544,7 @@ function renderRasterPageIntoImageData(pageIndex, width, height, dpi, budgetMs =
     warmFullRendererFonts({ includeCjk: true, rerender: true });
     result = renderPageIntoImageData(Module, pageIndex, width, height, dpi, budgetMs);
   }
+  handleMissingFonts();
   return result;
 }
 
@@ -464,6 +562,7 @@ function renderRasterPageIntoCanvas(pageIndex, width, height, dpi, canvas, budge
     warmFullRendererFonts({ includeCjk: true, rerender: true });
     result = renderPageIntoCanvas(Module, pageIndex, width, height, dpi, canvas, budgetMs);
   }
+  handleMissingFonts();
   return result;
 }
 
@@ -1417,6 +1516,9 @@ function closeRevisionDiff() {
 
 // ---- Print ----
 
+const pageNumbers = (pages) =>
+  `page${pages.length > 1 ? 's' : ''} ${pages.map((p) => p + 1).join(', ')}`;
+
 let printing = false;
 
 // Render every page to an image and print via the browser. A print stylesheet
@@ -1442,15 +1544,18 @@ async function printDocument() {
 
   const tmp = document.createElement('canvas');
   const failedPages = [];
+  const lackingPages = [];
   try {
     for (const p of pageList) {
       const pw = Module._nanopdf_get_page_width(p) || 612;
       // ~150 DPI for crisp print output, bounded so huge pages stay reasonable.
       const maxW = Math.min(2200, Math.round(pw * (150 / 72)));
-      if (!renderPageToCanvas(p, tmp, maxW)) {
+      const { result: drawn, lacking } = await drawWithFonts(() => renderPageToCanvas(p, tmp, maxW));
+      if (!drawn) {
         failedPages.push(p);
         continue;
       }
+      if (lacking) lackingPages.push(p);
       const img = document.createElement('img');
       img.src = tmp.toDataURL('image/png');
       img.className = 'print-page';
@@ -1460,6 +1565,12 @@ async function printDocument() {
       await new Promise((r) => setTimeout(r, 0));
     }
     if (!container.childElementCount) { setStatus('Nothing to print', true); return; }
+    if (lackingPages.length && !window.confirm(
+      `Some text is missing on ${pageNumbers(lackingPages)}, because its font is not in the ` +
+      'PDF and none could be loaded. Print anyway?')) {
+      setStatus('Printing canceled: a font is missing.');
+      return;
+    }
     document.body.appendChild(container);
 
     const cleanup = () => {
@@ -1663,6 +1774,7 @@ function showSignPlace() {
   input.value = String(signPage + 1);
   if (!visible) return;
   const preview = pagePreview(Module, signPage, 900);
+  handleMissingFonts();
   if (preview) signPlacer.show(preview);
   else signPlacer.reset();
   document.getElementById('sign-preview').style.visibility = preview ? '' : 'hidden';
@@ -4997,6 +5109,7 @@ function invalidateDocumentWork() {
   fullRenderJobId++;
   lastMainFullRenderKey = '';
   cancelThumbnailWork();
+  hideFontNotice();
   return renderDocumentVersion;
 }
 
@@ -6424,6 +6537,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     const parts = [];          // ordered PDF byte buffers
     let vectorRun = [];        // accumulating consecutive vector page indices
     let flattened = 0;
+    const lackingPages = [];
     const flushVector = () => {
       if (!vectorRun.length) return;
       const b = extractVectorRun(vectorRun);   // uses + copies the merge buffer
@@ -6436,7 +6550,9 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
       loadingText.textContent = `Processing page ${idx + 1} / ${pages.length}...`;
       if (pageHasBakeableContent(p)) {
         flushVector();
-        const img = flattenOnePageToImagePdf(p, imgCache);
+        const { result: img, lacking } = await drawWithFonts(
+          () => flattenOnePageToImagePdf(p, imgCache));
+        if (lacking) lackingPages.push(p);
         if (!img) throw new Error(`Could not render page ${p + 1}`);
         parts.push(img);
         flattened++;
@@ -6447,6 +6563,13 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     }
     flushVector();
     if (!parts.length) { setOperationStatus('Nothing to save', true); return false; }
+    if (lackingPages.length && !window.confirm(
+      `Some text on ${pageNumbers(lackingPages)} cannot be shown, because its font is not in ` +
+      'the PDF and none could be loaded. These pages are saved as pictures, so that text ' +
+      'would be lost from the saved file. Save anyway?')) {
+      setOperationStatus('Not saved: a font is missing', true);
+      return false;
+    }
 
     loadingText.textContent = 'Assembling PDF...';
     await new Promise((r) => setTimeout(r, 30));
@@ -6460,7 +6583,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
         const ok = withWasmBytes(Module, b,
           (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size),
           { label: 'flattened PDF part' });
-        if (ok !== 1) {
+        if (!(ok > 0)) { // the number of inputs so far
           throw new Error(wasmLastError() || 'Merge input failed');
         }
       }

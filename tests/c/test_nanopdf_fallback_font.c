@@ -91,6 +91,12 @@ int main(void) {
   CHECK(npdf_fallback_font_set_dir(doc, ""));
   page_ink none = render(doc, 0);
   CHECK(none.ok && none.dark == 0);
+  /* What was missing is reported, once, unless the text is invisible. */
+  CHECK(npdf_fallback_font_take_missing(doc) == 0xfff);
+  CHECK(npdf_fallback_font_take_missing(doc) == 0);
+  CHECK(render(doc, 1).ok && npdf_fallback_font_take_missing(doc) == 0);
+  CHECK(render(doc, 7).ok &&
+        npdf_fallback_font_take_missing(doc) == 1u << NPDF_FACE_CJK_SANS);
 
   CHECK(npdf_fallback_font_set_dir(doc, "fonts"));
   page_ink std14 = render(doc, 0);
@@ -108,6 +114,8 @@ int main(void) {
   /* Three full-width characters. */
   page_ink cjk = render(doc, 7);
   CHECK(cjk.dark > 2000 && cjk.x1 > 20 + 200 && cjk.x1 <= 20 + 242);
+
+  CHECK(npdf_fallback_font_take_missing(doc) == 0);
 
   /* A font from memory wins over the directory. */
   npdf_font_blob mono = {0};

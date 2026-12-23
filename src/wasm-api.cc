@@ -67,6 +67,8 @@
 // ============================================================
 static nanopdf::Pdf* g_pdf = nullptr;
 static npdf_document* g_c11_pdf = nullptr;
+// Fonts for text whose font is not embedded, by npdf_fallback_face.
+static std::vector<uint8_t> g_fallback_fonts[NPDF_FACE_COUNT];
 static uint8_t* g_pdf_data = nullptr;
 static size_t g_pdf_size = 0;
 // The bytes that signatures are for, if g_pdf_data is a decrypted copy.
@@ -335,6 +337,27 @@ static void open_c11_document() {
     opened.doc = nullptr;
   }
   g_c11_pdf = opened.doc;
+  for (int face = 0; g_c11_pdf && face < NPDF_FACE_COUNT; ++face) {
+    const std::vector<uint8_t>& font = g_fallback_fonts[face];
+    if (!font.empty()) npdf_fallback_font_set(g_c11_pdf, face, font.data(), font.size());
+  }
+}
+
+// Use a TrueType or OpenType font for text whose font is not in the PDF, in this and
+// later documents, when rendering with nanopdf-c. `face` is an npdf_fallback_face.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_set_fallback_font(int face, const uint8_t* data, size_t size) {
+  if (face < 0 || face >= NPDF_FACE_COUNT || !data || size == 0) return 0;
+  if (g_c11_pdf && !npdf_fallback_font_set(g_c11_pdf, face, data, size)) return 0;
+  g_fallback_fonts[face].assign(data, data + size);
+  return 1;
+}
+
+// The faces that the pages rendered since the last call lacked for visible text, a bit
+// (1 << face) each. Fonts that are built into this module are never among them.
+EMSCRIPTEN_KEEPALIVE
+unsigned int nanopdf_take_missing_fonts() {
+  return g_c11_pdf ? npdf_fallback_font_take_missing(g_c11_pdf) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -488,6 +511,37 @@ int nanopdf_has_rendering() {
   return 1;
 }
 
+// After a page was drawn: give the document the built-in fonts that visible text lacked.
+// True if there were any, and the page should be drawn again. Others stay reported as
+// missing.
+static bool supply_builtin_fonts() {
+  const uint32_t missing = npdf_fallback_font_take_missing(g_c11_pdf);
+  uint32_t left = missing;
+#ifdef NANOPDF_EMBED_FONTS
+  // By npdf_fallback_face.
+  static const char* const kNames[] = {
+      "Arimo-Regular", "Arimo-Bold", "Arimo-Italic", "Arimo-BoldItalic",
+      "Tinos-Regular", "Tinos-Bold", "Tinos-Italic", "Tinos-BoldItalic",
+      "Cousine-Regular", "Cousine-Bold", "Cousine-Italic", "Cousine-BoldItalic",
+      "STIXTwoMath-Regular", "STIXTwoMath-Regular"};
+  for (int face = 0; face < static_cast<int>(sizeof(kNames) / sizeof(kNames[0])); ++face) {
+    // One that was set and is still missing is of no use.
+    if (!(missing >> face & 1) || !g_fallback_fonts[face].empty()) continue;
+    for (const auto& entry : nanopdf::embedded_fonts::font_registry) {
+      std::vector<uint8_t> font;
+      if (strcmp(entry.base_name, kNames[face]) == 0 &&
+          nanopdf::embedded_fonts::decompress_font(&entry, font) &&
+          npdf_fallback_font_set(g_c11_pdf, face, font.data(), font.size())) {
+        g_fallback_fonts[face] = std::move(font);
+        left &= ~(1u << face);
+      }
+    }
+  }
+#endif
+  npdf_fallback_font_note_missing(g_c11_pdf, left);
+  return left != missing;
+}
+
 static bool render_page_with_c11(int page_index, int width, float dpi) {
   release_render_buffer_storage();
   g_last_render_interrupted = false;
@@ -549,10 +603,13 @@ static bool render_page_with_c11(int page_index, int width, float dpi) {
   size_t output_size = 0;
   uint32_t output_width = 0;
   uint32_t output_height = 0;
-  bool ok = npdf_page_render_into_ex(
-                g_c11_pdf, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
-                g_render_buffer.data(), g_render_buffer.size(), &pixels,
-                &output_width, &output_height, &output_size) != 0;
+  bool ok = false;
+  do {
+    ok = npdf_page_render_into_ex(
+             g_c11_pdf, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
+             g_render_buffer.data(), g_render_buffer.size(), &pixels,
+             &output_width, &output_height, &output_size) != 0;
+  } while (ok && supply_builtin_fonts());
   npdf_value_destroy(&page);
   if (!ok || pixels != g_render_buffer.data() ||
       output_size != static_cast<size_t>(output_width) * output_height * 4u) {
@@ -3751,14 +3808,17 @@ const char* nanopdf_sign_page_view(int page, int max_pixels) {
     return nullptr;
   uint32_t width = 0, height = 0;
   size_t size = 0;
-  if (npdf_render_context* context = npdf_render_context_create(g_c11_pdf, 0)) {
+  do {
+    nanopdf_sign_page_release();
+    npdf_render_context* context = npdf_render_context_create(g_c11_pdf, 0);
+    if (!context) break;
     if (!npdf_render_context_page(context, static_cast<uint32_t>(page),
                                   max_pixels / std::max(view.width, view.height),
                                   static_cast<uint32_t>(max_pixels) + 1, NPDF_PIXEL_FORMAT_RGBA,
                                   &g_sign_page, &width, &height, &size))
       width = height = 0;
     npdf_render_context_destroy(context);
-  }
+  } while (width && supply_builtin_fonts());
   const double* m = view.to_page;
   char json[512];
   snprintf(json, sizeof(json),

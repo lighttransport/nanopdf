@@ -746,6 +746,7 @@ typedef struct {
   int font_is_type1;   /* 1 = raw Type1 (PostScript) font */
   int font_is_cid;     /* 1 = CIDFontType2, 2 = CIDFontType0 (CFF) */
   int font_is_fallback; /* 1 = substitute for a font that is not embedded */
+  uint32_t missing_face; /* bit of the substitute that the font lacks, else 0 */
   /* cmap from npdf_sfnt_add_cmap: 1 = Unicode first, 2 = the font's own codes
    * first (symbolic fonts) */
   int font_raw_codes;
@@ -4909,6 +4910,7 @@ __unsafe static void npdf_render_text_clear_font(npdf_renderer* r) {
   r->font_is_type1 = 0;
   r->font_is_cid = 0;
   r->font_is_fallback = 0;
+  r->missing_face = 0;
   r->font_raw_codes = 0;
   free(r->cid_to_gid);
   r->cid_to_gid = NULL;
@@ -5208,6 +5210,7 @@ __unsafe static void npdf_render_load_fallback_font(
   npdf_value_destroy(&info);
   npdf_value_destroy(&desc);
   npdf_font_blob blob = {0};
+  r->missing_face = 1u << face;
   if (!npdf_fallback_font_load(r->doc, face, &blob)) return;
   size_t size = blob.size;
   uint8_t* data = _Take(blob.data);
@@ -5225,6 +5228,7 @@ __unsafe static void npdf_render_load_fallback_font(
   r->cid_to_gid_size = 0;
   r->font_is_cid = 0;
   r->font_is_fallback = 1;
+  r->missing_face = 0;
   r->font_raw_codes = 0;
   r->font_valid = 1;
 }
@@ -6033,6 +6037,8 @@ __unsafe static void npdf_render_clip_text(npdf_renderer* r) {
 
 __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __counted_by(len) str,
                                   size_t len, double* pen_x, double* pen_y) {
+  if (!r->font_valid && len && r->gs.text_render != 3 && !r->hidden_from)
+    npdf_fallback_font_note_missing(r->doc, r->missing_face);
   if (!r->font_valid || !r->semantic || !len) return;
   if (r->type3) {
     npdf_render_show_type3(r, str, len, pen_x, pen_y);
