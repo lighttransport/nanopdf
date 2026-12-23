@@ -1395,73 +1395,18 @@ __unsafe static int npdf_document_decode_stream_impl(
       npdf_stream_bytes(npdf_value_stream_data(stream_obj), current_size);
   uint8_t *_Owned _Nullable decrypted = NULL; /* owned when decryption happened */
 
-  /* Detect a Crypt filter and its /Name parameter (used both for decryption
-   * and for the filter chain). */
-  int has_crypt_filter = 0;
-  const char *__null_terminated crypt_filter_name = "Identity";
-  {
-    const npdf_value *flt_v = npdf_value_dict_get_const(dict, "Filter");
-    if (flt_v && flt_v->kind == NPDF_VALUE_NAME) {
-      if (strcmp(npdf_name_cstr(flt_v), "Crypt") == 0) {
-        has_crypt_filter = 1;
-      }
-    } else if (flt_v && flt_v->kind == NPDF_VALUE_ARRAY) {
-      size_t arr_len = npdf_value_array_length(flt_v);
-      for (size_t i = 0; i < arr_len; ++i) {
-        const npdf_value *item = npdf_value_array_get_const(flt_v, i);
-        if (item && item->kind == NPDF_VALUE_NAME &&
-            strcmp(npdf_name_cstr(item), "Crypt") == 0) {
-          has_crypt_filter = 1;
-          const npdf_value *dp_v = npdf_value_dict_get_const(dict, "DecodeParms");
-          const npdf_value *dp_val = NULL;
-          if (dp_v && dp_v->kind == NPDF_VALUE_DICT) {
-            dp_val = dp_v;
-          } else if (dp_v && dp_v->kind == NPDF_VALUE_ARRAY &&
-                     i < npdf_value_array_length(dp_v)) {
-            dp_val = npdf_value_array_get_const(dp_v, i);
-          }
-          if (dp_val && dp_val->kind == NPDF_VALUE_DICT) {
-            const npdf_value *name_v =
-                npdf_value_dict_get_const(dp_val, "Name");
-            if (name_v && name_v->kind == NPDF_VALUE_NAME) {
-              {
-                const char *cf = npdf_value_name(name_v);
-                if (cf) crypt_filter_name = cf;
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  /* Decrypt the stream bytes before decompression (skip xref streams and
-   * Identity crypt filters). */
-  if (doc->security.authenticated && doc->security.file_key_len > 0 &&
-      obj_num) { /* inline images were decrypted with their content stream */
-    const npdf_value *type_v = npdf_value_dict_get_const(dict, "Type");
-    int is_xref = type_v && type_v->kind == NPDF_VALUE_NAME &&
-                  strcmp(npdf_name_cstr(type_v), "XRef") == 0;
-    int identity =
-        has_crypt_filter && npdf_security_filter_is_identity(&doc->security,
-                                                             crypt_filter_name);
-    /* /EncryptMetadata false leaves the XMP stream readable. */
-    int plain_metadata =
-        !doc->security.dict.encrypt_metadata && type_v &&
-        type_v->kind == NPDF_VALUE_NAME &&
-        strcmp(npdf_name_cstr(type_v), "Metadata") == 0;
-    if (!is_xref && !identity && !plain_metadata) {
-      const char *effective_filter = has_crypt_filter ? crypt_filter_name : "";
-      uint8_t *__single _Owned _Nullable dec = NULL;
-      size_t dec_len = 0;
-      int dec_ok = npdf_security_decrypt_stream(&doc->security, current_data,
-                                       current_size, obj_num, gen,
-                                       effective_filter, &dec, &dec_len);
-      if (dec_ok && dec != NULL) {
-        decrypted = _Take(dec);
-        current_size = dec_len;
-        current_data = npdf_stream_bytes(decrypted, dec_len);
-      }
+  /* Decrypt the stream bytes before decompression; inline images were decrypted
+   * with their content stream. */
+  char crypt_filter[32];
+  if (obj_num && npdf_security_stream_filter(&doc->security, dict, crypt_filter)) {
+    uint8_t *__single _Owned _Nullable dec = NULL;
+    size_t dec_len = 0;
+    int dec_ok = npdf_security_decrypt_stream(&doc->security, current_data, current_size,
+                                              obj_num, gen, crypt_filter, &dec, &dec_len);
+    if (dec_ok && dec != NULL) {
+      decrypted = _Take(dec);
+      current_size = dec_len;
+      current_data = npdf_stream_bytes(decrypted, dec_len);
     }
   }
 
@@ -2433,6 +2378,8 @@ int npdf_document_is_encrypted(const npdf_document *doc) {
   }
   return !(doc->security.authenticated && doc->security.file_key_len > 0);
 }
+
+const npdf_security *npdf_document_security(const npdf_document *doc) { return &doc->security; }
 
 uint32_t npdf_document_permissions(const npdf_document *doc) {
   if (!npdf_document_has_encryption(doc) ||

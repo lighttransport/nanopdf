@@ -109,7 +109,7 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
   int components = 3;
   int is_indexed = 0;
   int indexed_hival = 255;
-  const uint8_t *_Unchecked palette = NULL;
+  const uint8_t *__bidi_indexable palette = NULL;
   uint8_t *_Owned _Nullable palette_owned = NULL; /* set when palette came from a decoded stream */
   size_t palette_size = 0;
 
@@ -152,14 +152,14 @@ __unsafe static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *imag
               if (dec.success) {
                 palette_size = dec.size;
                 palette_owned = _Take(dec.data);
-                palette = palette_owned;
+                palette = npdf_bytes_view(palette_owned, palette_size);
               }
               npdf_decoded_stream_destroy(&dec);
             }
             npdf_resolved_object_destroy(&lo);
           } else if (lookup && lookup->kind == NPDF_VALUE_STRING) {
-            palette = npdf_value_string_data(lookup);
             palette_size = npdf_value_string_size(lookup);
+            palette = npdf_bytes_view(npdf_value_string_data(lookup), palette_size);
           }
         }
       } else if (first && first->kind == NPDF_VALUE_NAME) {

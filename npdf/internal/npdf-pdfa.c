@@ -1671,11 +1671,17 @@ static void pa_catalog(pa_check *c, const npdf_value *root) {
 
 int npdf_pdfa_check(const uint8_t *__counted_by(size) data, size_t size, int part,
                     char conformance, npdf_pdfa_report *out) {
+  return npdf_pdfa_check_password(data, size, "", part, conformance, out);
+}
+
+int npdf_pdfa_check_password(const uint8_t *__counted_by(size) data, size_t size,
+                             const char *__null_terminated password, int part,
+                             char conformance, npdf_pdfa_report *out) {
   if (part < 0 || part > 3 || (part && !strchr("ABU", conformance)) || (part && !conformance) ||
       (part == 1 && conformance == 'U'))
     return 0;
   npdf_document_out opened = {0};
-  npdf_document_open(data, size, &opened);
+  npdf_document_open_password(data, size, password, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (!doc) return 0;
   npdf_pdfa_report_destroy(out);
@@ -1688,6 +1694,7 @@ int npdf_pdfa_check(const uint8_t *__counted_by(size) data, size_t size, int par
   out->issue_cap = PA_MAX_ISSUES;
   out->issues = issues;
   out->issue_count = out->total = 0;
+  out->locked = npdf_document_is_encrypted(doc);
 
   npdf_xmp xmp = {0};
   int readable = npdf_document_get_xmp(doc, &xmp);
@@ -1710,6 +1717,15 @@ int npdf_pdfa_check(const uint8_t *__counted_by(size) data, size_t size, int par
   c.page = PA_NO_PAGE;
   npdf_imap_init(&c.seen);
 
+  if (out->locked) {
+    /* Anything else found in there would be about encrypted data. */
+    pa_issue(&c, NPDF_PDFA_ENCRYPTED, 0, "needs a password to check the rest");
+    npdf_xmp_destroy(&xmp);
+    npdf_imap_destroy(&c.seen);
+    npdf_document_close(doc);
+    out->passed = 0;
+    return 1;
+  }
   pa_file(&c, data, size);
   npdf_resolved_object root;
   npdf_document_load_object(doc, npdf_document_root_object(doc), 0, &root);

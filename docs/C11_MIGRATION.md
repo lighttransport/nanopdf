@@ -406,6 +406,8 @@ no certificate. `npdf_writer_set_pdfa` makes new files PDF/A-2 or -3 (B or U), w
 a generated sRGB profile (`npdf-icc.{h,c}`); content must use added fonts and no
 CMYK. Not ported: PDF/A-4, output intents other than sRGB. Test
 `nanopdf_c11_pdfa`, fuzzers `fuzz_pdfa` and `fuzz_xmp`.
+`npdf_pdfa_check_password` looks into files that need a password. They cannot pass, as
+PDF/A forbids encryption; without the password that is all the report says (`locked`).
 
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal
@@ -415,8 +417,10 @@ That is lossless. With `image_dpi`, images are also averaged down to the resolut
 pages show them at, and photos stored without loss become JPEGs
 (`npdf-jpeg-write.{h,c}`, a baseline encoder); images drawn by patterns, annotations,
 soft masks or Type 3 glyphs, and CMYK, indexed, 1-bit, JPEG 2000 and color-key masked
-ones are left alone. Encrypted and signed files and files with unreadable objects are
-refused. Not ported: flattening pages to images.
+ones are left alone. Signed files and files with unreadable objects are refused. An
+encrypted file stays encrypted, with the same key, passwords and permissions
+(`npdf_security_encrypt`); `npdf_shrink_password` takes files that need a password.
+Checking the permissions is up to the caller. Not ported: flattening pages to images.
 Embedded fonts lose the outlines nothing in the file shows (`npdf_font_trim`; glyph
 numbers stay the same), unless `keep_fonts` is set. This covers TrueType fonts, and
 CFF ones in composite fonts with Identity encodings. Fonts of a form's `/DR` stay

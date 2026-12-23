@@ -400,7 +400,7 @@ __unsafe static void check_refused(const char *__null_terminated _Noescape body,
 __unsafe static void check_edges(void) {
   check_refused("<</Type/Sig/ByteRange[0 1 2 3]>>", "/Root 1 0 R", "the file is signed");
   check_refused("<</Open", "/Root 1 0 R", "an object cannot be read");
-  check_refused("null", "/Root 1 0 R/Encrypt<</Filter/Standard/V 9>>", "the file is encrypted");
+  check_refused("null", "/Root 1 0 R/Encrypt<</Filter/Standard/V 9>>", "the encryption is not supported");
   result r;
   shrink_bytes("nothing", 7, NULL, &r);
   CHECK(!r.ok && r.report.error);
