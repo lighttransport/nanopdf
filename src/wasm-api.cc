@@ -24,8 +24,11 @@
 #include "internal/npdf-layers.h"
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
+#include "internal/npdf-forms.h"
+#include "internal/npdf-sign-pkcs12.h"
 #include "internal/npdf-sign-verify.h"
 #include "internal/npdf-timestamp.h"
+#include "internal/npdf-text-util.h"
 #include "pdf-writer.hh"
 #include "pdf-attachments.hh"
 #include "render-backend.hh"
@@ -33,8 +36,6 @@
 #include "text-layout.hh"
 #include "table-extraction.hh"
 #include "cms.hh"
-#include "pkcs12.hh"
-#include "rfc3161.hh"
 #include "crypto.hh"
 #include "x509.hh"
 #include <ctime>
@@ -3685,229 +3686,120 @@ size_t nanopdf_edit_get_size() {
 }
 
 // ============================================================
-// Digital signing API (in-browser, OpenSSL-free)
-//
-// Signs an existing PDF with an uploaded PKCS#12 (.p12/.pfx) bundle entirely
-// client-side: pkcs12::parse -> add_signature_field -> write_incremental_for_
-// signing -> cms::build_signed_data (detached PKCS#7, RSA+SHA-256) ->
-// apply_signature. The result is an incrementally-updated, signed PDF that
-// validates in nanopdf and spec-compliant viewers.
-//
-// RFC 3161 timestamping (PAdES-T) uses a prepare/finalize split because the TSA
-// network hop is an async JS fetch() while the C++ signing callback is
-// synchronous: nanopdf_sign_prepare() runs the (deterministic) signature and
-// returns a TimeStampReq DER; JS POSTs it to the TSA and hands the response to
-// nanopdf_sign_finalize(), which embeds the token as the id-aa-timeStampToken
-// unsigned attribute and writes the final /Contents. Because PKCS#1 v1.5 with
-// fixed signedAttrs is deterministic, the signature timestamped by the TSA is
-// byte-identical to the one finally embedded.
+// Digital signatures
 // ============================================================
+//
+// nanopdf_sign_pdf signs the viewed document with a certificate file. For a timestamp in
+// the signature, JS sends nanopdf_sign_tsreq_buffer to a timestamp authority and passes the
+// answer to nanopdf_sign_finalize. The PDF is in nanopdf_sign_get_buffer.
 
 static std::vector<uint8_t> g_sign_output;
 static std::vector<uint8_t> g_sign_tsreq;
 
-namespace {
-// Current time as a UTCTime string "YYMMDDhhmmssZ" for the CMS signingTime.
-std::string sign_utc_now() {
-  std::time_t t = std::time(nullptr);
-  std::tm tm_utc{};
-#if defined(_WIN32)
-  gmtime_s(&tm_utc, &t);
-#else
-  gmtime_r(&t, &tm_utc);
-#endif
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "%02d%02d%02d%02d%02d%02dZ",
-                (tm_utc.tm_year + 1900) % 100, tm_utc.tm_mon + 1,
-                tm_utc.tm_mday, tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
-  return std::string(buf);
-}
-
-// State carried between sign_prepare() and sign_finalize() for the TSA path.
+// The signed PDF that waits for a timestamp.
 struct SignSession {
-  bool active = false;
-  std::vector<uint8_t> prepared;            // pristine write_for_signing bytes
-  nanopdf::SignaturePlaceholder placeholder;
-  std::vector<uint8_t> signer;
-  std::vector<std::vector<uint8_t>> chain;
-  nanopdf::crypto::RsaPrivateKey key;
-  std::string utc;
+  std::vector<uint8_t> pdf;
+  size_t byte_range[4] = {0, 0, 0, 0};
+  uint64_t nonce = 0;
 };
 static SignSession g_sign_session;
 
-// Shared setup: parse the bundle, place the field, write_for_signing. On
-// success fills @signer/@chain/@key/@bytes/@placeholder and returns true.
-bool sign_prepare_common(const uint8_t* pdf, size_t pdf_len, const uint8_t* p12,
-                         size_t p12_len, const char* password,
-                         const char* reason, const char* location,
-                         const char* contact, int page, float x, float y,
-                         float w, float h, int visible,
-                         std::vector<uint8_t>& signer,
-                         std::vector<std::vector<uint8_t>>& chain,
-                         nanopdf::crypto::RsaPrivateKey& key,
-                         std::vector<uint8_t>& bytes,
-                         nanopdf::SignaturePlaceholder& placeholder) {
-  if (!pdf || pdf_len == 0) { g_last_error = "No PDF data to sign"; return false; }
-  if (!p12 || p12_len == 0) { g_last_error = "No PKCS#12 data"; return false; }
-
-  auto bundle = nanopdf::pkcs12::parse(p12, p12_len, password ? password : "");
-  if (!bundle.valid) {
-    g_last_error = "PKCS#12 parse failed (wrong password or unsupported "
-                   "format): " + bundle.error;
-    return false;
+static const char* timestamp_error(npdf_timestamp_status status) {
+  switch (status) {
+    case NPDF_TIMESTAMP_REFUSED: return "The timestamp service declined the request";
+    case NPDF_TIMESTAMP_TOO_LARGE: return "The timestamp is too large";
+    case NPDF_TIMESTAMP_BAD: return "This is not a valid timestamp for this request";
+    default: return "Could not store the timestamp";
   }
-  if (bundle.certs.empty()) {
-    g_last_error = "PKCS#12 contains no certificate";
-    return false;
-  }
-
-  nanopdf::PdfWriter writer;
-  std::vector<uint8_t> in(pdf, pdf + pdf_len);
-  std::string werr;
-  if (!writer.load_existing(in, &werr)) {
-    g_last_error = "load_existing failed: " + werr;
-    return false;
-  }
-
-  nanopdf::SignatureFieldConfig cfg;
-  cfg.name = "Signature1";
-  cfg.page = page;
-  cfg.x = x;
-  cfg.y = y;
-  cfg.width = w;
-  cfg.height = h;
-  cfg.visible = visible != 0;
-  cfg.reason = reason ? reason : "";
-  cfg.location = location ? location : "";
-  cfg.contact_info = contact ? contact : "";
-  if (writer.add_signature_field(cfg).empty()) {
-    g_last_error = "add_signature_field failed";
-    return false;
-  }
-
-  // Reserve generous space for the signer cert + chain (+ TSA token in /Contents).
-  auto wr = writer.write_incremental_for_signing(bytes, 32768);
-  if (!wr.success) {
-    g_last_error = "write_incremental_for_signing failed: " + wr.error;
-    return false;
-  }
-  const auto& phs = writer.get_signature_placeholders();
-  if (phs.empty()) {
-    g_last_error = "no signature placeholder produced";
-    return false;
-  }
-  placeholder = phs[0];
-  signer = bundle.certs[0];
-  chain.assign(bundle.certs.begin() + 1, bundle.certs.end());
-  key = bundle.key;
-  return true;
-}
-}  // namespace
-
-// Sign @pdf with the PKCS#12 bundle @p12 (unlocked by @password) WITHOUT a
-// timestamp. Places a signature field on @page at (@x,@y) sized @w x @h (page
-// points, lower-left origin); set @visible=0 for an invisible signature.
-// Returns 1 on success (signed bytes in g_sign_output) or 0 on failure.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_sign_pdf(const uint8_t* pdf, size_t pdf_len,
-                     const uint8_t* p12, size_t p12_len, const char* password,
-                     const char* reason, const char* location,
-                     const char* contact, int page, float x, float y, float w,
-                     float h, int visible) {
-  g_sign_output.clear();
-  g_sign_session.active = false;
-
-  std::vector<uint8_t> signer, bytes;
-  std::vector<std::vector<uint8_t>> chain;
-  nanopdf::crypto::RsaPrivateKey key;
-  nanopdf::SignaturePlaceholder ph;
-  if (!sign_prepare_common(pdf, pdf_len, p12, p12_len, password, reason,
-                           location, contact, page, x, y, w, h, visible, signer,
-                           chain, key, bytes, ph)) {
-    return 0;
-  }
-  const std::string utc = sign_utc_now();
-  nanopdf::SigningCallback cb =
-      [&](const std::vector<uint8_t>& data) -> std::vector<uint8_t> {
-    return nanopdf::cms::build_signed_data(data, signer, chain, key, utc);
-  };
-  auto ar = nanopdf::apply_signature(bytes, ph, cb);
-  if (!ar.success) {
-    g_last_error = "apply_signature failed: " + ar.error;
-    return 0;
-  }
-  g_sign_output = std::move(bytes);
-  return 1;
 }
 
-// Phase A of timestamped signing. Performs the (deterministic) signature and
-// builds an RFC 3161 TimeStampReq over it (SHA-256 message imprint). On success
-// returns 1; the request DER is available via nanopdf_sign_tsreq_buffer/size and
-// the session is held for nanopdf_sign_finalize(). @nonce_lo/@nonce_hi form the
-// 64-bit TSA nonce (any value; echoed back by the TSA).
+// A name that no field of the viewed document has.
+static std::string free_signature_name() {
+  const uint32_t count = npdf_document_form_field_count(g_c11_pdf);
+  auto field = std::make_unique<npdf_form_field_info>();
+  for (uint32_t i = 1;; ++i) {
+    const std::string name = "Signature" + std::to_string(i);
+    bool taken = false;
+    for (uint32_t k = 0; k < count && !taken; ++k)
+      taken = npdf_document_get_form_field(g_c11_pdf, k, field.get()) && name == field->name;
+    if (!taken) return name;
+  }
+}
+
+// Sign the viewed document, or the locked original that it was unlocked from, which
+// `pdf_password` opens. The signature shows on `page` at (x, y) in points from the lower
+// left; it is invisible if width or height is 0. Returns 1 on success.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_sign_prepare(const uint8_t* pdf, size_t pdf_len, const uint8_t* p12,
-                         size_t p12_len, const char* password,
-                         const char* reason, const char* location,
-                         const char* contact, int page, float x, float y,
-                         float w, float h, int visible, uint32_t nonce_lo,
-                         uint32_t nonce_hi) {
+int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_password,
+                     const char* pdf_password, const char* reason, const char* location,
+                     int page, double x, double y, double width, double height, int timestamp,
+                     uint32_t nonce_lo, uint32_t nonce_hi) {
   g_sign_output.clear();
   g_sign_tsreq.clear();
-  g_sign_session.active = false;
-
-  std::vector<uint8_t> signer, bytes;
-  std::vector<std::vector<uint8_t>> chain;
-  nanopdf::crypto::RsaPrivateKey key;
-  nanopdf::SignaturePlaceholder ph;
-  if (!sign_prepare_common(pdf, pdf_len, p12, p12_len, password, reason,
-                           location, contact, page, x, y, w, h, visible, signer,
-                           chain, key, bytes, ph)) {
+  g_sign_session = SignSession();
+  if (!g_c11_pdf || !g_pdf_data) {
+    g_last_error = "No PDF loaded";
     return 0;
   }
-  const std::string utc = sign_utc_now();
-
-  // Run a throwaway apply_signature to capture the deterministic signature, then
-  // build the TimeStampReq over SHA-256(signature). The TsaCallback returns {}
-  // so no token is embedded in this throwaway pass.
-  std::vector<uint8_t> captured_sig;
-  nanopdf::cms::TsaCallback capture =
-      [&](const std::vector<uint8_t>& signature) -> std::vector<uint8_t> {
-    captured_sig = signature;
-    return {};
-  };
-  nanopdf::SigningCallback cb =
-      [&](const std::vector<uint8_t>& data) -> std::vector<uint8_t> {
-    return nanopdf::cms::build_signed_data(data, signer, chain, key, utc,
-                                           capture);
-  };
-  std::vector<uint8_t> tmp = bytes;  // keep `bytes` pristine for finalize
-  auto ar = nanopdf::apply_signature(tmp, ph, cb);
-  if (!ar.success || captured_sig.empty()) {
-    g_last_error = ar.success ? "could not capture signature for timestamp"
-                              : ("apply_signature failed: " + ar.error);
+  if (!p12 || p12_size == 0 || page < 0) {
+    g_last_error = "No certificate file";
     return 0;
   }
-
-  uint8_t imprint[nanopdf::crypto::SHA256::DIGEST_SIZE];
-  nanopdf::crypto::SHA256::hash(captured_sig.data(), captured_sig.size(),
-                                imprint);
-  uint64_t nonce = (static_cast<uint64_t>(nonce_hi) << 32) | nonce_lo;
-  g_sign_tsreq = nanopdf::rfc3161::build_request(
-      std::vector<uint8_t>(imprint, imprint + sizeof(imprint)),
-      nanopdf::rfc3161::hash_oid("sha256"), nonce, true);
-  if (g_sign_tsreq.empty()) {
-    g_last_error = "failed to build RFC 3161 timestamp request";
+  std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
+                                                             npdf_writer_destroy);
+  if (!writer ||
+      !npdf_writer_load_existing_password(writer.get(), g_signed_data ? g_signed_data : g_pdf_data,
+                                          g_signed_data ? g_signed_size : g_pdf_size,
+                                          pdf_password ? pdf_password : "")) {
+    g_last_error = "This PDF cannot be signed; it may be damaged";
     return 0;
   }
-
-  g_sign_session.active = true;
-  g_sign_session.prepared = std::move(bytes);
-  g_sign_session.placeholder = ph;
-  g_sign_session.signer = std::move(signer);
-  g_sign_session.chain = std::move(chain);
-  g_sign_session.key = std::move(key);
-  g_sign_session.utc = utc;
+  const std::string name = free_signature_name();
+  npdf_signature_options options = {};
+  options.field_name = name.c_str();
+  options.page_index = static_cast<uint32_t>(page);
+  if (width > 0 && height > 0) {
+    options.rect[0] = x;
+    options.rect[1] = y;
+    options.rect[2] = x + width;
+    options.rect[3] = y + height;
+  }
+  options.reason = reason && reason[0] ? reason : nullptr;
+  options.location = location && location[0] ? location : nullptr;
+  options.timestamp_capacity = timestamp ? 32768 : 0;
+  uint8_t* out = nullptr;
+  size_t size = 0;
+  const npdf_sign_status status =
+      npdf_writer_sign_pkcs12(writer.get(), &options, p12, p12_size,
+                              p12_password ? p12_password : "", &out, &size);
+  std::vector<uint8_t> pdf;
+  if (out) pdf.assign(out, out + size);
+  std::free(out);
+  if (status != NPDF_SIGN_OK || pdf.empty()) {
+    g_last_error = status == NPDF_SIGN_BAD_CERTIFICATE_FILE
+                       ? "Wrong certificate password, or a file without an RSA key or from an "
+                         "old program"
+                       : "Could not sign this PDF";
+    return 0;
+  }
+  if (timestamp) {
+    // The new signature is the one that covers the file to its end.
+    SignSession session;
+    session.nonce = static_cast<uint64_t>(nonce_hi) << 32 | nonce_lo;
+    g_sign_tsreq.resize(128);
+    size_t n = 0;
+    if (npdf_signature_last_range(pdf.data(), pdf.size(), session.byte_range))
+      n = npdf_signature_timestamp_request(pdf.data(), pdf.size(), session.byte_range,
+                                           session.nonce, g_sign_tsreq.data(), 128);
+    g_sign_tsreq.resize(n);
+    if (n == 0) {
+      g_last_error = "Could not make the timestamp request";
+      return 0;
+    }
+    session.pdf = pdf;
+    g_sign_session = std::move(session);
+  }
+  g_sign_output = std::move(pdf);
   return 1;
 }
 
@@ -3921,48 +3813,24 @@ size_t nanopdf_sign_tsreq_size() {
   return g_sign_tsreq.size();
 }
 
-// Phase B of timestamped signing. @tsr is the TSA's DER TimeStampResp (from the
-// JS fetch of the request returned by nanopdf_sign_prepare). Extracts the token,
-// re-signs (deterministically) embedding it as the signature timestamp, writes
-// /Contents, and leaves the result in g_sign_output. Returns 1 on success.
+// Put the answer of the timestamp authority into the signature. After a failure, another
+// answer to the same request can be tried.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_sign_finalize(const uint8_t* tsr, size_t tsr_len) {
+int nanopdf_sign_finalize(const uint8_t* response, size_t size) {
   g_sign_output.clear();
-  if (!g_sign_session.active) {
-    g_last_error = "no signing session — call nanopdf_sign_prepare first";
+  if (g_sign_session.pdf.empty() || !response) {
+    g_last_error = "There is no timestamp request to answer";
     return 0;
   }
-  if (!tsr || tsr_len == 0) {
-    g_last_error = "empty timestamp response";
-    g_sign_session.active = false;
+  const npdf_timestamp_status status = npdf_signature_timestamp_embed(
+      g_sign_session.pdf.data(), g_sign_session.pdf.size(), g_sign_session.byte_range, response,
+      size, g_sign_session.nonce);
+  if (status != NPDF_TIMESTAMP_OK) {
+    g_last_error = timestamp_error(status);
     return 0;
   }
-  int status = 0;
-  std::vector<uint8_t> token = nanopdf::rfc3161::parse_response(
-      std::vector<uint8_t>(tsr, tsr + tsr_len), &status);
-  if (token.empty()) {
-    g_last_error = "TSA rejected the request (PKIStatus " +
-                   std::to_string(status) + ")";
-    g_sign_session.active = false;
-    return 0;
-  }
-
-  const auto& s = g_sign_session;
-  nanopdf::cms::TsaCallback embed =
-      [&](const std::vector<uint8_t>&) -> std::vector<uint8_t> { return token; };
-  nanopdf::SigningCallback cb =
-      [&](const std::vector<uint8_t>& data) -> std::vector<uint8_t> {
-    return nanopdf::cms::build_signed_data(data, s.signer, s.chain, s.key,
-                                           s.utc, embed);
-  };
-  std::vector<uint8_t> bytes = s.prepared;
-  auto ar = nanopdf::apply_signature(bytes, s.placeholder, cb);
-  g_sign_session.active = false;
-  if (!ar.success) {
-    g_last_error = "apply_signature failed: " + ar.error;
-    return 0;
-  }
-  g_sign_output = std::move(bytes);
+  g_sign_output = std::move(g_sign_session.pdf);
+  g_sign_session = SignSession();
   return 1;
 }
 
@@ -4224,14 +4092,19 @@ const char* nanopdf_get_signatures() {
     }
     if (!sig.digest_algorithm.empty())
       json += ",\"digestAlgorithm\":\"" + json_escape(sig.digest_algorithm) + "\"";
-    if (!sig.signing_reason.empty())
-      json += ",\"reason\":\"" + json_escape(sig.signing_reason) + "\"";
-    if (!sig.signing_location.empty())
-      json += ",\"location\":\"" + json_escape(sig.signing_location) + "\"";
-    if (!sig.signing_date.empty())
-      json += ",\"date\":\"" + json_escape(sig.signing_date) + "\"";
-    if (!sig.signing_contact_info.empty())
-      json += ",\"contact\":\"" + json_escape(sig.signing_contact_info) + "\"";
+    // From the dictionary, as the parser only takes them from one that is part of the field.
+    const std::pair<const char*, const char*> texts[] = {
+        {"Reason", "reason"}, {"Location", "location"}, {"M", "date"},
+        {"ContactInfo", "contact"}, {"Name", "signerName"}};
+    for (const auto& [key, label] : texts) {
+      const auto it = sig.signature_dict.find(key);
+      if (it == sig.signature_dict.end() || it->second.type != nanopdf::Value::STRING) continue;
+      char* text = npdf_pdf_string(reinterpret_cast<const uint8_t*>(it->second.str.data()),
+                                   it->second.str.size());
+      if (text && text[0])
+        json += ",\"" + std::string(label) + "\":\"" + json_escape(text) + "\"";
+      std::free(text);
+    }
     if (!sig.filter.empty())
       json += ",\"filter\":\"" + json_escape(sig.filter) + "\"";
     if (!sig.subfilter.empty())
@@ -4598,27 +4471,18 @@ int nanopdf_keep_finish(const uint8_t* response, size_t size) {
     g_last_error = "There is no timestamp request to answer";
     return 0;
   }
-  switch (npdf_timestamp_embed(g_keep.prepared.data(), g_keep.prepared.size(), g_keep.byte_range,
-                               response, size, g_keep.nonce)) {
-    case NPDF_TIMESTAMP_OK:
-      g_sign_output = g_keep.prepared;
-      g_keep.stamped = std::move(g_keep.prepared);
-      g_keep.prepared.clear();
-      std::copy(g_keep.byte_range, g_keep.byte_range + 4, g_keep.stamp.byte_range);
-      return 1;
-    case NPDF_TIMESTAMP_REFUSED:
-      g_last_error = "The timestamp service declined the request";
-      return 0;
-    case NPDF_TIMESTAMP_TOO_LARGE:
-      g_last_error = "The timestamp is too large";
-      return 0;
-    case NPDF_TIMESTAMP_BAD:
-      g_last_error = "This is not a valid timestamp for this request";
-      return 0;
-    default:
-      g_last_error = "Could not store the timestamp";
-      return 0;
+  const npdf_timestamp_status status =
+      npdf_timestamp_embed(g_keep.prepared.data(), g_keep.prepared.size(), g_keep.byte_range,
+                           response, size, g_keep.nonce);
+  if (status != NPDF_TIMESTAMP_OK) {
+    g_last_error = timestamp_error(status);
+    return 0;
   }
+  g_sign_output = g_keep.prepared;
+  g_keep.stamped = std::move(g_keep.prepared);
+  g_keep.prepared.clear();
+  std::copy(g_keep.byte_range, g_keep.byte_range + 4, g_keep.stamp.byte_range);
+  return 1;
 }
 
 // Get document revision history and DocMDP analysis as JSON.

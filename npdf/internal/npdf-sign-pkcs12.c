@@ -111,3 +111,35 @@ __unsafe npdf_sign_status npdf_writer_sign_pkcs12(
   *out_size = size;
   return NPDF_SIGN_OK;
 }
+
+/* A number at *at, after spaces. */
+static int read_number(const uint8_t *__counted_by(size) d, size_t size, size_t *at,
+                       size_t *value) {
+  size_t i = *at, n = 0;
+  while (i < size && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) i++;
+  const size_t first = i;
+  for (; i < size && d[i] >= '0' && d[i] <= '9'; i++) {
+    if (n > (SIZE_MAX - 9) / 10) return 0;
+    n = n * 10 + (size_t)(d[i] - '0');
+  }
+  *at = i;
+  *value = n;
+  return i > first;
+}
+
+int npdf_signature_last_range(const uint8_t *__counted_by(size) pdf, size_t size,
+                              size_t byte_range[4]) {
+  static const char kKey[] = "/ByteRange";
+  if (size < 10) return 0;
+  for (size_t i = size - 10 + 1; i-- > 0;) {
+    if (pdf[i] != '/' || npdf_memcmp_bytes(pdf + i, kKey, 10) != 0) continue;
+    size_t at = i + 10, r[4] = {0, 0, 0, 0};
+    while (at < size && (pdf[at] == ' ' || pdf[at] == '[')) at++;
+    int ok = 1;
+    for (int k = 0; ok && k < 4; k++) ok = read_number(pdf, size, &at, &r[k]);
+    if (!ok || r[0] != 0 || r[1] >= r[2] || r[2] > size || r[3] != size - r[2]) continue;
+    for (int k = 0; k < 4; k++) byte_range[k] = r[k];
+    return 1;
+  }
+  return 0;
+}
