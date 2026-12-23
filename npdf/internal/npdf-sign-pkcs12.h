@@ -34,6 +34,11 @@ npdf_sign_status npdf_writer_sign_pkcs12(npdf_writer *w, const npdf_signature_op
                                          const char *__null_terminated _Noescape password,
                                          uint8_t *_Owned _Nullable *out, size_t *out_size);
 
+/* The /ByteRange of the signature that was added last to `pdf`: the one that covers it to
+ * its end. Returns 0 if there is none. */
+int npdf_signature_last_range(const uint8_t *__counted_by(size) pdf, size_t size,
+                              size_t byte_range[4]);
+
 #ifdef __cplusplus
 }
 #endif

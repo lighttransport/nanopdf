@@ -36,7 +36,8 @@ import {
   describeSignature,
   describeTrust,
 } from './viewer-utils.js';
-import { openLongTermDialog } from './long-term.js';
+import { download, openLongTermDialog, webAddress } from './long-term.js';
+import { addSignatureTimestamp, signPdf } from './signing.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
@@ -736,6 +737,7 @@ function renderSignaturesTab() {
     html += renderSignatureDetail('Transform', sig.transformMethod);
     html += renderSignatureDetail('Filter', sig.filter);
     html += renderSignatureDetail('SubFilter', sig.subFilter);
+    html += renderSignatureDetail('Name given', sig.signerName);
     html += renderSignatureDetail('Reason', sig.reason);
     html += renderSignatureDetail('Location', sig.location);
     html += renderSignatureDetail('Contact', sig.contact);
@@ -1675,18 +1677,6 @@ function closeSign() {
   }
 }
 
-function finishSign(suffix) {
-  const outPtr = Module._nanopdf_sign_get_buffer();
-  const outLen = Module._nanopdf_sign_get_size();
-  if (!outPtr || outLen <= 0) {
-    throw new Error(wasmLastError() || 'Sign produced an empty buffer');
-  }
-  const signed = new Uint8Array(Module.HEAPU8.buffer, outPtr, outLen).slice();
-  const baseName = fileName.replace(/\.pdf$/i, '');
-  downloadNamedPdf(signed, `${baseName}_${suffix}.pdf`);
-  return outLen;
-}
-
 function clearSignSensitiveFields() {
   if (signP12Bytes) signP12Bytes.fill(0);
   signP12Bytes = null;
@@ -1696,110 +1686,54 @@ function clearSignSensitiveFields() {
   if (pass) pass.value = '';
 }
 
-function secureRandomU32() {
-  const a = new Uint32Array(1);
-  globalThis.crypto.getRandomValues(a);
-  return a[0] >>> 0;
-}
-
 async function doSign() {
   if (!signP12Bytes) { setSignStatus('Choose a .p12/.pfx certificate first.', '#c33'); return; }
   const pass = document.getElementById('sign-pass').value || '';
   const reason = document.getElementById('sign-reason').value || '';
   const location = document.getElementById('sign-location').value || '';
-  const visible = document.getElementById('sign-visible').checked ? 1 : 0;
-  const wantTsa = document.getElementById('sign-tsa').checked;
+  const visible = document.getElementById('sign-visible').checked;
   const tsaUrl = (document.getElementById('sign-tsa-url').value || '').trim();
+  const wantTsa = document.getElementById('sign-tsa').checked && !!tsaUrl;
   setSignStatus('Signing…');
 
   // Signature rectangle: bottom-left of the current page (page points).
   const x = 36, y = 36, w = 200, h = 48;
 
-  const lastErr = () => readWasmString(Module, Module._nanopdf_get_last_error());
-  const withSigningInputs = (callback) => withWasmBytes(Module, currentPdfBytes,
-    (pdfPtr, pdfSize) => withWasmBytes(Module, signP12Bytes, (p12Ptr, p12Size) => {
-      const stringPtrs = [pass, reason, location, ''].map((value) => Module.stringToNewUTF8(value));
-      if (stringPtrs.some((ptr) => !ptr)) {
-        for (const ptr of stringPtrs) if (ptr) Module._free(ptr);
-        throw new Error('Out of WASM memory while allocating signature metadata');
-      }
-      try {
-        return callback({
-          pdfPtr, pdfSize, p12Ptr, p12Size,
-          passPtr: stringPtrs[0], reasonPtr: stringPtrs[1],
-          locPtr: stringPtrs[2], contactPtr: stringPtrs[3],
-        });
-      } finally {
-        for (const ptr of stringPtrs) Module._free(ptr);
-      }
-    }, { label: 'PKCS#12 data' }), { label: 'PDF signing source' });
+  const baseName = fileName.replace(/\.pdf$/i, '');
 
   try {
-    if (wantTsa && tsaUrl && Module._nanopdf_sign_prepare) {
-      // Phase A: build the deterministic signature + RFC 3161 request.
-      const nLo = secureRandomU32();
-      const nHi = secureRandomU32();
-      const okPrep = withSigningInputs((input) => Module._nanopdf_sign_prepare(
-        input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
-        input.reasonPtr, input.locPtr, input.contactPtr,
-        currentPage, x, y, w, h, visible, nLo, nHi));
-      if (!okPrep) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
-
-      const reqPtr = Module._nanopdf_sign_tsreq_buffer();
-      const reqLen = Module._nanopdf_sign_tsreq_size();
-      const tsReq = new Uint8Array(Module.HEAPU8.buffer, reqPtr, reqLen).slice();
-
+    const service = wantTsa ? webAddress(tsaUrl) : '';
+    // A locked file is signed as it came, so that it stays locked.
+    if (lockedPdfBytes && !hasSignatures()) passOnLockedOriginal();
+    const { pdf, request } = signPdf(Module, {
+      p12: signP12Bytes, password: pass, pdfPassword: lockedPassword, reason, location,
+      page: currentPage, rect: visible ? { x, y, width: w, height: h } : null, timestamp: wantTsa,
+    });
+    let signed = pdf;
+    if (wantTsa) {
       setSignStatus('Requesting timestamp from TSA…');
-      let respBytes = null;
       try {
-        const resp = await fetch(tsaUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/timestamp-query' },
-          body: tsReq,
-        });
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        respBytes = new Uint8Array(await resp.arrayBuffer());
-      } catch (netErr) {
-        const allowFallback = window.confirm(
-          `Timestamp request failed (${netErr.message}). Sign without a trusted timestamp?`);
-        if (!allowFallback) {
+        signed = addSignatureTimestamp(Module,
+          await download(service, request, 'application/timestamp-query'));
+      } catch (err) {
+        const why = err instanceof TypeError ? 'blocked by the browser or not reachable' : err.message;
+        if (!window.confirm(`No timestamp: ${why}. Save the signed PDF without it?`)) {
           setSignStatus('Signing canceled after timestamp failure.', '#c80');
           return;
         }
-        setSignStatus('Signing without timestamp…', '#c80');
-        const okPlain = withSigningInputs((input) => Module._nanopdf_sign_pdf(
-          input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
-          input.reasonPtr, input.locPtr, input.contactPtr,
-          currentPage, x, y, w, h, visible));
-        if (!okPlain) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
-        const n = finishSign('signed');
-        setSignStatus(`Signed without timestamp (${n} bytes). Downloaded.`, '#c80');
-        scheduleSignClose(1400);
-        return;
       }
-
-      // Phase B: embed the TSA token.
-      const okFin = withWasmBytes(Module, respBytes,
-        (ptr, size) => Module._nanopdf_sign_finalize(ptr, size),
-        { label: 'timestamp response' });
-      if (!okFin) { setSignStatus('Timestamp failed: ' + lastErr(), '#c33'); return; }
-      const n = finishSign('signed_ts');
-      setSignStatus(`Signed + timestamped (${n} bytes). Downloaded.`, '#2a7');
-      scheduleSignClose(900);
-      return;
     }
-
-    // No timestamp: one-shot signing.
-    const ok = withSigningInputs((input) => Module._nanopdf_sign_pdf(
-      input.pdfPtr, input.pdfSize, input.p12Ptr, input.p12Size, input.passPtr,
-      input.reasonPtr, input.locPtr, input.contactPtr,
-      currentPage, x, y, w, h, visible));
-    if (!ok) { setSignStatus('Sign failed: ' + lastErr(), '#c33'); return; }
-    const n = finishSign('signed');
-    setSignStatus(`Signed (${n} bytes). Downloaded.`, '#2a7');
-    scheduleSignClose(900);
+    const stamped = signed !== pdf;
+    downloadNamedPdf(signed, `${baseName}_${stamped ? 'signed_ts' : 'signed'}.pdf`);
+    if (wantTsa && !stamped) {
+      setSignStatus(`Signed without timestamp (${signed.length} bytes). Downloaded.`, '#c80');
+      scheduleSignClose(1400);
+    } else {
+      setSignStatus(`Signed${stamped ? ' + timestamped' : ''} (${signed.length} bytes). Downloaded.`, '#2a7');
+      scheduleSignClose(900);
+    }
   } catch (e) {
-    setSignStatus('Sign error: ' + e, '#c33');
+    setSignStatus('Sign failed: ' + e.message, '#c33');
   } finally {
     clearSignSensitiveFields();
   }

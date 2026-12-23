@@ -3,6 +3,9 @@
 #define NPDF_TEXT_UTIL_H
 #include "npdf-safec.h"
 #include "npdf-document.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct {
   char *_Nullable _Unchecked data;
   size_t size, capacity;
@@ -30,4 +33,7 @@ void npdf_matrix_identity(double m[6]);
 void npdf_matrix_concat(double a[6], const double b[6]);
 void npdf_matrix_point(const double m[6], double x, double y, double* ox,
                        double* oy);
+#ifdef __cplusplus
+}
+#endif
 #endif

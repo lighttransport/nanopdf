@@ -163,7 +163,7 @@ export async function finishWithData(Module, answer, password, failed, onProgres
   }
 }
 
-function webAddress(text) {
+export function webAddress(text) {
   try {
     const url = new URL(text);
     if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;

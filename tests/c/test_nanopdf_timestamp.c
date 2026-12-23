@@ -278,7 +278,8 @@ static int sign_file(file_blob *file, const char *__null_terminated password, si
   }
   free(_Take(out));
   free(_Take(p12.data));
-  return ok && file->data && find_range(file->data, file->size, range);
+  if (!ok || !file->data || !npdf_signature_last_range(file->data, file->size, range)) return 0;
+  return range[2] + range[3] == file->size;
 }
 
 /* Is the signature valid, with a valid timestamp or none? */
