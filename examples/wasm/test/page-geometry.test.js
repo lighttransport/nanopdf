@@ -83,7 +83,8 @@ test('lines are put together as they are shown', async () => {
     assert.ok(line, `line of page ${page + 1}`);
     assert.equal(line.rotation, 0, `angle on page ${page + 1}`);
     const word = layout.words.find((w) => w.text === 'Corner');
-    near([word.x, word.y, word.w], [20, 160, line.w], 0.01, `word of page ${page + 1}`);
+    // The box reaches below the line that the text stands on, at 160.
+    near([word.x, word.y, word.w], [20, 155.2, line.w], 0.01, `word of page ${page + 1}`);
     assert.ok(search(Module, page, 'cORNER')[0].context.includes('Corner'));
   }
 });

@@ -339,6 +339,14 @@ or form fields (`npdf_document_hide_annotations`); rendering, export and, for
 layers, text extraction go by it. Not evaluated: usage application (`/AS`). Fixtures:
 `scripts/gen-softmask-layers-fixture.py`.
 
+`npdf/internal/npdf-text-page.{h,c}` gives the characters of a page as they are shown, for
+search and selection: in the order of the file, with the spaces and line ends added that it
+leaves out, without text drawn twice or outside the page. Matches go over line ends and
+hyphens. The web viewer uses it for search, selection and the Markdown, table and layout
+exports. Fonts without `/Widths` get those of Helvetica and Times
+(`scripts/gen-std-font-widths.py`); vertical text follows `/DW2` and `/W2`. Test:
+`test_nanopdf_text_page.c`.
+
 **Split page contents (done):** `npdf_page_decode_contents` joins the streams of
 a `/Contents` array before rendering, text extraction and image listing, since
 a split may fall between operands and their operator.

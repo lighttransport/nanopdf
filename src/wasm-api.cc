@@ -22,6 +22,7 @@
 #include "npdf.h"
 #include "internal/npdf-dss.h"
 #include "internal/npdf-layers.h"
+#include "internal/npdf-text-page.h"
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
 #include "internal/npdf-forms.h"
@@ -169,6 +170,13 @@ static void reset_cached_render_backend() {
   g_cached_render_backend_kind = g_render_backend;
 }
 
+// The text of pages, as the viewer reads the same ones again and again.
+static std::map<int, npdf_text_page> g_text_pages;
+static void drop_text_pages() {
+  for (auto& entry : g_text_pages) npdf_text_page_destroy(&entry.second);
+  g_text_pages.clear();
+}
+
 static void reset_cached_render_page() {
   g_cached_render_page = CachedRenderPage{};
 }
@@ -179,6 +187,7 @@ static void reset_cached_render_page() {
 // intact so the browser can recover from a failed replacement open.
 static void close_viewing_document() {
   close_keep_session();
+  drop_text_pages();
   clear_render_buffer_storage();
   reset_cached_render_backend();
   reset_cached_render_page();
@@ -387,82 +396,271 @@ static nanopdf::TextQuad to_shown(const ShownPage& shown, nanopdf::TextQuad q) {
   return q;
 }
 
-// The text of a page of the viewed document, put into lines as it is shown.
+// ============================================================
+// Text as it is shown
+// ============================================================
+
+// The characters of a page, null if it cannot be read. Positions in the text ("start",
+// "length", "charIndex") count these characters. Valid until the next call.
+static const npdf_text_page* page_text(int page_index) {
+  const auto known = g_text_pages.find(page_index);
+  if (known != g_text_pages.end()) return &known->second;
+  if (!g_c11_pdf || page_index < 0) return nullptr;
+  npdf_text_page page = {};
+  if (!npdf_document_text_page(g_c11_pdf, static_cast<uint32_t>(page_index), &page)) {
+    npdf_text_page_destroy(&page);
+    return nullptr;
+  }
+  size_t kept = page.count;
+  for (const auto& entry : g_text_pages) kept += entry.second.count;
+  if (kept > 500000) drop_text_pages();  // about 28 MB
+  return &(g_text_pages[page_index] = page);
+}
+
+static std::string copy_text(const npdf_text_page& page, size_t first, size_t last) {
+  char* text = npdf_text_page_copy(&page, first, last);
+  std::string result(text ? text : "");
+  std::free(text);
+  return result;
+}
+
+// To points from the lower left corner.
+template <typename Number>
+static nanopdf::TextQuad text_quad(const npdf_text_page& page, const Number* q) {
+  nanopdf::TextQuad quad;
+  double* const x[4] = {&quad.x1, &quad.x2, &quad.x3, &quad.x4};
+  double* const y[4] = {&quad.y1, &quad.y2, &quad.y3, &quad.y4};
+  for (int i = 0; i < 4; ++i) {
+    *x[i] = q[i * 2];
+    *y[i] = page.height - q[i * 2 + 1];
+  }
+  quad.x = std::min({quad.x1, quad.x2, quad.x3, quad.x4});
+  quad.y = std::min({quad.y1, quad.y2, quad.y3, quad.y4});
+  quad.width = std::max({quad.x1, quad.x2, quad.x3, quad.x4}) - quad.x;
+  quad.height = std::max({quad.y1, quad.y2, quad.y3, quad.y4}) - quad.y;
+  return quad;
+}
+
+static void extend_bounds(nanopdf::TextQuad* bounds, bool first, const nanopdf::TextQuad& quad) {
+  const double x0 = first ? quad.x : std::min(bounds->x, quad.x);
+  const double y0 = first ? quad.y : std::min(bounds->y, quad.y);
+  const double x1 = std::max(first ? x0 : bounds->x + bounds->width, quad.x + quad.width);
+  const double y1 = std::max(first ? y0 : bounds->y + bounds->height, quad.y + quad.height);
+  bounds->x = bounds->x1 = bounds->x4 = x0;
+  bounds->y = bounds->y1 = bounds->y2 = y0;
+  bounds->x2 = bounds->x3 = x1;
+  bounds->y3 = bounds->y4 = y1;
+  bounds->width = x1 - x0;
+  bounds->height = y1 - y0;
+}
+
+static nanopdf::TextWritingMode writing_mode(const npdf_text_char& c) {
+  return c.vertical ? nanopdf::TextWritingMode::Vertical : nanopdf::TextWritingMode::Horizontal;
+}
+
+// Add the characters `first` to `last` to a selection, one segment for each line.
+static void select_chars(const npdf_text_page& page, size_t first, size_t last,
+                         nanopdf::TextSelectionResult* selection) {
+  while (first <= last && first < page.count) {
+    double q[8];
+    int visible = 0;
+    const size_t n = npdf_text_page_segment(&page, first, last, q, &visible);
+    if (!n) break;
+    if (visible) {
+      nanopdf::TextSelectionSegment segment;
+      segment.quad = text_quad(page, q);
+      segment.start = first;
+      segment.length = n - (page.chars[first + n - 1].unicode == '\n' ? 1 : 0);
+      segment.text = copy_text(page, first, first + segment.length - 1);
+      segment.line_index = static_cast<int>(page.chars[first].line);
+      segment.writing_mode = writing_mode(page.chars[first]);
+      extend_bounds(&selection->bounds, selection->segments.empty(), segment.quad);
+      selection->segments.push_back(segment);
+    }
+    first += n;
+  }
+}
+
+static nanopdf::TextSelectionResult select_range(const npdf_text_page& page, size_t start,
+                                                 size_t length) {
+  nanopdf::TextSelectionResult selection;
+  selection.start = start;
+  if (start >= page.count || !length) return selection;
+  selection.length = std::min(length, page.count - start);
+  const size_t last = start + selection.length - 1;
+  selection.text = copy_text(page, start, last);
+  select_chars(page, start, last, &selection);
+  return selection;
+}
+
+static bool in_rect(const nanopdf::TextQuad& q, double x1, double y1, double x2, double y2) {
+  return q.x < x2 && q.x + q.width > x1 && q.y < y2 && q.y + q.height > y1;
+}
+
+static nanopdf::TextSelectionResult select_rect(const npdf_text_page& page, double x1, double y1,
+                                                double x2, double y2) {
+  if (x1 > x2) std::swap(x1, x2);
+  if (y1 > y2) std::swap(y1, y2);
+  const auto inside = [&](size_t i) {
+    return page.chars[i].unicode != '\n' &&
+           in_rect(text_quad(page, page.chars[i].quad), x1, y1, x2, y2);
+  };
+  nanopdf::TextSelectionResult selection;
+  uint32_t line = 0;
+  for (size_t i = 0; i < page.count; ++i) {
+    if (!inside(i)) continue;
+    size_t last = i;
+    while (last + 1 < page.count && inside(last + 1)) ++last;
+    if (selection.segments.empty())
+      selection.start = i;
+    else if (page.chars[i].line != line)
+      selection.text += '\n';
+    line = page.chars[last].line;
+    selection.text += copy_text(page, i, last);
+    selection.length = last + 1 - selection.start;
+    select_chars(page, i, last, &selection);
+    i = last;
+  }
+  return selection;
+}
+
+// The page put into lines, words and columns, for the exports.
 static std::unique_ptr<nanopdf::TextPage> shown_text(int page_index) {
-  auto text = nanopdf::extract_text_layout(*g_pdf, g_pdf->catalog.pages[page_index]);
-  const ShownPage shown = viewed_page(page_index);
-  if (!text || (shown.plain() && shown.width == text->page_width &&
-                shown.height == text->page_height))
-    return text;
-  std::vector<nanopdf::TextChar> chars = std::move(text->chars);
-  for (nanopdf::TextChar& ch : chars) {
-    ch.quad = to_shown(shown, ch.quad);
+  const npdf_text_page* page = page_text(page_index);
+  if (!page) return nullptr;
+  std::map<uint32_t, std::string> names;
+  const auto font_name = [&](uint32_t id) -> const std::string& {
+    const auto known = names.find(id);
+    if (known != names.end()) return known->second;
+    std::string& name = names[id];
+    name = "Unknown";
+    npdf_value ref, font;
+    npdf_value_init(&ref);
+    npdf_value_init(&font);
+    ref.kind = NPDF_VALUE_REFERENCE;
+    ref.ref.object_number = id;
+    if (id && npdf_resolve_copy(g_c11_pdf, &ref, &font)) {
+      const npdf_value* base = npdf_value_dict_get_const(&font, "BaseFont");
+      if (base && base->kind == NPDF_VALUE_NAME && base->name) name = base->name;
+    }
+    npdf_value_destroy(&font);
+    if (name.size() > 7 && name[6] == '+') name.erase(0, 7);  // the mark of a subset
+    return name;
+  };
+  std::vector<nanopdf::TextChar> chars;
+  // What a line is written on: of its largest characters, so that raised ones stay in it.
+  std::vector<std::pair<float, double>> lines;
+  for (size_t i = 0; i < page->count; ++i) {
+    const npdf_text_char& c = page->chars[i];
+    if (c.unicode == '\n') continue;
+    nanopdf::TextChar ch;
+    ch.unicode = c.unicode;
+    ch.quad = text_quad(*page, c.quad);
     ch.x = ch.quad.x;
     ch.y = ch.quad.y;
     ch.width = ch.quad.width;
     ch.height = ch.quad.height;
-    ch.font_size *= shown.unit;
-    ch.char_spacing *= shown.unit;
-    ch.word_spacing *= shown.unit;
-    // The page is turned clockwise, and angles are counterclockwise.
-    ch.rotation = std::remainder(ch.rotation - shown.rotation, 360.0);
-    ch.rotation = ch.rotation == -180 ? 180 : ch.rotation + 0.0;  // not -0
-    double* m = ch.matrix;
-    double e = m[4], f = m[5], ax = m[0] + e, ay = m[1] + f, bx = m[2] + e, by = m[3] + f;
-    shown.to_shown(&e, &f);
-    shown.to_shown(&ax, &ay);
-    shown.to_shown(&bx, &by);
-    const double turned[6] = {ax - e, ay - f, bx - e, by - f, e, f};
-    std::copy(turned, turned + 6, m);
-    ch.line_index = ch.word_index = -1;
+    ch.font_size = c.size;
+    ch.font_name = font_name(c.font_id);
+    ch.writing_mode = writing_mode(c);
+    const double dx = ch.quad.x2 - ch.quad.x1, dy = ch.quad.y2 - ch.quad.y1;
+    const double length = std::hypot(dx, dy);
+    const double ux = length > 1e-6 ? dx / length : 1, uy = length > 1e-6 ? dy / length : 0;
+    const double turned[6] = {ux, uy, -uy, ux, ch.quad.x1, ch.quad.y1};
+    std::copy(turned, turned + 6, ch.matrix);
+    ch.rotation = std::round(std::atan2(uy, ux) * 1800 / 3.14159265358979) / 10 + 0.0;
+    ch.char_index = i;
+    if (lines.size() <= c.line) lines.resize(c.line + 1, {0.0f, 0.0});
+    if (c.size > lines[c.line].first) lines[c.line] = {c.size, ch.y};
+    if (ch.rotation == 0 && !c.vertical) ch.line_index = static_cast<int>(c.line);
+    chars.push_back(std::move(ch));
   }
-  return nanopdf::extract_text_layout_with_collector(chars, shown.width, shown.height,
-                                                     nanopdf::TextLayoutOptions());
+  // The collector numbers the characters anew: find them again by where they are.
+  std::map<std::tuple<double, double, uint32_t>, size_t> numbers;
+  for (nanopdf::TextChar& ch : chars) {
+    numbers.emplace(std::make_tuple(ch.quad.x1, ch.quad.y1, ch.unicode), ch.char_index);
+    if (ch.line_index >= 0) ch.y = lines[static_cast<size_t>(ch.line_index)].second;
+    ch.line_index = -1;
+  }
+  auto text = nanopdf::extract_text_layout_with_collector(chars, page->width, page->height,
+                                                          nanopdf::TextLayoutOptions());
+  if (!text) return text;
+  const auto finish = [&](nanopdf::TextChar& ch) {
+    ch.y = ch.quad.y;
+    const auto at = numbers.find(std::make_tuple(ch.quad.x1, ch.quad.y1, ch.unicode));
+    if (at != numbers.end()) ch.char_index = at->second;
+  };
+  for (nanopdf::TextChar& ch : text->chars) finish(ch);
+  for (nanopdf::TextLine& line : text->lines)
+    for (nanopdf::TextChar& ch : line.chars) finish(ch);
+  // Words end where there is a space: the text has one wherever a gap is wide enough.
+  text->words.clear();
+  for (size_t i = 0; i < text->lines.size(); ++i) {
+    nanopdf::TextWord word;
+    const auto add = [&] {
+      if (word.chars.empty()) return;
+      nanopdf::TextQuad box;
+      for (size_t k = 0; k < word.chars.size(); ++k) extend_bounds(&box, k == 0, word.chars[k].quad);
+      word.x = box.x;
+      word.y = box.y;
+      word.width = box.width;
+      word.height = box.height;
+      word.line_index = static_cast<int>(i);
+      word.writing_mode = word.chars[0].writing_mode;
+      text->words.push_back(std::move(word));
+      word = nanopdf::TextWord();
+    };
+    for (const nanopdf::TextChar& ch : text->lines[i].chars) {
+      if (ch.unicode == ' ')
+        add();
+      else
+        word.chars.push_back(ch);
+    }
+    add();
+  }
+  return text;
+}
+
+// Fonts may not say which characters they show. Search cannot find text in them.
+static bool is_unreadable(int page_index) {
+  const npdf_text_page* page = page_text(page_index);
+  if (!page) return true;
+  size_t signs = 0, unknown = 0;
+  for (size_t i = 0; i < page->count; ++i) {
+    const uint32_t c = page->chars[i].unicode;
+    if (c == ' ' || c == '\n') continue;
+    ++signs;
+    unknown += c == 0xfffd;
+  }
+  return unknown >= 5 && unknown * 5 >= signs;
 }
 
 static std::vector<nanopdf::TextSearchResult> search_shown(int page_index,
                                                            const std::string& query,
-                                                           bool case_sensitive) {
-  const auto& page = g_pdf->catalog.pages[page_index];
-  const ShownPage shown = viewed_page(page_index);
+                                                           bool case_sensitive,
+                                                           size_t most = SIZE_MAX) {
   std::vector<nanopdf::TextSearchResult> results;
-  if (shown.rotation != 0 && !query.empty()) {
-    // The library reads the lines of the page before it is turned.
-    const auto text_page = shown_text(page_index);
-    const auto fold = [&](std::string t) {
-      for (char& c : t)
-        if (!case_sensitive && c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-      return t;
-    };
-    const std::string original = text_page ? text_page->get_text() : std::string();
-    const std::string text = fold(original), wanted = fold(query);
-    for (size_t at = 0; (at = text.find(wanted, at)) != std::string::npos; at += wanted.size()) {
-      const auto found = text_page->select_text_range(at, wanted.size());
-      nanopdf::TextSearchResult result;
-      result.char_index = at;
-      result.length = wanted.size();
-      result.x = found.bounds.x;
-      result.y = found.bounds.y;
-      result.width = found.bounds.width;
-      result.height = found.bounds.height;
-      for (const auto& segment : found.segments) result.quads.push_back(segment.quad);
-      if (!found.segments.empty()) result.writing_mode = found.segments[0].writing_mode;
-      // Whole UTF-8 characters.
-      const auto inside = [&](size_t k) {
-        return k < original.size() && (static_cast<unsigned char>(original[k]) & 0xC0) == 0x80;
-      };
-      size_t from = at > 30 ? at - 30 : 0, to = std::min(at + wanted.size() + 30, original.size());
-      while (inside(from)) ++from;
-      while (inside(to)) ++to;
-      result.context = original.substr(from, to - from);
-      results.push_back(std::move(result));
-    }
-    if (!results.empty()) return results;
-  }
-  results = nanopdf::search_text_on_page(*g_pdf, page, query, case_sensitive);
-  for (auto& result : results) {
-    shown.rect(true, &result.x, &result.y, &result.width, &result.height);
-    for (auto& quad : result.quads) quad = to_shown(shown, quad);
+  const npdf_text_page* page = page_text(page_index);
+  size_t from = 0, first = 0, last = 0;
+  while (page && results.size() < most &&
+         npdf_text_page_find(page, query.c_str(), case_sensitive, from, &first, &last)) {
+    from = last + 1;
+    nanopdf::TextSelectionResult found;
+    select_chars(*page, first, last, &found);
+    if (found.segments.empty()) continue;
+    nanopdf::TextSearchResult result;
+    result.char_index = first;
+    result.length = last + 1 - first;
+    result.x = found.bounds.x;
+    result.y = found.bounds.y;
+    result.width = found.bounds.width;
+    result.height = found.bounds.height;
+    for (const auto& segment : found.segments) result.quads.push_back(segment.quad);
+    result.writing_mode = found.segments[0].writing_mode;
+    result.score = 1.0;
+    result.context = copy_text(*page, first > 30 ? first - 30 : 0, last + 30);
+    std::replace(result.context.begin(), result.context.end(), '\n', ' ');
+    results.push_back(std::move(result));
   }
   return results;
 }
@@ -560,6 +758,7 @@ static void set_fallback_fonts(npdf_document* doc) {
 
 // The C11 reader beside the C++ one, on the same bytes.
 static void open_c11_document() {
+  drop_text_pages();
   g_c11_pdf = open_c11(g_pdf_data, g_pdf_size);
   set_fallback_fonts(g_c11_pdf);
   adopt_rotation(g_pdf, g_c11_pdf);
@@ -690,6 +889,7 @@ int nanopdf_get_layer_state(int index) {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_set_layer_visible(int index, int visible) {
+  drop_text_pages();  // text of hidden layers is not found
   return g_c11_pdf && index >= 0 &&
          npdf_document_set_layer_visible(g_c11_pdf, static_cast<uint32_t>(index), visible);
 }
@@ -1461,14 +1661,8 @@ const char* nanopdf_get_text_in_rect(int page_index, double x1, double y1, doubl
     return g_text_buffer.c_str();
   }
 
-  auto text_page = shown_text(page_index);
-
-  if (!text_page) {
-    g_text_buffer = "";
-    return g_text_buffer.c_str();
-  }
-
-  g_text_buffer = text_page->get_text_in_rect(x1, y1, x2, y2);
+  const npdf_text_page* page = page_text(page_index);
+  g_text_buffer = page ? select_rect(*page, x1, y1, x2, y2).text : "";
   return g_text_buffer.c_str();
 }
 
@@ -1530,8 +1724,12 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
   std::string json = "{\"searchTerm\":\"" + json_escape(search) + "\",\"results\":[";
   bool first = true;
   int total = 0;
+  std::string unreadable;
   for (int page_idx : pages) {
-    auto matches = search_shown(page_idx, search, case_sensitive != 0);
+    if (is_unreadable(page_idx))
+      unreadable += (unreadable.empty() ? "" : ",") + std::to_string(page_idx);
+    auto matches = search_shown(page_idx, search, case_sensitive != 0,
+                                max_results < 0 ? SIZE_MAX : static_cast<size_t>(max_results));
     for (auto& match : matches) {
       if (!fuzzy && match.fuzzy) continue;
       if (!first) json += ",";
@@ -1543,7 +1741,8 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
     }
     if (max_results >= 0 && total >= max_results) break;
   }
-  json += "],\"totalMatches\":" + std::to_string(total) + "}";
+  json += "],\"totalMatches\":" + std::to_string(total) + ",\"unreadablePages\":[" +
+          unreadable + "]}";
   g_text_buffer = json;
   return g_text_buffer.c_str();
 }
@@ -1557,14 +1756,13 @@ const char* nanopdf_select_text_range(int page_index, int start, int length) {
     return g_text_buffer.c_str();
   }
 
-  auto text_page = shown_text(page_index);
-  if (!text_page) {
+  const npdf_text_page* page = page_text(page_index);
+  if (!page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
   }
 
-  auto selection = text_page->select_text_range(static_cast<size_t>(start),
-                                                static_cast<size_t>(length));
+  auto selection = select_range(*page, static_cast<size_t>(start), static_cast<size_t>(length));
   selection.page_number = static_cast<uint32_t>(page_index);
   g_text_buffer = selection_to_json(selection);
   return g_text_buffer.c_str();
@@ -1580,24 +1778,32 @@ const char* nanopdf_select_text_points(int page_index, double start_x,
     return g_text_buffer.c_str();
   }
 
-  auto text_page = shown_text(page_index);
-  if (!text_page) {
+  const npdf_text_page* page = page_text(page_index);
+  if (!page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
   }
 
-  const nanopdf::TextChar* first = text_page->hit_test(start_x, start_y);
-  const nanopdf::TextChar* last = text_page->hit_test(end_x, end_y);
-  if (!first || !last) {
+  // From the character nearest to one point to the one nearest to the other. One of them
+  // has to be on text, or there has to be some between them.
+  size_t first = 0, last = 0;
+  double first_distance = 0, last_distance = 0;
+  bool on_text =
+      npdf_text_page_nearest(page, start_x, page->height - start_y, &first, &first_distance) &&
+      npdf_text_page_nearest(page, end_x, page->height - end_y, &last, &last_distance);
+  if (on_text) {
+    const auto close = [&](size_t i, double distance) {
+      return distance <= std::max(4.0, page->chars[i].size * 0.5);
+    };
+    on_text = close(first, first_distance) || close(last, last_distance) ||
+              !select_rect(*page, start_x, start_y, end_x, end_y).segments.empty();
+  }
+  if (!on_text) {
     g_text_buffer = "{\"error\":\"No text at selection endpoint\"}";
     return g_text_buffer.c_str();
   }
-
-  size_t start = std::min(first->char_index, last->char_index);
-  const nanopdf::TextChar* end_char =
-      first->char_index > last->char_index ? first : last;
-  size_t end = end_char->char_index + unicode_to_utf8(end_char->unicode).size();
-  auto selection = text_page->select_text_range(start, end - start);
+  if (first > last) std::swap(first, last);
+  auto selection = select_range(*page, first, last - first + 1);
   selection.page_number = static_cast<uint32_t>(page_index);
   g_text_buffer = selection_to_json(selection);
   return g_text_buffer.c_str();
@@ -1612,13 +1818,13 @@ const char* nanopdf_select_text_rect(int page_index, double x1, double y1,
     return g_text_buffer.c_str();
   }
 
-  auto text_page = shown_text(page_index);
-  if (!text_page) {
+  const npdf_text_page* page = page_text(page_index);
+  if (!page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
   }
 
-  auto selection = text_page->select_text_in_rect(x1, y1, x2, y2);
+  auto selection = select_rect(*page, x1, y1, x2, y2);
   selection.page_number = static_cast<uint32_t>(page_index);
   g_text_buffer = selection_to_json(selection);
   return g_text_buffer.c_str();

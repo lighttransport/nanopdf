@@ -19,6 +19,7 @@
 #include "npdf-image.h"
 #include "npdf-dss.h"
 #include "npdf-layers.h"
+#include "npdf-text-page.h"
 #include "npdf-sign.h"
 #include "npdf-structure.h"
 #include "npdf-text.h"
@@ -93,6 +94,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
       free(_Take(stored));
     }
     npdf_writer_destroy(store);
+  }
+
+  for (uint32_t i = 0; i < 4u; i++) {
+    npdf_text_page page = {0};
+    if (npdf_document_text_page(doc, i, &page) && page.count) {
+      size_t first = 0, last = 0, from = 0;
+      for (int k = 0; k < 8 && npdf_text_page_find(&page, "e a", k & 1, from, &first, &last); k++) {
+        double quad[8];
+        int visible = 0;
+        npdf_text_page_segment(&page, first, page.count, quad, &visible);
+        from = last + 1;
+      }
+      double distance = 0;
+      npdf_text_page_nearest(&page, 100, 100, &first, &distance);
+      free(npdf_text_page_copy(&page, first / 2, page.count));
+    }
+    npdf_text_page_destroy(&page);
   }
 
   uint32_t attachments = npdf_document_attachment_count(doc);

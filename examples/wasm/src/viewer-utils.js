@@ -606,3 +606,36 @@ export function describeTrust(result) {
   }
   return parts;
 }
+
+// Says which pages (from 0) search could not read, '' if it read them all.
+export function describeUnreadablePages(pages) {
+  if (!pages || !pages.length) return '';
+  const shown = pages.slice(0, 5).map((p) => p + 1).join(', ');
+  const more = pages.length > 5 ? ` and ${pages.length - 5} more` : '';
+  return `Can't search the text on page${pages.length > 1 ? 's' : ''} ${shown}${more}: ` +
+    'the PDF doesn\'t say which characters it shows';
+}
+
+// Where to scroll to show the top or bottom of a page, or a rectangle on it. All sizes are
+// in CSS pixels, pageTop and pageLeft from the start of the scrolled content.
+export function pageScrollTarget({
+  mode, rect, pageTop, pageLeft, pageHeight, scrollTop, scrollLeft, viewWidth, viewHeight,
+  maxTop, maxLeft,
+}) {
+  const margin = 12;
+  const clamp = (value, max) => Math.max(0, Math.min(Math.round(value), max));
+  let top = pageTop - margin;
+  let left = scrollLeft;
+  if (mode === 'bottom') top = Math.max(top, pageTop + pageHeight + margin - viewHeight);
+  if (mode === 'rect' && rect) {
+    // Leave the view alone if the rectangle is in it already.
+    const y = pageTop + rect.y;
+    const x = pageLeft + rect.x;
+    const seen = y >= scrollTop + margin && y + rect.height <= scrollTop + viewHeight - margin;
+    top = seen ? scrollTop : y + rect.height / 2 - viewHeight / 3;
+    if (x < scrollLeft + margin || x + rect.width > scrollLeft + viewWidth - margin) {
+      left = Math.min(x - margin, x + rect.width / 2 - viewWidth / 2);
+    }
+  }
+  return { top: clamp(top, maxTop), left: clamp(left, maxLeft) };
+}

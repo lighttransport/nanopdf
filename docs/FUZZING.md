@@ -5,7 +5,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 
 | Harness | Exercises |
 | --- | --- |
-| `fuzz_document.c` | open, xref/repair, object resolution, every stream filter (incl. JBIG2/CCITT/DCT), page text, image collection |
+| `fuzz_document.c` | open, xref/repair, object resolution, every stream filter (incl. JBIG2/CCITT/DCT), page text, search, image collection |
 | `fuzz_render.c` | page 0 rasterization at 0.1 px/pt (content interpreter, paths, clipping, fonts, images, shadings) |
 | `fuzz_jbig2.c` | the JBIG2 codec directly; input = `[u16 BE globals_len][globals][page stream]` |
 | `fuzz_jpeg.c` | the owned JPEG (DCTDecode) decoder at full, 1/2 and 1/8 size; seeds in `fuzz/corpus/jpeg/` are small generated variants (baseline/progressive, subsampling, gray/RGB/CMYK, restart markers) |

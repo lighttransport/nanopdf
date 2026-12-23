@@ -25,6 +25,7 @@ import {
   mentionsEncryption,
   normalizePdfUrl,
   outlineBranchMatches,
+  pageScrollTarget,
   pdfQuadToScreenPoints,
   readLayers,
   readWasmString,
@@ -35,6 +36,7 @@ import {
   unlockPdf,
   withWasmBytes,
   describeSignature,
+  describeUnreadablePages,
   describeTrust,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
@@ -2723,8 +2725,10 @@ function downloadAttachment(index, name) {
 
 // ---- Page Navigation ----
 
-function goToPage(pageIndex) {
+// Show a page from its top, or from where `placement` says: see placeCanvasScroll.
+function goToPage(pageIndex, placement = 'top') {
   if (pageIndex < 0 || pageIndex >= totalPages) return;
+  pendingPageScrollPlacement = placement;
   pendingSeamlessOffset = null;
   pendingSeamlessPreview = null;
   scrollSnapLocked = true;
@@ -2769,33 +2773,31 @@ function scrollTopForElementTop(el) {
   return canvasScroll.scrollTop + (elRect.top - scrollRect.top);
 }
 
+// Scroll to the current page: 'top', 'bottom', or a { rect } on it, in points.
 function placeCanvasScroll(mode) {
   if (!mode) return;
-  requestAnimationFrame(() => {
+  const page = currentPage;
+  // The previews of the pages around it change the layout in the first frame.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (page !== currentPage) return;
     updateCanvasScrollSlack();
-    const threshold = canvasScrollSlack();
-    const currentTop = scrollTopForElementTop(canvasWrapper);
-    const maxTop = Math.max(0, canvasScroll.scrollHeight - canvasScroll.clientHeight);
-    const maxLeft = Math.max(0, canvasScroll.scrollWidth - canvasScroll.clientWidth);
-    let top = currentTop;
-    if (mode === 'top') {
-      top = currentTop - threshold;
-    } else if (mode === 'bottom') {
-      top = currentTop + threshold;
-    }
-    top = Math.max(0, Math.min(top, maxTop));
-    canvasScroll.scrollTo({
-      top,
-      left: Math.min(canvasScroll.scrollLeft, maxLeft),
-      behavior: 'auto',
+    const target = pageScrollTarget({
+      mode: mode.rect ? 'rect' : mode,
+      rect: mode.rect && rotation === 0 ? pdfRectToScreen(mode.rect) : null,
+      pageTop: scrollTopForElementTop(canvasWrapper),
+      pageLeft: canvasScroll.scrollLeft + canvasWrapper.getBoundingClientRect().left -
+        canvasScroll.getBoundingClientRect().left,
+      pageHeight: canvasWrapper.offsetHeight || pageDisplayHeight,
+      scrollTop: canvasScroll.scrollTop,
+      scrollLeft: canvasScroll.scrollLeft,
+      viewWidth: canvasScroll.clientWidth,
+      viewHeight: canvasScroll.clientHeight,
+      maxTop: Math.max(0, canvasScroll.scrollHeight - canvasScroll.clientHeight),
+      maxLeft: Math.max(0, canvasScroll.scrollWidth - canvasScroll.clientWidth),
     });
-    lastCanvasScrollTop = top;
-  });
-}
-
-function goToPageWithScroll(pageIndex, placement = 'top') {
-  pendingPageScrollPlacement = placement;
-  goToPage(pageIndex);
+    canvasScroll.scrollTo({ ...target, behavior: 'auto' });
+    lastCanvasScrollTop = canvasScroll.scrollTop;
+  }));
 }
 
 window._jumpToPage = function(pageIndex) {
@@ -4726,6 +4728,7 @@ function downloadTextPanel() {
 // ---- Search ----
 
 let searchDebounce = null;
+let unsearched = '';  // what to say about pages that search could not read
 
 function performSearch(term) {
   searchResults = [];
@@ -4742,75 +4745,35 @@ function performSearch(term) {
 
   const termPtr = Module.stringToNewUTF8(term);
   const pagesPtr = Module.stringToNewUTF8('all');
-  const resultPtr = Module._nanopdf_search_text
-    ? Module._nanopdf_search_text(termPtr, pagesPtr, searchCaseSensitive ? 1 : 0, 0, -1)
-    : Module._nanopdf_batch_find_text(termPtr, pagesPtr);
+  const resultPtr = Module._nanopdf_search_text(
+    termPtr, pagesPtr, searchCaseSensitive ? 1 : 0, 0, -1);
   const resultStr = Module.UTF8ToString(resultPtr);
   Module._free(termPtr);
   Module._free(pagesPtr);
 
+  unsearched = '';
   try {
     const data = JSON.parse(resultStr);
-    if (Module._nanopdf_search_text && data.results) {
-      for (const match of data.results) {
-        searchResults.push({
-          page: match.page,
-          start: match.start,
-          end: match.end,
-          context: match.context,
-          x: match.x,
-          y: match.y,
-          width: match.width,
-          height: match.height,
-          quads: match.quads || [],
-          writingMode: match.writingMode || 'horizontal'
-        });
-      }
-    } else if (data.results) {
-      for (const pageResult of data.results) {
-        for (const match of pageResult.matches) {
-          searchResults.push({
-            page: pageResult.page,
-            start: match.start,
-            end: match.end,
-            context: match.context,
-            x: match.x,
-            y: match.y,
-            width: match.width,
-            height: match.height,
-            quads: match.quads || [],
-            writingMode: match.writingMode || 'horizontal'
-          });
-        }
-      }
-    }
+    unsearched = describeUnreadablePages(data.unreadablePages);
+    searchResults = (data.results || []).map((match) => ({
+      page: match.page,
+      start: match.start,
+      end: match.end,
+      context: match.context,
+      x: match.x,
+      y: match.y,
+      width: match.width,
+      height: match.height,
+      quads: match.quads || [],
+      writingMode: match.writingMode || 'horizontal',
+    }));
   } catch (e) {
     console.error('Search parse error:', e);
-  }
-  // The legacy _nanopdf_batch_find_text path is case-insensitive only;
-  // filter on the client when the user opts into case-sensitive search so
-  // the WASM-new and WASM-old build paths behave the same way.
-  if (searchCaseSensitive && searchResults.length > 0) {
-    const t = currentSearchTerm;
-    searchResults = searchResults.filter((r) => {
-      const text = (r.context || '').toLowerCase();
-      // Cheap heuristic: if the lowercased term is the term itself the
-      // filter is a no-op (we'd keep everything). Otherwise the term has
-      // some uppercase letter, so check that *some* position in the page
-      // text contains the exact-case term. We don't have page text here,
-      // so fall back to dropping matches whose context doesn't contain
-      // the term case-sensitively.
-      if (t && (r.context || '').includes(t)) return true;
-      return false;
-    });
   }
 
   if (searchResults.length > 0) {
     currentSearchIndex = 0;
-    const firstPage = searchResults[0].page;
-    if (firstPage !== currentPage) {
-      goToPage(firstPage);
-    }
+    showSearchResult(searchResults[0]);
     updateSearchInfo();
     renderSearchPageChips();
     showSearchResultsDropdown();
@@ -4818,13 +4781,22 @@ function performSearch(term) {
     searchNextBtn.disabled = false;
     renderTextOverlay();
   } else {
-    searchInfo.textContent = 'No matches';
+    searchInfo.textContent = unsearched ? 'No matches \u26a0' : 'No matches';
     renderSearchPageChips();
     hideSearchResultsDropdown();
     searchPrevBtn.disabled = true;
     searchNextBtn.disabled = true;
     renderTextOverlay();
   }
+  searchInfo.title = unsearched;
+  if (unsearched) setOperationStatus(unsearched, true);
+}
+
+// Bring a match into view. Its first line counts if it goes on in others.
+function showSearchResult(result) {
+  const place = { rect: (result.quads && result.quads[0]) || result };
+  if (result.page !== currentPage) goToPage(result.page, place);
+  else placeCanvasScroll(place);
 }
 
 function updateSearchInfo() {
@@ -4832,7 +4804,7 @@ function updateSearchInfo() {
     searchInfo.textContent = '';
     return;
   }
-  searchInfo.textContent = `${currentSearchIndex + 1} / ${searchResults.length}`;
+  searchInfo.textContent = `${currentSearchIndex + 1} / ${searchResults.length}${unsearched ? ' \u26a0' : ''}`;
 }
 
 // Compact page-jump strip under the search bar. One chip per page that
@@ -4865,7 +4837,7 @@ function renderSearchPageChips() {
       const idx = searchResults.findIndex((r) => r.page === p);
       if (idx >= 0) {
         currentSearchIndex = idx;
-        if (p !== currentPage) goToPage(p);
+        showSearchResult(searchResults[idx]);
         updateSearchInfo();
         renderTextOverlay();
       }
@@ -4879,6 +4851,8 @@ function renderSearchPageChips() {
     searchPages.appendChild(more);
   }
   searchPages.classList.remove('hidden');
+  const chip = searchPages.querySelector('.current');
+  if (chip) searchPages.scrollTop = chip.offsetTop - searchPages.offsetTop - 4;
 }
 
 // Floating dropdown of the top N matches with surrounding context. Click a row
@@ -4911,7 +4885,7 @@ function showSearchResultsDropdown() {
     row.append(pageLabel, ctx);
     row.addEventListener('click', () => {
       currentSearchIndex = i;
-      if (r.page !== currentPage) goToPage(r.page);
+      showSearchResult(r);
       updateSearchInfo();
       renderSearchPageChips();
       renderTextOverlay();
@@ -4937,9 +4911,7 @@ function nextSearchResult() {
   if (searchResults.length === 0) return;
   currentSearchIndex = (currentSearchIndex + 1) % searchResults.length;
   const result = searchResults[currentSearchIndex];
-  if (result.page !== currentPage) {
-    goToPage(result.page);
-  }
+  showSearchResult(result);
   updateSearchInfo();
   renderSearchPageChips();
   renderTextOverlay();
@@ -4949,9 +4921,7 @@ function prevSearchResult() {
   if (searchResults.length === 0) return;
   currentSearchIndex = (currentSearchIndex - 1 + searchResults.length) % searchResults.length;
   const result = searchResults[currentSearchIndex];
-  if (result.page !== currentPage) {
-    goToPage(result.page);
-  }
+  showSearchResult(result);
   updateSearchInfo();
   renderSearchPageChips();
   renderTextOverlay();
@@ -6903,9 +6873,9 @@ function snapPageFromScroll() {
 function snapPageFromKeyboard(reverse = false) {
   if (!Module || totalPages <= 0 || !hasRendering) return;
   if (reverse) {
-    if (currentPage > 0) goToPageWithScroll(currentPage - 1, 'bottom');
+    if (currentPage > 0) goToPage(currentPage - 1, 'bottom');
   } else if (currentPage < totalPages - 1) {
-    goToPageWithScroll(currentPage + 1, 'top');
+    goToPage(currentPage + 1, 'top');
   }
 }
 

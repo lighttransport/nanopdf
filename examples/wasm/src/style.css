@@ -236,6 +236,9 @@ body {
   gap: 4px;
   flex-wrap: wrap;
   max-width: 360px;
+  /* Two rows; the page needs the room. */
+  max-height: 64px;
+  overflow-y: auto;
   margin-left: auto;
   align-items: center;
   font-size: 12px;
