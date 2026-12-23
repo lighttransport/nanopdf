@@ -2623,6 +2623,7 @@ struct PdfWriter::Impl {
   struct TemplateData {
     std::string name;  // Fm1, Fm2, etc.
     double width, height;
+    double origin_x = 0, origin_y = 0;  // Lower-left corner of the BBox
     std::string content;
     std::vector<std::string> used_images;
     std::vector<std::string> used_fonts;
@@ -4596,25 +4597,40 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                 ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
                    << " " << format_number(markup_cfg.b) << " RG\n1.2 w\n";
                 for (const auto& q : markup_cfg.quads) {
-                  double x0 = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
-                  double x1 = std::max({q.x1, q.x2, q.x3, q.x4}) - ox;
-                  double yb = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
-                  double yt = std::max({q.y1, q.y2, q.y3, q.y4}) - oy;
-                  double ly = (markup_cfg.type == MarkupType::StrikeOut)
-                                  ? (yb + yt) / 2.0 : yb + (yt - yb) * 0.08;
+                  // Along the lower edge of the text, which may be turned.
+                  QuadPoints e = q;
+                  if (std::fabs(q.x1 + q.x3 - q.x2 - q.x4) > 0.01 ||
+                      std::fabs(q.y1 + q.y3 - q.y2 - q.y4) > 0.01) {  // in another order
+                    e = quad_from_rect(std::min({q.x1, q.x2, q.x3, q.x4}),
+                                       std::min({q.y1, q.y2, q.y3, q.y4}),
+                                       std::max({q.x1, q.x2, q.x3, q.x4}) -
+                                           std::min({q.x1, q.x2, q.x3, q.x4}),
+                                       std::max({q.y1, q.y2, q.y3, q.y4}) -
+                                           std::min({q.y1, q.y2, q.y3, q.y4}));
+                  }
+                  const double length = std::hypot(e.x2 - e.x1, e.y2 - e.y1);
+                  const double height = std::hypot(e.x4 - e.x1, e.y4 - e.y1);
+                  if (!(length > 0 && height > 0)) continue;
+                  auto point = [&](double along, double up) {
+                    along /= length;
+                    up /= height;
+                    return format_number(e.x1 + along * (e.x2 - e.x1) + up * (e.x4 - e.x1) - ox) +
+                           " " +
+                           format_number(e.y1 + along * (e.y2 - e.y1) + up * (e.y4 - e.y1) - oy);
+                  };
+                  const double line = height * (markup_cfg.type == MarkupType::StrikeOut ? 0.5 : 0.08);
                   if (markup_cfg.type == MarkupType::Squiggly) {
-                    double amp = (yt - yb) * 0.12;
-                    double step = std::max(2.0, (yt - yb) * 0.4);
-                    ap << format_number(x0) << " " << format_number(ly) << " m\n";
+                    const double amp = height * 0.12;
+                    const double step = std::max(2.0, height * 0.4);
+                    ap << point(0, line) << " m\n";
                     bool up = true;
-                    for (double xx = x0; xx <= x1; xx += step) {
-                      ap << format_number(xx) << " " << format_number(ly + (up ? amp : 0)) << " l\n";
+                    for (double at = 0; at <= length; at += step) {
+                      ap << point(at, line + (up ? amp : 0)) << " l\n";
                       up = !up;
                     }
                     ap << "S\n";
                   } else {
-                    ap << format_number(x0) << " " << format_number(ly) << " m "
-                       << format_number(x1) << " " << format_number(ly) << " l S\n";
+                    ap << point(0, line) << " m " << point(length, line) << " l S\n";
                   }
                 }
               }
@@ -6864,13 +6880,20 @@ int PdfWriter::import_pages_from(const Pdf& source_pdf,
 
     const Page& src_page = pages[idx];
 
-    // Get page dimensions from MediaBox
-    double page_width = 612.0;   // Default Letter width
-    double page_height = 792.0;  // Default Letter height
-    if (src_page.media_box.size() >= 4) {
-      page_width = src_page.media_box[2] - src_page.media_box[0];
-      page_height = src_page.media_box[3] - src_page.media_box[1];
+    // The part of the page that is shown: its CropBox, or else its MediaBox
+    double x0 = 0, y0 = 0, x1 = 612.0, y1 = 792.0;  // Default Letter
+    for (const auto* box : {&src_page.crop_box, &src_page.media_box}) {
+      if (box->size() < 4 || (*box)[0] == (*box)[2] || (*box)[1] == (*box)[3]) continue;
+      x0 = std::min((*box)[0], (*box)[2]);
+      x1 = std::max((*box)[0], (*box)[2]);
+      y0 = std::min((*box)[1], (*box)[3]);
+      y1 = std::max((*box)[1], (*box)[3]);
+      break;
     }
+    const double page_width = x1 - x0;
+    const double page_height = y1 - y0;
+    int rotation = static_cast<int>(std::fmod(src_page.rotate, 360.0));
+    if (rotation < 0) rotation += 360;
 
     // Load the content stream data from the source page
     PageContent content = src_page.load_contents(source_pdf);
@@ -6901,6 +6924,8 @@ int PdfWriter::import_pages_from(const Pdf& source_pdf,
     tdata.name = tmpl_name;
     tdata.width = page_width;
     tdata.height = page_height;
+    tdata.origin_x = x0;
+    tdata.origin_y = y0;
     tdata.content = form_content;
     tdata.obj_id = impl_->allocate_obj();
     tdata.is_imported = true;
@@ -6912,19 +6937,34 @@ int PdfWriter::import_pages_from(const Pdf& source_pdf,
     PageSize ps;
     ps.width = page_width;
     ps.height = page_height;
+    if (rotation == 90 || rotation == 270) std::swap(ps.width, ps.height);
 
     Impl::PageData page_data;
     page_data.size = ps;
 
-    // The page content simply invokes the Form XObject.
-    // Handle MediaBox origin offset if it's not (0,0).
+    // The page content simply invokes the Form XObject, turned as the source page is
+    // shown and moved so that the shown part starts at (0,0).
     std::ostringstream page_content;
-    if (src_page.media_box.size() >= 4 &&
-        (src_page.media_box[0] != 0.0 || src_page.media_box[1] != 0.0)) {
+    const char* turn = nullptr;
+    double dx = -x0, dy = -y0;
+    if (rotation == 90) {
+      turn = "0 -1 1 0 ";
+      dx = -y0;
+      dy = x1;
+    } else if (rotation == 180) {
+      turn = "-1 0 0 -1 ";
+      dx = x1;
+      dy = y1;
+    } else if (rotation == 270) {
+      turn = "0 1 -1 0 ";
+      dx = y1;
+      dy = -x0;
+    } else if (x0 != 0.0 || y0 != 0.0) {
+      turn = "1 0 0 1 ";
+    }
+    if (turn) {
       page_content << "q\n";
-      page_content << "1 0 0 1 "
-                   << format_number(-src_page.media_box[0]) << " "
-                   << format_number(-src_page.media_box[1]) << " cm\n";
+      page_content << turn << format_number(dx) << " " << format_number(dy) << " cm\n";
       page_content << "/" << tmpl_name << " Do\n";
       page_content << "Q\n";
     } else {
@@ -8210,8 +8250,10 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
     impl_->output << "<<\n";
     impl_->output << "/Type /XObject\n";
     impl_->output << "/Subtype /Form\n";
-    impl_->output << "/BBox [0 0 " << format_number(tmpl.width) << " "
-                  << format_number(tmpl.height) << "]\n";
+    impl_->output << "/BBox [" << format_number(tmpl.origin_x) << " "
+                  << format_number(tmpl.origin_y) << " "
+                  << format_number(tmpl.origin_x + tmpl.width) << " "
+                  << format_number(tmpl.origin_y + tmpl.height) << "]\n";
     impl_->output << "/Matrix [1 0 0 1 0 0]\n";
 
     if (tmpl.is_imported && !tmpl.imported_resources_str.empty()) {
