@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * fuzz_shrink.c - libFuzzer harness for making PDFs smaller. The result must open
- * and keep its pages, and going over it again must work too.
+ * fuzz_shrink.c - libFuzzer harness for making PDFs smaller. The result must be
+ * a sound file, no larger unless the input is damaged, and keep its pages; going over
+ * it again must work too.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -8,10 +9,12 @@
 #include "npdf-document.h"
 #include "npdf-shrink.h"
 
-__unsafe static uint32_t pages(const uint8_t *__counted_by(size) data, size_t size) {
+__unsafe static uint32_t pages(const uint8_t *__counted_by(size) data, size_t size, int *repaired) {
   npdf_document_out d = {0};
+  *repaired = 0;
   if (!npdf_document_open(data, size, &d) || !d.doc) return 0;
   uint32_t n = npdf_document_page_count(d.doc);
+  *repaired = npdf_document_is_repaired(d.doc);
   npdf_document_close(d.doc);
   return n;
 }
@@ -25,7 +28,10 @@ __unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size
   uint8_t *__single _Owned _Nullable twice = NULL;
   size_t n = 0, m = 0;
   if (npdf_shrink(data, size, &opt, &once, &n, NULL)) {
-    if (n > size || pages(npdf_bytes_view(once, n), n) != pages(data, size)) abort();
+    int damaged = 0, still = 0;
+    const uint32_t count = pages(data, size, &damaged);
+    if (pages(npdf_bytes_view(once, n), n, &still) != count || still) abort();
+    if (n > size && !damaged) abort();
     if (!npdf_shrink(npdf_bytes_view(once, n), n, &opt, &twice, &m, NULL)) abort();
   }
   free(once);

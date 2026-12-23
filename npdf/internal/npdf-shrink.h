@@ -40,6 +40,9 @@ typedef struct {
  * characters that nothing in the file shows, so text typed into the file later
  * may lack some; fonts for filling in forms stay whole.
  *
+ * A damaged file becomes a sound one, even if that is larger. What cannot be read of a
+ * file whose index had to be made anew is left out.
+ *
  * An encrypted file stays encrypted, with the same passwords and permissions.
  *
  * Refuses, with a reason in `report`, files that need a password, signed files (a

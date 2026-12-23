@@ -119,7 +119,8 @@ __unsafe static int add_object(shrink *s, uint64_t key) {
   uint16_t generation = (uint16_t)key;
   int defined = npdf_imap_contains(&s->defined, key) ||
                 npdf_imap_contains(&s->defined, (uint64_t)number << 32);
-  if (!defined) {
+  const int remade = npdf_document_is_repaired(s->doc) == 2;
+  if (!defined && (number == 0 || !remade)) { /* loading would search the file */
     if (number == 0 || s->searched >= SHRINK_SEARCH_BYTES)
       return npdf_imap_set(&s->index, key, 0, 0);
     s->searched += s->file_size;
@@ -128,8 +129,9 @@ __unsafe static int add_object(shrink *s, uint64_t key) {
   if (!npdf_document_load_object(s->doc, number, generation, &r)) {
     npdf_resolved_object_destroy(&r);
     /* A reference to nothing is null. An object that is there but unreadable
-     * might be fine in another reader, so do not drop it. */
-    if (!defined) return npdf_imap_set(&s->index, key, 0, 0);
+     * might be fine in another reader, so do not drop it, unless the file is
+     * damaged so much that other readers would hardly open it. */
+    if (!defined || remade) return npdf_imap_set(&s->index, key, 0, 0);
     s->error = "an object cannot be read";
     return 0;
   }
@@ -1796,7 +1798,7 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
   } else {
     s.error = "the file cannot be opened";
   }
-  if (ok && b.size >= size) {
+  if (ok && b.size >= size && !npdf_document_is_repaired(s.doc)) {
     /* already as small as it gets */
     b.size = 0;
     ok = npdf_buffer_append(&b, data, size);
