@@ -79,10 +79,11 @@ export async function download(url, body, type, signal) {
 
 /**
  * Download everything that is listed, and what that leads to. `failed` maps the keys of
- * requests that did not work to the reason.
+ * requests that did not work to the reason. Those with their key in `skip` are left out.
  */
-export async function downloadAll(Module, failed, onProgress = () => {}, signal = undefined) {
-  const tried = new Set();
+export async function downloadAll(Module, failed, onProgress = () => {}, signal = undefined,
+  skip = []) {
+  const tried = new Set(skip);
   for (;;) {
     const next = longTermRequests(Module).find((r) => !tried.has(r.key));
     if (!next || signal?.aborted) return;
@@ -107,7 +108,10 @@ const copyOut = (Module, ptr, size) =>
 const result = (Module) => copyOut(Module, Module._nanopdf_sign_get_buffer(),
   Module._nanopdf_sign_get_size());
 
-/** The PDF with the data, or null if there was nothing to add. */
+/**
+ * The PDF with the data, or null if there was nothing to add. After finishTimestamp, that
+ * is the one with the timestamp.
+ */
 export function saveWithoutTimestamp(Module, password = '') {
   return save(Module, password, 0) === 2 ? null : result(Module);
 }
@@ -140,6 +144,22 @@ export function finishTimestamp(Module, answer) {
     throw new Error(answer.length ? lastError(Module) : 'The answer is empty');
   }
   return result(Module);
+}
+
+/**
+ * The same, with the revocation data for the certificates of the timestamp as far as it
+ * can be downloaded. Only addresses that came up with the timestamp are contacted.
+ */
+export async function finishWithData(Module, answer, password, failed, onProgress, signal) {
+  const known = longTermRequests(Module).map((r) => r.key);
+  const pdf = finishTimestamp(Module, answer);
+  try {
+    await downloadAll(Module, failed, onProgress, signal, known);
+    return saveWithoutTimestamp(Module, password) || pdf;
+  } catch (e) {
+    console.warn('Data about the timestamp was not stored:', e);
+    return pdf; // which is good without it
+  }
 }
 
 function webAddress(text) {
@@ -177,7 +197,8 @@ function makeDialog() {
         </div>
         <h3>2. When was that?</h3>
         <label><input type="checkbox" data-id="stamp" checked /> Add a timestamp from this service
-          (it receives a checksum, not the document):</label>
+          (it receives a checksum, not the document). The addresses named in its certificates
+          are then asked as in step 1:</label>
         <input type="text" data-id="url" value="https://freetsa.org/tsr" aria-label="Timestamp service" />
         <div data-id="manual" hidden>
           <p>To do this without the browser: save the request, send it with the command below,
@@ -215,6 +236,7 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
   const failed = new Map();
   const closing = new AbortController();
   let request = null; // the timestamp request that is waiting for an answer
+  let stamped = false; // more data now goes behind the timestamp
 
   const say = (text, kind = '') => {
     const status = el.querySelector('#long-term-status');
@@ -272,8 +294,20 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
   const done = (pdf) => {
     dropRequest();
     deliver(pdf, name);
-    say('Saved. Open the new file to check it. Add another timestamp before this one expires.',
-      'success');
+    if (stamped && longTermRequests(Module).length) {
+      say('Saved with the timestamp. Some revocation data is still missing: download or load '
+        + 'what is listed above, and save again to replace the file.');
+    } else {
+      say(`Saved. Open the new file to check it.${stamped
+        ? ' Add another timestamp before this one expires.' : ''}`, 'success');
+    }
+  };
+  const doneWithTimestamp = (pdf) => {
+    stamped = true;
+    $('stamp').disabled = true;
+    $('url').disabled = true;
+    $('by-file').hidden = true;
+    done(pdf);
   };
 
   $('close').addEventListener('click', close);
@@ -311,7 +345,7 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
     say('');
   }));
   $('save').addEventListener('click', () => run(async () => {
-    if (!$('stamp').checked) {
+    if (stamped || !$('stamp').checked) {
       const pdf = saveWithoutTimestamp(Module, password);
       if (pdf) done(pdf);
       else say('There is nothing to add: the PDF has all the data that was loaded.');
@@ -331,7 +365,10 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
       'error');
       return;
     }
-    if (!closing.signal.aborted) done(finishTimestamp(Module, answer));
+    if (closing.signal.aborted) return;
+    const pdf = await finishWithData(Module, answer, password, failed,
+      (r) => say(`Asking ${new URL(r.url).host}…`), closing.signal);
+    if (!closing.signal.aborted) doneWithTimestamp(pdf);
   }));
   $('save-request').addEventListener('click', () => saveFile(request, 'request.tsq'));
   $('load-answer').addEventListener('click', () => $('answer').click());
@@ -340,7 +377,7 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
     if (!file) return;
     const bytes = new Uint8Array(await file.arrayBuffer());
     $('answer').value = '';
-    if (!closing.signal.aborted) done(finishTimestamp(Module, bytes));
+    if (!closing.signal.aborted) doneWithTimestamp(finishTimestamp(Module, bytes));
   }));
 
   const valid = Module._nanopdf_keep_start();

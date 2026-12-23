@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import {
-  addAnswer, derParts, downloadAll, finishTimestamp, longTermRequests, prepareTimestamp,
+  addAnswer, derParts, downloadAll, finishTimestamp, finishWithData, longTermRequests, prepareTimestamp,
   requestLink, saveWithoutTimestamp,
 } from '../src/long-term.js';
 import { mentionsEncryption, readWasmString, unlockPdf, withWasmBytes } from '../src/viewer-utils.js';
@@ -67,16 +67,32 @@ function element(bytes, at) {
   return { start, end: start + length, all: bytes.subarray(at, start + length) };
 }
 
+const nameOf = (text) => der(0x30, der(0x31, der(0x30, oid('2.5.4.3'),
+  der(12, Buffer.from(text)))));
+const signed = (body) => der(0x30, body, RSA_SHA256, der(3, [0], sign('sha256', body, privateKey)));
+const at = (address) => der(0x86, Buffer.from(address));
+const issue = (serial, subject, ...extensions) => signed(der(0x30, der(0xa0, der(2, [2])),
+  der(2, [serial]), RSA_SHA256, nameOf('Test Service CA'),
+  der(0x30, der(23, Buffer.from('250101000000Z')), der(23, Buffer.from('450101000000Z'))),
+  nameOf(subject), publicKey.export({ type: 'spki', format: 'der' }),
+  der(0xa3, der(0x30, ...extensions))));
+// The service's certificate says where its issuer and the revocation list are.
+const service = {
+  root: issue(1, 'Test Service CA',
+    der(0x30, oid('2.5.29.19'), der(1, [255]), der(4, der(0x30, der(1, [255]))))),
+  certificate: issue(9, 'Test Service',
+    der(0x30, oid('1.3.6.1.5.5.7.1.1'), der(4, der(0x30, der(0x30, oid('1.3.6.1.5.5.7.48.2'),
+      at('http://service.test/root.cer'))))),
+    der(0x30, oid('2.5.29.31'), der(4, der(0x30, der(0x30, der(0xa0,
+      der(0xa0, at('http://service.test/root.crl')))))))),
+  crl: signed(der(0x30, der(2, [1]), RSA_SHA256, nameOf('Test Service CA'),
+    der(23, Buffer.from('260101000000Z')), der(23, Buffer.from('450101000000Z')))),
+};
+
 function stamp(request) {
   const version = element(request, element(request, 0).start);
   const imprint = element(request, version.end);
   const nonce = element(request, imprint.end);
-  const name = der(0x30, der(0x31, der(0x30, oid('2.5.4.3'), der(12, Buffer.from('Test Service')))));
-  const serial = der(2, [9]);
-  const body = der(0x30, der(0xa0, der(2, [2])), serial, RSA_SHA256, name,
-    der(0x30, der(23, Buffer.from('250101000000Z')), der(23, Buffer.from('450101000000Z'))),
-    name, publicKey.export({ type: 'spki', format: 'der' }));
-  const certificate = der(0x30, body, RSA_SHA256, der(3, [0], sign('sha256', body, privateKey)));
   const info = der(0x30, der(2, [1]), oid('1.2.3.4'), imprint.all, der(2, [7]),
     der(24, Buffer.from('20270101000000Z')), nonce.all);
   const attributes = [
@@ -84,10 +100,10 @@ function stamp(request) {
     der(0x30, oid('1.2.840.113549.1.9.4'),
       der(0x31, der(4, createHash('sha256').update(info).digest()))),
   ];
-  const signer = der(0x30, der(2, [1]), der(0x30, name, serial), SHA256,
+  const signer = der(0x30, der(2, [1]), der(0x30, nameOf('Test Service CA'), der(2, [9])), SHA256,
     der(0xa0, ...attributes), RSA, der(4, sign('sha256', der(0x31, ...attributes), privateKey)));
   const token = der(0x30, oid('1.2.840.113549.1.7.2'), der(0xa0, der(0x30, der(2, [3]),
-    der(0x31, SHA256), der(0x30, TST, der(0xa0, der(4, info))), der(0xa0, certificate),
+    der(0x31, SHA256), der(0x30, TST, der(0xa0, der(4, info))), der(0xa0, service.certificate),
     der(0x31, signer))));
   return new Uint8Array(der(0x30, der(0x30, der(2, [0])), token));
 }
@@ -161,6 +177,54 @@ test('answers can be files in DER or PEM form', async () => {
   assert.throws(() => prepareTimestamp(Module), /closed/);
 });
 
+test('data about the timestamp itself is stored behind it', async (t) => {
+  const original = fixture('signatures/store.pdf');
+  const Module = await open(original);
+  Module._nanopdf_keep_start();
+  const listed = longTermRequests(Module);
+  const seen = [];
+  let up = true;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    seen.push(url);
+    if (!up) throw new TypeError('Failed to fetch');
+    return new Response(/crl$/.test(url) ? service.crl : service.root);
+  });
+  const failed = new Map();
+  const none = () => {};
+  let pdf = await finishWithData(Module, stamp(prepareTimestamp(Module)), '', failed, none);
+  // What was listed before is not contacted without being asked to.
+  assert.deepEqual(seen, ['http://service.test/root.cer', 'http://service.test/root.crl']);
+  assert.deepEqual(longTermRequests(Module), listed);
+  const check = () => {
+    load(Module, pdf);
+    assert.deepEqual(pdf.subarray(0, original.length), original);
+    assert.equal(Module._nanopdf_keep_start(), 2);
+    const [signature, timestamp, ...more] = signatures(Module);
+    assert.deepEqual([signature.status, timestamp.status, timestamp.isTimestamp, more.length],
+      ['valid', 'valid', true, 0]);
+    return timestamp.coversWholeFile;
+  };
+  assert.equal(check(), false);
+  assert.deepEqual(longTermRequests(Module), listed); // found in the file
+
+  // Not reachable: the timestamp is there all the same, and the data can follow.
+  up = false;
+  load(Module, original);
+  Module._nanopdf_keep_start();
+  pdf = await finishWithData(Module, stamp(prepareTimestamp(Module)), '', failed, none);
+  assert.equal(saveWithoutTimestamp(Module), null);
+  assert.equal(longTermRequests(Module).length, listed.length + 1);
+  assert.equal(addAnswer(Module, new Uint8Array(service.root)), true);
+  assert.equal(addAnswer(Module, new Uint8Array(service.crl)), true);
+  const later = saveWithoutTimestamp(Module);
+  assert.equal(check(), true);
+  pdf = later;
+  assert.equal(check(), false);
+  // A new timestamp starts from the original again.
+  prepareTimestamp(Module);
+  assert.throws(() => finishTimestamp(Module, new Uint8Array([0])), /not a valid/);
+});
+
 test('a locked PDF stays locked and its signature valid', async () => {
   const locked = fixture('encryption/locked-signed-r6.pdf');
   const Module = await createModule();
@@ -173,7 +237,9 @@ test('a locked PDF stays locked and its signature valid', async () => {
   view(locked);
   assert.equal(Module._nanopdf_keep_start(), 1);
   assert.throws(() => prepareTimestamp(Module, 'wrong'), /cannot be added to/);
-  const pdf = finishTimestamp(Module, stamp(prepareTimestamp(Module, 'usr')));
+  finishTimestamp(Module, stamp(prepareTimestamp(Module, 'usr')));
+  assert.equal(addAnswer(Module, new Uint8Array(service.root)), true);
+  const pdf = saveWithoutTimestamp(Module, 'usr');
   assert.equal(mentionsEncryption(pdf), true);
   assert.deepEqual(pdf.subarray(0, locked.length), locked);
   view(pdf);
