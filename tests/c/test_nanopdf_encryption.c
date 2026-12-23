@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-pdfa.h"
+#include "npdf-shrink.h"
 #include "npdf-writer.h"
 #include "npdf.h"
 
@@ -169,6 +171,118 @@ static void check_password(const char *__null_terminated name,
   free(_Take(file.data));
 }
 
+/* The file with room to shrink: a long comment, then the last lines again. */
+static int read_padded(const char *__null_terminated name, buffer *out) {
+  buffer file = {0};
+  if (!read_fixture(name, &file) || !file.data || file.size < 64) {
+    free(_Take(file.data));
+    return 0;
+  }
+  size_t tail = file.size - 9;
+  while (tail && npdf_memcmp_bytes(file.data + tail, "startxref", 9) != 0) --tail;
+  size_t size = file.size + 4096 + (file.size - tail);
+  uint8_t *b = (uint8_t *)malloc(size);
+  if (b) {
+    npdf_memcpy_bytes(b, file.data, file.size);
+    npdf_memset_bytes(b + file.size, '%', 4095);
+    b[file.size + 4095] = '\n';
+    npdf_memcpy_bytes(b + file.size + 4096, file.data + tail, file.size - tail);
+  }
+  free(_Take(file.data));
+  if (!b) return 0;
+  free(_Take(out->data));
+  out->size = size;
+  out->data = b;
+  return 1;
+}
+
+/* A shrunk file that `password` opens, or not if `want` is 0. */
+static void check_opens(const char *__null_terminated name,
+                        const uint8_t *__counted_by(size) data, size_t size,
+                        const char *__null_terminated password, uint64_t want,
+                        uint32_t permissions) {
+  npdf_document_out opened = {0};
+  npdf_document_open_password(data, size, password, &opened);
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  CHECK(doc != NULL, name);
+  if (!doc) return;
+  CHECK(npdf_document_has_encryption(doc), name);
+  CHECK(npdf_document_is_encrypted(doc) == !want, name);
+  if (want) {
+    CHECK(page_hash(doc) == want && title_is_plain(doc) && metadata_is_plain(doc), name);
+    if (permissions) CHECK(npdf_document_permissions(doc) == permissions, name);
+  }
+  npdf_document_close(doc);
+}
+
+/* A smaller file stays encrypted, and opens with the same passwords only. */
+static void check_shrink(const char *__null_terminated name, const char *__null_terminated user,
+                         const char *__null_terminated owner, uint64_t want) {
+  buffer file = {0};
+  CHECK(read_padded(name, &file), name);
+  if (!file.data) return;
+  npdf_document_out before = {0};
+  npdf_document_open_password(npdf_bytes_view(file.data, file.size), file.size, user, &before);
+  uint32_t permissions = 0;
+  if (before.doc) {
+    npdf_document *_Owned _Nullable doc = _Take(before.doc);
+    if (doc) {
+      permissions = npdf_document_permissions(doc);
+      npdf_document_close(doc);
+    }
+  }
+  for (int round = 0; round < 4; ++round) {
+    npdf_shrink_options opt = {0};
+    opt.classic = round & 1;
+    npdf_shrink_report report = {0};
+    uint8_t *__single _Owned _Nullable out = NULL;
+    size_t size = 0;
+    int ok = 0;
+    if (round & 2)
+      ok = npdf_shrink_password(npdf_bytes_view(file.data, file.size), file.size, user, &opt, &out,
+                                &size, &report);
+    else
+      ok = npdf_shrink_password(npdf_bytes_view(file.data, file.size), file.size, owner, &opt,
+                                &out, &size, &report);
+    CHECK(ok && out && !report.unchanged && size < file.size, name);
+    if (out) {
+      const uint8_t *__bidi_indexable v = npdf_bytes_view(out, size);
+      check_opens(name, v, size, user, want, permissions);
+      check_opens(name, v, size, owner, want, 0);
+      if (user[0] && owner[0]) check_opens(name, v, size, "wrong", 0, 0);
+    }
+    free(_Take(out));
+  }
+  free(_Take(file.data));
+}
+
+/* Without the password there is a reason, and no result. */
+static void check_locked(const char *__null_terminated name) {
+  buffer file = {0};
+  CHECK(read_fixture(name, &file), name);
+  if (!file.data) return;
+  npdf_shrink_report report = {0};
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t size = 0;
+  CHECK(!npdf_shrink(npdf_bytes_view(file.data, file.size), file.size, NULL, &out, &size, &report),
+        name);
+  CHECK(!out, name);
+  __unsafe {
+    CHECK(report.error && strcmp(report.error, "the file needs a password") == 0, name);
+  }
+  free(_Take(out));
+
+  npdf_pdfa_report pdfa = {0};
+  CHECK(npdf_pdfa_check(npdf_bytes_view(file.data, file.size), file.size, 2, 'B', &pdfa), name);
+  CHECK(pdfa.locked && !pdfa.passed && pdfa.total == 1, name);
+  CHECK(npdf_pdfa_check_password(npdf_bytes_view(file.data, file.size), file.size, "usr", 2, 'B',
+                                 &pdfa),
+        name);
+  CHECK(!pdfa.locked && !pdfa.passed && pdfa.total > 1, name);
+  npdf_pdfa_report_destroy(&pdfa);
+  free(_Take(file.data));
+}
+
 int main(void) {
   uint64_t plain = 0;
   check_file("plain", 0, 1, &plain);
@@ -192,6 +306,20 @@ int main(void) {
   check_password("locked-r6", "usr", plain);
   check_password("accents-aes-128-r4", "caf\u00e9\u20ac", plain);
   check_password("accents-r6", "caf\u00e9\u20ac", plain);
+  static const char *const kOpen[] = {
+      "rc4-40-r2",        "rc4-128-r3",  "rc4-128-r4", "aes-128-r4",
+      "aes-128-r4-objstm", "aes-128-r4-clear-metadata", "aes-256-r5", "aes-256-r6",
+      "aes-256-r6-objstm", "aes-256-r6-clear-metadata"};
+  for (int i = 0; i < 10; ++i) check_shrink(kOpen[i], "", "own", plain);
+  check_shrink("owner-r6", "usr", "", plain);
+  static const char *const kLocked[] = {"locked-rc4-40-r2", "locked-rc4-128-r3",
+                                        "locked-aes-128-r4", "locked-aes-256-r5", "locked-r6"};
+  for (int i = 0; i < 5; ++i) {
+    check_shrink(kLocked[i], "usr", "own", plain);
+    check_locked(kLocked[i]);
+  }
+  check_shrink("accents-aes-128-r4", "caf\u00e9\u20ac", "own", plain);
+  check_shrink("accents-r6", "caf\u00e9\u20ac", "own", plain);
   if (failures) return 1;
   printf("encryption: OK\n");
   return 0;

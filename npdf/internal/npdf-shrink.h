@@ -40,13 +40,23 @@ typedef struct {
  * characters that nothing in the file shows, so text typed into the file later
  * may lack some; fonts for filling in forms stay whole.
  *
- * Refuses, with a reason in `report`, encrypted and signed files (a signature
- * would break) and files with an object that cannot be read. `options` and
+ * An encrypted file stays encrypted, with the same passwords and permissions.
+ *
+ * Refuses, with a reason in `report`, files that need a password, signed files (a
+ * signature would break) and files with an object that cannot be read. `options` and
  * `report` may be NULL. Returns 1 on success; the caller frees *out. */
 int npdf_shrink(const uint8_t *__counted_by(size) data, size_t size,
                 const npdf_shrink_options *_Nullable options,
                 uint8_t *_Owned _Nullable *out, size_t *out_size,
                 npdf_shrink_report *_Nullable report);
+
+/* The same for a file that needs a password (UTF-8): the user's or the owner's.
+ * Whether npdf_document_permissions() allows changes is for the caller to check. */
+int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t size,
+                         const char *__null_terminated password,
+                         const npdf_shrink_options *_Nullable options,
+                         uint8_t *_Owned _Nullable *out, size_t *out_size,
+                         npdf_shrink_report *_Nullable report);
 
 #ifdef __cplusplus
 }

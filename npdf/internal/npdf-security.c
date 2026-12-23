@@ -882,6 +882,21 @@ static int pkcs7_unpad_length(const uint8_t *__counted_by(len) data, size_t len)
   return (int)(len - pad);
 }
 
+/* The algorithm and key for an object. "" as `filter` uses /StmF. Returns 0 if
+ * its data is not encrypted. */
+static int object_cipher(const npdf_security *sec, uint32_t obj_num, uint16_t gen,
+                         const char *__null_terminated filter, npdf_enc_algorithm *algorithm,
+                         uint8_t key[32], size_t *key_len) {
+  if (!sec->authenticated || sec->file_key_len == 0) return 0;
+  char stm_f[sizeof(sec->dict.stm_f)];
+  npdf_memcpy_bytes(stm_f, sec->dict.stm_f, sizeof(stm_f));
+  *algorithm = filter[0] ? filter_algorithm(sec, filter) : filter_algorithm(sec, stm_f);
+  /* A 256-bit key only goes with AESV3, and the other way round. */
+  if ((*algorithm == NPDF_ENC_AES_256) != (sec->file_key_len == 32)) return 0;
+  return *algorithm != NPDF_ENC_NONE &&
+         compute_object_key(sec, *algorithm, obj_num, gen, key, key_len);
+}
+
 int npdf_security_decrypt_stream(const npdf_security *sec,
                                  const uint8_t *__counted_by(size) data,
                                  size_t size, uint32_t obj_num, uint16_t gen,
@@ -899,34 +914,13 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
     npdf_memcpy_bytes(result, data, size);
   }
 
-  if (!sec->authenticated || sec->file_key_len == 0) {
-    *out = _Take(result);
-    *out_size = size;
-    return 1;
-  }
-
-  char stm_f[sizeof(sec->dict.stm_f)];
-  npdf_memcpy_bytes(stm_f, sec->dict.stm_f, sizeof(stm_f));
-  npdf_enc_algorithm effective = crypt_filter_name[0]
-                                     ? filter_algorithm(sec, crypt_filter_name)
-                                     : filter_algorithm(sec, stm_f);
-  /* A 256-bit key only goes with AESV3, and the other way round. */
-  if ((effective == NPDF_ENC_AES_256) != (sec->file_key_len == 32))
-    effective = NPDF_ENC_NONE;
-
-  if (effective == NPDF_ENC_NONE) {
-    *out = _Take(result);
-    *out_size = size;
-    return 1;
-  }
-
+  npdf_enc_algorithm effective = NPDF_ENC_NONE;
   uint8_t obj_key[32];
   size_t obj_key_len = 0;
-  if (effective == NPDF_ENC_AES_256) {
-    npdf_memcpy_bytes(obj_key, sec->file_key, 32);
-    obj_key_len = 32;
-  } else {
-    compute_object_key(sec, effective, obj_num, gen, obj_key, &obj_key_len);
+  if (!object_cipher(sec, obj_num, gen, crypt_filter_name, &effective, obj_key, &obj_key_len)) {
+    *out = _Take(result);
+    *out_size = size;
+    return 1;
   }
 
   if (effective == NPDF_ENC_RC4_40 || effective == NPDF_ENC_RC4_128) {
@@ -975,18 +969,117 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
   return 1;
 }
 
-static int decrypt_string(const npdf_security *sec, npdf_value *v,
+int npdf_security_encrypt(const npdf_security *sec, const uint8_t *__counted_by(size) data,
+                          size_t size, uint32_t obj_num, uint16_t gen,
+                          const char *__null_terminated crypt_filter_name, uint64_t serial,
+                          uint8_t *_Owned _Nullable *out, size_t *out_size) {
+  { uint8_t *_Owned _Nullable _prev = _Take(*out); free(_prev); }
+  *out_size = 0;
+  npdf_enc_algorithm algorithm = NPDF_ENC_NONE;
+  uint8_t key[32];
+  size_t key_len = 0;
+  int encrypted =
+      object_cipher(sec, obj_num, gen, crypt_filter_name, &algorithm, key, &key_len);
+  int aes = encrypted && (algorithm == NPDF_ENC_AES_128 || algorithm == NPDF_ENC_AES_256);
+  /* AES: the initialization vector, then the data with 1 to 16 bytes added */
+  size_t padded = 0;
+  if (!npdf_size_add(size, 16 - size % 16, &padded) || padded > SIZE_MAX - 16) return 0;
+  size_t total = aes ? padded + 16 : size;
+  uint8_t *_Owned _Nullable result = (uint8_t *)malloc(total ? total : 1);
+  if (!result) return 0;
+  if (!aes) {
+    if (size) npdf_memcpy_bytes(result, data, size);
+    if (encrypted) {
+      npdf_sec_rc4 rc4;
+      npdf_rc4_init(&rc4, key, key_len);
+      npdf_rc4_crypt(&rc4, result, size);
+    }
+    *out = _Take(result);
+    *out_size = total;
+    return 1;
+  }
+  uint8_t *plain = (uint8_t *)malloc(padded);
+  if (!plain) {
+    free(result);
+    return 0;
+  }
+  if (size) npdf_memcpy_bytes(plain, data, size);
+  npdf_memset_bytes(plain + size, (int)(padded - size), padded - size);
+  /* The vector must differ between any two pieces of data and give nothing
+   * away: a digest over the file key, the place and the data. */
+  uint8_t seed[32 + 32 + 4 + 2 + 8] = {0};
+  uint8_t digest[NC_SHA256_LEN];
+  npdf_memcpy_bytes(seed, sec->file_key, sec->file_key_len);
+  npdf_sha256(plain, padded, digest);
+  npdf_memcpy_bytes(seed + 32, digest, 32);
+  for (int i = 0; i < 4; ++i) seed[64 + i] = (uint8_t)(obj_num >> (8 * i));
+  for (int i = 0; i < 2; ++i) seed[68 + i] = (uint8_t)(gen >> (8 * i));
+  for (int i = 0; i < 8; ++i) seed[70 + i] = (uint8_t)(serial >> (8 * i));
+  npdf_sha256(seed, sizeof(seed), digest);
+  npdf_memcpy_bytes(result, digest, 16);
+  int ok = npdf_aes_cbc_encrypt(key, key_len, digest, plain, padded, result + 16) == 0;
+  free(plain);
+  if (!ok) {
+    free(result);
+    return 0;
+  }
+  *out = _Take(result);
+  *out_size = total;
+  return 1;
+}
+
+int npdf_security_stream_filter(const npdf_security *sec, const npdf_value *dict,
+                                char name[32]) {
+  name[0] = '\0';
+  if (!sec->authenticated || sec->file_key_len == 0) return 0;
+  const npdf_value *type = npdf_value_dict_get_const(dict, "Type");
+  const char *__null_terminated type_name = "";
+  if (type && type->kind == NPDF_VALUE_NAME) {
+    const char *_Nullable __null_terminated t = npdf_value_name(type);
+    if (t) type_name = t;
+  }
+  if (strcmp(type_name, "XRef") == 0) return 0;
+  /* /EncryptMetadata false leaves the XMP stream readable. */
+  if (!sec->dict.encrypt_metadata && strcmp(type_name, "Metadata") == 0) return 0;
+
+  const npdf_value *filter = npdf_value_dict_get_const(dict, "Filter");
+  const npdf_value *parms = npdf_value_dict_get_const(dict, "DecodeParms");
+  if (!filter) return 1;
+  int array = filter->kind == NPDF_VALUE_ARRAY;
+  size_t n = array ? npdf_value_array_length(filter) : 1;
+  for (size_t i = 0; i < n; ++i) {
+    const npdf_value *f = array ? npdf_value_array_get_const(filter, i) : filter;
+    const char *_Nullable __null_terminated fn =
+        f && f->kind == NPDF_VALUE_NAME ? npdf_value_name(f) : NULL;
+    if (!fn || strcmp(fn, "Crypt") != 0) continue;
+    const npdf_value *p = parms;
+    if (p && p->kind == NPDF_VALUE_ARRAY)
+      p = i < npdf_value_array_length(p) ? npdf_value_array_get_const(p, i) : NULL;
+    const npdf_value *v =
+        p && p->kind == NPDF_VALUE_DICT ? npdf_value_dict_get_const(p, "Name") : NULL;
+    const char *_Nullable __null_terminated cf =
+        v && v->kind == NPDF_VALUE_NAME ? npdf_value_name(v) : NULL;
+    snprintf(name, 32, "%s", cf ? cf : "Identity");
+    return cf && !npdf_security_filter_is_identity(sec, cf);
+  }
+  return 1;
+}
+
+static int crypt_string(const npdf_security *sec, npdf_value *v,
                           uint32_t obj_num, uint16_t gen,
-                          const char *__null_terminated _Noescape filter) {
+                          const char *__null_terminated _Noescape filter,
+                          uint64_t *_Nullable serial) {
   size_t size = npdf_value_string_size(v);
   const uint8_t *data = npdf_value_string_data(v);
+  /* An empty string may stay one. */
   if (!data || !size || filter_algorithm(sec, filter) == NPDF_ENC_NONE)
     return 1;
   uint8_t *__single _Owned _Nullable plain = NULL;
   size_t plain_size = 0;
-  int ok = npdf_security_decrypt_stream(sec, npdf_bytes_view(data, size), size,
-                                        obj_num, gen, filter, &plain,
-                                        &plain_size);
+  int ok = serial ? npdf_security_encrypt(sec, npdf_bytes_view(data, size), size, obj_num, gen,
+                                          filter, ++*serial, &plain, &plain_size)
+                  : npdf_security_decrypt_stream(sec, npdf_bytes_view(data, size), size,
+                                                 obj_num, gen, filter, &plain, &plain_size);
   if (plain) {
     ok = ok && npdf_value_set_string(v, npdf_bytes_view(plain, plain_size),
                                      plain_size);
@@ -997,29 +1090,29 @@ static int decrypt_string(const npdf_security *sec, npdf_value *v,
   return ok;
 }
 
-int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
-                                  uint32_t obj_num, uint16_t gen, int depth) {
+/* Decrypts, or encrypts if `serial` is given. */
+static int crypt_strings(const npdf_security *sec, npdf_value *v, uint32_t obj_num,
+                         uint16_t gen, int depth, uint64_t *_Nullable serial) {
   if (!sec->authenticated || sec->file_key_len == 0 || depth > 128) return 1;
   if (v->kind == NPDF_VALUE_STRING) {
-    if (sec->dict.version < 4) return decrypt_string(sec, v, obj_num, gen, "");
+    if (sec->dict.version < 4) return crypt_string(sec, v, obj_num, gen, "", serial);
     if (!sec->dict.str_f[0]) return 1; /* /StrF defaults to Identity */
     char str_f[sizeof(sec->dict.str_f)];
     npdf_memcpy_bytes(str_f, sec->dict.str_f, sizeof(str_f));
-    return decrypt_string(sec, v, obj_num, gen, str_f);
+    return crypt_string(sec, v, obj_num, gen, str_f, serial);
   }
   if (v->kind == NPDF_VALUE_ARRAY) {
     npdf_value *_Nullable __bidi_indexable items = v->array.items;
     if (!items) return 1;
     for (size_t i = 0; i < v->array.count; ++i)
-      if (!npdf_security_decrypt_strings(sec, &items[i], obj_num, gen,
-                                         depth + 1))
+      if (!crypt_strings(sec, &items[i], obj_num, gen, depth + 1, serial))
         return 0;
     return 1;
   }
   if (v->kind == NPDF_VALUE_STREAM) {
     npdf_value *_Nullable dict = npdf_value_stream_dict(v);
     return !dict ||
-           npdf_security_decrypt_strings(sec, dict, obj_num, gen, depth + 1);
+           crypt_strings(sec, dict, obj_num, gen, depth + 1, serial);
   }
   if (v->kind != NPDF_VALUE_DICT) return 1;
   /* A signature's /Contents is stored as is. */
@@ -1034,9 +1127,19 @@ int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
       }
       if (contents) continue;
     }
-    if (!npdf_security_decrypt_strings(sec, &entries[i].value, obj_num, gen,
-                                       depth + 1))
+    if (!crypt_strings(sec, &entries[i].value, obj_num, gen, depth + 1, serial))
       return 0;
   }
   return 1;
+}
+
+int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
+                                  uint32_t obj_num, uint16_t gen, int depth) {
+  return crypt_strings(sec, v, obj_num, gen, depth, NULL);
+}
+
+int npdf_security_encrypt_strings(const npdf_security *sec, npdf_value *v,
+                                  uint32_t obj_num, uint16_t gen) {
+  uint64_t serial = 0;
+  return crypt_strings(sec, v, obj_num, gen, 0, &serial);
 }

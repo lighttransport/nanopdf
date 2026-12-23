@@ -69,6 +69,7 @@ When a crash, leak or timeout is found:
 | Reproducer | Bug | Fix |
 | --- | --- | --- |
 | `document/regress-imap-iter-hang-{1,2}.pdf` | xref repair: `while (npdf_imap_first(...))` re-started the iteration every pass, so the catalog search and the object-count loop never terminated (more than 2 minutes on a 1.6 KB file) | proper `first`/`++slot`/`next` iteration (`npdf-document.c`) |
+| `document/seed-encrypted-*.pdf` | Safe-C build only: listing the images of a page stopped the program at any image with a palette, whose pointer counted as one byte | `npdf-image.c` gives the palette its size |
 | `document/regress-cff-dict-loop.pdf` | a byte without a meaning in the Top DICT of a CFF font was read forever; an exponent could also ask for billions of steps | `npdf_cff_parse` stops at such a byte and limits exponents |
 | `document/regress-sfnt-{table,glyph}-bounds.pdf` | stb_truetype follows table offsets and glyph data without checking them, so a damaged embedded font read past its buffer | `npdf_sfnt_prepare` before loading, `npdf_sfnt_glyph_ok` before drawing (`npdf-sfnt.c`) |
 | `sfnt/regress-off-curve-last-contour` | stb_truetype reads the point after a contour that starts off-curve, also when it is the glyph's last point | such glyphs are not drawn |

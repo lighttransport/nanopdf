@@ -77,6 +77,9 @@ typedef struct {
 int npdf_security_init(npdf_security *sec, npdf_document *doc,
                        const char *__null_terminated password);
 
+/* The encryption state of a document, for as long as that is open. */
+const npdf_security *npdf_document_security(const npdf_document *doc);
+
 /* Decrypt a stream's bytes for obj_num/gen with the given crypt filter name
  * ("" uses /StmF). Allocates *out (free() it). Returns 1
  * on success, 0 on failure (caller should use the raw bytes). */
@@ -92,6 +95,20 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
  * `depth` starts at 0. Returns 0 when out of memory. */
 int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,
                                   uint32_t obj_num, uint16_t gen, int depth);
+
+/* The reverse: encrypt data that object obj_num/gen will hold, so that the file's
+ * passwords keep working. `serial` tells several pieces in one object apart. */
+int npdf_security_encrypt(const npdf_security *sec, const uint8_t *__counted_by(size) data,
+                          size_t size, uint32_t obj_num, uint16_t gen,
+                          const char *__null_terminated crypt_filter_name, uint64_t serial,
+                          uint8_t *_Owned _Nullable *out, size_t *out_size);
+int npdf_security_encrypt_strings(const npdf_security *sec, npdf_value *v,
+                                  uint32_t obj_num, uint16_t gen);
+
+/* Whether the data of a stream with this dictionary is encrypted, and the crypt
+ * filter it names, or "". */
+int npdf_security_stream_filter(const npdf_security *sec, const npdf_value *dict,
+                                char name[32]);
 
 /* Whether a given named crypt filter uses the Identity algorithm. */
 int npdf_security_filter_is_identity(const npdf_security *sec,

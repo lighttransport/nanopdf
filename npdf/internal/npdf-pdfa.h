@@ -59,6 +59,8 @@ typedef struct {
   char claimed_conformance;
   /* No issue was found. This is not a certificate: see npdf_pdfa_check. */
   int passed;
+  /* The file needs a password, so all it says is that it is encrypted. */
+  int locked;
   size_t issue_cap;
   npdf_pdfa_issue *_Nullable _Owned __counted_by_or_null(issue_cap) issues;
   size_t issue_count;
@@ -70,11 +72,16 @@ typedef struct {
  * if the file cannot be opened or the level does not exist. `out` must be
  * zeroed; destroy it afterwards.
  *
- * Not checked: whether glyph widths and characters agree with the embedded
- * fonts, details of the file syntax such as spacing, value types in the XMP, the contents of embedded files, and most of the
- * requirements on the structure tree. */
+ * Not checked: whether glyph widths and characters agree with the embedded fonts,
+ * details of the file syntax such as spacing, value types in the XMP, the contents
+ * of embedded files, and most of the requirements on the structure tree. */
 int npdf_pdfa_check(const uint8_t *__counted_by(size) data, size_t size, int part,
                     char conformance, npdf_pdfa_report *out);
+/* The same for a file that needs a password (UTF-8). PDF/A forbids encryption, so
+ * it cannot pass, but the report shows what else is wrong. */
+int npdf_pdfa_check_password(const uint8_t *__counted_by(size) data, size_t size,
+                             const char *__null_terminated password, int part,
+                             char conformance, npdf_pdfa_report *out);
 void npdf_pdfa_report_destroy(npdf_pdfa_report *_Empties report);
 
 /* One sentence on what a rule asks for. */
