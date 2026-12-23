@@ -598,6 +598,11 @@ export function describeTrust(result) {
     ? `Certificates judged on the day of signing or of a timestamp, ${result.judgedAt}`
     : 'Certificates judged as of today: no trusted timestamp shows when it was signed');
   if (result.timestampError) parts.push(`Timestamp not used: ${result.timestampError}`);
-  parts.push('Not checked: whether a certificate was revoked');
+  if (result.revocation === 'none') {
+    parts.push('Not revoked at that time, according to the data in the file');
+    if (result.revocationNote) parts.push(`Note: ${result.revocationNote}`);
+  } else if (result.trusted) {
+    parts.push(`Not known whether a certificate was revoked: ${result.revocationNote}`);
+  }
   return parts;
 }

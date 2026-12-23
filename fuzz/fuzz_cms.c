@@ -2,7 +2,8 @@
  * fuzz_cms.c - libFuzzer harness for checking signatures: the input is the CMS
  * signature of a small file. Its certificates are not signed, so with a good
  * signature (seeds good-*) changes in them also reach the check for trust, where the
- * input doubles as the list of trusted certificates.
+ * signer's certificate is the trusted one (in good-authority it issued itself), and the
+ * input doubles as revocation data.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -28,8 +29,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     file[total - 2] = file[total - 1] = 'b';
     const size_t range[4] = {0, 2, total - 2, 2};
     npdf_signature_verify(file, total, range, check);
-    npdf_signature_check_trust(file, total, range, NULL, 0, data, size, INT64_C(1900000000),
-                               trust);
+    npdf_signature_check_trust(file, total, range, NULL, 0, check->certificate,
+                               check->certificate_size, data, size, INT64_C(1900000000), trust);
   }
   free(file);
   free(check);

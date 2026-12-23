@@ -159,18 +159,21 @@ __unsafe static void run_trust(nc_cms_trust_info *info,
                                const uint8_t *__counted_by(a_size) a, size_t a_size,
                                const uint8_t *__counted_by(b_size) b, size_t b_size,
                                const uint8_t *__counted_by(roots_size) roots, size_t roots_size,
-                               int64_t at) {
-  nc_cms_check_trust(info, cms, cms_size, a, a_size, b, b_size, roots, roots_size, at);
+                               const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                               size_t evidence_size, int64_t at) {
+  nc_cms_check_trust(info, cms, cms_size, a, a_size, b, b_size, roots, roots_size, evidence,
+                     evidence_size, at);
 }
 
 static int trust_at(const uint8_t *__counted_by(size) pdf, size_t size, const size_t range[4],
-                    const uint8_t *__counted_by(roots_size) roots, size_t roots_size, int64_t at,
-                    nc_cms_trust_info *info) {
+                    const uint8_t *__counted_by(roots_size) roots, size_t roots_size,
+                    const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                    size_t evidence_size, int64_t at, nc_cms_trust_info *info) {
   cms_blob cms = {0};
   *info = (nc_cms_trust_info){0};
   if (load_signature(pdf, size, range, &cms) == LOAD_OK && cms.data)
     run_trust(info, cms.data, cms.size, pdf, range[1], pdf + range[2], range[3], roots,
-              roots_size, at);
+              roots_size, evidence, evidence_size, at);
   free(_Take(cms.data));
   return info->trusted;
 }
@@ -182,7 +185,10 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
                                const size_t byte_range[4],
                                const npdf_signature_range *_Nullable __counted_by(count) all,
                                size_t count, const uint8_t *__counted_by(roots_size) roots,
-                               size_t roots_size, int64_t now, npdf_signature_trust *result) {
+                               size_t roots_size,
+                               const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                               size_t evidence_size, int64_t now,
+                               npdf_signature_trust *result) {
   *result = (npdf_signature_trust){0};
   result->time = now;
   npdf_signature_check *check = (npdf_signature_check *)malloc(sizeof(*check));
@@ -196,6 +202,7 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
   /* What a timestamp for the document covers existed at its time, earlier timestamps
    * included: those need only have been good then. */
   nc_cms_trust_info info = {0};
+  char unknown[192] = {0}; /* about a timestamp that counts */
   int64_t at = now;
   size_t covered = size; /* everything before existed at `at` */
   size_t last = (size_t)-1;
@@ -215,7 +222,10 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
     if (npdf_signature_verify(pdf, size, range, check) != NPDF_SIGNATURE_VALID ||
         !check->is_timestamp)
       continue;
-    if (trust_at(pdf, size, range, roots, roots_size, at, &info) && info.proven_time > 0) {
+    if (trust_at(pdf, size, range, roots, roots_size, evidence, evidence_size, at, &info) &&
+        info.proven_time > 0) {
+      if (info.revocation == NC_REVOCATION_UNKNOWN && !unknown[0])
+        copy_name(unknown, info.revocation_note, sizeof(unknown));
       at = info.proven_time;
       covered = range[1];
       result->proven = 1;
@@ -225,13 +235,20 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
   }
   free(check);
 
-  trust_at(pdf, size, byte_range, roots, roots_size, at, &info);
+  trust_at(pdf, size, byte_range, roots, roots_size, evidence, evidence_size, at, &info);
   result->checked = info.checked;
   result->trusted = info.trusted;
   result->time = info.proven_time > 0 ? info.proven_time : at;
   if (info.proven_time > 0) result->proven = 1;
   copy_name(result->root, info.root_cn, sizeof(result->root));
   copy_name(result->reason, info.reason, sizeof(result->reason));
+  if (info.revocation == NC_REVOCATION_REVOKED)
+    result->revocation = NPDF_REVOCATION_REVOKED;
+  else if (info.revocation == NC_REVOCATION_GOOD && !unknown[0])
+    result->revocation = NPDF_REVOCATION_NONE;
+  copy_name(result->revocation_note, info.revocation_note, sizeof(result->revocation_note));
+  if (info.revocation == NC_REVOCATION_GOOD && unknown[0])
+    copy_name(result->revocation_note, unknown, sizeof(result->revocation_note));
   if (result->proven)
     result->timestamp_reason[0] = 0;
   else if (info.timestamp_reason[0])

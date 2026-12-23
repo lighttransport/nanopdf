@@ -155,7 +155,7 @@ endfunction()
 # that the core carries no public-key code.
 npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
   ncrypto/src/nc_pkcs12.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
-  ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c
+  ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
   ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
 target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
 add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c
@@ -289,8 +289,17 @@ else()
     file(GLOB _npdf_fuzz_fdf_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/fdf/*)
     file(GLOB _npdf_fuzz_xmp_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/xmp/*)
     file(GLOB _npdf_fuzz_cms_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/cms/*)
-    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export cms)
+    file(GLOB _npdf_fuzz_revocation_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/revocation/*)
+    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export cms revocation)
+      if(harness STREQUAL "revocation" AND NPDF_IS_SAFE_C)
+        continue() # plain C, which is the same in both builds
+      endif()
       add_executable(npdf_fuzz_replay_${harness} fuzz/fuzz_${harness}.c fuzz/replay_main.c)
+      if(harness STREQUAL "revocation")
+        target_link_libraries(npdf_fuzz_replay_revocation PRIVATE npdf-sign-crypto)
+        target_include_directories(npdf_fuzz_replay_revocation PRIVATE
+          ${PROJECT_SOURCE_DIR}/ncrypto/include)
+      endif()
       if(harness STREQUAL "cms")
         target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c-sign)
       endif()
@@ -310,6 +319,8 @@ else()
         set(_seeds ${_npdf_fuzz_xmp_seeds})
       elseif(harness STREQUAL "cms")
         set(_seeds ${_npdf_fuzz_cms_seeds})
+      elseif(harness STREQUAL "revocation")
+        set(_seeds ${_npdf_fuzz_revocation_seeds})
       else()
         set(_seeds ${_npdf_fuzz_pdf_seeds})
       endif()
@@ -365,11 +376,18 @@ if(NANOPDF_BUILD_FUZZERS)
   # Checking signatures, with the public-key code of nanopdf-c-sign.
   add_executable(npdf_fuzz_cms fuzz/fuzz_cms.c npdf/internal/npdf-sign-verify.c
     ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
-    ncrypto/src/nc_x509.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+    ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
   target_include_directories(npdf_fuzz_cms PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
     ${PROJECT_SOURCE_DIR}/ncrypto/include)
   target_compile_options(npdf_fuzz_cms PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_options(npdf_fuzz_cms PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+  add_executable(npdf_fuzz_revocation fuzz/fuzz_revocation.c
+    ncrypto/src/nc_revocation.c ncrypto/src/nc_x509.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c
+    ncrypto/src/nc_bigint.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_hash.c
+    ncrypto/src/nc_aes.c)
+  target_include_directories(npdf_fuzz_revocation PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include)
+  target_compile_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+  target_link_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_libraries(npdf_fuzz_cms PRIVATE nanopdf-c-fuzz)
-  add_dependencies(npdf-fuzzers npdf_fuzz_cms)
+  add_dependencies(npdf-fuzzers npdf_fuzz_cms npdf_fuzz_revocation)
 endif()

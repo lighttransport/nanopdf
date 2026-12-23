@@ -2,16 +2,18 @@
 """Write tests/fixtures/signatures/*.pdf: small PDFs signed by OpenSSL in
 different ways, and forgeries. Needs the openssl program; keys are thrown away.
 
-Usage: gen-signature-fixtures.py [output directory [kinds|trust|fuzz]]
+Usage: gen-signature-fixtures.py [output directory [kinds|trust|revocation|fuzz]]
 
 "trust" are the files about when certificates were valid, with a root of their own
-(trust-root.pem); "kinds" the rest; "fuzz" is a seed for fuzz_cms. Each run makes new keys.
+(trust-root.pem); "revocation" those about revoked certificates (revocation-root.pem);
+"kinds" the rest; "fuzz" is a seed for fuzz_cms. Each run makes new keys.
 """
 import hashlib
 import os
 import subprocess
 import sys
 import tempfile
+import zlib
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", "tests", "fixtures", "signatures"))
@@ -73,6 +75,7 @@ def main(which):
         write("ext.cnf", b"[req]\ndistinguished_name=dn\n[dn]\n"
               b"[ca]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
               b"[leaf]\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\n"
+              b"[responder]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=OCSPSigning\n"
               b"[tsa]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=critical,timeStamping\n"
               b"[ts]\nserial=serial\ncrypto_device=builtin\nsigner_digest=sha256\n"
               b"default_policy=1.2.3.4\ndigests=sha256,sha384\ness_cert_id_alg=sha256\n")
@@ -81,15 +84,15 @@ def main(which):
         run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
             "-subj", "/CN=Test Root", "-config", "ext.cnf", "-extensions", "ca", *days)
         if which != "fuzz":
-            root = "test-root.pem" if which == "kinds" else "trust-root.pem"
+            root = {"kinds": "test"}.get(which, which) + "-root.pem"
             write(os.path.join(out, root), open("ca.pem", "rb").read())
 
-        def certificate(name, title, *key, section="leaf", valid=days):
+        def certificate(name, title, *key, section="leaf", valid=days, issuer="ca"):
             run("genpkey", *key, "-out", name + ".key")
             run("req", "-new", "-key", name + ".key", "-subj", "/CN=" + title,
                 "-config", "ext.cnf", "-out", name + ".csr")
-            run("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                "-CAcreateserial", "-extfile", "ext.cnf", "-extensions", section,
+            run("x509", "-req", "-in", name + ".csr", "-CA", issuer + ".pem", "-CAkey", issuer + ".key",
+                "-set_serial", "0x5A" + os.urandom(8).hex(), "-extfile", "ext.cnf", "-extensions", section,
                 "-out", name + ".pem", *valid)
 
         rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
@@ -116,10 +119,21 @@ def main(which):
             write(os.path.join(out, "good-p256"), sign(b"aabb", "p256", "sha256"))
             cms = sign(b"aabb", "rsa", "sha256", "-certfile", "ca.pem")
             write(os.path.join(out, "good-timestamped"), add_timestamp(cms, token(cms[-128:])))
+            write("crl.cnf", b"[ca]\ndefault_ca=d\n[d]\ndatabase=index\ndefault_md=sha256\n")
+            write("index", b"")
+            run("ca", "-gencrl", "-config", "crl.cnf", "-cert", "ca.pem", "-keyfile", "ca.key",
+                "-crldays", "3650", "-out", "crl.pem")
+            crl = run("crl", "-in", "crl.pem", "-outform", "DER")
+            write(os.path.join(out, "good-authority"),
+                  add_lists(sign(b"aabb", "ca", "sha256"), crl))
             return
         if which == "trust":
             certificate("tsa", "Test Timestamps", *rsa, section="tsa")
             trust_files(certificate, sign, token, run, out)
+            return
+        if which == "revocation":
+            certificate("tsa", "Test Timestamps", *rsa, section="tsa")
+            revocation_files(certificate, sign, token, run, out)
             return
         certificate("rsa", "RSA Signer", *rsa)
         certificate("p256", "P-256 Signer", *ec, "ec_paramgen_curve:P-256")
@@ -235,6 +249,137 @@ def trust_files(certificate, sign, token, run, out):
          add_document_timestamp(signed("later timestamp", "short", None), token))
 
 
+def revocation_files(certificate, sign, token, run, out):
+    """Signed files, and revocation data apart from them (*.der)."""
+    rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    certificate("short", "Short Signer", *rsa, valid=until(2030))
+    certificate("responder", "Test Responder", *rsa, section="responder", valid=until(2040))
+    certificate("middle", "Test Authority", *rsa, section="ca", valid=until(2040))
+    certificate("below", "Signer Below", *rsa, valid=until(2030), issuer="middle")
+    # Another authority with the name of the root.
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "fake.key", "-out", "fake.pem",
+        "-subj", "/CN=Test Root", "-config", "ext.cnf", "-extensions", "ca", "-days", "36500")
+    write("crl.cnf", b"[ca]\ndefault_ca=d\n[d]\ndatabase=index\ndefault_md=sha256\n"
+          b"[plain]\nauthorityKeyIdentifier=keyid\n"
+          b"[part]\nissuingDistributionPoint=critical,@point\n"
+          b"[point]\nfullname=URI:http://example.test/part.crl\n"
+          b"[users]\nissuingDistributionPoint=critical,@only\n[only]\nonlyuser=TRUE\n"
+          b"[cas]\nissuingDistributionPoint=critical,@onlyca\n[onlyca]\nonlyCA=TRUE\n")
+
+    def index(revoked):
+        """revoked: {certificate: (when, reason)}"""
+        lines = ""
+        for name in ("short", "tsa", "middle", "below"):
+            serial = run("x509", "-in", name + ".pem", "-noout", "-serial").decode().split("=")[1]
+            state = "R\t400101000000Z\t%s,%s" % revoked[name] if name in revoked else \
+                "V\t400101000000Z\t"
+            lines += "%s\t%s\tunknown\t/CN=%s\n" % (state, serial.strip(), name)
+        write("index", lines.encode())
+        write("index.attr", b"unique_subject = no\n")
+
+    def crl(revoked, made=2028, until=2035, issuer="ca", part="plain"):
+        index(revoked)
+        run("ca", "-gencrl", "-config", "crl.cnf", "-cert", issuer + ".pem", "-keyfile",
+            issuer + ".key", "-crlexts", part, "-crl_lastupdate", "%d0101000000Z" % made,
+            "-crl_nextupdate", "%d0101000000Z" % until, "-out", "crl.pem")
+        return run("crl", "-in", "crl.pem", "-outform", "DER")
+
+    def ocsp(revoked, signer="responder", *options):
+        index(revoked)
+        run("ocsp", "-issuer", "ca.pem", *options, "-cert", "short.pem", "-reqout", "request",
+            "-no_nonce")
+        run("ocsp", "-index", "index", "-CA", "ca.pem", "-rsigner", signer + ".pem", "-rkey",
+            signer + ".key", "-reqin", "request", "-respout", "response", "-ndays", "3650")
+        return open("response", "rb").read()
+
+    late = {"short": ("270601000000Z", "keyCompromise")}
+    early = {"short": ("260201000000Z", "superseded")}
+    good, revoked = crl({}), crl(late)
+    for name, data in {
+            "crl-good": good, "crl-revoked": revoked, "crl-revoked-early": crl(early),
+            "crl-ended": crl({}, 2026, 2027), "crl-forged": crl(late, issuer="fake"),
+            "crl-timestamps": crl({"tsa": ("270601000000Z", "unspecified")}),
+            "crl-part": crl({}, part="part"), "crl-part-revoked": crl(late, part="part"),
+            "crl-users": crl({}, part="users"), "crl-authorities": crl({}, part="cas"),
+            "ocsp-good": ocsp({}), "ocsp-revoked": ocsp(early),
+            "ocsp-sha256": ocsp({}, "ca", "-sha256"),
+            "ocsp-wrong-signer": ocsp(early, "tsa")}.items():
+        write(os.path.join(out, name + ".der"), data)
+
+    def save(name, data):
+        write(os.path.join(out, name + ".pdf"), data)
+
+    def signed(text, change=lambda cms: cms, who="short", stamp=False):
+        file, first, second = pdf(text, capacity=5000)
+        cms = change(sign(file[:first] + file[second:], who, "sha256"))
+        if stamp:
+            cms = add_timestamp(cms, token(cms[-256:]))
+        return embed(file, first, second, cms)
+
+    def resign(data):
+        write("attributes", data)
+        return run("dgst", "-sha256", "-sign", "short.key", "attributes")
+
+    save("revocation-no-timestamp", signed("no timestamp"))
+    save("revocation-timestamp", signed("timestamp", stamp=True))
+    save("revocation-list-inside", signed("list inside", lambda cms: add_lists(cms, revoked)))
+    save("revocation-adobe", signed("Adobe", lambda cms: add_adobe(cms, ocsp(early), resign)))
+    # The certificate between the signer's and the root is only in the DSS.
+    between = run("x509", "-in", "middle.pem", "-outform", "DER")
+    below = signed("DSS", who="below", stamp=True)
+    lists = crl({}, issuer="middle")
+    save("revocation-dss", add_dss(below, [between], [ocsp({})], [good, lists]))
+    save("revocation-dss-revoked", add_dss(below, [between], [], [
+        crl({"middle": ("260201000000Z", "CACompromise")}), lists]))
+
+
+def add_lists(cms, crl):
+    info = split(split(cms)[0][1])
+    signed = split(split(info[1][1])[0][1])
+    signed.insert(4, (0xA1, crl))
+    info[1] = (0xA0, tlv(0x30, join(signed)))
+    return tlv(0x30, join(info))
+
+
+def add_adobe(cms, ocsp, sign):
+    """Adobe's attribute with revocation data, which is signed as well."""
+    info = split(split(cms)[0][1])
+    signed = split(split(info[1][1])[0][1])
+    signer = split(split(signed[-1][1])[0][1])
+    at = [tag for tag, _ in signer].index(0xA0)
+    oid = bytes.fromhex("06092a864886f72f010108")
+    value = tlv(0x30, tlv(0xA1, tlv(0x30, ocsp)))
+    items = [tlv(t, b) for t, b in split(signer[at][1])] + [tlv(0x30, oid + tlv(0x31, value))]
+    attributes = b"".join(sorted(items))
+    signer[at] = (0xA0, attributes)
+    signer[-1] = (0x04, sign(tlv(0x31, attributes)))
+    signed[-1] = (0x31, tlv(0x30, join(signer)))
+    info[1] = (0xA0, tlv(0x30, join(signed)))
+    return tlv(0x30, join(info))
+
+
+def add_dss(data, certificates, responses, lists):
+    """Append an update with a Document Security Store."""
+    previous = int(data[data.rindex(b"startxref") + 9:].split()[0])
+    out, offsets, refs = data, [], []
+    for group in (certificates, responses, lists):
+        refs.append(b"")
+        for item in group:
+            packed = zlib.compress(item, 9)
+            refs[-1] += b"%d 0 R " % (7 + len(offsets))
+            offsets.append(len(out))
+            out += b"%d 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n%s\nendstream\n" \
+                b"endobj\n" % (6 + len(offsets), len(packed), packed)
+    root = len(out)
+    out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /SigFlags 3 >>" \
+        b" /DSS << /Certs [%s] /OCSPs [%s] /CRLs [%s] >> >>\nendobj\n" % tuple(refs)
+    xref = len(out)
+    out += b"xref\n1 1\n%010d 00000 n \n7 %d\n" % (root, len(offsets))
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    return out + b"trailer << /Size %d /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        7 + len(offsets), previous, xref)
+
+
 def add_document_timestamp(data, token, capacity=2600):
     """Append an update with a timestamp for everything before it."""
     previous = int(data[data.rindex(b"startxref") + 9:].split()[0])
@@ -306,5 +451,5 @@ def add_timestamp(cms, token):
 
 
 if __name__ == "__main__":
-    for part in sys.argv[2:] or ["kinds", "trust"]:
+    for part in sys.argv[2:] or ["kinds", "trust", "revocation"]:
         main(part)

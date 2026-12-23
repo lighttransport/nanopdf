@@ -146,6 +146,24 @@ test('certificates are judged at the time of signing if that is proven', async (
   assert.equal(trust('trust-renewed', 2036).trusted, true);
 });
 
+test('revoked certificates are found with the data in the file', async () => {
+  const Module = await start();
+  const trust = (name) => {
+    assert.ok(load(Module, fixture(`signatures/${name}.pdf`)) > 0);
+    return withWasmBytes(Module, fixture('signatures/revocation-root.pem'), (ptr, size) =>
+      JSON.parse(readWasmString(Module, Module._nanopdf_verify_trust(0, ptr, size))));
+  };
+  const good = trust('revocation-dss');
+  assert.deepEqual([good.trusted, good.revocation], [true, 'none']);
+  assert.match(describeTrust(good).join(), /Not revoked at that time/);
+  const revoked = trust('revocation-dss-revoked');
+  assert.deepEqual([revoked.trusted, revoked.revocation], [false, 'revoked']);
+  assert.match(describeTrust(revoked).join(), /^NOT trusted.*Test Authority was revoked on 2026/);
+  const unknown = trust('revocation-no-timestamp');
+  assert.deepEqual([unknown.trusted, unknown.revocation], [true, 'unknown']);
+  assert.match(describeTrust(unknown).join(), /Not known whether.*Short Signer/);
+});
+
 test('PDFs that open without a password are left as they are', async () => {
   const Module = await start();
   assert.equal(mentionsEncryption(fixture('encryption/plain.pdf')), false);

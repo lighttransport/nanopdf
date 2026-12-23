@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-dss.h"
 #include "npdf-sign-verify.h"
 
 static _Thread_local int failures = 0;
@@ -15,6 +16,9 @@ static _Thread_local int failures = 0;
 #define UNKNOWN NPDF_SIGNATURE_UNKNOWN
 #define CHANGED "the content was changed after signing"
 #define OTHER_KEY "not signed with the key of the signer's certificate"
+
+#define EXPIRED "certificate expired or not yet valid"
+#define NO_CHAIN "unable to build chain to a trusted root"
 
 typedef struct {
   uint8_t *_Owned _Nullable __counted_by(size) data;
@@ -152,7 +156,7 @@ static void check_trust(const char *__null_terminated name, const char *__null_t
     find_range(d, file.size, first);
     npdf_signature_trust got;
     int result = npdf_signature_check_trust(d, file.size, first, all, with_all ? count : 0,
-                                            roots.data, roots.size, year(now), &got);
+                                            roots.data, roots.size, NULL, 0, year(now), &got);
     if (result != trusted || got.trusted != trusted || got.proven != proven || !got.checked ||
         strcmp(got.reason, reason) != 0 || strcmp(got.timestamp_reason, timestamp_reason) != 0 ||
         (trusted && strcmp(got.root, "Test Root") != 0) ||
@@ -166,6 +170,105 @@ static void check_trust(const char *__null_terminated name, const char *__null_t
   }
   free(_Take(file.data));
   free(_Take(roots.data));
+}
+
+/* Trust in the first signature of signatures/<name>.pdf in year `now`, with
+ * signatures/<evidence>.der, or if that is empty, the DSS of the file. */
+static void check_revoked(const char *__null_terminated name,
+                          const char *__null_terminated evidence, int now, int trusted,
+                          npdf_revocation revocation, const char *__null_terminated text) {
+  file_blob file = {0}, roots = {0}, extra = {0};
+  npdf_validation_data stored = {0};
+  char path[128];
+  snprintf(path, sizeof(path), "signatures/%s.pdf", name);
+  int ok = read_file(path, &file) && read_file("signatures/revocation-root.pem", &roots);
+  if (evidence[0]) {
+    snprintf(path, sizeof(path), "signatures/%s.der", evidence);
+    ok = read_file(path, &extra) && ok;
+  } else if (file.data) {
+    npdf_document_out opened = {0};
+    npdf_document_open(file.data, file.size, &opened);
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    if (doc) {
+      npdf_document_validation_data(doc, &stored);
+      npdf_document_close(doc);
+    }
+  }
+  if (ok && file.data && roots.data) {
+    size_t range[4] = {0, 0, 0, 0};
+    find_range(file.data, file.size, range);
+    npdf_signature_trust got;
+    int result;
+    if (evidence[0])
+      result = npdf_signature_check_trust(file.data, file.size, range, NULL, 0, roots.data,
+                                          roots.size, extra.data, extra.size, year(now), &got);
+    else
+      result = npdf_signature_check_trust(file.data, file.size, range, NULL, 0, roots.data,
+                                          roots.size, stored.data, stored.size, year(now), &got);
+    const int same = result ? strcmp(got.revocation_note, text) == 0
+                            : strcmp(got.reason, text) == 0;
+    if (result != trusted || got.revocation != revocation || !same) {
+      printf("%s with %s in %d: %d %d \"%s\" \"%s\"; timestamp \"%s\"\n", name, evidence, now,
+             result, (int)got.revocation, got.reason, got.revocation_note, got.timestamp_reason);
+      failures++;
+    }
+  } else {
+    printf("%s, %s: cannot be read\n", name, evidence);
+    failures++;
+  }
+  free(_Take(stored.data));
+  free(_Take(extra.data));
+  free(_Take(roots.data));
+  free(_Take(file.data));
+}
+
+#define NONE NPDF_REVOCATION_NONE
+#define NOT_KNOWN NPDF_REVOCATION_UNKNOWN
+#define REVOKED NPDF_REVOCATION_REVOKED
+#define ABOUT_SIGNER "no current information about the certificate of Short Signer"
+#define IN_2027 "revoked on 2027-06-01 (its key was compromised)"
+#define EARLY "the certificate of Short Signer was revoked on 2026-02-01 (it was replaced)"
+
+static void check_revocations(void) {
+  static const char kPlain[] = "revocation-no-timestamp", kStamped[] = "revocation-timestamp";
+  /* Judged as of now. */
+  check_revoked(kPlain, "crl-good", 2029, 1, NONE, "");
+  check_revoked(kPlain, "crl-revoked", 2029, 0, REVOKED,
+                "the certificate of Short Signer was " IN_2027);
+  check_revoked(kPlain, "crl-revoked", 2027, 1, NONE,
+                "the certificate of Short Signer was revoked later, on 2027-06-01"
+                " (its key was compromised)");
+  check_revoked(kPlain, "crl-ended", 2029, 1, NOT_KNOWN, ABOUT_SIGNER);
+  /* Signed by another authority, or for other certificates. */
+  check_revoked(kPlain, "crl-forged", 2029, 1, NOT_KNOWN, ABOUT_SIGNER);
+  check_revoked(kPlain, "crl-part", 2029, 1, NOT_KNOWN, ABOUT_SIGNER);
+  check_revoked(kPlain, "crl-part-revoked", 2029, 0, REVOKED,
+                "the certificate of Short Signer was " IN_2027);
+  check_revoked(kPlain, "crl-users", 2029, 1, NONE, "");
+  check_revoked(kPlain, "crl-authorities", 2029, 1, NOT_KNOWN, ABOUT_SIGNER);
+  check_revoked(kPlain, "ocsp-good", 2029, 1, NONE, "");
+  check_revoked(kPlain, "ocsp-sha256", 2029, 1, NONE, "");
+  check_revoked(kPlain, "ocsp-revoked", 2029, 0, REVOKED, EARLY);
+  check_revoked(kPlain, "ocsp-wrong-signer", 2029, 1, NOT_KNOWN, ABOUT_SIGNER);
+  /* Signed before it was revoked, if a timestamp proves that. */
+  check_revoked(kStamped, "crl-good", 2029, 1, NONE, "");
+  check_revoked(kStamped, "crl-revoked", 2029, 1, NONE,
+                "the certificate of Short Signer was revoked later, on 2027-06-01"
+                " (its key was compromised)");
+  check_revoked(kStamped, "crl-revoked-early", 2029, 0, REVOKED, EARLY);
+  check_revoked(kStamped, "crl-timestamps", 2029, 1, NONE, "");
+  check_revoked(kStamped, "crl-timestamps", 2031, 0, NOT_KNOWN, EXPIRED);
+  check_revoked(kStamped, "ocsp-good", 2029, 1, NOT_KNOWN,
+                "no current information about the certificate of Test Timestamps");
+  /* In the signature and in the file. */
+  check_revoked("revocation-list-inside", "", 2029, 0, REVOKED,
+                "the certificate of Short Signer was " IN_2027);
+  check_revoked("revocation-adobe", "", 2029, 0, REVOKED, EARLY);
+  check_revoked("revocation-dss", "", 2029, 1, NONE, "");
+  check_revoked("revocation-dss", "crl-good", 2029, 0, NOT_KNOWN, NO_CHAIN);
+  check_revoked("revocation-dss-revoked", "", 2029, 0, REVOKED,
+                "the certificate of Test Authority was revoked on 2026-02-01"
+                " (its issuer was compromised)");
 }
 
 int main(void) {
@@ -196,8 +299,6 @@ int main(void) {
   check_file(got, "signatures/unsupported-no-certificate", UNKNOWN, "", "", "SHA-256", "", "the signer's certificate is not included");
   free(got);
 
-#define EXPIRED "certificate expired or not yet valid"
-#define NO_CHAIN "unable to build chain to a trusted root"
   check_trust("trust-no-timestamp", "trust-root", 2029, 1, 1, 0, "", "");
   check_trust("trust-no-timestamp", "trust-root", 2031, 1, 0, 0, EXPIRED, "");
   check_trust("trust-timestamp", "trust-root", 2029, 1, 1, 1, "", "");
@@ -223,6 +324,8 @@ int main(void) {
   check_trust("trust-later-timestamp", "test-root", 2029, 1, 0, 0, NO_CHAIN, NO_CHAIN);
   /* Someone else's trusted certificate next to one's own. */
   check_trust("impostor", "test-root", 2029, 1, 0, 0, NO_CHAIN, "");
+
+  check_revocations();
   if (failures) return 1;
   printf("signature checks: OK\n");
   return 0;
