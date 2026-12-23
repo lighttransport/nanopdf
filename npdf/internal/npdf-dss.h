@@ -6,6 +6,7 @@
 #define NPDF_DSS_H_
 
 #include "npdf-document.h"
+#include "npdf-writer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,19 @@ typedef struct {
  * one after the other, for npdf_signature_check_trust. `out` must be zeroed; free its
  * data. Returns how many there are. Nothing about them has been checked. */
 size_t npdf_document_validation_data(npdf_document *doc, npdf_validation_data *out);
+
+/* Append one certificate, OCSP response or revocation list (DER, not PEM), for example a
+ * downloaded one. Returns 0 if it is something else, such as an OCSP response that only
+ * reports an error, or out of memory. Its signature is not checked. */
+int npdf_validation_data_add(npdf_validation_data *to, const uint8_t *__counted_by(size) der,
+                             size_t size);
+
+/* Store validation data in the /DSS of the loaded document, next to what is there; what
+ * it has already is left out. Call npdf_writer_write_incremental then: signatures stay
+ * valid, as the update comes after what they cover. `added`, if given, receives the number
+ * of new entries. Returns 1 on success, also if there is nothing new. */
+int npdf_writer_add_validation_data(npdf_writer *w, const uint8_t *__counted_by(size) data,
+                                    size_t size, size_t *_Nullable added);
 
 #ifdef __cplusplus
 }

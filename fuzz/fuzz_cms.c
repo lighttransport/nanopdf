@@ -31,6 +31,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     npdf_signature_verify(file, total, range, check);
     npdf_signature_check_trust(file, total, range, NULL, 0, check->certificate,
                                check->certificate_size, data, size, INT64_C(1900000000), trust);
+    npdf_signature_fetch fetches[4];
+    npdf_signature_fetches(file, total, range, NULL, 0, check->certificate,
+                           check->certificate_size, data, size, INT64_C(1900000000), fetches, 4);
   }
   free(file);
   free(check);

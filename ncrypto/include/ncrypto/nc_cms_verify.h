@@ -83,6 +83,30 @@ int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t 
                        const uint8_t* roots, size_t roots_len,
                        const uint8_t* evidence, size_t evidence_len, int64_t at);
 
+/* Something to download for checking a signature later. */
+typedef enum {
+  NC_FETCH_CERTIFICATE = 0, /* GET: the certificate of an issuer */
+  NC_FETCH_CRL,             /* GET */
+  NC_FETCH_OCSP             /* POST @body as application/ocsp-request */
+} nc_fetch_kind;
+
+typedef struct {
+  nc_fetch_kind kind;
+  char url[512]; /* http or https, printable ASCII without spaces */
+  uint8_t body[256];
+  size_t body_len;
+} nc_cms_fetch;
+
+/* What is missing in the signature and in @evidence to know whether the certificates of a
+ * good signature were revoked at @at, and that of its timestamp at @now. A missing issuer
+ * comes first: call again with its certificate added to @evidence. OCSP and CRL are both
+ * listed; one of them will do. Returns how many are written to @out. */
+size_t nc_cms_list_fetches(const uint8_t* cms_der, size_t cms_len, const uint8_t* a,
+                           size_t a_len, const uint8_t* b, size_t b_len,
+                           const uint8_t* roots, size_t roots_len, const uint8_t* evidence,
+                           size_t evidence_len, int64_t at, int64_t now, nc_cms_fetch* out,
+                           size_t max);
+
 #ifdef __cplusplus
 }
 #endif

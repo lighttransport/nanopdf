@@ -1108,3 +1108,176 @@ int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t 
   nc_trust_store_free(&store);
   return trust->trusted;
 }
+
+/* ---- what to download ------------------------------------------------------ */
+
+static const uint8_t kOidOcspAccess[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01};
+static const uint8_t kOidIssuerAccess[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02};
+
+typedef struct {
+  nc_cms_fetch* out;
+  size_t count, max;
+} fetch_list;
+
+static void add_fetch(fetch_list* l, nc_fetch_kind kind, span url, const uint8_t* body,
+                      size_t body_len) {
+  nc_cms_fetch* f;
+  size_t i;
+  if (l->count == l->max || url.n >= sizeof(f->url) || body_len > sizeof(f->body)) return;
+  if (!(url.n > 7 && memcmp(url.p, "http://", 7) == 0) &&
+      !(url.n > 8 && memcmp(url.p, "https://", 8) == 0))
+    return;
+  for (i = 0; i < url.n; ++i)
+    if (url.p[i] <= ' ' || url.p[i] > '~') return;
+  for (i = 0; i < l->count; ++i) {
+    f = &l->out[i];
+    if (f->kind == kind && strlen(f->url) == url.n && memcmp(f->url, url.p, url.n) == 0 &&
+        f->body_len == body_len && (!body_len || memcmp(f->body, body, body_len) == 0))
+      return;
+  }
+  f = &l->out[l->count++];
+  memset(f, 0, sizeof(*f));
+  f->kind = kind;
+  memcpy(f->url, url.p, url.n);
+  if (body_len) memcpy(f->body, body, body_len);
+  f->body_len = body_len;
+}
+
+/* The addresses for one method of the authorityInfoAccess. */
+static void add_access(fetch_list* l, const nc_x509_cert* c, const uint8_t* method,
+                       size_t method_len, nc_fetch_kind kind, const uint8_t* body,
+                       size_t body_len) {
+  span all = {c->info_access, c->info_access_len}, list, x, id, url;
+  nc_der_reader r;
+  if (!all.n) return;
+  r = enter(all);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &list)) return;
+  r = enter(list);
+  while (next_is(&r, NC_ASN1_SEQUENCE, &x)) {
+    nc_der_reader e = enter(x);
+    if (next_is(&e, NC_ASN1_OID, &id) && id.n == method_len &&
+        memcmp(id.p, method, method_len) == 0 && next_is(&e, 0x86, &url))
+      add_fetch(l, kind, url, body, body_len);
+  }
+}
+
+static void add_crl_points(fetch_list* l, const nc_x509_cert* c) {
+  span all = {c->crl_points, c->crl_points_len}, list, x, name, full, url;
+  nc_der_reader r;
+  if (!all.n) return;
+  r = enter(all);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &list)) return;
+  r = enter(list);
+  while (next_is(&r, NC_ASN1_SEQUENCE, &x)) {
+    nc_der_reader e = enter(x);
+    if (!next_is(&e, 0xA0, &name)) continue;
+    e = enter(name);
+    if (!next_is(&e, 0xA0, &full)) continue;
+    e = enter(full);
+    while (e.p < e.end) {
+      if (next_is(&e, 0x86, &url)) {
+        add_fetch(l, NC_FETCH_CRL, url, NULL, 0);
+      } else {
+        nc_der_read(&e, NULL, NULL);
+        if (!e.ok) break;
+      }
+    }
+  }
+}
+
+static int is_issuer(const nc_x509_cert* issuer, const nc_x509_cert* of) {
+  return issuer->is_ca && issuer->subject_len == of->issuer_len &&
+         memcmp(issuer->subject, of->issuer, of->issuer_len) == 0 &&
+         nc_x509_verify_signature(of, issuer);
+}
+
+static void fetches_for_chain(fetch_list* l, judge* j, const cms_parts* parts, int64_t at) {
+  const uint8_t* ders[MAX_CHAIN];
+  size_t lens[MAX_CHAIN];
+  nc_x509_cert cur, next;
+  int depth, i, n = chain_of(parts, j->evidence, ders, lens);
+  if (!n || nc_x509_parse(&cur, ders[0], lens[0]) != 0) return;
+  for (depth = 0; depth < MAX_CHAIN; ++depth) {
+    const nc_x509_cert* issuer = NULL;
+    nc_revocation_info info;
+    int trusted = 0;
+    if (cur.subject_len == cur.issuer_len &&
+        memcmp(cur.subject, cur.issuer, cur.subject_len) == 0)
+      return; /* a root: nobody else can revoke it */
+    for (i = 0; i < j->roots->count && !issuer; ++i)
+      if (is_issuer(&j->roots->roots[i], &cur)) issuer = &j->roots->roots[i];
+    trusted = issuer != NULL;
+    for (i = 0; i < n && !issuer; ++i)
+      if (nc_x509_parse(&next, ders[i], lens[i]) == 0 && is_issuer(&next, &cur)) issuer = &next;
+    if (!issuer) {
+      add_access(l, &cur, kOidIssuerAccess, sizeof(kOidIssuerAccess), NC_FETCH_CERTIFICATE,
+                 NULL, 0);
+      return;
+    }
+    if (nc_check_revocation(&cur, issuer, j->evidence.p, j->evidence.n, at, &j->budget,
+                            &info) == NC_REVOCATION_UNKNOWN) {
+      uint8_t request[256];
+      size_t len = nc_ocsp_request(&cur, issuer, request, sizeof(request));
+      if (len) add_access(l, &cur, kOidOcspAccess, sizeof(kOidOcspAccess), NC_FETCH_OCSP,
+                          request, len);
+      add_crl_points(l, &cur);
+    }
+    if (trusted) return;
+    cur = next;
+  }
+}
+
+size_t nc_cms_list_fetches(const uint8_t* cms_der, size_t cms_len, const uint8_t* a,
+                           size_t a_len, const uint8_t* b, size_t b_len,
+                           const uint8_t* roots, size_t roots_len, const uint8_t* evidence,
+                           size_t evidence_len, int64_t at, int64_t now, nc_cms_fetch* out,
+                           size_t max) {
+  static const span none = {NULL, 0};
+  nc_cms_verify_info* info = (nc_cms_verify_info*)calloc(1, sizeof(*info));
+  nc_cms_verify_info* token = (nc_cms_verify_info*)calloc(1, sizeof(*token));
+  nc_trust_store store;
+  cms_parts parts, token_parts;
+  span first, second, cms;
+  const uint8_t* p = cms_der;
+  nc_buf der, known;
+  fetch_list list;
+  judge j;
+  int changed = 0;
+  list.out = out;
+  list.count = 0;
+  list.max = max;
+  first.p = a;
+  first.n = a_len;
+  second.p = b;
+  second.n = b_len;
+  memset(&store, 0, sizeof(store));
+  if (roots_len) nc_trust_store_parse(&store, roots, roots_len);
+  nc_buf_init(&known);
+  nc_buf_init(&der);
+  if (info && token && cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
+    cms.p = der.data;
+    cms.n = der.len;
+    verify_der(info, cms, first, second, NULL, 0, NULL, &parts, 0);
+    if (info->signature_valid && info->digest_valid) {
+      if (evidence_len) nc_buf_put(&known, evidence, evidence_len);
+      collect_evidence(&parts, &known);
+      if (!info->is_timestamp && parts.token.n) {
+        verify_der(token, parts.token, parts.signature, none, NULL, 0, NULL, &token_parts, 1);
+        if (token->signature_valid && token->digest_valid) collect_evidence(&token_parts, &known);
+      }
+      j.roots = &store;
+      j.evidence = none;
+      j.budget = 40;
+      if (!known.err) set_evidence(&j, &known);
+      fetches_for_chain(&list, &j, &parts, info->is_timestamp ? now : at);
+      if (token->signature_valid && token->digest_valid)
+        fetches_for_chain(&list, &j, &token_parts, now);
+    }
+  }
+  nc_buf_free(&known);
+  nc_buf_free(&der);
+  free(info);
+  free(token);
+  nc_trust_store_free(&store);
+  return list.count;
+}

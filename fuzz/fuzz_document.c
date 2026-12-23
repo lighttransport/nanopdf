@@ -81,6 +81,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   npdf_document_validation_data(doc, &validation);
   free(_Take(validation.data));
 
+  /* Store the head of a revocation list next to that. */
+  static const uint8_t kList[] = {0x30, 8, 0x30, 6, 0x30, 0, 0x30, 0, 0x17, 0};
+  npdf_writer *_Owned _Nullable store = npdf_writer_create();
+  if (store) {
+    if (load_for(3u, store, data, size) &&
+        npdf_writer_add_validation_data(store, kList, sizeof(kList), NULL)) {
+      uint8_t *__single _Owned _Nullable stored = NULL;
+      size_t stored_size = 0;
+      npdf_writer_write_incremental(store, &stored, &stored_size);
+      free(_Take(stored));
+    }
+    npdf_writer_destroy(store);
+  }
+
   uint32_t attachments = npdf_document_attachment_count(doc);
   if (attachments > 8u) attachments = 8u;
   for (uint32_t i = 0; i < attachments; i++) {

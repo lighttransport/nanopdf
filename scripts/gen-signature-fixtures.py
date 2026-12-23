@@ -2,10 +2,11 @@
 """Write tests/fixtures/signatures/*.pdf: small PDFs signed by OpenSSL in
 different ways, and forgeries. Needs the openssl program; keys are thrown away.
 
-Usage: gen-signature-fixtures.py [output directory [kinds|trust|revocation|fuzz]]
+Usage: gen-signature-fixtures.py [output directory [kinds|trust|revocation|store|fuzz]]
 
 "trust" are the files about when certificates were valid, with a root of their own
 (trust-root.pem); "revocation" those about revoked certificates (revocation-root.pem);
+"store" is for collecting revocation data (store-root.pem);
 "kinds" the rest; "fuzz" is a seed for fuzz_cms. Each run makes new keys.
 """
 import hashlib
@@ -68,6 +69,8 @@ def write(path, data):
 
 
 def main(which):
+    if which not in ("kinds", "trust", "revocation", "store", "fuzz"):
+        sys.exit("unknown files: " + which)
     os.makedirs(OUT, exist_ok=True)
     out = os.path.abspath(OUT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +78,15 @@ def main(which):
         write("ext.cnf", b"[req]\ndistinguished_name=dn\n[dn]\n"
               b"[ca]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
               b"[leaf]\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\n"
+              b"[store_ca]\nbasicConstraints=critical,CA:TRUE\n"
+              b"crlDistributionPoints=URI:http://ca.test/root.crl\n"
+              b"[store_leaf]\nbasicConstraints=CA:FALSE\n"
+              b"crlDistributionPoints=URI:http://ca.test/middle.crl\n"
+              b"authorityInfoAccess=OCSP;URI:http://ca.test/ocsp,"
+              b"caIssuers;URI:http://ca.test/middle.cer\n"
+              b"[store_tsa]\nbasicConstraints=CA:FALSE\n"
+              b"extendedKeyUsage=critical,timeStamping\n"
+              b"crlDistributionPoints=URI:http://ca.test/root.crl\n"
               b"[responder]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=OCSPSigning\n"
               b"[tsa]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=critical,timeStamping\n"
               b"[ts]\nserial=serial\ncrypto_device=builtin\nsigner_digest=sha256\n"
@@ -130,6 +142,10 @@ def main(which):
         if which == "trust":
             certificate("tsa", "Test Timestamps", *rsa, section="tsa")
             trust_files(certificate, sign, token, run, out)
+            return
+        if which == "store":
+            certificate("tsa", "Test Timestamps", *rsa, section="store_tsa")
+            store_files(certificate, sign, token, run, out)
             return
         if which == "revocation":
             certificate("tsa", "Test Timestamps", *rsa, section="tsa")
@@ -249,16 +265,7 @@ def trust_files(certificate, sign, token, run, out):
          add_document_timestamp(signed("later timestamp", "short", None), token))
 
 
-def revocation_files(certificate, sign, token, run, out):
-    """Signed files, and revocation data apart from them (*.der)."""
-    rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
-    certificate("short", "Short Signer", *rsa, valid=until(2030))
-    certificate("responder", "Test Responder", *rsa, section="responder", valid=until(2040))
-    certificate("middle", "Test Authority", *rsa, section="ca", valid=until(2040))
-    certificate("below", "Signer Below", *rsa, valid=until(2030), issuer="middle")
-    # Another authority with the name of the root.
-    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "fake.key", "-out", "fake.pem",
-        "-subj", "/CN=Test Root", "-config", "ext.cnf", "-extensions", "ca", "-days", "36500")
+def revocation_tools(run):
     write("crl.cnf", b"[ca]\ndefault_ca=d\n[d]\ndatabase=index\ndefault_md=sha256\n"
           b"[plain]\nauthorityKeyIdentifier=keyid\n"
           b"[part]\nissuingDistributionPoint=critical,@point\n"
@@ -269,7 +276,9 @@ def revocation_files(certificate, sign, token, run, out):
     def index(revoked):
         """revoked: {certificate: (when, reason)}"""
         lines = ""
-        for name in ("short", "tsa", "middle", "below"):
+        for name in ("short", "tsa", "middle", "below", "stored"):
+            if not os.path.exists(name + ".pem"):
+                continue
             serial = run("x509", "-in", name + ".pem", "-noout", "-serial").decode().split("=")[1]
             state = "R\t400101000000Z\t%s,%s" % revoked[name] if name in revoked else \
                 "V\t400101000000Z\t"
@@ -284,14 +293,46 @@ def revocation_files(certificate, sign, token, run, out):
             "-crl_nextupdate", "%d0101000000Z" % until, "-out", "crl.pem")
         return run("crl", "-in", "crl.pem", "-outform", "DER")
 
-    def ocsp(revoked, signer="responder", *options):
+    def ocsp(revoked, signer="responder", *options, issuer="ca", about="short"):
         index(revoked)
-        run("ocsp", "-issuer", "ca.pem", *options, "-cert", "short.pem", "-reqout", "request",
+        run("ocsp", "-issuer", issuer + ".pem", *options, "-cert", about + ".pem", "-reqout", "request",
             "-no_nonce")
-        run("ocsp", "-index", "index", "-CA", "ca.pem", "-rsigner", signer + ".pem", "-rkey",
+        run("ocsp", "-index", "index", "-CA", issuer + ".pem", "-rsigner", signer + ".pem", "-rkey",
             signer + ".key", "-reqin", "request", "-respout", "response", "-ndays", "3650")
         return open("response", "rb").read()
 
+    return crl, ocsp
+
+
+def store_files(certificate, sign, token, run, out):
+    """A signed file whose certificates say where to ask about them, and the answers."""
+    rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    crl, ocsp = revocation_tools(run)
+    certificate("middle", "Test Authority", *rsa, section="store_ca", valid=until(2040))
+    certificate("stored", "Stored Signer", *rsa, section="store_leaf", valid=until(2030),
+                issuer="middle")
+    for name, data in {
+            "middle-certificate": run("x509", "-in", "middle.pem", "-outform", "DER"),
+            "root-crl": crl({}), "middle-crl": crl({}, issuer="middle"),
+            "middle-ocsp": ocsp({}, "middle", issuer="middle", about="stored")}.items():
+        write(os.path.join(out, "store-" + name + ".der"), data)
+    file, first, second = pdf("to store", capacity=5000)
+    cms = sign(file[:first] + file[second:], "stored", "sha256")
+    write(os.path.join(out, "store.pdf"),
+          embed(file, first, second, add_timestamp(cms, token(cms[-256:]))))
+
+
+def revocation_files(certificate, sign, token, run, out):
+    """Signed files, and revocation data apart from them (*.der)."""
+    rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    certificate("short", "Short Signer", *rsa, valid=until(2030))
+    certificate("responder", "Test Responder", *rsa, section="responder", valid=until(2040))
+    certificate("middle", "Test Authority", *rsa, section="ca", valid=until(2040))
+    certificate("below", "Signer Below", *rsa, valid=until(2030), issuer="middle")
+    # Another authority with the name of the root.
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "fake.key", "-out", "fake.pem",
+        "-subj", "/CN=Test Root", "-config", "ext.cnf", "-extensions", "ca", "-days", "36500")
+    crl, ocsp = revocation_tools(run)
     late = {"short": ("270601000000Z", "keyCompromise")}
     early = {"short": ("260201000000Z", "superseded")}
     good, revoked = crl({}), crl(late)
@@ -451,5 +492,5 @@ def add_timestamp(cms, token):
 
 
 if __name__ == "__main__":
-    for part in sys.argv[2:] or ["kinds", "trust", "revocation"]:
+    for part in sys.argv[2:] or ["kinds", "trust", "revocation", "store"]:
         main(part)
