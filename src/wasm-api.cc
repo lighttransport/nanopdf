@@ -20,6 +20,7 @@
 
 #include "nanopdf.hh"
 #include "npdf.h"
+#include "internal/npdf-dss.h"
 #include "internal/npdf-layers.h"
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
@@ -4400,17 +4401,28 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
   std::vector<npdf_signature_range> all;
   for (const auto& other : g_pdf->catalog.signature_fields)
     if (other.byte_range.size() == 4) all.push_back(signed_range(other));
+  // Revocation data that was stored for later. It is signed, so a decrypted copy will do.
+  npdf_validation_data stored = {};
+  if (g_c11_pdf) npdf_document_validation_data(g_c11_pdf, &stored);
   auto trust = std::make_unique<npdf_signature_trust>();
   npdf_signature_check_trust(g_signed_data ? g_signed_data : g_pdf_data,
                              g_signed_data ? g_signed_size : g_pdf_size,
                              signed_range(sig).byte_range, all.data(), all.size(), ca_pem, ca_len,
+                             stored.data, stored.size,
                              static_cast<int64_t>(std::time(nullptr)), trust.get());
+  std::free(stored.data);
   const std::time_t when = static_cast<std::time_t>(trust->time);
   char date[16] = "";
   if (const std::tm* utc = std::gmtime(&when)) std::strftime(date, sizeof(date), "%Y-%m-%d", utc);
   json += ",\"trustChecked\":" + std::string(trust->checked ? "true" : "false");
   json += ",\"trusted\":" + std::string(trust->trusted ? "true" : "false");
   json += ",\"timeProven\":" + std::string(trust->proven ? "true" : "false");
+  json += ",\"revocation\":\"" +
+          std::string(trust->revocation == NPDF_REVOCATION_NONE      ? "none"
+                      : trust->revocation == NPDF_REVOCATION_REVOKED ? "revoked"
+                                                                     : "unknown") + "\"";
+  if (trust->revocation_note[0])
+    json += ",\"revocationNote\":\"" + json_escape(trust->revocation_note) + "\"";
   json += ",\"judgedAt\":\"" + std::string(date) + "\"";
   if (trust->root[0]) json += ",\"rootCN\":\"" + json_escape(trust->root) + "\"";
   if (trust->reason[0]) json += ",\"error\":\"" + json_escape(trust->reason) + "\"";

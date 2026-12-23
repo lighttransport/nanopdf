@@ -62,6 +62,12 @@ typedef struct {
   size_t byte_range[4];
 } npdf_signature_range;
 
+typedef enum {
+  NPDF_REVOCATION_UNKNOWN = 0, /* nothing current about a certificate that counts */
+  NPDF_REVOCATION_NONE,        /* none had been revoked at `time` */
+  NPDF_REVOCATION_REVOKED,     /* so it is not trusted, see `reason` */
+} npdf_revocation;
+
 typedef struct {
   int checked; /* the signature is valid and there are certificates to compare with */
   int trusted;
@@ -70,6 +76,9 @@ typedef struct {
   char root[256];             /* the trusted certificate it leads to */
   char reason[192];           /* why it is not trusted */
   char timestamp_reason[192]; /* why a timestamp does not prove the time */
+  npdf_revocation revocation; /* about the signer's certificates and, if they prove the
+                               * time, those of timestamps */
+  char revocation_note[192];  /* what is not known, or was revoked after `time` */
 } npdf_signature_trust;
 
 /* Does the signer's certificate lead to one of `roots` (PEM text, or a single
@@ -79,13 +88,21 @@ typedef struct {
  * must be trusted by `roots` as well.
  *
  * `all` are the /ByteRanges of all signatures and timestamps in the document, in any
- * order; without them, only a timestamp in the signature itself counts. Revocation is
- * not checked. Returns result->trusted. */
+ * order; without them, only a timestamp in the signature itself counts.
+ *
+ * `evidence` are more certificates, revocation lists and OCSP responses, as
+ * npdf_document_validation_data (npdf-dss.h) finds them; they are used with those in the
+ * signature. Only what the issuer of a certificate signed counts. Nothing is fetched,
+ * and a certificate that nothing is known about can still be trusted: see
+ * result->revocation. Returns result->trusted. */
 int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t size,
                                const size_t byte_range[4],
                                const npdf_signature_range *_Nullable __counted_by(count) all,
                                size_t count, const uint8_t *__counted_by(roots_size) roots,
-                               size_t roots_size, int64_t now, npdf_signature_trust *result);
+                               size_t roots_size,
+                               const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                               size_t evidence_size, int64_t now,
+                               npdf_signature_trust *result);
 
 #ifdef __cplusplus
 }

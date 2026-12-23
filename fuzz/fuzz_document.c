@@ -17,6 +17,7 @@
 #include "npdf-document.h"
 #include "npdf-forms.h"
 #include "npdf-image.h"
+#include "npdf-dss.h"
 #include "npdf-layers.h"
 #include "npdf-sign.h"
 #include "npdf-structure.h"
@@ -75,6 +76,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     }
     npdf_resolved_object_destroy(&ro);
   }
+
+  npdf_validation_data validation = {0};
+  npdf_document_validation_data(doc, &validation);
+  free(_Take(validation.data));
 
   uint32_t attachments = npdf_document_attachment_count(doc);
   if (attachments > 8u) attachments = 8u;

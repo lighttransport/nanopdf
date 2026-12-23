@@ -48,6 +48,13 @@ int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_l
                   const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
                   uint8_t* cert, size_t cert_cap, size_t* cert_len);
 
+/* Whether certificates have been revoked. */
+typedef enum {
+  NC_REVOCATION_UNKNOWN = 0, /* nothing current about it */
+  NC_REVOCATION_GOOD,        /* not revoked at that time */
+  NC_REVOCATION_REVOKED
+} nc_revocation;
+
 typedef struct {
   int checked;      /* the signature is good and there are roots to compare with */
   int trusted;
@@ -56,6 +63,8 @@ typedef struct {
   char root_cn[256];   /* the trusted certificate */
   char reason[192];    /* why it is not trusted */
   char timestamp_reason[192]; /* why its timestamp proves nothing, if it has one */
+  nc_revocation revocation;  /* of its chain and that of a timestamp that counts */
+  char revocation_note[192]; /* what is not known, or was revoked later */
 } nc_cms_trust_info;
 
 /* Does the certificate of the signature, checked as by nc_cms_verify, lead to one
@@ -64,10 +73,15 @@ typedef struct {
  * own at @at, which is now or when the signature is known to have existed. Without a
  * trusted timestamp they must be valid at @at: the time that the signer claims is not
  * used. For an RFC 3161 token, the certificate must be meant for timestamps.
- * Revocation is not checked. Returns trust->trusted. */
+ *
+ * None may have been revoked at that time, according to the CRLs and OCSP responses in
+ * the signature and in @evidence (see nc_check_revocation, may be NULL), where missing
+ * certificates are looked for as well. That nothing is known does not make a certificate
+ * untrusted: see trust->revocation. Returns trust->trusted. */
 int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t cms_len,
                        const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
-                       const uint8_t* roots, size_t roots_len, int64_t at);
+                       const uint8_t* roots, size_t roots_len,
+                       const uint8_t* evidence, size_t evidence_len, int64_t at);
 
 #ifdef __cplusplus
 }

@@ -99,6 +99,9 @@ static const uint8_t kOidKeyId[] = {0x55, 0x1D, 0x0E};
 static const uint8_t kOidExtKeyUsage[] = {0x55, 0x1D, 0x25};
 static const uint8_t kOidTimeStamping[] = {0x2B, 0x06, 0x01, 0x05,
                                            0x05, 0x07, 0x03, 0x08};
+static const uint8_t kOidOcspSigning[] = {0x2B, 0x06, 0x01, 0x05,
+                                          0x05, 0x07, 0x03, 0x09};
+static const uint8_t kOidCrlPoints[] = {0x55, 0x1D, 0x1F};
 static const uint8_t kOidSan[] = {0x55, 0x1D, 0x11};
 static const uint8_t kOidBasicConstraints[] = {0x55, 0x1D, 0x13};
 
@@ -228,6 +231,8 @@ static void parse_spki(const uint8_t* b, const uint8_t* e, nc_x509_cert* c) {
   if (kb >= ke || *kb != 0x00) return;          /* unused-bits byte must be 0 */
   key = kb + 1;
   key_len = (size_t)(ke - (kb + 1));
+  c->key_bits = key;
+  c->key_bits_len = key_len;
   if (is_rsa) {
     nc_der_reader rsaw = der_enter(key, ke);
     const uint8_t *sb, *se;
@@ -291,9 +296,14 @@ static void parse_extensions(const uint8_t* b, const uint8_t* e,
       const uint8_t *kb, *ke;
       if (read_tl(&kr, &kb, &ke) != 0x30) continue;
       kr = der_enter(kb, ke);
-      while (kr.ok && kr.p < kr.end)
-        if (read_tl(&kr, &kb, &ke) == 0x06 && OIDEQ(kb, ke, kOidTimeStamping))
-          c->for_timestamps = 1;
+      while (kr.ok && kr.p < kr.end) {
+        if (read_tl(&kr, &kb, &ke) != 0x06) continue;
+        if (OIDEQ(kb, ke, kOidTimeStamping)) c->for_timestamps = 1;
+        if (OIDEQ(kb, ke, kOidOcspSigning)) c->for_ocsp = 1;
+      }
+    } else if (OIDEQ(ob, oe, kOidCrlPoints)) {
+      c->crl_points = vb;
+      c->crl_points_len = (size_t)(ve - vb);
     } else if (OIDEQ(ob, oe, kOidKeyId)) {
       nc_der_reader kr = der_enter(vb, ve);
       const uint8_t *kb, *ke;
@@ -592,6 +602,21 @@ int nc_x509_verify_signature(const nc_x509_cert* child,
     default:
       return 0;
   }
+}
+
+int nc_x509_verify_part(const nc_x509_cert* signer, const uint8_t* data, size_t len,
+                        const uint8_t* alg, size_t alg_len, const uint8_t* sig,
+                        size_t sig_len) {
+  nc_x509_cert part;
+  memset(&part, 0, sizeof(part));
+  part.parsed = 1;
+  part.tbs = data;
+  part.tbs_len = len;
+  part.pss_hash_len = 32;
+  part.sig_alg = parse_sig_alg(alg, alg + alg_len, &part.pss_hash_len);
+  part.sig = sig;
+  part.sig_len = sig_len;
+  return nc_x509_verify_signature(&part, signer);
 }
 
 int nc_x509_verify_digest(const nc_x509_cert* signer, const uint8_t* alg,
@@ -969,6 +994,7 @@ int nc_x509_verify_chain(nc_verify_result* res, const uint8_t* const* der_chain,
   for (depth = 0; depth < 16; ++depth) {
     int r;
     const nc_x509_cert* next = NULL;
+    res->path[res->path_len++] = (int)(cur - chain);
     /* Validity. Treat an unparseable date (not_before/not_after == 0) as a
        failure rather than "no constraint" (fail closed). */
     if (now_epoch &&
@@ -986,6 +1012,7 @@ int nc_x509_verify_chain(nc_verify_result* res, const uint8_t* const* der_chain,
         if (now_epoch && root->not_after && now_epoch > root->not_after)
           continue;
         nc_x509_subject_cn(root, res->root_cn, sizeof(res->root_cn));
+        res->root = r;
         res->ok = 1;
         return 0;
       }

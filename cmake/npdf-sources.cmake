@@ -17,7 +17,7 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-fallback-font.c
   npdf/internal/npdf-forms.c
   npdf/internal/npdf-annot-write.c
-  npdf/internal/npdf-sign.c npdf/internal/npdf-xml.c
+  npdf/internal/npdf-sign.c npdf/internal/npdf-dss.c npdf/internal/npdf-xml.c
   npdf/internal/npdf-xmp.c npdf/internal/npdf-pdfa.c npdf/internal/npdf-icc.c
   npdf/internal/npdf-shrink.c npdf/internal/npdf-jpeg-write.c)
 # Image codecs ported from PDFium/OpenJPEG-style C (JBIG2, JPX) are nanopdf

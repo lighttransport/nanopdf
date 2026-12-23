@@ -66,11 +66,22 @@ typedef struct {
   int san_count;
   int is_ca;
   int for_timestamps;        /* extendedKeyUsage timeStamping */
+  int for_ocsp;              /* extendedKeyUsage OCSPSigning */
+  const uint8_t* key_bits;   /* subjectPublicKey, for OCSP's key hash */
+  size_t key_bits_len;
+  const uint8_t* crl_points; /* cRLDistributionPoints value */
+  size_t crl_points_len;
 } nc_x509_cert;
 
 /* Parse a DER certificate. Returns 0 on success (c->parsed set), -1 on failure.
  * @der must outlive @c. */
 int nc_x509_parse(nc_x509_cert* c, const uint8_t* der, size_t len);
+
+/* Verify @sig over the DER element @data (hashed here), as in certificates, CRLs and
+ * OCSP responses. @alg is the value of the AlgorithmIdentifier. Returns 1 if valid. */
+int nc_x509_verify_part(const nc_x509_cert* signer, const uint8_t* data, size_t len,
+                        const uint8_t* alg, size_t alg_len, const uint8_t* sig,
+                        size_t sig_len);
 
 /* Seconds since 1970 of a UTCTime or GeneralizedTime value; 0 if malformed. */
 int64_t nc_x509_time(uint8_t tag, const uint8_t* value, size_t len);
@@ -118,6 +129,9 @@ typedef struct {
   char error[192];
   char subject_cn[256];
   char root_cn[256];         /* the root that it leads to */
+  int path[16];              /* if ok: indices into der_chain from the leaf on */
+  int path_len;
+  int root;                  /* index of the root in the store */
 } nc_verify_result;
 
 /* Verify a server cert chain (@der_chain[0] = leaf; rest = intermediates, any

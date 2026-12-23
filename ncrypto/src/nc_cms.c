@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "ncrypto/nc_hash.h"
+#include "ncrypto/nc_revocation.h"
 #include "ncrypto/nc_x509.h"
 
 /* ---- OIDs ----------------------------------------------------------------- */
@@ -369,6 +370,10 @@ static const uint8_t kOidSigningTime[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
                                           0x0D, 0x01, 0x09, 0x05};
 static const uint8_t kOidTimestampToken[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
                                              0x01, 0x09, 0x10, 0x02, 0x0E};
+static const uint8_t kOidAdobeRevocation[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                              0x2F, 0x01, 0x01, 0x08};
+static const uint8_t kOidOcspResponse[] = {0x2B, 0x06, 0x01, 0x05, 0x05,
+                                           0x07, 0x10, 0x02};
 static const uint8_t kOidSha1[] = {0x2B, 0x0E, 0x03, 0x02, 0x1A};
 static const uint8_t kOidSha2[] = {0x60, 0x86, 0x48, 0x01,
                                    0x65, 0x03, 0x04, 0x02}; /* then 1, 2, 3 */
@@ -614,6 +619,8 @@ typedef struct {
   span signer;    /* its certificate */
   span signature; /* the value */
   span token;     /* the timestamp in it */
+  span lists;     /* revocation lists and the like */
+  span adobe;     /* Adobe's signed attribute with them */
 } cms_parts;
 
 static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
@@ -653,7 +660,7 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
     return 1;
   }
   next_is(&sd, TAG_CONTEXT0_C, &certificates);
-  next_is(&sd, TAG_CONTEXT1_C, &skip); /* revocation lists */
+  next_is(&sd, TAG_CONTEXT1_C, &parts->lists);
   if (!next_is(&sd, NC_ASN1_SET, &infos)) {
     fail(info, "no signerInfos");
     return 1;
@@ -691,6 +698,9 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
       copy_text(info->signing_time, sizeof(info->signing_time), skip);
   }
   parts->certificates = certificates;
+  if (has_attributes &&
+      attribute_value(attributes, kOidAdobeRevocation, sizeof(kOidAdobeRevocation), &value) == 1)
+    parts->adobe = value;
   parts->signature = signature;
   has_cert = find_signer(certificates, sid, &cert, &cert_der);
   if (has_cert) {
@@ -827,46 +837,165 @@ int nc_cms_verify_signed_data(nc_cms_verify_info* info, const uint8_t* cms_der,
 
 #define MAX_CHAIN 16
 
-/* The certificates of a signature, the signer's first, leaving out what cannot
- * be read. */
-static int chain_of(const cms_parts* parts, const uint8_t** ders, size_t* lens) {
-  nc_der_reader r = enter(parts->certificates);
-  int n = 0;
-  if (!parts->signer.n) return 0;
-  ders[n] = parts->signer.p;
-  lens[n++] = parts->signer.n;
-  while (r.p < r.end && n < MAX_CHAIN) {
+typedef struct {
+  const nc_trust_store* roots;
+  span evidence;
+  int budget; /* signatures of revocation data still to check */
+} judge;
+
+/* What is known about the revocation of a chain. */
+typedef struct {
+  nc_revocation state;
+  char note[192];
+} chain_state;
+
+/* Append the revocation data in a signature. */
+static void collect_evidence(const cms_parts* parts, nc_buf* out) {
+  nc_der_reader r = enter(parts->lists), o;
+  span v, id, list;
+  int tag;
+  while (r.p < r.end) {
+    const uint8_t* start = r.p;
+    if (next_is(&r, NC_ASN1_SEQUENCE, &v)) {
+      nc_buf_put(out, start, (size_t)(r.p - start));
+    } else if (next_is(&r, TAG_CONTEXT1_C, &v)) { /* other kinds */
+      o = enter(v);
+      if (next_is(&o, NC_ASN1_OID, &id) && SPAN_IS(id, kOidOcspResponse))
+        nc_buf_put(out, o.p, (size_t)(o.end - o.p));
+    } else {
+      break;
+    }
+  }
+  /* SEQUENCE { [0] SEQUENCE OF CRL, [1] SEQUENCE OF OCSPResponse, ... } */
+  r = enter(parts->adobe);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &v)) return;
+  r = enter(v);
+  for (tag = TAG_CONTEXT0_C; tag <= TAG_CONTEXT1_C; ++tag) {
+    if (!next_is(&r, (uint8_t)tag, &v)) continue;
+    o = enter(v);
+    if (next_is(&o, NC_ASN1_SEQUENCE, &list)) nc_buf_put(out, list.p, list.n);
+  }
+}
+
+/* Add the certificate in @from that issued the last one of the chain. */
+static int add_issuer(span from, const nc_x509_cert* of, const uint8_t** ders, size_t* lens,
+                      int n) {
+  nc_der_reader r = enter(from);
+  while (r.p < r.end) {
     const uint8_t* start = r.p;
     nc_x509_cert c;
+    size_t len;
+    int i, known = 0;
     uint8_t tag = nc_der_read(&r, NULL, NULL);
     if (!r.ok) break;
-    if (tag != NC_ASN1_SEQUENCE || start == parts->signer.p ||
-        nc_x509_parse(&c, start, (size_t)(r.p - start)) != 0)
+    len = (size_t)(r.p - start);
+    if (tag != NC_ASN1_SEQUENCE || nc_x509_parse(&c, start, len) != 0 || !c.is_ca ||
+        c.subject_len != of->issuer_len || memcmp(c.subject, of->issuer, c.subject_len) != 0)
       continue;
+    for (i = 0; i < n; ++i) known |= lens[i] == len && memcmp(ders[i], start, len) == 0;
+    if (known) continue;
     ders[n] = start;
-    lens[n++] = (size_t)(r.p - start);
+    lens[n++] = len;
+    if (n == MAX_CHAIN) break;
   }
   return n;
 }
 
-static int chain_is_trusted(const cms_parts* parts, const nc_trust_store* roots, int64_t at,
-                            char* root_cn, size_t cn_cap, char* reason, size_t cap) {
+/* The signer's certificate and those that may have issued it and one another. */
+static int chain_of(const cms_parts* parts, span evidence, const uint8_t** ders,
+                    size_t* lens) {
+  int i, n = 1;
+  if (!parts->signer.n) return 0;
+  ders[0] = parts->signer.p;
+  lens[0] = parts->signer.n;
+  for (i = 0; i < n; ++i) {
+    nc_x509_cert c;
+    if (nc_x509_parse(&c, ders[i], lens[i]) != 0) continue;
+    if (n < MAX_CHAIN) n = add_issuer(parts->certificates, &c, ders, lens, n);
+    if (n < MAX_CHAIN) n = add_issuer(evidence, &c, ders, lens, n);
+  }
+  return n;
+}
+
+/* "YYYY-MM-DD" for seconds since 1970. */
+static void date_text(int64_t t, char out[16]) {
+  int64_t days = t / 86400 + 719468; /* since 0000-03-01 */
+  int64_t era = days / 146097, day = days % 146097;
+  int64_t year = (day - day / 1460 + day / 36524 - day / 146096) / 365, month;
+  day -= 365 * year + year / 4 - year / 100;
+  month = (5 * day + 2) / 153;
+  day -= (153 * month + 2) / 5;
+  month = month < 10 ? month + 3 : month - 9;
+  year += era * 400 + (month <= 2);
+  snprintf(out, 16, "%04u-%02u-%02u", (unsigned)year % 10000u, (unsigned)month % 100u,
+           (unsigned)(day + 1) % 100u);
+}
+
+static const char* reason_text(int reason) {
+  switch (reason) {
+    case 1: return " (its key was compromised)";
+    case 2: return " (its issuer was compromised)";
+    case 3: return " (the holder's affiliation changed)";
+    case 4: return " (it was replaced)";
+    case 5: return " (it was no longer needed)";
+    case 6: return " (on hold)";
+    case 9: return " (its privileges were withdrawn)";
+    default: return "";
+  }
+}
+
+/* Does the chain lead to a root, with nothing revoked at @at? */
+static int chain_is_trusted(judge* j, const cms_parts* parts, int64_t at, char* root_cn,
+                            size_t cn_cap, chain_state* revocation, char* reason,
+                            size_t cap) {
   const uint8_t* ders[MAX_CHAIN];
   size_t lens[MAX_CHAIN];
   nc_verify_result res;
-  int n = chain_of(parts, ders, lens);
-  if (nc_x509_verify_chain(&res, ders, lens, n, roots, NULL, at) == 0 && res.ok) {
-    if (root_cn) snprintf(root_cn, cn_cap, "%s", res.root_cn);
-    return 1;
+  int i, n = chain_of(parts, j->evidence, ders, lens);
+  if (nc_x509_verify_chain(&res, ders, lens, n, j->roots, NULL, at) != 0 || !res.ok) {
+    snprintf(reason, cap, "%s", res.error);
+    return 0;
   }
-  snprintf(reason, cap, "%s", res.error);
-  return 0;
+  revocation->state = NC_REVOCATION_GOOD;
+  for (i = 0; i < res.path_len; ++i) {
+    nc_x509_cert cert, above;
+    const nc_x509_cert* issuer = &j->roots->roots[res.root];
+    nc_revocation_info info;
+    nc_revocation got;
+    char name[81], date[16];
+    if (nc_x509_parse(&cert, ders[res.path[i]], lens[res.path[i]]) != 0) return 0;
+    if (i + 1 < res.path_len) {
+      if (nc_x509_parse(&above, ders[res.path[i + 1]], lens[res.path[i + 1]]) != 0) return 0;
+      issuer = &above;
+    }
+    got = nc_check_revocation(&cert, issuer, j->evidence.p, j->evidence.n, at, &j->budget,
+                              &info);
+    nc_x509_subject_cn(&cert, name, sizeof(name));
+    if (info.revoked_at) date_text(info.revoked_at, date);
+    if (got == NC_REVOCATION_REVOKED) {
+      snprintf(reason, cap, "the certificate of %s was revoked on %s%s", name, date,
+               reason_text(info.reason));
+      revocation->state = got;
+      return 0;
+    }
+    if (got == NC_REVOCATION_UNKNOWN && revocation->state == NC_REVOCATION_GOOD) {
+      revocation->state = got;
+      snprintf(revocation->note, sizeof(revocation->note),
+               "no current information about the certificate of %s", name);
+    } else if (info.revoked_at && !revocation->note[0]) {
+      snprintf(revocation->note, sizeof(revocation->note),
+               "the certificate of %s was revoked later, on %s%s", name, date,
+               reason_text(info.reason));
+    }
+  }
+  if (root_cn) snprintf(root_cn, cn_cap, "%s", res.root_cn);
+  return 1;
 }
 
 /* The time a verified token proves, if its authority is trusted at @at; else 0. */
-static int64_t proven_time(const nc_cms_verify_info* token, const cms_parts* parts,
-                           const nc_trust_store* roots, int64_t at, char* root_cn,
-                           size_t cn_cap, char* reason, size_t cap) {
+static int64_t proven_time(judge* j, const nc_cms_verify_info* token, const cms_parts* parts,
+                           int64_t at, char* root_cn, size_t cn_cap, chain_state* revocation,
+                           char* reason, size_t cap) {
   nc_x509_cert cert;
   int64_t t;
   if (!token->is_timestamp || !token->signature_valid || !token->digest_valid) {
@@ -881,7 +1010,7 @@ static int64_t proven_time(const nc_cms_verify_info* token, const cms_parts* par
     snprintf(reason, cap, "the timestamp's certificate is not meant for timestamps");
     return 0;
   }
-  if (!chain_is_trusted(parts, roots, at, root_cn, cn_cap, reason, cap)) return 0;
+  if (!chain_is_trusted(j, parts, at, root_cn, cn_cap, revocation, reason, cap)) return 0;
   t = nc_x509_time(NC_ASN1_GENERALIZEDTIME, (const uint8_t*)token->signing_time,
                    strlen(token->signing_time));
   if (t <= 0 || t > at) {
@@ -891,16 +1020,24 @@ static int64_t proven_time(const nc_cms_verify_info* token, const cms_parts* par
   return t;
 }
 
+static void set_evidence(judge* j, const nc_buf* known) {
+  j->evidence.p = known->data;
+  j->evidence.n = known->len;
+}
+
 int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t cms_len,
                        const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
-                       const uint8_t* roots, size_t roots_len, int64_t at) {
+                       const uint8_t* roots, size_t roots_len,
+                       const uint8_t* evidence, size_t evidence_len, int64_t at) {
   static const span none = {NULL, 0};
   nc_cms_verify_info* info;
   nc_trust_store store;
   cms_parts parts;
   span first, second, cms;
   const uint8_t* p = cms_der;
-  nc_buf der;
+  nc_buf der, known;
+  judge j;
+  chain_state signer_state, token_state;
   int changed = 0;
 
   if (!trust) return 0;
@@ -915,6 +1052,13 @@ int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t 
     return 0;
   }
   info = (nc_cms_verify_info*)calloc(1, sizeof(*info));
+  memset(&signer_state, 0, sizeof(signer_state));
+  memset(&token_state, 0, sizeof(token_state));
+  j.roots = &store;
+  j.evidence = none;
+  j.budget = 40; /* a check can take milliseconds */
+  nc_buf_init(&known);
+  if (evidence_len) nc_buf_put(&known, evidence, evidence_len);
   nc_buf_init(&der);
   if (info && cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
     cms.p = der.data;
@@ -925,28 +1069,40 @@ int nc_cms_check_trust(nc_cms_trust_info* trust, const uint8_t* cms_der, size_t 
     snprintf(trust->reason, sizeof(trust->reason), "the signature is not valid");
   } else if (info->is_timestamp) {
     trust->checked = 1;
+    collect_evidence(&parts, &known);
+    if (!known.err) set_evidence(&j, &known);
     trust->proven_time =
-        proven_time(info, &parts, &store, at, trust->root_cn, sizeof(trust->root_cn),
-                    trust->reason, sizeof(trust->reason));
+        proven_time(&j, info, &parts, at, trust->root_cn, sizeof(trust->root_cn),
+                    &signer_state, trust->reason, sizeof(trust->reason));
     trust->trusted = trust->proven_time != 0;
   } else {
+    nc_cms_verify_info* token = NULL;
+    cms_parts token_parts;
     trust->checked = 1;
-    if (parts.token.n) {
-      nc_cms_verify_info* token = (nc_cms_verify_info*)calloc(1, sizeof(*token));
-      cms_parts token_parts;
-      if (token) {
-        verify_der(token, parts.token, parts.signature, none, NULL, 0, NULL, &token_parts, 1);
-        trust->proven_time =
-            proven_time(token, &token_parts, &store, at, NULL, 0, trust->timestamp_reason,
-                        sizeof(trust->timestamp_reason));
-        if (trust->proven_time) trust->time = trust->proven_time;
-        free(token);
-      }
+    collect_evidence(&parts, &known);
+    if (parts.token.n && (token = (nc_cms_verify_info*)calloc(1, sizeof(*token))) != NULL) {
+      verify_der(token, parts.token, parts.signature, none, NULL, 0, NULL, &token_parts, 1);
+      collect_evidence(&token_parts, &known);
+    }
+    if (!known.err) set_evidence(&j, &known);
+    if (token) {
+      trust->proven_time =
+          proven_time(&j, token, &token_parts, at, NULL, 0, &token_state,
+                      trust->timestamp_reason, sizeof(trust->timestamp_reason));
+      if (trust->proven_time) trust->time = trust->proven_time;
+      free(token);
     }
     trust->trusted =
-        chain_is_trusted(&parts, &store, trust->time, trust->root_cn, sizeof(trust->root_cn),
-                         trust->reason, sizeof(trust->reason));
+        chain_is_trusted(&j, &parts, trust->time, trust->root_cn, sizeof(trust->root_cn),
+                         &signer_state, trust->reason, sizeof(trust->reason));
+    /* A timestamp that was relied on counts as well. */
+    if (trust->trusted && trust->proven_time && signer_state.state == NC_REVOCATION_GOOD &&
+        token_state.state != NC_REVOCATION_GOOD)
+      signer_state = token_state;
   }
+  trust->revocation = signer_state.state;
+  memcpy(trust->revocation_note, signer_state.note, sizeof(trust->revocation_note));
+  nc_buf_free(&known);
   nc_buf_free(&der);
   free(info);
   nc_trust_store_free(&store);
