@@ -8,9 +8,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "ncrypto/nc_cms_verify.h"
 #include "npdf-dss.h"
 #include "npdf-sign-verify.h"
 #include "npdf-timestamp.h"
+
+/* Add something to the input as its timestamp, and to the result once more. */
+__unsafe static void add_timestamp(const uint8_t *__counted_by(size) data, size_t size,
+                                   uint8_t *__counted_by(cap) out, size_t cap) {
+  static const uint8_t kToken[] = {0x30, 3, 2, 1, 1};
+  const size_t n = nc_cms_add_timestamp(data, size, kToken, sizeof(kToken), out, cap);
+  if (n && n <= cap && nc_cms_add_timestamp(out, n, kToken, sizeof(kToken), out, 0)) abort();
+}
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
@@ -44,6 +53,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     if (npdf_timestamp_embed(file, total, range, data, size, 5) != NPDF_TIMESTAMP_OK)
       npdf_timestamp_embed(file, total, range, data, size, 0);
   }
+  if (file) add_timestamp(data, size, file, total);
   free(file);
   free(check);
   free(trust);

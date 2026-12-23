@@ -25,8 +25,9 @@ typedef enum {
 /* Sign the writer's loaded document (RSA, SHA-256). Options left empty get
  * defaults: the signer's name from the certificate, the current time, and
  * enough room for the signature. Neither the certificate's validity period nor
- * its issuer is checked, and no trusted timestamp is added. On success *out
- * holds the signed PDF; caller frees. */
+ * its issuer is checked. To add a trusted timestamp to the signature, set
+ * timestamp_capacity and go on with npdf_signature_timestamp_request
+ * (npdf-timestamp.h). On success *out holds the signed PDF; caller frees. */
 npdf_sign_status npdf_writer_sign_pkcs12(npdf_writer *w, const npdf_signature_options *options,
                                          const uint8_t *__counted_by(p12_size) p12,
                                          size_t p12_size,

@@ -452,7 +452,7 @@ static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
   }
   uint32_t sig_num = 0;
   __unsafe {
-    sig_num = sign_add_sig_dict(w, o->contents_capacity, o->timestamp, o->reason, o->location,
+    sig_num = sign_add_sig_dict(w, o->contents_capacity + o->timestamp_capacity, 0, o->reason, o->location,
                                 o->signer_name, o->signing_time);
   }
   if (!sig_num) return 0;
@@ -499,7 +499,8 @@ int npdf_writer_prepare_signature_ex(npdf_writer *w, const npdf_signature_option
   if (*out) free(_Take(*out));
   *out_size = 0;
   if (!w || !options || options->contents_capacity == 0 ||
-      options->contents_capacity > NPDF_SIGN_MAX_CONTENTS)
+      options->contents_capacity > NPDF_SIGN_MAX_CONTENTS ||
+      options->timestamp_capacity > NPDF_SIGN_MAX_CONTENTS - options->contents_capacity)
     return 0;
 
   uint8_t *__single _Owned _Nullable bytes = NULL;

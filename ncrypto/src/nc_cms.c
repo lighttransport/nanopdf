@@ -799,6 +799,125 @@ static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
   return 0;
 }
 
+/* Where the parts of a message with one signer are, for adding to it. */
+typedef struct {
+  span signed_data; /* its value */
+  size_t infos;     /* where the signerInfos start in that */
+  span signer;      /* the value of the only SignerInfo */
+  span signature;
+  size_t more;      /* where its unsigned attributes start, or its end */
+  span attributes;  /* and their value */
+} one_signer;
+
+static int find_one_signer(span cms, one_signer* out) {
+  nc_der_reader r = enter(cms);
+  span v, oid;
+  memset(out, 0, sizeof(*out));
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &v)) return 0;
+  r = enter(v);
+  if (!next_is(&r, NC_ASN1_OID, &oid) || !SPAN_IS(oid, kOidSignedData) ||
+      !next_is(&r, TAG_CONTEXT0_C, &v))
+    return 0;
+  r = enter(v);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &out->signed_data)) return 0;
+  r = enter(out->signed_data);
+  if (!next_is(&r, NC_ASN1_INTEGER, &v) || !next_is(&r, NC_ASN1_SET, &v) ||
+      !next_is(&r, NC_ASN1_SEQUENCE, &v))
+    return 0;
+  next_is(&r, TAG_CONTEXT0_C, &v);
+  next_is(&r, TAG_CONTEXT1_C, &v);
+  out->infos = (size_t)(r.p - out->signed_data.p);
+  if (!next_is(&r, NC_ASN1_SET, &v) || r.p != r.end) return 0;
+  r = enter(v);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &out->signer) || r.p != r.end) return 0;
+  r = enter(out->signer);
+  if (!next_is(&r, NC_ASN1_INTEGER, &v)) return 0;
+  nc_der_read(&r, NULL, NULL); /* who */
+  if (!r.ok || !next_is(&r, NC_ASN1_SEQUENCE, &v)) return 0;
+  next_is(&r, TAG_CONTEXT0_C, &v);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &v) ||
+      !next_is(&r, NC_ASN1_OCTET_STRING, &out->signature))
+    return 0;
+  out->more = (size_t)(r.p - out->signer.p);
+  if (r.p != r.end && !next_is(&r, TAG_CONTEXT1_C, &out->attributes)) return 0;
+  return r.p == r.end;
+}
+
+size_t nc_cms_signature_value(const uint8_t* cms_der, size_t cms_len, uint8_t* out, size_t cap) {
+  const uint8_t* p = cms_der;
+  nc_buf der;
+  one_signer s;
+  span cms;
+  size_t n = 0;
+  int changed = 0;
+  nc_buf_init(&der);
+  if (cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
+    cms.p = der.data;
+    cms.n = der.len;
+    if (find_one_signer(cms, &s) && s.signature.n <= cap) {
+      n = s.signature.n;
+      if (n) memcpy(out, s.signature.p, n);
+    }
+  }
+  nc_buf_free(&der);
+  return n;
+}
+
+/* Replace @b by an element with @tag that has @before and @b in it. */
+static void wrap_after(nc_buf* b, uint8_t tag, const uint8_t* before, size_t len) {
+  nc_buf body, all;
+  nc_buf_init(&body);
+  nc_buf_init(&all);
+  if (len) nc_buf_put(&body, before, len);
+  nc_buf_put(&body, b->data, b->len);
+  nc_der_tlv(&all, tag, body.data, body.len);
+  if (b->err || body.err) all.err = 1;
+  nc_buf_free(&body);
+  nc_buf_free(b);
+  *b = all;
+}
+
+size_t nc_cms_add_timestamp(const uint8_t* cms_der, size_t cms_len, const uint8_t* token,
+                            size_t token_len, uint8_t* out, size_t cap) {
+  const uint8_t* p = cms_der;
+  nc_buf der, b;
+  one_signer s;
+  span cms, value;
+  size_t n = 0;
+  int changed = 0;
+  nc_buf_init(&der);
+  nc_buf_init(&b);
+  if (cms_der && token && token_len && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
+    cms.p = der.data;
+    cms.n = der.len;
+    if (find_one_signer(cms, &s) &&
+        (!s.attributes.n || attribute_value(s.attributes, kOidTimestampToken,
+                                            sizeof(kOidTimestampToken), &value) == 0)) {
+      nc_buf name;
+      nc_buf_init(&name);
+      nc_der_oid(&name, OID_TIMESTAMP_TOKEN);
+      nc_buf_put(&b, token, token_len);
+      wrap_after(&b, NC_ASN1_SET, NULL, 0);
+      wrap_after(&b, NC_ASN1_SEQUENCE, name.data, name.len);
+      wrap_after(&b, TAG_CONTEXT1_C, s.attributes.p, s.attributes.n);
+      wrap_after(&b, NC_ASN1_SEQUENCE, s.signer.p, s.more);
+      wrap_after(&b, NC_ASN1_SET, NULL, 0);
+      wrap_after(&b, NC_ASN1_SEQUENCE, s.signed_data.p, s.infos);
+      wrap_after(&b, TAG_CONTEXT0_C, NULL, 0);
+      nc_buf_free(&name);
+      nc_buf_init(&name);
+      nc_der_oid(&name, OID_SIGNED_DATA);
+      wrap_after(&b, NC_ASN1_SEQUENCE, name.data, name.len);
+      if (!name.err && !b.err) n = b.len;
+      nc_buf_free(&name);
+      if (n && n <= cap) memcpy(out, b.data, n);
+    }
+  }
+  nc_buf_free(&b);
+  nc_buf_free(&der);
+  return n;
+}
+
 int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_len,
                   const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
                   uint8_t* cert, size_t cert_cap, size_t* cert_len) {

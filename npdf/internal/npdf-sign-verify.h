@@ -104,6 +104,16 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
                                size_t evidence_size, int64_t now,
                                npdf_signature_trust *result);
 
+typedef struct {
+  uint8_t *_Nullable _Owned __counted_by_or_null(size) data;
+  size_t size;
+} npdf_signature_data;
+
+/* The signature that `byte_range` leaves out (CMS, with its padding), into the empty `out`;
+ * free its data. Returns 1 on success. */
+int npdf_signature_contents(const uint8_t *__counted_by(size) pdf, size_t size,
+                            const size_t byte_range[4], npdf_signature_data *out);
+
 typedef enum {
   NPDF_FETCH_CERTIFICATE = 0, /* GET: the certificate of an issuer */
   NPDF_FETCH_CRL,             /* GET */

@@ -48,6 +48,17 @@ int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_l
                   const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
                   uint8_t* cert, size_t cert_cap, size_t* cert_len);
 
+/* Copy the signature value of @cms_der, which is what a timestamp in it is for, to @out.
+ * Returns its size; 0 if there is not exactly one signer or it does not fit. */
+size_t nc_cms_signature_value(const uint8_t* cms_der, size_t cms_len, uint8_t* out, size_t cap);
+
+/* Write @cms_der with the timestamp @token (DER) added to its unsigned attributes, which
+ * leaves the signature valid, to @out. Returns the size, which can be more than @cap:
+ * nothing is written then. 0 if it cannot be done, or it has a timestamp already. Neither
+ * signature is checked. */
+size_t nc_cms_add_timestamp(const uint8_t* cms_der, size_t cms_len, const uint8_t* token,
+                            size_t token_len, uint8_t* out, size_t cap);
+
 /* Whether certificates have been revoked. */
 typedef enum {
   NC_REVOCATION_UNKNOWN = 0, /* nothing current about it */
