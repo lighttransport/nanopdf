@@ -25,6 +25,7 @@
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
 #include "internal/npdf-sign-verify.h"
+#include "internal/npdf-timestamp.h"
 #include "pdf-writer.hh"
 #include "pdf-attachments.hh"
 #include "render-backend.hh"
@@ -71,6 +72,20 @@ static size_t g_pdf_size = 0;
 static uint8_t* g_signed_data = nullptr;
 static size_t g_signed_size = 0;
 static std::string g_last_error;
+
+// Collecting what is needed to check the signatures of the viewed document later.
+struct KeepSession {
+  bool active = false;
+  npdf_validation_data data = {};  // what the file stores and what was added
+  std::vector<uint8_t> prepared;   // the PDF with room for a timestamp
+  size_t byte_range[4] = {0, 0, 0, 0};
+  uint64_t nonce = 0;
+};
+static KeepSession g_keep;
+static void close_keep_session() {
+  std::free(g_keep.data.data);
+  g_keep = KeepSession();
+}
 // Set true when the most recent render was cancelled by its time budget rather
 // than failing. Lets the JS viewer tell "scrolled away / too slow" apart from a
 // real error and keep its current bitmap instead of clearing it.
@@ -158,6 +173,7 @@ static void reset_cached_render_page() {
 // registered fonts, writer state, and separately loaded editing documents
 // intact so the browser can recover from a failed replacement open.
 static void close_viewing_document() {
+  close_keep_session();
   clear_render_buffer_storage();
   reset_cached_render_backend();
   reset_cached_render_page();
@@ -4431,6 +4447,162 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
   json += "}";
   g_text_buffer = json;
   return g_text_buffer.c_str();
+}
+
+// ---- Keeping signatures checkable ----
+//
+// Start with nanopdf_keep_start; download what nanopdf_keep_requests lists and pass each
+// answer to nanopdf_keep_add, until nothing new is listed; then nanopdf_keep_save makes
+// the PDF. With a timestamp, send nanopdf_sign_tsreq_buffer to the authority and pass its
+// answer to nanopdf_keep_finish. The PDF is in nanopdf_sign_get_buffer.
+
+// Returns the number of signatures that are valid, -1 without a document.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_keep_start() {
+  close_keep_session();
+  if (!g_pdf || !g_c11_pdf) {
+    g_last_error = "No PDF loaded";
+    return -1;
+  }
+  if (g_pdf->catalog.signature_fields.empty()) g_pdf->parse_signature_fields();
+  g_keep.active = true;
+  npdf_document_validation_data(g_c11_pdf, &g_keep.data);
+  int valid = 0;
+  for (const auto& sig : g_pdf->catalog.signature_fields)
+    valid += check_signature(sig)->status == NPDF_SIGNATURE_VALID;
+  return valid;
+}
+
+// [{"kind":"certificate"|"crl"|"ocsp","url":...,"body":hex}], for all signatures. The
+// addresses come from certificates that anyone can have made.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_keep_requests() {
+  std::string json = "[";
+  if (g_keep.active && g_pdf) {
+    std::vector<npdf_signature_range> all;
+    for (const auto& sig : g_pdf->catalog.signature_fields)
+      if (sig.signature_present && sig.byte_range.size() == 4) all.push_back(signed_range(sig));
+    std::vector<npdf_signature_fetch> found(16);
+    std::vector<std::string> listed;
+    for (const auto& range : all) {
+      const size_t n = npdf_signature_fetches(
+          g_signed_data ? g_signed_data : g_pdf_data, g_signed_data ? g_signed_size : g_pdf_size,
+          range.byte_range, all.data(), all.size(), reinterpret_cast<const uint8_t*>(""), 0,
+          g_keep.data.data, g_keep.data.size, static_cast<int64_t>(std::time(nullptr)),
+          found.data(), found.size());
+      for (size_t i = 0; i < n && i < found.size(); ++i) {
+        const auto& f = found[i];
+        std::string item = "{\"kind\":\"";
+        item += f.kind == NPDF_FETCH_CERTIFICATE ? "certificate"
+                : f.kind == NPDF_FETCH_CRL       ? "crl"
+                                                 : "ocsp";
+        item += "\",\"url\":\"" + json_escape(f.url) + "\",\"body\":\"";
+        for (size_t k = 0; k < f.body_size; ++k) {
+          item += "0123456789abcdef"[f.body[k] >> 4];
+          item += "0123456789abcdef"[f.body[k] & 15];
+        }
+        item += "\"}";
+        if (std::find(listed.begin(), listed.end(), item) == listed.end()) listed.push_back(item);
+      }
+    }
+    for (const auto& item : listed) json += (json.size() > 1 ? "," : "") + item;
+  }
+  g_text_buffer = json + "]";
+  return g_text_buffer.c_str();
+}
+
+// Returns 0 if this is not a certificate, OCSP response or revocation list in DER form.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_keep_add(const uint8_t* der, size_t size) {
+  if (!g_keep.active || !der) return 0;
+  g_keep.prepared.clear();
+  return npdf_validation_data_add(&g_keep.data, der, size);
+}
+
+// Returns 0 on failure, 1 on success, 2 if there is nothing to store and no timestamp was
+// asked for. `password` opens the original of an unlocked document.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_keep_save(const char* password, int timestamp, uint32_t nonce_lo,
+                      uint32_t nonce_hi) {
+  g_sign_output.clear();
+  g_sign_tsreq.clear();
+  g_keep.prepared.clear();
+  if (!g_keep.active) {
+    g_last_error = "The document was closed";
+    return 0;
+  }
+  std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
+                                                             npdf_writer_destroy);
+  if (!writer ||
+      !npdf_writer_load_existing_password(writer.get(), g_signed_data ? g_signed_data : g_pdf_data,
+                                          g_signed_data ? g_signed_size : g_pdf_size,
+                                          password ? password : "")) {
+    g_last_error = "This PDF cannot be added to; it may be damaged";
+    return 0;
+  }
+  size_t added = 0;
+  if (g_keep.data.size &&
+      !npdf_writer_add_validation_data(writer.get(), g_keep.data.data, g_keep.data.size, &added)) {
+    g_last_error = "Could not store the revocation data";
+    return 0;
+  }
+  if (!timestamp && !added) return 2;
+  uint8_t* out = nullptr;
+  size_t size = 0;
+  const int ok = timestamp ? npdf_writer_prepare_timestamp(writer.get(), 32768, &out, &size,
+                                                           g_keep.byte_range)
+                           : npdf_writer_write_incremental(writer.get(), &out, &size);
+  std::vector<uint8_t> pdf;
+  if (ok && out) pdf.assign(out, out + size);
+  std::free(out);
+  if (pdf.empty()) {
+    g_last_error = "Could not write the PDF";
+    return 0;
+  }
+  if (!timestamp) {
+    g_sign_output = std::move(pdf);
+    return 1;
+  }
+  g_keep.nonce = static_cast<uint64_t>(nonce_hi) << 32 | nonce_lo;
+  g_sign_tsreq.resize(128);
+  g_sign_tsreq.resize(npdf_timestamp_request(pdf.data(), pdf.size(), g_keep.byte_range,
+                                             g_keep.nonce, g_sign_tsreq.data(), 128));
+  if (g_sign_tsreq.empty()) {
+    g_last_error = "Could not make the timestamp request";
+    return 0;
+  }
+  g_keep.prepared = std::move(pdf);
+  return 1;
+}
+
+// Put the answer of the timestamp authority into the PDF. After a failure, another answer
+// to the same request can be tried.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_keep_finish(const uint8_t* response, size_t size) {
+  g_sign_output.clear();
+  if (!g_keep.active || g_keep.prepared.empty() || !response) {
+    g_last_error = "There is no timestamp request to answer";
+    return 0;
+  }
+  switch (npdf_timestamp_embed(g_keep.prepared.data(), g_keep.prepared.size(), g_keep.byte_range,
+                               response, size, g_keep.nonce)) {
+    case NPDF_TIMESTAMP_OK:
+      g_sign_output = std::move(g_keep.prepared);
+      g_keep.prepared.clear();
+      return 1;
+    case NPDF_TIMESTAMP_REFUSED:
+      g_last_error = "The timestamp service declined the request";
+      return 0;
+    case NPDF_TIMESTAMP_TOO_LARGE:
+      g_last_error = "The timestamp is too large";
+      return 0;
+    case NPDF_TIMESTAMP_BAD:
+      g_last_error = "This is not a valid timestamp for this request";
+      return 0;
+    default:
+      g_last_error = "Could not store the timestamp";
+      return 0;
+  }
 }
 
 // Get document revision history and DocMDP analysis as JSON.

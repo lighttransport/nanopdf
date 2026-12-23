@@ -36,6 +36,7 @@ import {
   describeSignature,
   describeTrust,
 } from './viewer-utils.js';
+import { openLongTermDialog } from './long-term.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
@@ -75,6 +76,7 @@ let currentPdfBytes = null;
 // The file as it came, if it was unlocked with a password: currentPdfBytes is then a
 // decrypted copy, which must not be stored.
 let lockedPdfBytes = null;
+let lockedPassword = '';
 let outlineData = null;
 let outlineFilter = '';   // case-insensitive substring filter on outline title
 // User-added bookmarks (per page). Cleared on document load.
@@ -701,7 +703,11 @@ function renderSignaturesTab() {
     return;
   }
 
-  let html = '<div class="signature-list">';
+  let html = '';
+  if (hasSignatures() && Module._nanopdf_keep_start) {
+    html += '<button type="button" id="long-term-btn" class="validate-signature-btn" title="Store what is needed to check these signatures after their certificates have expired">Keep checkable for years…</button>';
+  }
+  html += '<div class="signature-list">';
   signatures.forEach((sig, index) => {
     const name = sig.name || `Signature ${index + 1}`;
     const status = signatureStatusText(sig);
@@ -752,7 +758,13 @@ function renderSignaturesTab() {
   html += '</div>';
 
   sidebarContent.innerHTML = html;
-  sidebarContent.querySelectorAll('.validate-signature-btn').forEach(btn => {
+  document.getElementById('long-term-btn')?.addEventListener('click', () => openLongTermDialog({
+    Module,
+    name: `${fileName.replace(/\.pdf$/i, '')}_long_term.pdf`,
+    password: lockedPassword,
+    save: downloadNamedPdf,
+  }));
+  sidebarContent.querySelectorAll('.signature-card .validate-signature-btn').forEach(btn => {
     btn.addEventListener('click', () => validateSignature(parseInt(btn.dataset.signatureIndex, 10)));
   });
   sidebarContent.querySelectorAll('.trust-signature-btn').forEach(btn => {
@@ -4985,6 +4997,7 @@ function clearViewerDocumentState() {
   fileSize = 0;
   currentPdfBytes = null;
   lockedPdfBytes = null;
+  lockedPassword = '';
   c11DocumentReady = false;
   updateLayersTab();
   c11RasterFailedPages = new Set();
@@ -5313,6 +5326,7 @@ async function loadPDF(arrayBuffer, name, requestId) {
   fileSize = source.length;
   currentPdfBytes = bytes;
   lockedPdfBytes = password ? source : null;
+  lockedPassword = password || '';
   updateLayersTab();
   currentPage = 0;
   const docVersion = invalidateDocumentWork();

@@ -242,10 +242,12 @@ endif()
 if(NANOPDF_BUILD_WASM)
   list(APPEND NANOPDF_SOURCES src/wasm-api.cc
     # Checking signatures; hashes and AES are in nanopdf-c.
-    npdf/internal/npdf-sign-verify.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
+    npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c ncrypto/src/nc_rfc3161.c
+    ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
     ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
     ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
-  set_source_files_properties(npdf/internal/npdf-sign-verify.c ncrypto/src/nc_cms.c
+  set_source_files_properties(npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c
+    ncrypto/src/nc_rfc3161.c ncrypto/src/nc_cms.c
     ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
     ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include;${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal")

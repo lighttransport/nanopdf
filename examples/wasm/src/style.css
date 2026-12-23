@@ -520,6 +520,27 @@ body {
 }
 
 /* Signature info */
+#long-term-btn { margin-bottom: 8px; }
+#long-term-dialog .organize-panel { width: 520px; max-width: 92vw; height: auto; max-height: 88vh; }
+.long-term-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  color: #444;
+}
+.long-term-body h3 { margin: 6px 0 0; font-size: 13px; }
+.long-term-body p { margin: 0; line-height: 1.4; }
+.long-term-body ul { margin: 0; padding-left: 18px; }
+.long-term-body li { margin-bottom: 6px; word-break: break-all; }
+.long-term-body input[type="text"] { width: 100%; box-sizing: border-box; }
+.long-term-body code { display: block; padding: 6px; background: #f6f6f6; word-break: break-all; }
+.long-term-body [hidden] { display: none; }
+#long-term-status { min-height: 18px; }
+#long-term-status.error { color: #b42318; }
+#long-term-status.success { color: #216e25; }
 .signature-list {
   display: flex;
   flex-direction: column;
