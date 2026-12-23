@@ -63,6 +63,7 @@ typedef struct {
   size_t scan_budget; /* bytes of content left to read */
   int scan_failed;
   int encrypted; /* the result is, as the input was */
+  int allow_signed;
   uint32_t encrypt_number; /* of the /Encrypt dictionary in the result */
   const char *_Nullable _Unchecked __null_terminated error;
 } shrink;
@@ -180,7 +181,7 @@ static int add_references(shrink *s, const npdf_value *v, int depth) {
       if (item && !add_references(s, item, depth + 1)) return 0;
     }
   } else if (v->kind == NPDF_VALUE_DICT) {
-    if (npdf_value_dict_get_const(v, "ByteRange")) {
+    if (!s->allow_signed && npdf_value_dict_get_const(v, "ByteRange")) {
       s->error = "the file is signed";
       return 0;
     }
@@ -1675,6 +1676,7 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
                         const npdf_shrink_options *opt, npdf_buffer *b,
                         npdf_shrink_report *report) {
   int classic = opt->classic;
+  s->allow_signed = opt->allow_signed;
   if (npdf_document_has_encryption(s->doc)) {
     const npdf_security *sec = npdf_document_security(s->doc);
     s->encrypted = !opt->remove_encryption;

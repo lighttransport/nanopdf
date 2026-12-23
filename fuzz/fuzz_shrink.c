@@ -24,6 +24,9 @@ __unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size
   npdf_shrink_options opt = {0};
   opt.classic = size & 1;
   opt.image_dpi = size & 2 ? 20 : 0;
+  opt.keep_streams = size % 5 == 0;
+  opt.remove_encryption = size % 3 == 0;
+  opt.allow_signed = size % 7 != 0;
   uint8_t *__single _Owned _Nullable once = NULL;
   uint8_t *__single _Owned _Nullable twice = NULL;
   size_t n = 0, m = 0;
@@ -31,7 +34,7 @@ __unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size
     int damaged = 0, still = 0;
     const uint32_t count = pages(data, size, &damaged);
     if (pages(npdf_bytes_view(once, n), n, &still) != count || still) abort();
-    if (n > size && !damaged) abort();
+    if (n > size && !damaged && !opt.remove_encryption) abort();
     if (!npdf_shrink(npdf_bytes_view(once, n), n, &opt, &twice, &m, NULL)) abort();
   }
   free(once);

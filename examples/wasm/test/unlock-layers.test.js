@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import {
-  mentionsEncryption, readLayers, renderPageIntoImageData, unlockPdf, withWasmBytes,
+  mentionsEncryption, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
 } from '../src/viewer-utils.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
@@ -52,6 +52,34 @@ test('locked PDFs open with the user or owner password only', async () => {
   assert.equal(load(Module, fixture('encryption/plain.pdf')), 1);
   pages.add(draw(Module));
   assert.equal(pages.size, 1); // all look like the file that was never encrypted
+});
+
+test('signatures of a locked PDF are checked against the original', async () => {
+  const Module = await start();
+  const validate = () => JSON.parse(readWasmString(Module, Module._nanopdf_validate_signature(0)));
+  const setOriginal = (bytes) => withWasmBytes(Module, bytes,
+    (ptr, size) => Module._nanopdf_set_signed_original(ptr, size), { transferOwnership: true });
+  const locked = fixture('encryption/locked-signed-r6.pdf');
+  const { status, bytes: plain } = unlockPdf(Module, locked, 'usr');
+  assert.equal(status, 1);
+  assert.equal(load(Module, plain), 2);
+  assert.equal(validate().success, false); // the copy is not what was signed
+
+  assert.equal(setOriginal(locked), 1);
+  const good = validate();
+  assert.deepEqual([good.success, good.integrityValid, good.coversWholeFile], [true, true, true]);
+
+  const added = new Uint8Array([...locked, 0x25, 0x0a]);
+  assert.equal(setOriginal(added), 1);
+  assert.deepEqual([validate().success, validate().coversWholeFile], [true, false]);
+
+  const changed = locked.slice();
+  changed[200] ^= 1;
+  assert.equal(setOriginal(changed), 1);
+  assert.equal(validate().success, false);
+
+  assert.equal(load(Module, plain), 2); // which forgets the original
+  assert.equal(validate().success, false);
 });
 
 test('PDFs that open without a password are left as they are', async () => {
