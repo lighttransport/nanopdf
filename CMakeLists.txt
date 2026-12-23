@@ -240,7 +240,15 @@ endif()
 
 # Add WASM API for Emscripten builds
 if(NANOPDF_BUILD_WASM)
-  list(APPEND NANOPDF_SOURCES src/wasm-api.cc)
+  list(APPEND NANOPDF_SOURCES src/wasm-api.cc
+    # Checking signatures; hashes and AES are in nanopdf-c.
+    npdf/internal/npdf-sign-verify.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
+    ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c
+    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+  set_source_files_properties(npdf/internal/npdf-sign-verify.c ncrypto/src/nc_cms.c
+    ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c
+    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include;${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal")
   # Remove document-structure.cc for WASM builds because nanopdf.cc already
   # contains the same function definitions (parse_document_outline, etc.)
   # and duplicate symbols cause linker errors in executable targets.

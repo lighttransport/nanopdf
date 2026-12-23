@@ -47,6 +47,11 @@ typedef struct {
   const uint8_t* subject;    /* DER of subject Name */
   size_t subject_len;
 
+  const uint8_t* serial;     /* serialNumber (INTEGER value) */
+  size_t serial_len;
+  const uint8_t* key_id;     /* subjectKeyIdentifier; NULL if there is none */
+  size_t key_id_len;
+
   int64_t not_before;        /* epoch seconds */
   int64_t not_after;
 
@@ -73,6 +78,14 @@ int nc_x509_self_issued(const nc_x509_cert* c);
 /* Verify @child's signature with @issuer's public key. Returns 1 if valid. */
 int nc_x509_verify_signature(const nc_x509_cert* child,
                              const nc_x509_cert* issuer);
+
+/* Verify a signature over data with digest @hash using @signer's public key. @alg
+ * is the value of the signature's AlgorithmIdentifier. Returns 1 if valid, 0 if not,
+ * -1 if the key or algorithm is not supported or made for another digest length.
+ * @name receives "RSA", "RSA-PSS" or "ECDSA". */
+int nc_x509_verify_digest(const nc_x509_cert* signer, const uint8_t* alg,
+                          size_t alg_len, const uint8_t* hash, size_t hash_len,
+                          const uint8_t* sig, size_t sig_len, char name[16]);
 
 /* Verify a TLS 1.3 CertificateVerify-style signature (@sig over @msg) with
  * @leaf's key, dispatched by SignatureScheme @scheme. Returns 1 if valid. */

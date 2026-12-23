@@ -95,6 +95,7 @@ static const uint8_t kHashSha384[] = {0x60, 0x86, 0x48, 0x01, 0x65,
                                       0x03, 0x04, 0x02, 0x02};
 static const uint8_t kHashSha512[] = {0x60, 0x86, 0x48, 0x01, 0x65,
                                       0x03, 0x04, 0x02, 0x03};
+static const uint8_t kOidKeyId[] = {0x55, 0x1D, 0x0E};
 static const uint8_t kOidSan[] = {0x55, 0x1D, 0x11};
 static const uint8_t kOidBasicConstraints[] = {0x55, 0x1D, 0x13};
 
@@ -281,6 +282,13 @@ static void parse_extensions(const uint8_t* b, const uint8_t* e,
           c->san_count++;
         }
       }
+    } else if (OIDEQ(ob, oe, kOidKeyId)) {
+      nc_der_reader kr = der_enter(vb, ve);
+      const uint8_t *kb, *ke;
+      if (read_tl(&kr, &kb, &ke) == 0x04) {
+        c->key_id = kb;
+        c->key_id_len = (size_t)(ke - kb);
+      }
     } else if (OIDEQ(ob, oe, kOidBasicConstraints)) {
       nc_der_reader bc = der_enter(vb, ve);
       const uint8_t *sb, *se;
@@ -455,6 +463,8 @@ int nc_x509_parse(nc_x509_cert* c, const uint8_t* der, size_t len) {
     t = read_tl(&tbs, &xb, &xe);
   }
   if (t != 0x02) return -1; /* serialNumber INTEGER */
+  c->serial = xb;
+  c->serial_len = (size_t)(xe - xb);
   read_tl(&tbs, &xb, &xe);  /* signature AlgorithmIdentifier */
   /* issuer Name */
   issuer_start = tbs.p;
@@ -566,6 +576,59 @@ int nc_x509_verify_signature(const nc_x509_cert* child,
     default:
       return 0;
   }
+}
+
+int nc_x509_verify_digest(const nc_x509_cert* signer, const uint8_t* alg,
+                          size_t alg_len, const uint8_t* hash, size_t hash_len,
+                          const uint8_t* sig, size_t sig_len, char name[16]) {
+  nc_der_reader ar = der_enter(alg, alg + alg_len);
+  const uint8_t *ob, *oe, *r, *s;
+  size_t pss_len = 32, want, rlen, slen;
+  nc_sig_alg kind = parse_sig_alg(alg, alg + alg_len, &pss_len);
+  if (!signer->parsed || read_tl(&ar, &ob, &oe) != 0x06) return -1;
+  switch (kind) {
+    case NC_SIG_RSA_PKCS1_SHA1:
+    case NC_SIG_ECDSA_SHA1: want = 20; break;
+    case NC_SIG_RSA_PKCS1_SHA256:
+    case NC_SIG_ECDSA_SHA256: want = 32; break;
+    case NC_SIG_RSA_PKCS1_SHA384:
+    case NC_SIG_ECDSA_SHA384: want = 48; break;
+    case NC_SIG_RSA_PKCS1_SHA512:
+    case NC_SIG_ECDSA_SHA512: want = 64; break;
+    case NC_SIG_RSA_PSS: want = pss_len; break;
+    default:
+      /* CMS also names just the kind of key: the digest is given apart. */
+      if (!OIDEQ(ob, oe, kRsaEncryption) && !OIDEQ(ob, oe, kEcPublicKey)) return -1;
+      want = hash_len;
+  }
+  if (want != hash_len) return -1;
+
+  if (signer->key_type == NC_KEY_RSA) {
+    if (!signer->rsa_pub.valid) return -1;
+    if (kind >= NC_SIG_ECDSA_SHA1 || OIDEQ(ob, oe, kEcPublicKey)) return 0;
+    if (kind == NC_SIG_RSA_PSS) {
+      strcpy(name, "RSA-PSS");
+      return nc_rsa_verify_pss(&signer->rsa_pub, sig, sig_len, hash, hash_len);
+    }
+    strcpy(name, "RSA");
+    switch (hash_len) {
+      case 20: return rsa_pkcs1_verify(&signer->rsa_pub, sig, sig_len, hash, 20, kDiSha1,
+                                       sizeof(kDiSha1));
+      case 32: return rsa_pkcs1_verify(&signer->rsa_pub, sig, sig_len, hash, 32, kDiSha256,
+                                       sizeof(kDiSha256));
+      case 48: return rsa_pkcs1_verify(&signer->rsa_pub, sig, sig_len, hash, 48, kDiSha384,
+                                       sizeof(kDiSha384));
+      case 64: return rsa_pkcs1_verify(&signer->rsa_pub, sig, sig_len, hash, 64, kDiSha512,
+                                       sizeof(kDiSha512));
+      default: return -1;
+    }
+  }
+  if (signer->key_type != NC_KEY_EC || !signer->ec_curve) return -1;
+  if (kind < NC_SIG_ECDSA_SHA1 && !OIDEQ(ob, oe, kEcPublicKey)) return 0;
+  strcpy(name, "ECDSA");
+  if (!parse_ecdsa_sig(sig, sig_len, &r, &rlen, &s, &slen)) return 0;
+  return nc_ecdsa_verify(signer->ec_curve, signer->ec_point, signer->ec_point_len, hash,
+                         hash_len, r, rlen, s, slen);
 }
 
 int nc_x509_verify_tls13(const nc_x509_cert* leaf, uint16_t scheme,

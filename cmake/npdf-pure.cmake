@@ -77,6 +77,8 @@ if(NPDF_IS_SAFE_C)
   message(STATUS "Safe-C build: using ${CMAKE_C_COMPILER} for nanopdf-owned C, ${NPDF_HOST_C_COMPILER} for vendored TUs")
   set(_npdf_vendored_objs "")
   set(_npdf_vendored_srcs ${NPDF_READER_SOURCES_VENDORED} ${NPDF_RASTER_SOURCES_VENDORED})
+  file(GLOB _npdf_vendored_headers ${PROJECT_SOURCE_DIR}/ncrypto/include/ncrypto/*.h
+    ${PROJECT_SOURCE_DIR}/npdf/internal/*.h ${PROJECT_SOURCE_DIR}/src/third_party/*.h)
   foreach(_src ${_npdf_vendored_srcs})
     get_filename_component(_name ${_src} NAME_WE)
     get_filename_component(_abs ${PROJECT_SOURCE_DIR}/${_src} ABSOLUTE)
@@ -89,7 +91,7 @@ if(NPDF_IS_SAFE_C)
         -I${PROJECT_SOURCE_DIR}/ncrypto/include
         -I${PROJECT_SOURCE_DIR}/src/third_party
         -c ${_abs} -o ${_obj}
-      DEPENDS ${_abs}
+      DEPENDS ${_abs} ${_npdf_vendored_headers}
       COMMENT "Host-CC (vendored, safe-c build) ${_src}"
       VERBATIM)
     list(APPEND _npdf_vendored_objs ${_obj})
@@ -125,6 +127,7 @@ endif()
 function(npdf_add_plain_c_library target)
   if(NPDF_IS_SAFE_C)
     set(_objs "")
+    file(GLOB _headers ${PROJECT_SOURCE_DIR}/ncrypto/include/ncrypto/*.h ${PROJECT_SOURCE_DIR}/tests/c/*.h)
     foreach(_src ${ARGN})
       get_filename_component(_name ${_src} NAME_WE)
       set(_abs ${PROJECT_SOURCE_DIR}/${_src})
@@ -133,7 +136,7 @@ function(npdf_add_plain_c_library target)
         COMMAND ${NPDF_HOST_C_COMPILER} -O2 -fPIC -std=c11
           -I${PROJECT_SOURCE_DIR}/ncrypto/include -I${PROJECT_SOURCE_DIR}/tests/c
           -c ${_abs} -o ${_obj}
-        DEPENDS ${_abs}
+        DEPENDS ${_abs} ${_headers}
         COMMENT "Host-CC (plain C) ${_src}"
         VERBATIM)
       list(APPEND _objs ${_obj})
@@ -147,14 +150,16 @@ function(npdf_add_plain_c_library target)
   endif()
 endfunction()
 
-# Signing with a certificate file (npdf-sign-pkcs12.h), apart from nanopdf-c so
+# Signing with a certificate file (npdf-sign-pkcs12.h) and checking signatures
+# (npdf-sign-verify.h), apart from nanopdf-c so
 # that the core carries no public-key code.
 npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
   ncrypto/src/nc_pkcs12.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
   ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c
   ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
 target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
-add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c)
+add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c
+  npdf/internal/npdf-sign-verify.c)
 npdf_configure_c(nanopdf-c-sign)
 target_link_libraries(nanopdf-c-sign PUBLIC npdf-sign-crypto nanopdf-c)
 
@@ -231,6 +236,12 @@ else()
     add_test(NAME nanopdf_c11_encrypted_edit COMMAND nanopdf_c11_encrypted_edit)
     set_tests_properties(nanopdf_c11_encrypted_edit PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+    add_executable(nanopdf_c11_sign_verify tests/c/test_nanopdf_sign_verify.c)
+    target_link_libraries(nanopdf_c11_sign_verify PRIVATE nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_sign_verify PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+    add_test(NAME nanopdf_c11_sign_verify COMMAND nanopdf_c11_sign_verify)
+    set_tests_properties(nanopdf_c11_sign_verify PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
     add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
     target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
     target_include_directories(nanopdf_c11_image PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
@@ -277,8 +288,12 @@ else()
     file(GLOB _npdf_fuzz_sfnt_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/sfnt/*)
     file(GLOB _npdf_fuzz_fdf_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/fdf/*)
     file(GLOB _npdf_fuzz_xmp_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/xmp/*)
-    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export)
+    file(GLOB _npdf_fuzz_cms_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/cms/*)
+    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export cms)
       add_executable(npdf_fuzz_replay_${harness} fuzz/fuzz_${harness}.c fuzz/replay_main.c)
+      if(harness STREQUAL "cms")
+        target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c-sign)
+      endif()
       target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c)
       target_include_directories(npdf_fuzz_replay_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
       if(harness STREQUAL "jbig2")
@@ -293,6 +308,8 @@ else()
         set(_seeds ${_npdf_fuzz_fdf_seeds})
       elseif(harness STREQUAL "xmp")
         set(_seeds ${_npdf_fuzz_xmp_seeds})
+      elseif(harness STREQUAL "cms")
+        set(_seeds ${_npdf_fuzz_cms_seeds})
       else()
         set(_seeds ${_npdf_fuzz_pdf_seeds})
       endif()
@@ -345,4 +362,14 @@ if(NANOPDF_BUILD_FUZZERS)
     target_link_libraries(npdf_fuzz_${harness} PRIVATE nanopdf-c-fuzz)
     add_dependencies(npdf-fuzzers npdf_fuzz_${harness})
   endforeach()
+  # Checking signatures, with the public-key code of nanopdf-c-sign.
+  add_executable(npdf_fuzz_cms fuzz/fuzz_cms.c npdf/internal/npdf-sign-verify.c
+    ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
+    ncrypto/src/nc_x509.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+  target_include_directories(npdf_fuzz_cms PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
+    ${PROJECT_SOURCE_DIR}/ncrypto/include)
+  target_compile_options(npdf_fuzz_cms PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+  target_link_options(npdf_fuzz_cms PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+  target_link_libraries(npdf_fuzz_cms PRIVATE nanopdf-c-fuzz)
+  add_dependencies(npdf-fuzzers npdf_fuzz_cms)
 endif()

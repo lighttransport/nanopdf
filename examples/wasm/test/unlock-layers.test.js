@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import {
-  mentionsEncryption, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
+  mentionsEncryption, describeSignature, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
 } from '../src/viewer-utils.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
@@ -80,6 +80,42 @@ test('signatures of a locked PDF are checked against the original', async () => 
 
   assert.equal(load(Module, plain), 2); // which forgets the original
   assert.equal(validate().success, false);
+});
+
+test('signatures are checked with the key of the signer', async () => {
+  const Module = await start();
+  const check = (name) => {
+    assert.ok(load(Module, fixture(`signatures/${name}.pdf`)) > 0);
+    return JSON.parse(readWasmString(Module, Module._nanopdf_validate_signature(0)));
+  };
+  const trust = () => withWasmBytes(Module, fixture('signatures/test-root.pem'), (ptr, size) =>
+    JSON.parse(readWasmString(Module, Module._nanopdf_verify_trust(0, ptr, size))));
+
+  const good = check('p384-sha384');
+  assert.deepEqual([good.status, good.signerName, good.keyAlgorithm, good.digestAlgorithm],
+    ['valid', 'P-384 Signer', 'ECDSA', 'SHA-384']);
+  assert.match(good.signingTime, /^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d UTC$/);
+  assert.match(describeSignature(good)[0], /^Signature valid/);
+  assert.equal(trust().trusted, true);
+
+  for (const name of ['bad-key', 'bad-digest-replaced', 'bad-content', 'bad-gap']) {
+    const bad = check(name);
+    assert.deepEqual([bad.status, bad.success], ['invalid', false], name);
+    assert.match(describeSignature(bad)[0], /NOT valid/);
+    assert.notEqual(trust().trusted, true, name);
+  }
+  const unknown = check('unsupported-p521');
+  assert.deepEqual([unknown.status, unknown.success], ['unknown', false]);
+  assert.match(describeSignature(unknown)[0], /could not be checked/);
+
+  // Signed by someone with a certificate of their own making, next to a trusted one.
+  assert.equal(check('impostor').status, 'valid');
+  const impostor = trust();
+  assert.deepEqual([impostor.trustChecked, impostor.trusted], [true, false]);
+
+  assert.equal(check('timestamped').timestampValid, true);
+  assert.equal(check('timestamp-of-another').timestampValid, false);
+  assert.equal(check('document-timestamp').isTimestamp, true);
 });
 
 test('PDFs that open without a password are left as they are', async () => {
