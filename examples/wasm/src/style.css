@@ -531,6 +531,7 @@ body {
   font-size: 13px;
   color: #444;
 }
+.long-term-body section { display: flex; flex-direction: column; gap: 10px; }
 .long-term-body h3 { margin: 6px 0 0; font-size: 13px; }
 .long-term-body p { margin: 0; line-height: 1.4; }
 .long-term-body ul { margin: 0; padding-left: 18px; }

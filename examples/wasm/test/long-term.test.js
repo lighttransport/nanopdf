@@ -246,3 +246,34 @@ test('a locked PDF stays locked and its signature valid', async () => {
   // The field in the middle is not signed.
   assert.deepEqual(signatures(Module).map((s) => s.status), ['valid', 'unknown', 'valid']);
 });
+
+test('PDFs without signatures get a timestamp', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const view = (bytes, password) => {
+    if (!password) return load(Module, bytes);
+    load(Module, unlockPdf(Module, bytes, password).bytes);
+    return withWasmBytes(Module, bytes, (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
+      { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free, transferOwnership: true });
+  };
+  for (const [name, password] of [['plain', ''], ['locked-r6', 'usr'], ['locked-r6', 'own']]) {
+    const original = fixture(`encryption/${name}.pdf`);
+    view(original, password);
+    assert.equal(Module._nanopdf_keep_start(), 0);
+    assert.deepEqual(longTermRequests(Module), []);
+    const pdf = finishTimestamp(Module, stamp(prepareTimestamp(Module, password)));
+    assert.deepEqual(pdf.subarray(0, original.length), original);
+    assert.equal(mentionsEncryption(pdf), password !== '', name);
+    assert.equal(longTermRequests(Module).length, 1); // the issuer of the timestamp
+    view(pdf, password);
+    const stamps = signatures(Module).filter((s) => s.isTimestamp);
+    assert.deepEqual(stamps.map((s) => [s.status, s.coversWholeFile]), [['valid', true]], name);
+    // Changed afterwards.
+    const changed = pdf.slice();
+    changed[10] ^= 1;
+    if (!password) {
+      view(changed);
+      assert.equal(signatures(Module).find((s) => s.status === 'invalid') !== undefined, true);
+    }
+  }
+});
