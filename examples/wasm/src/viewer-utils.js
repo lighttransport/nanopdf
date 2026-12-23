@@ -555,3 +555,32 @@ export function readLayers(module) {
   }
   return layers;
 }
+
+// What nanopdf_validate_signature() found, as short statements.
+export function describeSignature(result) {
+  const what = result.isTimestamp ? 'Timestamp' : 'Signature';
+  const parts = [];
+  if (result.status === 'valid') {
+    parts.push(`${what} valid: the signed content is unchanged`);
+    parts.push(`Signed with the key of the certificate for: ${result.signerName || 'no name'}`);
+    parts.push('Whether that certificate is genuine: see "Check trust"');
+  } else {
+    parts.push(result.status === 'invalid' ? `${what} NOT valid` : `${what} could not be checked`);
+    if (result.reason) parts.push(result.reason);
+    if (result.signerName) parts.push(`Name in the certificate, not confirmed: ${result.signerName}`);
+  }
+  if (result.coversWholeFile === false) parts.push('The file was added to after signing');
+  if (result.weak) parts.push('Uses SHA-1, which is no longer secure');
+  if (result.signingTime) {
+    parts.push(result.isTimestamp ? `Time: ${result.signingTime}`
+      : `Time according to the signer: ${result.signingTime}`);
+  }
+  if (result.timestampValid !== undefined) {
+    parts.push(result.timestampValid
+      ? `Timestamp: ${result.timestampTime} by ${result.timestampAuthority || 'no name'}`
+      : 'Its timestamp is not valid or could not be checked');
+  }
+  const methods = [result.keyAlgorithm, result.digestAlgorithm].filter(Boolean);
+  if (methods.length) parts.push(methods.join(', '));
+  return parts;
+}

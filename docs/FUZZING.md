@@ -16,16 +16,17 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
 | `fuzz_export.c` | page 0 as SVG or as a canvas script (by input size), limited to 16 MB of output |
 | `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
+| `fuzz_cms.c` | checking signatures: input = the CMS signature of a small file |
 
 ## Replay (always on, every build)
 
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
 `fuzz/replay_main.c` and registered as a ctest
-(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export}`). The tests replay the seed
+(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,cms}`). The tests replay the seed
 corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
 `fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*`,
-`fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*`, `fuzz/corpus/fdf/*` and
-`fuzz/corpus/xmp/*`.
+`fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*`, `fuzz/corpus/fdf/*`,
+`fuzz/corpus/xmp/*` and `fuzz/corpus/cms/*`.
 
 In the **Safe-C build** the replay runs under Safe-C's runtime bounds and
 nullability checks. A panic there fails the test. On its first run this
@@ -49,6 +50,7 @@ mkdir -p /tmp/corpus && cp data/*.pdf fuzz/corpus/document/* /tmp/corpus/
 ./build-fuzz/npdf_fuzz_fdf fuzz/corpus/fdf -timeout=10 -max_len=16384
 ./build-fuzz/npdf_fuzz_pdfa /tmp/corpus -timeout=10 -rss_limit_mb=4096 -max_len=1048576
 ./build-fuzz/npdf_fuzz_xmp fuzz/corpus/xmp -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_cms fuzz/corpus/cms -timeout=10 -max_len=8192
 ```
 
 The JPX harness is slow (about 20 runs/s under ASan on 64 KB inputs), so it

@@ -33,6 +33,7 @@ import {
   shouldRenderPageStatus,
   unlockPdf,
   withWasmBytes,
+  describeSignature,
 } from './viewer-utils.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
@@ -5612,16 +5613,9 @@ function validateSignature(index) {
       return;
     }
 
-    const parts = [
-      result.integrityValid ? 'Integrity OK' : 'Integrity failed',
-      result.signatureValid ? 'PKCS#7 parsed' : 'PKCS#7 not verified'
-    ];
-    if (result.coversWholeFile === false) parts.push('The file was added to after signing');
-    if (result.signerName) parts.push(`Signer: ${result.signerName}`);
-    if (result.signingTime) parts.push(`Time: ${result.signingTime}`);
-    if (result.digestAlgorithm) parts.push(`Digest: ${result.digestAlgorithm}`);
-    target.textContent = parts.join(' | ');
-    target.className = `signature-validation ${result.success ? 'success' : 'error'}`;
+    target.textContent = describeSignature(result).join(' | ');
+    target.className = `signature-validation ${
+      { valid: 'success', invalid: 'error' }[result.status] || 'pending'}`;
   } catch (e) {
     if (target) {
       target.textContent = e.message;

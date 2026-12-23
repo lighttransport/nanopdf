@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
- * CMS / PKCS#7 SignedData (detached, RSA + SHA-256, signed attributes, optional
- * RFC 3161 timestamp). Ported 1:1 from the C++ src/cms.cc. */
+ * CMS / PKCS#7 SignedData (detached, signed attributes, optional RFC 3161
+ * timestamp): sign with RSA + SHA-256, verify what is common. */
 #include "ncrypto/nc_cms.h"
 
 #include <stdlib.h>
@@ -39,18 +39,6 @@ static void algorithm_id(nc_buf* out, const char* oid) {
   wrap_seq(out, &c);
   if (c.err) out->err = 1;
   nc_buf_free(&c);
-}
-
-/* OID value bytes (the content of der_oid, minus tag+length). OIDs used here
- * all have 1-byte length, matching the C++ helper. */
-static void oid_val(const char* dotted, uint8_t* out, size_t* out_len) {
-  nc_buf full;
-  nc_buf_init(&full);
-  nc_der_oid(&full, dotted);
-  /* skip tag (1) + length (1) */
-  *out_len = full.len >= 2 ? full.len - 2 : 0;
-  if (*out_len) memcpy(out, full.data + 2, *out_len);
-  nc_buf_free(&full);
 }
 
 /* Attribute ::= SEQUENCE { attrType OID, attrValues SET OF value }. @value is a
@@ -366,309 +354,453 @@ cleanup:
 
 /* ---- verify --------------------------------------------------------------- */
 
-/* SHA-256 DigestInfo prefix. */
-static const uint8_t kSha256DiPrefix[] = {
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-    0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
+static const uint8_t kOidSignedData[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                         0x0D, 0x01, 0x07, 0x02};
+static const uint8_t kOidData[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                   0x0D, 0x01, 0x07, 0x01};
+static const uint8_t kOidTstInfo[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
+                                      0x01, 0x09, 0x10, 0x01, 0x04};
+static const uint8_t kOidContentType[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                          0x0D, 0x01, 0x09, 0x03};
+static const uint8_t kOidMessageDigest[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                            0x0D, 0x01, 0x09, 0x04};
+static const uint8_t kOidSigningTime[] = {0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                          0x0D, 0x01, 0x09, 0x05};
+static const uint8_t kOidTimestampToken[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
+                                             0x01, 0x09, 0x10, 0x02, 0x0E};
+static const uint8_t kOidSha1[] = {0x2B, 0x0E, 0x03, 0x02, 0x1A};
+static const uint8_t kOidSha2[] = {0x60, 0x86, 0x48, 0x01,
+                                   0x65, 0x03, 0x04, 0x02}; /* then 1, 2, 3 */
 
-/* Within a SET-of-Attribute content range [b,e), find the Attribute whose type
- * OID equals @oid and return the FULL TLV of its first value. */
-static int find_attr_value(const uint8_t* b, const uint8_t* e,
-                           const uint8_t* oid, size_t oid_len,
-                           const uint8_t** vbeg, const uint8_t** vend) {
+/* A piece of the message. */
+typedef struct {
+  const uint8_t* p;
+  size_t n;
+} span;
+
+static int span_is(span s, const uint8_t* q, size_t n) {
+  return s.n == n && n > 0 && memcmp(s.p, q, n) == 0;
+}
+#define SPAN_IS(s, arr) span_is((s), (arr), sizeof(arr))
+
+/* The value of the next element, which must have @tag. */
+static int next_is(nc_der_reader* r, uint8_t tag, span* value) {
+  const uint8_t *b, *e;
+  if (r->p >= r->end || *r->p != tag || nc_der_read(r, &b, &e) != tag || !r->ok)
+    return 0;
+  value->p = b;
+  value->n = (size_t)(e - b);
+  return 1;
+}
+
+static nc_der_reader enter(span s) {
   nc_der_reader r;
-  const uint8_t *ab, *ae;
-  nc_der_reader_init(&r, b, (size_t)(e - b));
-  while (r.p < r.end && r.ok) {
-    nc_der_reader a;
-    const uint8_t *ob, *oe;
-    if (nc_der_read(&r, &ab, &ae) != NC_ASN1_SEQUENCE) break;
-    nc_der_reader_init(&a, ab, (size_t)(ae - ab));
-    if (nc_der_read(&a, &ob, &oe) != NC_ASN1_OID) continue;
-    if ((size_t)(oe - ob) == oid_len && memcmp(ob, oid, oid_len) == 0) {
-      const uint8_t *sb, *se;
-      nc_der_reader sv;
-      const uint8_t* start;
-      const uint8_t *xb, *xe;
-      if (nc_der_read(&a, &sb, &se) != NC_ASN1_SET) return 0;
-      nc_der_reader_init(&sv, sb, (size_t)(se - sb));
-      start = sv.p;
-      if (nc_der_read(&sv, &xb, &xe) == 0) return 0;
-      *vbeg = start;
-      *vend = sv.p;
+  nc_der_reader_init(&r, s.p, s.n);
+  return r;
+}
+
+/* Copy the element at *@p, giving indefinite lengths (BER) their real ones.
+ * Elements without any are copied as they are. Returns 0 if it is malformed;
+ * *@changed tells whether the copy differs. */
+static int copy_definite(const uint8_t** p, const uint8_t* end, nc_buf* out,
+                         int* changed, int depth) {
+  const uint8_t* start = *p;
+  const uint8_t* q = start;
+  uint8_t tag;
+  size_t len = 0;
+  int indefinite = 0, inner = 0, ok = 1;
+  nc_buf body;
+  if (depth > 40 || end - q < 2) return 0;
+  tag = *q++;
+  if ((tag & 0x1f) == 0x1f) return 0;
+  if (*q < 0x80) {
+    len = *q++;
+  } else if (*q == 0x80) {
+    if (!(tag & 0x20)) return 0;
+    indefinite = 1;
+    ++q;
+  } else {
+    int n = *q++ & 0x7f;
+    if (n > 4 || end - q < n) return 0;
+    while (n-- > 0) len = len << 8 | *q++;
+  }
+  if (!indefinite) {
+    if ((size_t)(end - q) < len) return 0;
+    end = q + len;
+  }
+  if (!(tag & 0x20)) {
+    nc_buf_put(out, start, (size_t)(end - start));
+    *p = end;
+    return !out->err;
+  }
+  nc_buf_init(&body);
+  for (;;) {
+    if (indefinite) {
+      if (end - q < 2) {
+        ok = 0;
+        break;
+      }
+      if (q[0] == 0 && q[1] == 0) {
+        q += 2;
+        break;
+      }
+    } else if (q == end) {
+      break;
+    }
+    if (!copy_definite(&q, end, &body, &inner, depth + 1)) {
+      ok = 0;
+      break;
+    }
+  }
+  if (ok && (indefinite || inner)) {
+    nc_der_tlv(out, tag, body.data, body.len);
+    *changed = 1;
+  } else if (ok) {
+    nc_buf_put(out, start, (size_t)(q - start));
+  }
+  ok = ok && !body.err && !out->err;
+  nc_buf_free(&body);
+  *p = q;
+  return ok;
+}
+
+/* Digest length for the AlgorithmIdentifier value @alg; 0 if not supported. */
+static size_t digest_of(span alg, char* name) {
+  nc_der_reader r = enter(alg);
+  span oid;
+  if (!next_is(&r, NC_ASN1_OID, &oid)) return 0;
+  if (SPAN_IS(oid, kOidSha1)) {
+    strcpy(name, "SHA-1");
+    return NC_SHA1_LEN;
+  }
+  if (oid.n != sizeof(kOidSha2) + 1 || memcmp(oid.p, kOidSha2, sizeof(kOidSha2)) != 0)
+    return 0;
+  switch (oid.p[sizeof(kOidSha2)]) {
+    case 1: strcpy(name, "SHA-256"); return NC_SHA256_LEN;
+    case 2: strcpy(name, "SHA-384"); return NC_SHA384_LEN;
+    case 3: strcpy(name, "SHA-512"); return NC_SHA512_LEN;
+    default: return 0;
+  }
+}
+
+/* Digest of length @len over @a and @b. */
+static void digest_spans(size_t len, span a, span b, uint8_t out[NC_SHA512_LEN]) {
+  if (len == NC_SHA1_LEN) {
+    nc_sha1_ctx c;
+    nc_sha1_init(&c);
+    if (a.n) nc_sha1_update(&c, a.p, a.n);
+    if (b.n) nc_sha1_update(&c, b.p, b.n);
+    nc_sha1_final(&c, out);
+  } else if (len == NC_SHA256_LEN) {
+    nc_sha256_ctx c;
+    nc_sha256_init(&c);
+    if (a.n) nc_sha256_update(&c, a.p, a.n);
+    if (b.n) nc_sha256_update(&c, b.p, b.n);
+    nc_sha256_final(&c, out);
+  } else {
+    nc_sha512_ctx c;
+    if (len == NC_SHA384_LEN) nc_sha384_init(&c);
+    else nc_sha512_init(&c);
+    if (a.n) nc_sha512_update(&c, a.p, a.n);
+    if (b.n) nc_sha512_update(&c, b.p, b.n);
+    if (len == NC_SHA384_LEN) nc_sha384_final(&c, out);
+    else nc_sha512_final(&c, out);
+  }
+}
+
+/* The only value of attribute @oid in [attributes]: 1 if found, 0 if missing,
+ * -1 if it is there more than once or malformed. @value is a full element. */
+static int attribute_value(span attributes, const uint8_t* oid, size_t oid_len,
+                           span* value) {
+  nc_der_reader r = enter(attributes);
+  int found = 0;
+  while (r.p < r.end) {
+    span a, id, set;
+    nc_der_reader ar, sr;
+    if (!next_is(&r, NC_ASN1_SEQUENCE, &a)) return -1;
+    ar = enter(a);
+    if (!next_is(&ar, NC_ASN1_OID, &id)) return -1;
+    if (!span_is(id, oid, oid_len)) continue;
+    if (found || !next_is(&ar, NC_ASN1_SET, &set)) return -1;
+    sr = enter(set);
+    nc_der_read(&sr, NULL, NULL);
+    if (!sr.ok || sr.p != sr.end) return -1;
+    *value = set;
+    found = 1;
+  }
+  return found;
+}
+
+static void copy_text(char* out, size_t cap, span s) {
+  size_t n = s.n < cap ? s.n : cap - 1;
+  if (n) memcpy(out, s.p, n);
+  out[n] = 0;
+}
+
+static int fail(nc_cms_verify_info* info, const char* why) {
+  if (!info->error[0]) strcpy(info->error, why);
+  return 0;
+}
+
+static int unsupported(nc_cms_verify_info* info, const char* why) {
+  if (!info->error[0]) info->unsupported = 1; /* else known to be bad */
+  return fail(info, why);
+}
+
+/* Is the TSTInfo @tst for the content? Reads its time as well. */
+static int imprint_matches(nc_cms_verify_info* info, span tst, span a, span b) {
+  nc_der_reader r = enter(tst), t, ir;
+  span seq, skip, imprint, alg, want, when;
+  uint8_t got[NC_SHA512_LEN];
+  char name[16];
+  size_t n;
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &seq)) return 0;
+  t = enter(seq);
+  if (!next_is(&t, NC_ASN1_INTEGER, &skip) || !next_is(&t, NC_ASN1_OID, &skip) ||
+      !next_is(&t, NC_ASN1_SEQUENCE, &imprint) ||
+      !next_is(&t, NC_ASN1_INTEGER, &skip) ||
+      !next_is(&t, NC_ASN1_GENERALIZEDTIME, &when))
+    return 0;
+  copy_text(info->signing_time, sizeof(info->signing_time), when);
+  ir = enter(imprint);
+  if (!next_is(&ir, NC_ASN1_SEQUENCE, &alg) ||
+      !next_is(&ir, NC_ASN1_OCTET_STRING, &want))
+    return 0;
+  n = digest_of(alg, name);
+  if (!n) return unsupported(info, "digest algorithm not supported");
+  digest_spans(n, a, b, got);
+  return span_is(want, got, n);
+}
+
+/* Find the certificate that the SignerIdentifier @sid (a full element) names. */
+static int find_signer(span certificates, span sid, nc_x509_cert* cert, span* der) {
+  nc_der_reader r = enter(certificates), s = enter(sid);
+  span id, issuer = {NULL, 0}, serial = {NULL, 0}, key_id = {NULL, 0};
+  if (next_is(&s, NC_ASN1_SEQUENCE, &id)) {
+    nc_der_reader i = enter(id);
+    span name;
+    issuer.p = i.p;
+    if (!next_is(&i, NC_ASN1_SEQUENCE, &name)) return 0;
+    issuer.n = (size_t)(i.p - issuer.p);
+    if (!next_is(&i, NC_ASN1_INTEGER, &serial)) return 0;
+  } else {
+    s = enter(sid);
+    if (!next_is(&s, 0x80, &key_id)) return 0; /* [0] subjectKeyIdentifier */
+  }
+  while (r.p < r.end) {
+    const uint8_t* start = r.p;
+    uint8_t tag = nc_der_read(&r, NULL, NULL);
+    if (!r.ok) return 0;
+    if (tag != NC_ASN1_SEQUENCE) continue; /* other kinds of certificates */
+    der->p = start;
+    der->n = (size_t)(r.p - start);
+    if (nc_x509_parse(cert, der->p, der->n) != 0) continue;
+    if (key_id.n ? span_is(key_id, cert->key_id, cert->key_id_len)
+                 : span_is(issuer, cert->issuer, cert->issuer_len) &&
+                       span_is(serial, cert->serial, cert->serial_len))
       return 1;
+  }
+  return 0;
+}
+
+static const char kOwnContent[] =
+    "signatures of something other than the content are not supported";
+
+static int verify_der(nc_cms_verify_info* info, span cms, span a, span b,
+                      uint8_t* cert_out, size_t cert_cap, size_t* cert_len,
+                      int nested) {
+  static const span none = {NULL, 0};
+  nc_der_reader r = enter(cms), sd, si, encap;
+  span ci, oid, body, signed_data, skip, encap_info, type, content = {NULL, 0};
+  span certificates = {NULL, 0}, infos, signer, sid, digest_alg, sig_alg, signature;
+  span attributes = {NULL, 0}, more = {NULL, 0}, cert_der, value, inner;
+  nc_x509_cert cert;
+  const uint8_t* start;
+  uint8_t digest[NC_SHA512_LEN];
+  size_t hlen;
+  int rc, has_attributes, has_cert, own_content;
+
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &ci)) {
+    fail(info, "not a CMS signature");
+    return 1;
+  }
+  r = enter(ci);
+  if (!next_is(&r, NC_ASN1_OID, &oid) || !SPAN_IS(oid, kOidSignedData) ||
+      !next_is(&r, TAG_CONTEXT0_C, &body)) {
+    fail(info, "not a CMS signature");
+    return 1;
+  }
+  r = enter(body);
+  if (!next_is(&r, NC_ASN1_SEQUENCE, &signed_data)) {
+    fail(info, "no SignedData");
+    return 1;
+  }
+  sd = enter(signed_data);
+  if (!next_is(&sd, NC_ASN1_INTEGER, &skip) || !next_is(&sd, NC_ASN1_SET, &skip) ||
+      !next_is(&sd, NC_ASN1_SEQUENCE, &encap_info)) {
+    fail(info, "bad SignedData");
+    return 1;
+  }
+  next_is(&sd, TAG_CONTEXT0_C, &certificates);
+  next_is(&sd, TAG_CONTEXT1_C, &skip); /* revocation lists */
+  if (!next_is(&sd, NC_ASN1_SET, &infos)) {
+    fail(info, "no signerInfos");
+    return 1;
+  }
+  encap = enter(encap_info);
+  r = enter(infos);
+  if (!next_is(&encap, NC_ASN1_OID, &type) || !next_is(&r, NC_ASN1_SEQUENCE, &signer)) {
+    fail(info, "bad SignerInfo");
+    return 1;
+  }
+  info->parsed = 1;
+  if (r.p != r.end) return unsupported(info, "more than one signer");
+
+  si = enter(signer);
+  if (!next_is(&si, NC_ASN1_INTEGER, &skip)) return fail(info, "bad SignerInfo");
+  sid.p = si.p;
+  nc_der_read(&si, NULL, NULL);
+  sid.n = si.ok ? (size_t)(si.p - sid.p) : 0;
+  if (!next_is(&si, NC_ASN1_SEQUENCE, &digest_alg)) return fail(info, "bad SignerInfo");
+  start = si.p;
+  has_attributes = next_is(&si, TAG_CONTEXT0_C, &attributes);
+  inner.p = start; /* the attributes with their tag */
+  inner.n = (size_t)(si.p - start);
+  if (!next_is(&si, NC_ASN1_SEQUENCE, &sig_alg) ||
+      !next_is(&si, NC_ASN1_OCTET_STRING, &signature))
+    return fail(info, "bad SignerInfo");
+  next_is(&si, TAG_CONTEXT1_C, &more);
+
+  /* Who and when, for display even if the rest fails. */
+  if (has_attributes &&
+      attribute_value(attributes, kOidSigningTime, sizeof(kOidSigningTime), &value) == 1) {
+    r = enter(value);
+    if (next_is(&r, NC_ASN1_UTCTIME, &skip) ||
+        next_is(&r, NC_ASN1_GENERALIZEDTIME, &skip))
+      copy_text(info->signing_time, sizeof(info->signing_time), skip);
+  }
+  has_cert = find_signer(certificates, sid, &cert, &cert_der);
+  if (has_cert) {
+    nc_x509_subject_cn(&cert, info->signer_cn, sizeof(info->signer_cn));
+    if (cert_len) {
+      *cert_len = cert_der.n;
+      if (cert_out && cert_der.n <= cert_cap) memcpy(cert_out, cert_der.p, cert_der.n);
+    }
+  }
+
+  hlen = digest_of(digest_alg, info->digest_algorithm);
+  if (!hlen) return unsupported(info, "digest algorithm not supported");
+
+  /* What is signed: the content itself, or a timestamp's statement about it. */
+  own_content = 0;
+  if (SPAN_IS(type, kOidTstInfo)) {
+    info->is_timestamp = 1;
+    if (!next_is(&encap, TAG_CONTEXT0_C, &body)) return fail(info, "bad timestamp");
+    encap = enter(body);
+    if (!next_is(&encap, NC_ASN1_OCTET_STRING, &content))
+      return fail(info, "bad timestamp");
+    rc = imprint_matches(info, content, a, b);
+    if (info->unsupported) return 0;
+    if (!rc) fail(info, "the timestamp is for other content");
+    info->digest_valid = rc;
+    a = content;
+    b = none;
+  } else if (!SPAN_IS(type, kOidData)) {
+    return unsupported(info, "content type not supported");
+  } else {
+    /* A copy of the content, or something else like its digest. What counts is
+     * whether the signature is good for the content as given. */
+    own_content = encap.p != encap.end;
+  }
+
+  digest_spans(hlen, a, b, digest);
+  if (has_attributes) {
+    uint8_t set = NC_ASN1_SET;
+    span head, tail;
+    /* RFC 5652 5.3: both must be there, and only once. */
+    if (attribute_value(attributes, kOidContentType, sizeof(kOidContentType), &value) != 1 ||
+        (r = enter(value), !next_is(&r, NC_ASN1_OID, &skip)) ||
+        !span_is(skip, type.p, type.n) ||
+        attribute_value(attributes, kOidMessageDigest, sizeof(kOidMessageDigest),
+                        &value) != 1 ||
+        (r = enter(value), !next_is(&r, NC_ASN1_OCTET_STRING, &skip))) {
+      info->digest_valid = 0;
+      return fail(info, "bad signed attributes");
+    }
+    if (!span_is(skip, digest, hlen)) {
+      info->digest_valid = 0;
+      if (own_content) return unsupported(info, kOwnContent);
+      fail(info, "the content was changed after signing");
+    } else if (!info->is_timestamp) {
+      info->digest_valid = 1;
+    }
+    /* The signature is over the attributes, tagged as a SET. */
+    head.p = &set;
+    head.n = 1;
+    tail.p = inner.p + 1;
+    tail.n = inner.n - 1;
+    digest_spans(hlen, head, tail, digest);
+  }
+
+  if (!has_cert) return unsupported(info, "the signer's certificate is not included");
+  rc = nc_x509_verify_digest(&cert, sig_alg.p, sig_alg.n, digest, hlen, signature.p,
+                             signature.n, info->key_algorithm);
+  if (rc < 0) return unsupported(info, "key or signature algorithm not supported");
+  info->signature_valid = rc;
+  /* Without attributes, the signature is over the content itself. */
+  if (!has_attributes) info->digest_valid = rc && (info->digest_valid || !info->is_timestamp);
+  if (!rc && own_content && !has_attributes) return unsupported(info, kOwnContent);
+  if (!rc) {
+    fail(info, has_attributes ? "not signed with the key of the signer's certificate"
+                              : "the content was changed or signed with another key");
+  }
+
+  if (!nested && more.n &&
+      attribute_value(more, kOidTimestampToken, sizeof(kOidTimestampToken), &value) == 1) {
+    nc_cms_verify_info* ts = (nc_cms_verify_info*)calloc(1, sizeof(*ts));
+    info->has_timestamp = 1;
+    if (ts) {
+      verify_der(ts, value, signature, none, NULL, 0, NULL, 1);
+      if (ts->is_timestamp) {
+        memcpy(info->timestamp_time, ts->signing_time, sizeof(info->timestamp_time));
+        memcpy(info->timestamp_authority, ts->signer_cn, sizeof(info->timestamp_authority));
+        info->timestamp_valid = ts->signature_valid && ts->digest_valid;
+      }
+      free(ts);
     }
   }
   return 0;
 }
 
-/* Extract genTime + TSA commonName from an RFC 3161 TimeStampToken. */
-static void parse_tst(const uint8_t* token, size_t token_len, char* gen_time,
-                      size_t gen_cap, char* tsa, size_t tsa_cap) {
-  nc_der_reader top, ci, c0, sd, eci, e0, ti, t;
-  const uint8_t *vb, *ve, *ob, *oe, *gb, *ge;
-
-  nc_der_reader_init(&top, token, token_len);
-  if (nc_der_read(&top, &vb, &ve) != NC_ASN1_SEQUENCE) return; /* ContentInfo */
-  nc_der_reader_init(&ci, vb, (size_t)(ve - vb));
-  if (nc_der_read(&ci, &ob, &oe) != NC_ASN1_OID) return;       /* contentType */
-  if (nc_der_read(&ci, &vb, &ve) != TAG_CONTEXT0_C) return;    /* [0] */
-  nc_der_reader_init(&c0, vb, (size_t)(ve - vb));
-  if (nc_der_read(&c0, &vb, &ve) != NC_ASN1_SEQUENCE) return;  /* SignedData */
-  nc_der_reader_init(&sd, vb, (size_t)(ve - vb));
-  nc_der_read(&sd, &vb, &ve); /* version */
-  nc_der_read(&sd, &vb, &ve); /* digestAlgorithms */
-  if (nc_der_read(&sd, &vb, &ve) != NC_ASN1_SEQUENCE) return;  /* encapCI */
-  nc_der_reader_init(&eci, vb, (size_t)(ve - vb));
-  nc_der_read(&eci, &ob, &oe); /* eContentType */
-  if (nc_der_read(&eci, &vb, &ve) != TAG_CONTEXT0_C) return;   /* [0] */
-  nc_der_reader_init(&e0, vb, (size_t)(ve - vb));
-  if (nc_der_read(&e0, &vb, &ve) != NC_ASN1_OCTET_STRING) return; /* TSTInfo */
-  nc_der_reader_init(&ti, vb, (size_t)(ve - vb));
-  if (nc_der_read(&ti, &vb, &ve) != NC_ASN1_SEQUENCE) return;  /* TSTInfo SEQ */
-  nc_der_reader_init(&t, vb, (size_t)(ve - vb));
-  nc_der_read(&t, &vb, &ve); /* version */
-  nc_der_read(&t, &vb, &ve); /* policy OID */
-  nc_der_read(&t, &vb, &ve); /* messageImprint */
-  nc_der_read(&t, &vb, &ve); /* serialNumber */
-  if (nc_der_read(&t, &gb, &ge) == NC_ASN1_GENERALIZEDTIME) {
-    size_t n = (size_t)(ge - gb);
-    if (n >= gen_cap) n = gen_cap - 1;
-    memcpy(gen_time, gb, n);
-    gen_time[n] = 0;
+int nc_cms_verify(nc_cms_verify_info* info, const uint8_t* cms_der, size_t cms_len,
+                  const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len,
+                  uint8_t* cert, size_t cert_cap, size_t* cert_len) {
+  nc_buf der;
+  const uint8_t* p = cms_der;
+  span cms, first, second;
+  int changed = 0, rc = 1;
+  if (cert_len) *cert_len = 0;
+  if (!info) return 1;
+  memset(info, 0, sizeof(*info));
+  first.p = a;
+  first.n = a_len;
+  second.p = b;
+  second.n = b_len;
+  nc_buf_init(&der);
+  if (cms_der && copy_definite(&p, cms_der + cms_len, &der, &changed, 0)) {
+    cms.p = der.data;
+    cms.n = der.len;
+    rc = verify_der(info, cms, first, second, cert, cert_cap, cert_len, 0);
+  } else {
+    fail(info, "not a CMS signature");
   }
-  /* TSA name: first certificate's subject CN (scan the [0] certs in sd). */
-  while (sd.p < sd.end && sd.ok) {
-    uint8_t tag = nc_der_read(&sd, &vb, &ve);
-    if (tag == TAG_CONTEXT0_C) {
-      nc_der_reader cr;
-      const uint8_t* cstart;
-      const uint8_t *cb, *ce2;
-      nc_der_reader_init(&cr, vb, (size_t)(ve - vb));
-      cstart = cr.p;
-      if (nc_der_read(&cr, &cb, &ce2) == NC_ASN1_SEQUENCE) {
-        nc_x509_cert cert;
-        if (nc_x509_parse(&cert, cstart, (size_t)(cr.p - cstart)) == 0)
-          nc_x509_subject_cn(&cert, tsa, tsa_cap);
-      }
-      break;
-    } else if (tag == NC_ASN1_SET || tag == 0) {
-      break;
-    }
-  }
+  nc_buf_free(&der);
+  return rc;
 }
 
 int nc_cms_verify_signed_data(nc_cms_verify_info* info, const uint8_t* cms_der,
                               size_t cms_len, const uint8_t* content,
                               size_t content_len) {
-  nc_der_reader top, ci, c0, sd, sis, si;
-  const uint8_t *vb, *ve, *ob, *oe;
-  const uint8_t *si_b = NULL, *si_e = NULL;
-  const uint8_t* certs_ptr[32];
-  size_t certs_len[32];
-  int certs_n = 0;
-  const uint8_t *sid_b, *sid_e;
-  const uint8_t *sa_start, *sa_b, *sa_e, *sa_end;
-  const uint8_t *sig_b, *sig_e;
-  const uint8_t *ua_b = NULL, *ua_e = NULL;
-  const uint8_t *mv_b, *mv_e, *tv_b, *tv_e;
-  uint8_t oidbuf[16];
-  size_t oidlen;
-  const uint8_t* signer_cert = NULL;
-  size_t signer_cert_len = 0;
-  int i;
-
-  if (!info) return 1;
-  memset(info, 0, sizeof(*info));
-
-  nc_der_reader_init(&top, cms_der, cms_len);
-  if (nc_der_read(&top, &vb, &ve) != NC_ASN1_SEQUENCE) {
-    strcpy(info->error, "not DER SEQUENCE");
-    return 1;
-  }
-  nc_der_reader_init(&ci, vb, (size_t)(ve - vb));
-  if (nc_der_read(&ci, &ob, &oe) != NC_ASN1_OID) {
-    strcpy(info->error, "no contentType");
-    return 1;
-  }
-  if (nc_der_read(&ci, &vb, &ve) != TAG_CONTEXT0_C) {
-    strcpy(info->error, "no content [0]");
-    return 1;
-  }
-  nc_der_reader_init(&c0, vb, (size_t)(ve - vb));
-  if (nc_der_read(&c0, &vb, &ve) != NC_ASN1_SEQUENCE) {
-    strcpy(info->error, "no SignedData");
-    return 1;
-  }
-  nc_der_reader_init(&sd, vb, (size_t)(ve - vb));
-  nc_der_read(&sd, &vb, &ve); /* version */
-  nc_der_read(&sd, &vb, &ve); /* digestAlgorithms */
-  nc_der_read(&sd, &vb, &ve); /* encapContentInfo */
-
-  while (sd.p < sd.end && sd.ok) {
-    uint8_t t = nc_der_read(&sd, &vb, &ve);
-    if (t == TAG_CONTEXT0_C) { /* certificates */
-      nc_der_reader cr;
-      const uint8_t *cb, *ce2;
-      nc_der_reader_init(&cr, vb, (size_t)(ve - vb));
-      while (cr.p < cr.end && cr.ok && certs_n < 32) {
-        const uint8_t* cstart = cr.p;
-        if (nc_der_read(&cr, &cb, &ce2) != NC_ASN1_SEQUENCE) break;
-        certs_ptr[certs_n] = cstart;
-        certs_len[certs_n] = (size_t)(cr.p - cstart);
-        certs_n++;
-      }
-    } else if (t == NC_ASN1_SET) { /* signerInfos */
-      si_b = vb;
-      si_e = ve;
-      break;
-    } else if (t == 0) {
-      break;
-    }
-  }
-  if (!si_b) {
-    strcpy(info->error, "no signerInfos");
-    return 1;
-  }
-  info->parsed = 1;
-
-  nc_der_reader_init(&sis, si_b, (size_t)(si_e - si_b));
-  if (nc_der_read(&sis, &vb, &ve) != NC_ASN1_SEQUENCE) {
-    strcpy(info->error, "bad SignerInfo");
-    return 0;
-  }
-  nc_der_reader_init(&si, vb, (size_t)(ve - vb));
-  nc_der_read(&si, &vb, &ve);          /* version */
-  nc_der_read(&si, &sid_b, &sid_e);    /* sid */
-  nc_der_read(&si, &vb, &ve);          /* digestAlgorithm */
-  strcpy(info->digest_algorithm, "SHA-256");
-
-  sa_start = si.p;
-  if (nc_der_read(&si, &sa_b, &sa_e) != TAG_CONTEXT0_C) {
-    strcpy(info->error, "no signedAttrs");
-    return 0;
-  }
-  sa_end = si.p;
-  nc_der_read(&si, &vb, &ve); /* signatureAlgorithm */
-  if (nc_der_read(&si, &sig_b, &sig_e) != NC_ASN1_OCTET_STRING) {
-    strcpy(info->error, "no signature");
-    return 0;
-  }
-  if (si.p < si.end) {
-    const uint8_t* save = si.p;
-    if (nc_der_read(&si, &vb, &ve) == TAG_CONTEXT1_C) {
-      ua_b = vb;
-      ua_e = ve;
-    } else {
-      si.p = save;
-    }
-  }
-
-  /* messageDigest attr == SHA-256(content) */
-  oid_val(OID_MESSAGE_DIGEST, oidbuf, &oidlen);
-  if (find_attr_value(sa_b, sa_e, oidbuf, oidlen, &mv_b, &mv_e)) {
-    nc_der_reader mr;
-    const uint8_t *xb, *xe;
-    nc_der_reader_init(&mr, mv_b, (size_t)(mv_e - mv_b));
-    if (nc_der_read(&mr, &xb, &xe) == NC_ASN1_OCTET_STRING &&
-        (xe - xb) == NC_SHA256_LEN) {
-      uint8_t h[NC_SHA256_LEN];
-      nc_sha256(content, content_len, h);
-      info->digest_valid = memcmp(h, xb, NC_SHA256_LEN) == 0;
-    }
-  }
-
-  /* signingTime */
-  oid_val(OID_SIGNING_TIME, oidbuf, &oidlen);
-  if (find_attr_value(sa_b, sa_e, oidbuf, oidlen, &tv_b, &tv_e)) {
-    nc_der_reader sr;
-    const uint8_t *xb, *xe;
-    uint8_t tag;
-    nc_der_reader_init(&sr, tv_b, (size_t)(tv_e - tv_b));
-    tag = nc_der_read(&sr, &xb, &xe);
-    if (tag == NC_ASN1_UTCTIME || tag == NC_ASN1_GENERALIZEDTIME) {
-      size_t n = (size_t)(xe - xb);
-      if (n >= sizeof(info->signing_time)) n = sizeof(info->signing_time) - 1;
-      memcpy(info->signing_time, xb, n);
-      info->signing_time[n] = 0;
-    }
-  }
-
-  /* Pick the signer certificate (match by IssuerAndSerialNumber; else first). */
-  {
-    nc_der_reader sidr, s2;
-    const uint8_t *ib, *ie;
-    const uint8_t* want_issuer = NULL;
-    size_t want_issuer_len = 0;
-    const uint8_t* want_serial = NULL;
-    size_t want_serial_len = 0;
-    nc_der_reader_init(&sidr, sid_b, (size_t)(sid_e - sid_b));
-    if (nc_der_read(&sidr, &ib, &ie) == NC_ASN1_SEQUENCE) {
-      const uint8_t* iss_start;
-      const uint8_t *xb, *xe;
-      nc_der_reader_init(&s2, ib, (size_t)(ie - ib));
-      iss_start = s2.p;
-      if (nc_der_read(&s2, &xb, &xe) == NC_ASN1_SEQUENCE) {
-        want_issuer = iss_start;
-        want_issuer_len = (size_t)(s2.p - iss_start);
-      }
-      if (nc_der_read(&s2, &xb, &xe) == NC_ASN1_INTEGER) {
-        want_serial = xb;
-        want_serial_len = (size_t)(xe - xb);
-      }
-    }
-    for (i = 0; i < certs_n; ++i) {
-      cert_info got = parse_cert_info(certs_ptr[i], certs_len[i]);
-      if (got.valid && want_issuer && got.issuer_len == want_issuer_len &&
-          memcmp(got.issuer, want_issuer, want_issuer_len) == 0 &&
-          got.serial_len == want_serial_len &&
-          memcmp(got.serial, want_serial, want_serial_len) == 0) {
-        signer_cert = certs_ptr[i];
-        signer_cert_len = certs_len[i];
-        break;
-      }
-    }
-    if (!signer_cert && certs_n > 0) {
-      signer_cert = certs_ptr[0];
-      signer_cert_len = certs_len[0];
-    }
-  }
-
-  /* signer CN + RSA public key via nc_x509_parse. */
-  if (signer_cert) {
-    nc_x509_cert cert;
-    if (nc_x509_parse(&cert, signer_cert, signer_cert_len) == 0) {
-      nc_x509_subject_cn(&cert, info->signer_cn, sizeof(info->signer_cn));
-      if (cert.key_type == NC_KEY_RSA && cert.rsa_pub.valid) {
-        /* RSA-verify the signature over signedAttrs re-encoded as a SET. */
-        size_t sa_len = (size_t)(sa_end - sa_start);
-        uint8_t* sa = (uint8_t*)malloc(sa_len ? sa_len : 1);
-        if (sa) {
-          uint8_t h[NC_SHA256_LEN];
-          uint8_t di[sizeof(kSha256DiPrefix) + NC_SHA256_LEN];
-          memcpy(sa, sa_start, sa_len);
-          if (sa_len > 0) sa[0] = NC_ASN1_SET; /* [0] IMPLICIT -> SET */
-          nc_sha256(sa, sa_len, h);
-          memcpy(di, kSha256DiPrefix, sizeof(kSha256DiPrefix));
-          memcpy(di + sizeof(kSha256DiPrefix), h, NC_SHA256_LEN);
-          info->signature_valid = nc_rsa_verify_pkcs1v15(
-              &cert.rsa_pub, sig_b, (size_t)(sig_e - sig_b), di, sizeof(di));
-          free(sa);
-        }
-      }
-    }
-  }
-
-  /* RFC 3161 signature timestamp (unsigned attribute). */
-  if (ua_b) {
-    const uint8_t *zb, *ze;
-    oid_val(OID_TIMESTAMP_TOKEN, oidbuf, &oidlen);
-    if (find_attr_value(ua_b, ua_e, oidbuf, oidlen, &zb, &ze)) {
-      info->has_timestamp = 1;
-      parse_tst(zb, (size_t)(ze - zb), info->timestamp_time,
-                sizeof(info->timestamp_time), info->timestamp_authority,
-                sizeof(info->timestamp_authority));
-    }
-  }
-  return 0;
+  return nc_cms_verify(info, cms_der, cms_len, content, content_len, NULL, 0, NULL, 0,
+                       NULL);
 }

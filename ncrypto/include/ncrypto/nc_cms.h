@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "ncrypto/nc_asn1.h"
+#include "ncrypto/nc_cms_verify.h"
 #include "ncrypto/nc_rsa.h"
 
 #ifdef __cplusplus
@@ -34,20 +35,7 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
                              const char* signing_time_utc, nc_tsa_cb tsa,
                              void* tsa_user);
 
-typedef struct {
-  int parsed;            /* the CMS structure parsed */
-  int signature_valid;   /* RSA signature over signedAttrs verified */
-  int digest_valid;      /* messageDigest attr == SHA-256(content) */
-  char signer_cn[256];
-  char digest_algorithm[16];   /* e.g. "SHA-256" */
-  char signing_time[32];       /* signingTime signed attribute (raw) */
-  int has_timestamp;
-  char timestamp_time[32];     /* RFC 3161 TSTInfo genTime (raw) */
-  char timestamp_authority[256];
-  char error[160];
-} nc_cms_verify_info;
-
-/* Verify a detached CMS SignedData @cms_der over @content (RSA + SHA-256). */
+/* nc_cms_verify over content in one piece. */
 int nc_cms_verify_signed_data(nc_cms_verify_info* info, const uint8_t* cms_der,
                               size_t cms_len, const uint8_t* content,
                               size_t content_len);

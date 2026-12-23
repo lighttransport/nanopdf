@@ -23,6 +23,7 @@
 #include "internal/npdf-layers.h"
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
+#include "internal/npdf-sign-verify.h"
 #include "pdf-writer.hh"
 #include "pdf-attachments.hh"
 #include "render-backend.hh"
@@ -4270,6 +4271,37 @@ int nanopdf_set_signed_original(uint8_t* data, size_t size) {
   return 1;
 }
 
+// Check signature `sig` of the viewed document: against the file it came from if that
+// was encrypted.
+static std::unique_ptr<npdf_signature_check> check_signature(
+    const nanopdf::SignatureField& sig) {
+  auto check = std::make_unique<npdf_signature_check>();
+  if (!sig.signature_present || sig.byte_range.size() != 4) {
+    std::snprintf(check->reason, sizeof(check->reason), "%s",
+                  sig.signature_present ? "the signed range is missing or unusual"
+                                        : "the field is not signed");
+    return check;
+  }
+  const uint8_t* data = g_signed_data ? g_signed_data : g_pdf_data;
+  const size_t size = g_signed_data ? g_signed_size : g_pdf_size;
+  size_t range[4];
+  for (int i = 0; i < 4; ++i)
+    range[i] = static_cast<size_t>(std::min<uint64_t>(sig.byte_range[i], SIZE_MAX));
+  npdf_signature_verify(data, size, range, check.get());
+  return check;
+}
+
+// "2026-01-02 03:04:05 UTC" for an ASN.1 time.
+static std::string readable_time(const std::string& raw) {
+  std::string t = raw;
+  if (t.size() < 13 || t.back() != 'Z') return raw;
+  if (t.find_first_not_of("0123456789") == 12)  // two-digit year
+    t = (t[0] < '5' ? "20" : "19") + t;
+  if (t.find_first_not_of("0123456789") != 14) return raw;
+  return t.substr(0, 4) + "-" + t.substr(4, 2) + "-" + t.substr(6, 2) + " " +
+         t.substr(8, 2) + ":" + t.substr(10, 2) + ":" + t.substr(12, 2) + " UTC";
+}
+
 // Validate a specific signature by index
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_validate_signature(int sig_index) {
@@ -4288,30 +4320,30 @@ const char* nanopdf_validate_signature(int sig_index) {
   }
 
   const auto& sig = g_pdf->catalog.signature_fields[sig_index];
-  // Only the bytes of the document matter here, not its objects.
-  nanopdf::Pdf original;
-  original.data = g_signed_data;
-  original.data_size = g_signed_size;
-  const nanopdf::Pdf& source = g_signed_data ? original : *g_pdf;
-  auto result = nanopdf::validate_signature(source, sig);
-  // Later additions, such as notes, are not covered.
-  const bool covers_all = sig.byte_range.size() == 4 &&
-      static_cast<uint64_t>(sig.byte_range[2]) +
-          static_cast<uint64_t>(sig.byte_range[3]) >= source.data_size;
-
-  std::string json = "{";
-  json += "\"success\":" + std::string(result.success ? "true" : "false");
-  json += ",\"integrityValid\":" + std::string(result.integrity_valid ? "true" : "false");
-  json += ",\"signatureValid\":" + std::string(result.signature_valid ? "true" : "false");
-  json += ",\"coversWholeFile\":" + std::string(covers_all ? "true" : "false");
-  if (!result.signer_name.empty())
-    json += ",\"signerName\":\"" + json_escape(result.signer_name) + "\"";
-  if (!result.signing_time.empty())
-    json += ",\"signingTime\":\"" + json_escape(result.signing_time) + "\"";
-  if (!result.digest_algorithm.empty())
-    json += ",\"digestAlgorithm\":\"" + json_escape(result.digest_algorithm) + "\"";
-  if (!result.error.empty())
-    json += ",\"error\":\"" + json_escape(result.error) + "\"";
+  const auto check = check_signature(sig);
+  const char* status = check->status == NPDF_SIGNATURE_VALID     ? "valid"
+                       : check->status == NPDF_SIGNATURE_INVALID ? "invalid"
+                                                                 : "unknown";
+  const auto text = [](const char* value) { return "\"" + json_escape(value) + "\""; };
+  const auto flag = [](int value) { return std::string(value ? "true" : "false"); };
+  std::string json = "{\"status\":" + text(status);
+  json += ",\"success\":" + flag(check->status == NPDF_SIGNATURE_VALID);
+  json += ",\"integrityValid\":" + flag(check->content_unchanged);
+  json += ",\"signatureValid\":" + flag(check->key_matches);
+  json += ",\"coversWholeFile\":" + flag(check->covers_file);
+  json += ",\"weak\":" + flag(check->weak);
+  json += ",\"isTimestamp\":" + flag(check->is_timestamp);
+  if (check->has_timestamp) {
+    json += ",\"timestampValid\":" + flag(check->timestamp_valid);
+    json += ",\"timestampTime\":" + text(readable_time(check->timestamp_time).c_str());
+    json += ",\"timestampAuthority\":" + text(check->timestamp_authority);
+  }
+  if (check->signer[0]) json += ",\"signerName\":" + text(check->signer);
+  if (check->signing_time[0])
+    json += ",\"signingTime\":" + text(readable_time(check->signing_time).c_str());
+  if (check->digest[0]) json += ",\"digestAlgorithm\":" + text(check->digest);
+  if (check->key[0]) json += ",\"keyAlgorithm\":" + text(check->key);
+  if (check->reason[0]) json += ",\"reason\":" + text(check->reason);
   json += "}";
 
   g_text_buffer = json;
@@ -4343,12 +4375,18 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
 
   const auto& sig = g_pdf->catalog.signature_fields[sig_index];
   auto chain = nanopdf::cms::extract_certificates(sig.signature_contents);
-  if (chain.empty()) {
-    g_text_buffer =
-        "{\"certCount\":0,\"trustChecked\":false,"
-        "\"error\":\"no certificates embedded in signature\"}";
+  // What counts is the certificate of the key that signed, wherever it is listed.
+  const auto check = check_signature(sig);
+  if (check->status != NPDF_SIGNATURE_VALID || check->certificate_size == 0) {
+    g_text_buffer = "{\"certCount\":" + std::to_string(chain.size()) +
+                    ",\"trustChecked\":false,\"error\":\"" +
+                    json_escape(std::string("signature not valid: ") + check->reason) + "\"}";
     return g_text_buffer.c_str();
   }
+  const std::vector<uint8_t> signer(check->certificate,
+                                    check->certificate + check->certificate_size);
+  chain.erase(std::remove(chain.begin(), chain.end(), signer), chain.end());
+  chain.insert(chain.begin(), signer);
 
   std::string json = "{\"certCount\":" + std::to_string(chain.size());
 

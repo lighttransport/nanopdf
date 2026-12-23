@@ -383,6 +383,15 @@ fit. With a font from `npdf_writer_add_unicode_font` any script works; without o
 Helvetica shows characters outside Latin-1 as `?`. `npdf_writer_font_object` gives other
 added objects access to embedded fonts.
 
+`npdf_signature_verify` (`npdf-sign-verify.h`, in `nanopdf-c-sign`) checks a signature with
+the key of the signer's certificate: RSA (PKCS#1, PSS) and ECDSA (P-256, P-384), SHA-1 to
+SHA-512, timestamps in signatures and for documents. The gap in the signed range may hold
+only the signature. It does not judge the certificate, which it returns. The web viewer
+uses it for "Validate" and, with that certificate, for "Check trust". Test
+`nanopdf_c11_sign_verify` (files signed by OpenSSL and forgeries,
+`scripts/gen-signature-fixtures.py`), harness `fuzz_cms`. The C++
+`validate_signature()` still compares digests only.
+
 `npdf_writer_sign_pkcs12` (`npdf-sign-pkcs12.h`) signs with a .p12 file in one call. It
 is a library of its own, `nanopdf-c-sign`, with ncrypto's CMS and RSA code, so nanopdf-c
 stays free of public-key code. RSA with SHA-256 only; .p12 files must use AES (not RC2 or
