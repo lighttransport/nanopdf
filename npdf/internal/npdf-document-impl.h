@@ -52,7 +52,10 @@ struct npdf_document {
 
   /* xref state */
   int xref_built;
-  npdf_imap object_offsets;         /* (obj<<32|gen) -> (body_offset, 0) */
+  int xref_damaged; /* some of the xref sections cannot be trusted */
+  int scanned;      /* the file was searched: what is not in the maps is missing */
+  int repaired;     /* the maps and the trailer were made without the xref sections */
+  npdf_imap object_offsets;         /* (obj<<32|gen) -> (body_offset, NPDF_OFFSET_VOID or 0) */
   npdf_imap object_stream_entries;  /* (obj<<32) -> (stream_obj_num, index) */
   size_t cached_cap;
   npdf_value *_Nullable _Owned __counted_by_or_null(cached_cap) cached_values;

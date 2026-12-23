@@ -107,6 +107,9 @@ size_t npdf_document_xref_count(const npdf_document *doc);
 uint32_t npdf_document_root_object(const npdf_document *doc);
 uint32_t npdf_document_info_object(const npdf_document *doc);
 /* Whether the file has an /Encrypt dictionary, decryptable or not. */
+/* 1 if the file's index has errors that were made up for, 2 if it is so damaged that
+ * it had to be made anew, else 0. */
+int npdf_document_is_repaired(const npdf_document *doc);
 int npdf_document_has_encryption(const npdf_document *doc);
 /* What the author allows, as bits of /P (ISO 32000-1, table 22); everything if
  * the file is not encrypted or was opened with the owner password. This library

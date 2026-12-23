@@ -422,6 +422,15 @@ text cut colors down to 8 bits instead of rounding them, up to one level too dar
 Since then, pixel rows in which a side ends or runs flat are sampled 20 times instead of
 4, so that thin lying lines keep their ink as well as upright ones.
 
+**Damaged files (done):** if the xref sections are missing or of no use, or the catalog
+cannot be read through them, `npdf_document_open` makes the index from the objects it finds
+in the file, object streams included; of several versions the last one counts. If only
+some entries are wrong, just those are replaced. `npdf_document_is_repaired` tells. Streams
+with a wrong `/Length` and objects without `endobj` are read as well. The writer refuses
+files whose index had to be made anew, as an update refers to the old one; `npdf_shrink`
+turns them into sound files first. Files that lost their catalog stay without pages. Test
+`nanopdf_c11_repair`.
+
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal
 streams, fonts and color spaces, packs streams again (with PNG prediction where that

@@ -1016,7 +1016,9 @@ __unsafe int npdf_writer_load_existing_password(npdf_writer *w,
   npdf_document *doc = NULL;
   if (!npdf_document_open_password(data, size, password, &_doc_out)) return 0;
   doc = _doc_out.doc;
-  if (npdf_document_is_encrypted(doc)) { /* and not with this password */
+  /* Encrypted, and not with this password; or damaged, so that an update would point
+   * readers to an index of no use. */
+  if (npdf_document_is_encrypted(doc) || npdf_document_is_repaired(doc) == 2) {
     npdf_document_close(doc);
     return 0;
   }

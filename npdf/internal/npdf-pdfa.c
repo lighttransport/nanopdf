@@ -1226,15 +1226,18 @@ static void pa_file(pa_check *c, const uint8_t *__counted_by(size) d, size_t siz
   if (end && d[end - 1] == '\r') --end;
   if (end < 5 || npdf_memcmp_bytes(d + end - 5, "%%EOF", 5) != 0)
     pa_issue(c, NPDF_PDFA_FILE_TRAILER, 0, "data after the end of the file");
-  int has_id = 0, encrypted = 0;
+  int has_id = 0, encrypted = 0, damaged = 0;
   __unsafe {
     const npdf_value *trailer = npdf_document_trailer(c->doc);
     has_id = trailer && pa_get(trailer, "ID") != NULL;
     encrypted = npdf_document_has_encryption(c->doc);
+    damaged = npdf_document_is_repaired(c->doc);
     if (c->part == 1 && trailer && pa_is_name(pa_get(trailer, "Type"), "XRef"))
       pa_issue(c, NPDF_PDFA_XREF_STREAM, 0, "cross-reference stream");
   }
   if (!has_id) pa_issue(c, NPDF_PDFA_FILE_TRAILER, 0, "ID missing");
+  if (damaged)
+    pa_issue(c, NPDF_PDFA_FILE_TRAILER, 0, "damaged cross-reference data");
   if (encrypted) pa_issue(c, NPDF_PDFA_ENCRYPTED, 0, "encrypted");
 }
 
