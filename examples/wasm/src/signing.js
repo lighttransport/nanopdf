@@ -28,29 +28,51 @@ const lastError = (Module) => readWasmString(Module, Module._nanopdf_get_last_er
 const output = (Module) => copyOut(Module, Module._nanopdf_sign_get_buffer(),
   Module._nanopdf_sign_get_size());
 
-/**
- * Sign the loaded document. `rect` is { x, y, width, height } on `page` in points, or left out
- * for an invisible signature; `pdfPassword` opens the original of an unlocked document.
- * Returns { pdf, request }: the signed PDF, and with `timestamp` the request for a timestamp
- * service. Pass its answer to addSignatureTimestamp.
- */
-export function signPdf(Module, {
-  p12, password, pdfPassword, reason, location, page = 0, rect = null, timestamp = false,
-}) {
-  const [lo, hi] = globalThis.crypto.getRandomValues(new Uint32Array(2));
-  const { x, y, width, height } = rect || { x: 0, y: 0, width: 0, height: 0 };
-  const ok = withWasmBytes(Module, p12, (ptr, size) => {
+// Run callback(ptr, size, ...strings) with the certificate file, and wipe it afterwards.
+const withCertificate = (Module, p12, strings, callback) =>
+  withWasmBytes(Module, p12, (ptr, size) => {
     try {
-      return withStrings(Module, [password, pdfPassword, reason, location], (...strings) =>
-        Module._nanopdf_sign_pdf(ptr, size, ...strings, page, x, y, width, height,
-          timestamp ? 1 : 0, lo || 1, hi));
+      return withStrings(Module, strings, (...pointers) => callback(ptr, size, ...pointers));
     } finally {
       Module.HEAPU8.fill(0, ptr, ptr + size);
     }
   }, { label: 'certificate file' });
+
+/**
+ * Whether the visible signature needs a font: without one it can only show Latin-1 characters.
+ * Throws if the certificate file cannot be used.
+ */
+export function signatureNeedsFont(Module, { p12, password, reason, location }) {
+  const name = withCertificate(Module, p12, [password], (ptr, size, pass) =>
+    Module._nanopdf_sign_signer_name(ptr, size, pass));
+  if (!name) throw new Error(lastError(Module));
+  return [readWasmString(Module, name), reason, location]
+    .some((text) => /[^\x20-\x7e\xa0-\xff]/.test(text || ''));
+}
+
+/**
+ * Sign the loaded document. `rect` is { x, y, width, height } on `page` in points, or left out
+ * for an invisible signature; `pdfPassword` opens the original of an unlocked document.
+ * `font` is a font file for the visible text, see signatureNeedsFont.
+ * Returns { pdf, request, missing }: the signed PDF, how many characters the font does not
+ * have, and with `timestamp` the request for a timestamp
+ * service. Pass its answer to addSignatureTimestamp.
+ */
+export function signPdf(Module, {
+  p12, password, pdfPassword, reason, location, page = 0, rect = null, timestamp = false,
+  font = null,
+}) {
+  const [lo, hi] = globalThis.crypto.getRandomValues(new Uint32Array(2));
+  const { x, y, width, height } = rect || { x: 0, y: 0, width: 0, height: 0 };
+  const sign = (fontPtr, fontSize) =>
+    withCertificate(Module, p12, [password, pdfPassword, reason, location], (...args) =>
+      Module._nanopdf_sign_pdf(...args, page, x, y, width, height,
+        timestamp ? 1 : 0, lo || 1, hi, fontPtr, fontSize));
+  const ok = font ? withWasmBytes(Module, font, sign, { label: 'font' }) : sign(0, 0);
   if (!ok) throw new Error(lastError(Module));
   return {
     pdf: output(Module),
+    missing: Module._nanopdf_sign_missing_glyphs(),
     request: timestamp ? copyOut(Module, Module._nanopdf_sign_tsreq_buffer(),
       Module._nanopdf_sign_tsreq_size()) : null,
   };

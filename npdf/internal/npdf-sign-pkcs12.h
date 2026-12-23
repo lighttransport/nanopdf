@@ -34,6 +34,13 @@ npdf_sign_status npdf_writer_sign_pkcs12(npdf_writer *w, const npdf_signature_op
                                          const char *__null_terminated _Noescape password,
                                          uint8_t *_Owned _Nullable *out, size_t *out_size);
 
+/* The signer's name in a certificate file, as UTF-8: what the signature will show. Tells
+ * whether its visible text needs a font, see npdf_signature_options. */
+npdf_sign_status npdf_pkcs12_signer_name(const uint8_t *__counted_by(p12_size) p12,
+                                         size_t p12_size,
+                                         const char *__null_terminated _Noescape password,
+                                         char name[256]);
+
 /* The /ByteRange of the signature that was added last to `pdf`: the one that covers it to
  * its end. Returns 0 if there is none. */
 int npdf_signature_last_range(const uint8_t *__counted_by(size) pdf, size_t size,

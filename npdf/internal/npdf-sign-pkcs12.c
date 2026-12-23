@@ -54,6 +54,24 @@ static int p12_time(const char *_Nullable __null_terminated given,
   return 1;
 }
 
+npdf_sign_status npdf_pkcs12_signer_name(
+    const uint8_t *__counted_by(p12_size) p12, size_t p12_size,
+    const char *__null_terminated _Noescape password, char name[256]) {
+  name[0] = 0;
+  if (!p12 || !password) return NPDF_SIGN_BAD_OPTIONS;
+  uint8_t *cms = (uint8_t *)malloc(NPDF_SIGN_MAX_CONTENTS);
+  if (!cms) return NPDF_SIGN_BAD_OPTIONS;
+  /* A trial signature, which is thrown away. */
+  static const uint8_t nothing[1] = {0};
+  static const char time_utc[15] = "20260101000000";
+  size_t n = p12_sign(p12, p12_size, password, nothing, 0, time_utc, cms,
+                      NPDF_SIGN_MAX_CONTENTS, name);
+  free(cms);
+  if (n) return NPDF_SIGN_OK;
+  name[0] = 0;
+  return NPDF_SIGN_BAD_CERTIFICATE_FILE;
+}
+
 __unsafe npdf_sign_status npdf_writer_sign_pkcs12(
     npdf_writer *w, const npdf_signature_options *options,
     const uint8_t *__counted_by(p12_size) p12, size_t p12_size,

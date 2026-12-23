@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
-import { addSignatureTimestamp, signPdf } from '../src/signing.js';
+import { addSignatureTimestamp, signatureNeedsFont, signPdf } from '../src/signing.js';
 import { mentionsEncryption, readWasmString, unlockPdf, withWasmBytes } from '../src/viewer-utils.js';
 import { stamp } from './timestamp-service.js';
 
@@ -81,4 +81,26 @@ test('signatures get a timestamp that fits the request only', async () => {
       assert.equal(found.at(-1).timestampValid, has);
     }
   }
+});
+
+test('the visible signature shows Japanese with a font', async () => {
+  const Module = await start();
+  const original = fixture('encryption/plain.pdf');
+  view(Module, original);
+  const options = { p12, password: 'test', reason: '承認', location: 'Zürich',
+    rect: { x: 36, y: 36, width: 200, height: 48 } };
+  // The name in the certificate is Japanese, whatever the other texts are.
+  assert.equal(signatureNeedsFont(Module, { p12, password: 'test' }), true);
+  assert.throws(() => signatureNeedsFont(Module, { p12, password: 'no' }), /password/);
+
+  const font = new Uint8Array(fs.readFileSync(new URL(
+    '../../../fonts/noto-sans-jp/NotoSansJP-Regular.otf', import.meta.url)));
+  assert.throws(() => signPdf(Module, { ...options, font: font.subarray(0, 1000) }), /font/);
+  const { pdf, missing } = signPdf(Module, { ...options, font });
+  assert.equal(missing, 0);
+  assert.ok(pdf.length < original.length + 40000, `${pdf.length} bytes`);
+  assert.equal(signPdf(Module, { ...options, reason: 'ok \u{1F600}', font }).missing, 1);
+  view(Module, pdf);
+  assert.deepEqual(signatures(Module).map((s) => [s.status, s.coversWholeFile, s.reason]),
+    [['valid', true, '承認']]);
 });

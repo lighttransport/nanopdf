@@ -1,7 +1,7 @@
 import './style.css';
 import createModule from 'nanopdf-wasm';
 import wasmUrl from 'nanopdf-wasm-bin';
-import { loadStandardFonts, loadCDNCJKFonts } from './font-loader.js';
+import { fetchJapaneseFont, loadStandardFonts, loadCDNCJKFonts } from './font-loader.js';
 import {
   annotLabel,
   assertOkOrThrow,
@@ -37,7 +37,7 @@ import {
   describeTrust,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
-import { addSignatureTimestamp, signPdf } from './signing.js';
+import { addSignatureTimestamp, signPdf, signatureNeedsFont } from './signing.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
@@ -1686,7 +1686,19 @@ function clearSignSensitiveFields() {
   if (pass) pass.value = '';
 }
 
+let signatureFont = null;
 async function doSign() {
+  const button = document.getElementById('sign-go');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await signAndDownload();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function signAndDownload() {
   if (!signP12Bytes) { setSignStatus('Choose a .p12/.pfx certificate first.', '#c33'); return; }
   const pass = document.getElementById('sign-pass').value || '';
   const reason = document.getElementById('sign-reason').value || '';
@@ -1703,10 +1715,28 @@ async function doSign() {
 
   try {
     const service = wantTsa ? webAddress(tsaUrl) : '';
+    const p12 = signP12Bytes, documentVersion = renderDocumentVersion;
+    let font = null;
+    if (visible && signatureNeedsFont(Module, { p12, password: pass, reason, location })) {
+      setSignStatus('Loading a font for the visible signature…');
+      try {
+        font = signatureFont ??= await fetchJapaneseFont(FONTS_BASE);
+      } catch (err) {
+        console.warn('No font for the visible signature:', err);
+        if (!window.confirm('The font for the visible signature could not be loaded, so it will ' +
+            'show "?" for some characters. The signature itself is not affected. Sign anyway?')) {
+          setSignStatus('Signing canceled: no font for the visible signature.', '#c80');
+          return;
+        }
+      }
+      // The dialog may have been closed, or another file opened, in the meantime.
+      if (signP12Bytes !== p12 || !isCurrentDocumentVersion(documentVersion)) return;
+      setSignStatus('Signing…');
+    }
     // A locked file is signed as it came, so that it stays locked.
     if (lockedPdfBytes && !hasSignatures()) passOnLockedOriginal();
-    const { pdf, request } = signPdf(Module, {
-      p12: signP12Bytes, password: pass, pdfPassword: lockedPassword, reason, location,
+    const { pdf, request, missing } = signPdf(Module, {
+      p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
       page: currentPage, rect: visible ? { x, y, width: w, height: h } : null, timestamp: wantTsa,
     });
     let signed = pdf;
@@ -1725,7 +1755,11 @@ async function doSign() {
     }
     const stamped = signed !== pdf;
     downloadNamedPdf(signed, `${baseName}_${stamped ? 'signed_ts' : 'signed'}.pdf`);
-    if (wantTsa && !stamped) {
+    if (missing) {
+      // Stays open, so that it can be read.
+      setSignStatus(`Signed${stamped ? ' + timestamped' : ''} and downloaded. The visible ` +
+        `signature shows boxes for ${missing} character(s) that its font does not have.`, '#c80');
+    } else if (wantTsa && !stamped) {
       setSignStatus(`Signed without timestamp (${signed.length} bytes). Downloaded.`, '#c80');
       scheduleSignClose(1400);
     } else {
