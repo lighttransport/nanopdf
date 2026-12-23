@@ -22,6 +22,7 @@ typedef struct {
   uint8_t encoding_known[256];
   double simple_widths[256], default_width, ascent, descent;
   int composite, vertical, has_widths;
+  int no_metrics; /* composite, and the CIDFont with the widths is missing */
   int code_is_unicode; /* composite with a Uni*-UCS2/UTF16 CMap */
   uint32_t object_number;
   uint16_t generation;

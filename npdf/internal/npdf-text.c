@@ -11,6 +11,7 @@
 #include "npdf-content.h"
 #include "npdf-font.h"
 #include "npdf-layers.h"
+#include "npdf-lost-font.h"
 
 typedef struct {
   double ctm[6], size, spacing, word, hscale, leading, rise;
@@ -40,6 +41,11 @@ typedef struct {
   size_t hidden_from; /* the marked_count at which a layer that is off began */
   size_t operations;
   int failed;
+  /* The content stream that runs, and what it shows with each font: looked at only if
+   * a font is missing. */
+  const uint8_t* _Nullable _Unchecked content;
+  size_t content_size;
+  npdf_lost_fonts* _Nullable _Unchecked lost_fonts;
 } text_context;
 /* Returns the (possibly reallocated) buffer, or NULL on failure. The caller
  * assigns it back, which keeps the pointer typed at the call site instead of
@@ -125,6 +131,15 @@ __unsafe static npdf_font* font_for(text_context* c, const npdf_value* res,
     free(s);
     c->failed = 1;
     return NULL;
+  }
+  if (s->font.dictionary.kind != NPDF_VALUE_DICT) { /* missing: show what can be told */
+    if (!c->lost_fonts && c->content) {
+      c->lost_fonts = malloc(sizeof(*c->lost_fonts));
+      if (c->lost_fonts)
+        npdf_lost_fonts_scan(c->lost_fonts, npdf_bytes_view(c->content, c->content_size),
+                             c->content_size);
+    }
+    npdf_lost_font_prepare(&s->font, c->lost_fonts && npdf_lost_font_is_ascii(c->lost_fonts, name));
   }
   s->id = id;
   s->gen = gen;
@@ -334,6 +349,12 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
   npdf_content_token pending = {0};
   npdf_value props;
   npdf_value_init(&props);
+  const uint8_t* outer = c->content;
+  const size_t outer_size = c->content_size;
+  npdf_lost_fonts* outer_lost = c->lost_fonts;
+  c->content = data;
+  c->content_size = size;
+  c->lost_fonts = NULL;
   npdf_rule* path = NULL;
   size_t path_count = 0, path_cap = 0;
   double px = 0, py = 0, sx = 0, sy = 0;
@@ -536,6 +557,10 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
     }
   }
   free(path);
+  free(c->lost_fonts);
+  c->lost_fonts = outer_lost;
+  c->content = outer;
+  c->content_size = outer_size;
   npdf_content_token_destroy(&pending);
   npdf_value_destroy(&props);
   return ok;

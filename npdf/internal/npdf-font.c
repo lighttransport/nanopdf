@@ -387,6 +387,7 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     if (children.kind == NPDF_VALUE_ARRAY && children.array.count &&
         npdf_resolve_copy(doc, &npdf_array_items((npdf_value *)&children)[0], &cid))
       metrics = &cid;
+    f->no_metrics = cid.kind != NPDF_VALUE_DICT;
     f->default_width = npdf_dict_number(metrics, "DW", 1000);
     npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "W"), &f->widths);
   } else {
