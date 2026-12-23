@@ -24,7 +24,7 @@ export function requestLink(request) {
   return `${request.url.replace(/\/$/, '')}/${encodeURIComponent(toBase64(request.body))}`;
 }
 
-/** The DER parts of a file, which may be in PEM form. */
+/** The parts of a file, which may be in PEM form. */
 export function derParts(bytes) {
   if (bytes[0] === 0x30) return [bytes];
   const text = new TextDecoder().decode(bytes);

@@ -8,12 +8,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "npdf-dss.h"
 #include "npdf-sign-verify.h"
 #include "npdf-timestamp.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   if (size > 65536) return 0;
+  npdf_validation_data parts = {0}; /* the input as a download (seeds bundle*) */
+  npdf_validation_data_add(&parts, data, size);
+  free(_Take(parts.data));
   const size_t total = 2 * size + 6;
   uint8_t *__bidi_indexable file = (uint8_t *)malloc(total);
   npdf_signature_check *check = (npdf_signature_check *)malloc(sizeof(*check));

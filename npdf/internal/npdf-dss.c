@@ -144,8 +144,80 @@ static npdf_dss_kind npdf_dss_classify(const uint8_t *__counted_by(size) d, size
   return tag == 0x30 ? NPDF_DSS_CERT : NPDF_DSS_OTHER;
 }
 
+/* An element whose length may be left open (BER), as in some bundles. */
+typedef struct {
+  unsigned tag;
+  size_t start, end; /* of the value */
+  size_t next;       /* behind the element */
+} npdf_ber;
+
+static int npdf_ber_read(const uint8_t *__counted_by(size) d, size_t size, size_t at,
+                         npdf_ber *out) {
+  size_t pos = at, open = 0;
+  do {
+    if (pos >= size || size - pos < 2) return 0;
+    const size_t head = pos;
+    if ((d[pos] & 0x20u) && d[pos + 1] == 0x80) {
+      open++;
+      pos += 2;
+    } else if (d[pos] == 0 && d[pos + 1] == 0) {
+      if (open == 0) return 0;
+      open--;
+      pos += 2;
+    } else {
+      if (!npdf_dss_next(d, size, &pos, 1)) return 0;
+    }
+    if (head == at) {
+      out->tag = d[at];
+      out->start = at;
+      if (open) out->start += 2;
+      else npdf_dss_next(d, size, &out->start, 0);
+      out->end = pos; /* if the length was given */
+    } else if (open == 0) {
+      out->end = head;
+    }
+  } while (open);
+  out->next = pos;
+  return 1;
+}
+
+/* Add the certificates and revocation lists of a SignedData. */
+static int npdf_dss_add_bundle(npdf_validation_data *to, const uint8_t *__counted_by(size) d,
+                               size_t size) {
+  static const uint8_t kSignedData[] = {6, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 7, 2};
+  const size_t before = to->size;
+  npdf_ber e;
+  if (!npdf_ber_read(d, size, 0, &e) || e.tag != 0x30 || e.end - e.start < sizeof(kSignedData) ||
+      npdf_memcmp_bytes(d + e.start, kSignedData, sizeof(kSignedData)) != 0)
+    return 0;
+  if (!npdf_ber_read(d, e.end, e.start + sizeof(kSignedData), &e) || e.tag != 0xA0) return 0;
+  if (!npdf_ber_read(d, e.end, e.start, &e) || e.tag != 0x30) return 0;
+  const size_t end = e.end;
+  for (size_t at = e.start; at < end; at = e.next) {
+    if (!npdf_ber_read(d, end, at, &e)) break;
+    if (e.tag != 0xA0 && e.tag != 0xA1) continue;
+    for (size_t p = e.start; p < e.end;) {
+      const size_t n = npdf_dss_element(d + p, e.end - p);
+      if (n) {
+        const npdf_dss_kind kind = npdf_dss_classify(d + p, n);
+        if ((kind == NPDF_DSS_CERT || kind == NPDF_DSS_CRL) && !npdf_dss_append(to, d + p, n)) {
+          to->size = before;
+          return 0;
+        }
+        p += n;
+      } else { /* something else, such as an attribute certificate */
+        npdf_ber other;
+        if (!npdf_ber_read(d, e.end, p, &other)) break;
+        p = other.next;
+      }
+    }
+  }
+  return to->size > before;
+}
+
 int npdf_validation_data_add(npdf_validation_data *to, const uint8_t *__counted_by(size) der,
                              size_t size) {
+  if (npdf_dss_add_bundle(to, der, size)) return 1;
   const size_t n = npdf_dss_element(der, size);
   if (!n || npdf_dss_classify(der, n) == NPDF_DSS_OTHER) return 0;
   return npdf_dss_append(to, der, n);
