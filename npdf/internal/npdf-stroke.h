@@ -74,6 +74,7 @@ typedef struct {
   size_t starts_cap;
   int32_t *_Owned _Nullable __counted_by_or_null(starts_cap) starts;
   size_t waiting; /* edges not reached yet */
+  int reached;    /* the sample row to look for more of them in */
   size_t active_cap;
   npdf_crossing *_Owned _Nullable __counted_by_or_null(active_cap) active;
   size_t active_count;

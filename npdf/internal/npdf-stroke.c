@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Rows are sampled this many times; coverage along a row is exact. */
-#define NPDF_SUBROWS 4
+/* Pixel rows are sampled at most this many times; coverage along a row is exact. */
+#define NPDF_SUBROWS 20
+/* Most pixels do with every fifth of them: the middle one of each group. */
+#define NPDF_SUBROW_STEP 5
 #define NPDF_OUTLINE_MAX_EDGES ((size_t)2000000)
 #define NPDF_OUTLINE_MAX_DASHES ((size_t)100000)
 /* Coordinates beyond this are damage, not drawing. */
@@ -629,6 +631,7 @@ int npdf_outline_begin(npdf_outline *o, int *y0, int *y1) {
   *y0 = o->first / NPDF_SUBROWS;
   *y1 = (int)ceil(fmin(o->h, bottom));
   o->waiting = o->count;
+  o->reached = o->first;
   o->active_count = 0;
   o->count = 0; /* the chains took the place of what adding edges needs */
   return *y0 < *y1;
@@ -749,12 +752,13 @@ static void npdf_outline_cross(npdf_outline *o, int row, double *x0, double *x1)
   const double at = npdf_sample_y(row), width = o->w;
   size_t n = 0;
   size_t count = o->active_count;
-  if (row >= o->first && row <= o->last)
-    for (int32_t e = starts[row - o->first]; e >= 0; e = edges[e].next) {
+  for (int k = o->reached; k <= row && k <= o->last; ++k)
+    for (int32_t e = starts[k - o->first]; e >= 0; e = edges[e].next) {
       active[count].edge = (uint32_t)e;
       active[count++].dir = edges[e].dir;
       --o->waiting;
     }
+  if (row >= o->reached) o->reached = row + 1;
   double least = width, most = 0;
   for (size_t i = 0; i < count; ++i) {
     const npdf_crossing c = active[i];
@@ -773,6 +777,33 @@ static void npdf_outline_cross(npdf_outline *o, int row, double *x0, double *x1)
   *x1 = most;
 }
 
+/* Whether a side ends inside pixel row `y`, or runs flat: that falls between the
+ * samples, as thin lying lines do. */
+static int npdf_edge_delicate(const npdf_outline_edge *e, int y) {
+  return e->y0 > y + 1e-6 || e->y1 < y + 1 - 1e-6 || fabs(e->slope) > 1;
+}
+
+/* Whether a row of pixels needs all sample rows. Crowded ones do without. */
+static int npdf_outline_delicate(const npdf_outline *o, int y) {
+  const npdf_outline_edge *_Nullable __bidi_indexable edges = o->edges;
+  const int32_t *_Nullable __bidi_indexable starts = o->starts;
+  const npdf_crossing *_Nullable __bidi_indexable active = o->active;
+  if (!edges || !starts || !active || o->active_count >= NPDF_MANY_CROSSINGS) return 0;
+  size_t n = o->active_count;
+  int found = 0;
+  for (size_t i = 0; i < n; ++i) {
+    /* sides that ended in the row before are still listed */
+    const npdf_outline_edge *e = &edges[active[i].edge];
+    found |= e->y1 > y && npdf_edge_delicate(e, y);
+  }
+  for (int k = o->reached; k < (y + 1) * NPDF_SUBROWS && k <= o->last; ++k)
+    for (int32_t e = starts[k - o->first]; e >= 0; e = edges[e].next) {
+      if (++n >= NPDF_MANY_CROSSINGS) return 0;
+      found |= edges[e].y1 > y && npdf_edge_delicate(&edges[e], y);
+    }
+  return found;
+}
+
 int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
   const int row = y * NPDF_SUBROWS;
   if (o->active_count == 0 && (o->waiting == 0 || row + NPDF_SUBROWS <= o->first))
@@ -782,7 +813,8 @@ int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
   double *_Nullable __bidi_indexable sum = o->coverage;
   for (int k = o->dirty0; sum && k < o->dirty1; ++k) sum[k] = 0;
   o->dirty0 = o->dirty1 = 0;
-  for (int sub = 0; sub < NPDF_SUBROWS; ++sub) {
+  const int step = npdf_outline_delicate(o, y) ? 1 : NPDF_SUBROW_STEP;
+  for (int sub = step / 2; sub < NPDF_SUBROWS; sub += step) {
     double left = 0, right = 0;
     npdf_outline_cross(o, row + sub, &left, &right);
     if (o->even_odd || o->active_count < NPDF_MANY_CROSSINGS ||
@@ -799,7 +831,7 @@ int npdf_outline_row(npdf_outline *o, int y, int *x0, int *x1) {
   double level = 0;
   for (int x = lo; x < hi; ++x) {
     level += sum[x];
-    double v = level / NPDF_SUBROWS;
+    double v = level * step / NPDF_SUBROWS;
     sum[x] = v > 0.9999 ? 1.0 : v < 0.0001 ? 0.0 : v;
   }
   *x0 = lo;

@@ -96,8 +96,7 @@ static void check_edges(const picture *p) {
 
 /* The wedges: five lines that get thinner from 200 to 2000 lines per picture
  * height, each painted on its own. Lines of a pixel and more keep their share of
- * ink; finer ones share pixels, where paint covers paint, but do not vanish. Rows
- * are sampled in quarters of a pixel, so lying lines are less exact. */
+ * ink; finer ones share pixels, where paint covers paint, which loses a little. */
 static void check_wedges(const picture *p) {
   static const int at[7] = {4, 6, 8, 10, 12, 16, 20};
   for (int i = 0; i < 7; ++i) {
@@ -112,8 +111,8 @@ static void check_wedges(const picture *p) {
       uint32_t where = down ? (uint32_t)(beside[k - 2] * p->scale) : row_of(p, across[k]);
       double middle = down ? CENTER_Y : CENTER_X;
       double got = ink_length(p, middle - reach, middle + reach, where, down) / 5;
-      double allowed = down ? .15 / p->scale : .04 * line;
-      if (line * p->scale < 1) allowed = .4 * line;
+      double wide = line * p->scale; /* in pixels */
+      double allowed = (wide >= 1 ? .04 : wide >= .5 ? .07 : .17) * line;
       CHECK(fabs(got - line) < allowed, "scale %g, wedge %d at %d: lines of %.4f pt, not %.4f",
             p->scale, k, at[i], got, line);
     }
