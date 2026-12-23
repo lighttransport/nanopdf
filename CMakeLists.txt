@@ -969,7 +969,7 @@ endif()
 # ============================================================
 include(cmake/npdf-sources.cmake)
 set(NANOPDF_C11_SOURCES ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES}
-    npdf/internal/npdf-writer.c)
+    npdf/internal/npdf-writer.c npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
 
 add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
 target_include_directories(nanopdf-c
@@ -1312,7 +1312,7 @@ if(NANOPDF_BUILD_WASM)
   set_target_properties(nanopdf-c-wasm PROPERTIES
     OUTPUT_NAME "nanopdf-c"
     SUFFIX ".js"
-    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 --no-entry"
+    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 -s STACK_SIZE=5MB --no-entry"
   )
   if(NANOPDF_SYNC_WASM_DEMO)
   add_custom_command(TARGET nanopdf-c-wasm POST_BUILD
@@ -1329,7 +1329,7 @@ if(NANOPDF_BUILD_WASM)
   # Set output as JavaScript module with --no-entry (no main function)
   set_target_properties(${BUILD_TARGET} PROPERTIES
     SUFFIX ".js"
-    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['ccall','cwrap','FS','stringToNewUTF8','UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 --no-entry"
+    LINK_FLAGS "-s WASM=1 -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS=['ccall','cwrap','FS','stringToNewUTF8','UTF8ToString','HEAPU8'] -s EXPORTED_FUNCTIONS=['_malloc','_free'] -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1 -s STACK_SIZE=5MB --no-entry"
   )
 
   # Copy .js and .wasm files to examples/wasm/src/ after build

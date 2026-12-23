@@ -433,6 +433,14 @@ cannot refer to a lost index, so the writer first makes a sound copy of such a f
 are signed are refused. Test
 `nanopdf_c11_repair`.
 
+**Web viewer (done):** `examples/wasm` asks for the password of a locked PDF and lists its
+layers. `nanopdf_unlock_pdf` in `src/wasm-api.cc` makes a decrypted copy in memory with
+`npdf_shrink_password` (`remove_encryption`), as the C++ reader takes no owner passwords and
+any password for AES-128. Crash recovery stores the locked original only; exports are
+protected with the same password by default, and other saves say that they are not. Locked
+files that are signed cannot be opened there yet. Both modules need `-sSTACK_SIZE=5MB`:
+Emscripten's 64 KB are too little for the renderer. Tests `examples/wasm/test`.
+
 **Cut-off files (done):** of a file that ends too early, every page whose object is still
 there is shown. The lost nodes of the page tree, its root and the catalog are made again
 from what the pages say about their parents, under the original numbers where those are

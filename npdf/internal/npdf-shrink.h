@@ -23,6 +23,7 @@ typedef struct {
   int keep_streams; /* only leave out what is not in use, which is fast: no stream is
                      * packed and nothing is merged; the options above don't apply */
   int keep_fonts;   /* leave characters in embedded fonts that no page uses */
+  int remove_encryption; /* the output opens without a password */
 } npdf_shrink_options;
 
 typedef struct {
@@ -45,7 +46,8 @@ typedef struct {
  * A damaged file becomes a sound one, even if that is larger. What cannot be read of a
  * file whose index had to be made anew is left out.
  *
- * An encrypted file stays encrypted, with the same passwords and permissions.
+ * An encrypted file stays encrypted, with the same passwords and permissions, unless
+ * remove_encryption is set.
  *
  * Refuses, with a reason in `report`, files that need a password, signed files (a
  * signature would break) and files with an object that cannot be read. `options` and

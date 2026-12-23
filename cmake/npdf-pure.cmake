@@ -54,7 +54,7 @@ function(npdf_configure_c target)
     endif()
   endif()
   if(EMSCRIPTEN)
-    target_compile_options(${target} PRIVATE -Oz -flto)
+    target_compile_options(${target} PRIVATE -Oz -flto -sUSE_ZLIB=1)
     target_compile_definitions(${target} PRIVATE NPDF_USE_SYSTEM_ZLIB=1)
     target_link_options(${target} PUBLIC -flto -sUSE_ZLIB=1)
   endif()
@@ -183,6 +183,7 @@ if(EMSCRIPTEN)
     target_compile_options(nanopdf-${profile}-wasm PRIVATE -Oz -flto)
     target_link_options(nanopdf-${profile}-wasm PRIVATE -Oz -flto --no-entry
       -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0
+      -sSTACK_SIZE=5MB # the default of 64 KB is too little for drawing pages
       "-sEXPORTED_RUNTIME_METHODS=['UTF8ToString','HEAPU8']"
       "-sEXPORTED_FUNCTIONS=['_malloc','_free']")
     if(NANOPDF_SYNC_WASM_DEMO)

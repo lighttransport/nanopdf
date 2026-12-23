@@ -21,14 +21,17 @@ import {
   getMdpPermissionLabel,
   highlightContext,
   looksLikePdf,
+  mentionsEncryption,
   normalizePdfUrl,
   outlineBranchMatches,
   pdfQuadToScreenPoints,
+  readLayers,
   readWasmString,
   renderPageIntoCanvas,
   renderPageIntoImageData,
   resolvePdfDeepLink,
   shouldRenderPageStatus,
+  unlockPdf,
   withWasmBytes,
 } from './viewer-utils.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
@@ -67,6 +70,9 @@ let lastMainFullRenderKey = '';
 let fileName = '';
 let fileSize = 0;
 let currentPdfBytes = null;
+// The file as it came, if it was unlocked with a password: currentPdfBytes is then a
+// decrypted copy, which must not be stored.
+let lockedPdfBytes = null;
 let outlineData = null;
 let outlineFilter = '';   // case-insensitive substring filter on outline title
 // User-added bookmarks (per page). Cleared on document load.
@@ -257,6 +263,11 @@ const pdfInput = document.getElementById('pdf-input');
 const openPdfBtn = document.getElementById('open-pdf-btn');
 const openUrlBtn = document.getElementById('open-url-btn');
 const openUrlDialog = document.getElementById('open-url-dialog');
+const passwordDialog = document.getElementById('password-dialog');
+const passwordForm = document.getElementById('password-form');
+const passwordInput = document.getElementById('password-input');
+const passwordMessage = document.getElementById('password-message');
+const layersTab = document.getElementById('layers-tab');
 const openUrlForm = document.getElementById('open-url-form');
 const openUrlInput = document.getElementById('open-url-input');
 const openUrlCancel = document.getElementById('open-url-cancel');
@@ -628,6 +639,7 @@ function renderInfoTab() {
     { label: 'File Name', value: fileName || 'N/A' },
     { label: 'File Size', value: fileSize ? formatFileSize(fileSize) : 'N/A' },
     { label: 'Pages', value: totalPages || 'N/A' },
+    ...(lockedPdfBytes ? [{ label: 'Protection', value: 'Unlocked with a password' }] : []),
     { label: 'Rendering', value: hasRendering ? 'Available' : 'Not available' },
     { label: 'Backend', value: hasRendering ? backendLabel(renderBackend) : 'N/A' },
   ];
@@ -2296,6 +2308,61 @@ function updateThumbnailHighlight() {
   }
 }
 
+function renderLayersTab() {
+  sidebarContent.replaceChildren();
+  const list = document.createElement('div');
+  list.className = 'layer-list';
+  for (const layer of readLayers(Module)) {
+    const row = document.createElement(layer.heading ? 'div' : 'label');
+    row.className = layer.heading ? 'layer-heading' : 'layer-row';
+    row.style.paddingLeft = `${Math.min(layer.depth, 12) * 16}px`;
+    if (!layer.heading) {
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = layer.visible;
+      box.disabled = layer.locked;
+      box.dataset.layer = String(layer.index);
+      box.addEventListener('change', () => switchLayer(layer.index, box.checked));
+      row.append(box);
+      if (layer.locked) row.title = 'The author has locked this layer';
+    }
+    const name = document.createElement('span');
+    name.textContent = layer.name;
+    row.append(name);
+    list.append(row);
+  }
+  const note = document.createElement('p');
+  note.className = 'layer-note';
+  note.textContent = 'Changes what is shown here, not what is saved.';
+  sidebarContent.append(list, note);
+}
+
+function switchLayer(index, visible) {
+  // Only this renderer follows the switches.
+  if (renderBackend !== BACKEND_NANOPDF_C && setRenderBackendIfAvailable(BACKEND_NANOPDF_C)) {
+    updateBackendToggle();
+  }
+  if (Module._nanopdf_set_layer_visible(index, visible ? 1 : 0) !== 1) {
+    setStatus('Could not switch the layer', true);
+  }
+  invalidateDocumentWork();
+  resetThumbnailCache();
+  renderLayersTab(); // others may have gone off with it
+  sidebarContent.querySelector(`[data-layer="${index}"]`)?.focus();
+  renderCurrentPage();
+}
+
+// The tab is only there for documents with layers.
+function updateLayersTab() {
+  layersTab.hidden = !(totalPages > 0 && c11DocumentReady && readLayers(Module).length > 0);
+  if (layersTab.hidden && activeSidebarTab === 'layers') {
+    activeSidebarTab = 'outline';
+    document.querySelectorAll('.sidebar-tabs button').forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === activeSidebarTab);
+    });
+  }
+}
+
 function updateSidebar() {
   if (activeSidebarTab === 'outline') {
     renderOutlineTab();
@@ -2309,6 +2376,8 @@ function updateSidebar() {
     renderHistoryTab();
   } else if (activeSidebarTab === 'files') {
     renderAttachmentsTab();
+  } else if (activeSidebarTab === 'layers') {
+    renderLayersTab();
   } else {
     renderInfoTab();
   }
@@ -4913,7 +4982,9 @@ function clearViewerDocumentState() {
   fileName = '';
   fileSize = 0;
   currentPdfBytes = null;
+  lockedPdfBytes = null;
   c11DocumentReady = false;
+  updateLayersTab();
   c11RasterFailedPages = new Set();
   resetThumbnailCache();
   selectedPages = new Set();
@@ -4971,6 +5042,7 @@ function beginPdfOpenRequest(message) {
     urlFetchController.abort();
     urlFetchController = null;
   }
+  if (passwordDialog.open) passwordDialog.close();
   showLoading(message);
   return requestId;
 }
@@ -5109,13 +5181,68 @@ async function loadDeferredDocumentMetadata(docVersion, name, requestId) {
   }
 }
 
+// Resolves to the password, or null if the user gives up or opens something else.
+function askPassword(name, message, requestId) {
+  return new Promise((resolve) => {
+    document.getElementById('password-label').textContent = `Password for ${name}`;
+    passwordMessage.textContent = message;
+    passwordInput.value = '';
+    let answer = null;
+    const submit = (event) => {
+      event.preventDefault();
+      answer = passwordInput.value;
+      passwordDialog.close();
+    };
+    passwordForm.addEventListener('submit', submit);
+    passwordDialog.addEventListener('close', () => {
+      passwordForm.removeEventListener('submit', submit);
+      passwordInput.value = '';
+      resolve(isCurrentPdfOpenRequest(requestId) ? answer : null);
+    }, { once: true });
+    passwordDialog.showModal();
+    passwordInput.focus();
+  });
+}
+
+// A PDF that needs a password, decrypted: { bytes, password }. Null if the user
+// gives up; `bytes` as given and no password if it opens without.
+async function unlockIfNeeded(bytes, name, requestId) {
+  const asIs = { bytes, password: '' };
+  if (!Module._nanopdf_unlock_pdf || !mentionsEncryption(bytes)) return asIs;
+  let password = '';
+  let message = '';
+  for (;;) {
+    const result = unlockPdf(Module, bytes, password);
+    if (result.status === 1) return { bytes: result.bytes, password };
+    // Files that cannot be read at all get their error message from loading them.
+    if (result.status === 2 || (result.status === 0 && !password)) return asIs;
+    if (result.status === 0) throw new Error(wasmLastError() || 'Could not unlock the PDF');
+    hideLoading();
+    password = await askPassword(name, message, requestId);
+    if (!password) return null;
+    message = 'That password is not right. Please try again.';
+    showLoading('Unlocking...');
+    await new Promise(r => setTimeout(r, 30));
+    if (!isCurrentPdfOpenRequest(requestId)) return null;
+  }
+}
+
 async function loadPDF(arrayBuffer, name, requestId) {
   if (!Module || !isCurrentPdfOpenRequest(requestId)) return false;
 
   showLoading('Loading PDF...');
-  const bytes = arrayBuffer instanceof Uint8Array
+  const source = arrayBuffer instanceof Uint8Array
     ? arrayBuffer
     : new Uint8Array(arrayBuffer);
+  const unlocked = await unlockIfNeeded(source, String(name || 'this PDF'), requestId);
+  if (!unlocked) {
+    if (isCurrentPdfOpenRequest(requestId)) {
+      hideLoading(); // the document from before stays open
+      setStatus('Not opened: the PDF needs a password');
+    }
+    return false;
+  }
+  const { bytes, password } = unlocked;
   const fullLoadOwnsBytes = typeof Module._nanopdf_load_pdf_owned === 'function';
   const loadedPages = withWasmBytes(Module, bytes,
     (ptr, size) => fullLoadOwnsBytes
@@ -5181,8 +5308,10 @@ async function loadPDF(arrayBuffer, name, requestId) {
 
   totalPages = loadedPages;
   fileName = String(name || 'document.pdf');
-  fileSize = bytes.length;
+  fileSize = source.length;
   currentPdfBytes = bytes;
+  lockedPdfBytes = password ? source : null;
+  updateLayersTab();
   currentPage = 0;
   const docVersion = invalidateDocumentWork();
   updateBackendToggle();
@@ -5218,8 +5347,9 @@ async function loadPDF(arrayBuffer, name, requestId) {
     resetThumbnailCache();
     selectedPages = new Set();
     lastClickedPage = 0;
-    protectExport.checked = false;
-    exportPassword.value = '';
+    // Exports of a protected file are protected too, unless the user turns that off.
+    protectExport.checked = !!password;
+    exportPassword.value = password;
     exportOwnerPassword.value = '';
     searchResults = [];
     currentSearchIndex = -1;
@@ -5649,6 +5779,11 @@ function downloadNamedPdf(pdfBytes, filename) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+  if (lockedPdfBytes && !mentionsEncryption(pdfBytes)) {
+    // After what the caller has to say.
+    setTimeout(() => setOperationStatus(
+      'Saved without a password, although the original has one', 'info', 8000), 0);
+  }
 }
 
 // Copy a WASM output buffer (ptr,size getters) into a detached Uint8Array.
@@ -6401,6 +6536,7 @@ function onResize() {
 openPdfBtn.addEventListener('click', () => pdfInput.click());
 openUrlBtn.addEventListener('click', openUrlPrompt);
 openUrlCancel.addEventListener('click', () => openUrlDialog.close());
+document.getElementById('password-cancel').addEventListener('click', () => passwordDialog.close());
 openUrlForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const url = openUrlInput.value;
@@ -7076,7 +7212,7 @@ function scheduleRecoverySave() {
   // Snapshot the bytes immediately (a Uint8Array reference is cheap to copy).
   // Debounce the actual write so a flurry of edits only writes once.
   const name = recoveryActiveName;
-  const bytes = currentPdfBytes;
+  const bytes = lockedPdfBytes || currentPdfBytes;
   recoverySaveTimer = setTimeout(() => stashRecovery(name, bytes), 1500);
 }
 

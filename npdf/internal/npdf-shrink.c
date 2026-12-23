@@ -154,7 +154,7 @@ __unsafe static int add_object(shrink *s, uint64_t key) {
   npdf_resolved_object_destroy(&r);
   o->key = key;
   o->same_as = s->count++;
-  if (s->encrypted && o->value.kind == NPDF_VALUE_STREAM) {
+  if (npdf_document_has_encryption(s->doc) && o->value.kind == NPDF_VALUE_STREAM) {
     if (!crypt_data(s, &o->value, number, o->value.generation, 0)) {
       s->error = "an object cannot be read";
       return 0;
@@ -1677,13 +1677,13 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
   int classic = opt->classic;
   if (npdf_document_has_encryption(s->doc)) {
     const npdf_security *sec = npdf_document_security(s->doc);
-    s->encrypted = 1;
+    s->encrypted = !opt->remove_encryption;
     if (npdf_document_is_encrypted(s->doc)) {
       s->error = sec->algorithm == NPDF_ENC_NONE ? "the encryption is not supported"
                                                  : "the file needs a password";
       return 0;
     }
-    if (!can_keep_encryption(s->doc)) {
+    if (s->encrypted && !can_keep_encryption(s->doc)) {
       s->error = "the encryption cannot be kept";
       return 0;
     }
@@ -1799,7 +1799,8 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
   } else {
     s.error = "the file cannot be opened";
   }
-  if (ok && b.size >= size && !npdf_document_is_repaired(s.doc)) {
+  const int unlocked = s.doc && npdf_document_has_encryption(s.doc) && !s.encrypted;
+  if (ok && b.size >= size && !unlocked && !npdf_document_is_repaired(s.doc)) {
     /* already as small as it gets */
     b.size = 0;
     ok = npdf_buffer_append(&b, data, size);

@@ -20,6 +20,9 @@
 
 #include "nanopdf.hh"
 #include "npdf.h"
+#include "internal/npdf-layers.h"
+#include "internal/npdf-security.h"
+#include "internal/npdf-shrink.h"
 #include "pdf-writer.hh"
 #include "pdf-attachments.hh"
 #include "render-backend.hh"
@@ -295,6 +298,18 @@ void nanopdf_shutdown() {
 // PDF Loading (for viewing)
 // ============================================================
 
+// The C11 reader beside the C++ one, on the same bytes. Files it cannot open, or
+// not without a password, are left to the C++ reader.
+static void open_c11_document() {
+  npdf_document_out opened = {};
+  const int ok = npdf_document_open(g_pdf_data, g_pdf_size, &opened);
+  if (opened.doc && (!ok || npdf_document_is_encrypted(opened.doc))) {
+    npdf_document_close(opened.doc);
+    opened.doc = nullptr;
+  }
+  g_c11_pdf = opened.doc;
+}
+
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_load_pdf(const uint8_t* data, size_t size) {
   // Replacement loading is deliberately destroy-first.  This keeps peak WASM
@@ -331,7 +346,7 @@ int nanopdf_load_pdf(const uint8_t* data, size_t size) {
   // source buffer remains owned by g_pdf_data for the lifetime of both views.
   // Basic text extraction below already prefers this reader; unsupported
   // documents retain the established C++ fallback while parity work proceeds.
-  npdf_document_open(g_pdf_data, g_pdf_size, &g_c11_pdf);
+  open_c11_document();
 
   g_last_error.clear();
   return static_cast<int>(g_pdf->catalog.pages.size());
@@ -361,7 +376,7 @@ int nanopdf_load_pdf_owned(uint8_t* data, size_t size) {
     close_viewing_document();
     return 0;
   }
-  npdf_document_open(g_pdf_data, g_pdf_size, &g_c11_pdf);
+  open_c11_document();
   g_last_error.clear();
   return static_cast<int>(g_pdf->catalog.pages.size());
 }
@@ -369,6 +384,42 @@ int nanopdf_load_pdf_owned(uint8_t* data, size_t size) {
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_c11_reader_active() {
   return g_c11_pdf ? 1 : 0;
+}
+
+// Layers, as in npdf/wasm/npdf-wasm-api.c. Only the nanopdf-c renderer and text
+// extraction follow the switches.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_get_layer_count() {
+  return g_c11_pdf ? static_cast<int>(npdf_document_layer_count(g_c11_pdf)) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_get_layer_name(int index) {
+  static std::string name;
+  name.clear();
+  if (g_c11_pdf && index >= 0) {
+    char* text = npdf_document_layer_name(g_c11_pdf, static_cast<uint32_t>(index));
+    if (text) name = text;
+    free(text);
+  }
+  return name.c_str();
+}
+
+// -1 if there is none, else its depth * 16, plus 1: visible, 2: a heading,
+// 4: locked, 8: not meant to be listed.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_get_layer_state(int index) {
+  npdf_layer_info info;
+  if (!g_c11_pdf || index < 0 ||
+      !npdf_document_layer_info(g_c11_pdf, static_cast<uint32_t>(index), &info)) return -1;
+  return info.depth * 16 + (info.visible ? 1 : 0) + (info.heading ? 2 : 0) +
+         (info.locked ? 4 : 0) + (info.listed ? 0 : 8);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_set_layer_visible(int index, int visible) {
+  return g_c11_pdf && index >= 0 &&
+         npdf_document_set_layer_visible(g_c11_pdf, static_cast<uint32_t>(index), visible);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -2212,6 +2263,60 @@ EMSCRIPTEN_KEEPALIVE
 uint8_t* nanopdf_export_get_buffer() {
   if (g_output_buffer.empty()) return nullptr;
   return g_output_buffer.data();
+}
+
+// Decrypt a password-protected PDF, so that both readers can open it. `password`
+// is the user's or the owner's (UTF-8). Returns 1 with the plain PDF in the
+// export buffer, 2 if the file opens as it is, -1 if this password is not the
+// right one, and 0 on failure.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_unlock_pdf(const uint8_t* data, size_t size, const char* password) {
+  g_output_buffer.clear();
+  if (!data || size == 0 || !password) {
+    g_last_error = "Invalid input data";
+    return 0;
+  }
+  npdf_document_out opened = {};
+  if (!npdf_document_open_password(data, size, password, &opened) || !opened.doc) {
+    if (opened.doc) npdf_document_close(opened.doc);
+    g_last_error = "Failed to parse PDF";
+    return 0;
+  }
+  const bool encrypted = npdf_document_has_encryption(opened.doc) != 0;
+  const bool locked = npdf_document_is_encrypted(opened.doc) != 0;
+  const bool supported = !encrypted ||
+      npdf_document_security(opened.doc)->algorithm != NPDF_ENC_NONE;
+  npdf_document_close(opened.doc);
+  if (!supported) {
+    g_last_error = "This kind of encryption is not supported";
+    return 0;
+  }
+  if (locked) {
+    g_last_error = "Wrong password";
+    return -1;
+  }
+  if (!encrypted || !*password) {
+    g_last_error.clear();
+    return 2;
+  }
+  npdf_shrink_options options = {};
+  options.keep_streams = 1;
+  options.keep_fonts = 1;
+  options.remove_encryption = 1;
+  npdf_shrink_report report = {};
+  uint8_t* plain = nullptr;
+  size_t plain_size = 0;
+  if (!npdf_shrink_password(data, size, password, &options, &plain, &plain_size,
+                            &report) || !plain) {
+    g_last_error = std::string("Cannot unlock: ") +
+        (report.error ? report.error : "out of memory");
+    free(plain);
+    return 0;
+  }
+  g_output_buffer.assign(plain, plain + plain_size);
+  free(plain);
+  g_last_error.clear();
+  return 1;
 }
 
 // Diet the currently loaded document while preserving reachable structure.
