@@ -10,7 +10,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_jbig2.c` | the JBIG2 codec directly; input = `[u16 BE globals_len][globals][page stream]` |
 | `fuzz_jpeg.c` | the owned JPEG (DCTDecode) decoder at full, 1/2 and 1/8 size; seeds in `fuzz/corpus/jpeg/` are small generated variants (baseline/progressive, subsampling, gray/RGB/CMYK, restart markers) |
 | `fuzz_jpx.c` | the JPX (JPEG 2000) codec directly; input = a JP2 file or raw J2K codestream. Seeds in `fuzz/corpus/jpx/` come from `scripts/gen-jpx-fixtures.sh` |
-| `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType or OpenType-CFF font, loaded and drawn as the renderer does, then cut down and embedded by the writer (`npdf-font-subset.c`) |
+| `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType or OpenType-CFF font, loaded and drawn as the renderer does, then cut down and embedded by the writer (`npdf-font-subset.c`); CFF and Type 1 fonts are also trimmed by glyph name (`npdf-type1-trim.c`), what follows `eexec` being taken as plain text |
 | `fuzz_fdf.c` | FDF import: input = an FDF file that fills a small built-in form; the result must open again |
 | `fuzz_pdfa.c` | the PDF/A checker for parts 1 to 3, with the document seeds |
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
@@ -69,6 +69,7 @@ When a crash, leak or timeout is found:
 | Reproducer | Bug | Fix |
 | --- | --- | --- |
 | `document/regress-imap-iter-hang-{1,2}.pdf` | xref repair: `while (npdf_imap_first(...))` re-started the iteration every pass, so the catalog search and the object-count loop never terminated (more than 2 minutes on a 1.6 KB file) | proper `first`/`++slot`/`next` iteration (`npdf-document.c`) |
+| `document/regress-cff-dict-loop.pdf` | a byte without a meaning in the Top DICT of a CFF font was read forever; an exponent could also ask for billions of steps | `npdf_cff_parse` stops at such a byte and limits exponents |
 | `document/regress-sfnt-{table,glyph}-bounds.pdf` | stb_truetype follows table offsets and glyph data without checking them, so a damaged embedded font read past its buffer | `npdf_sfnt_prepare` before loading, `npdf_sfnt_glyph_ok` before drawing (`npdf-sfnt.c`) |
 | `sfnt/regress-off-curve-last-contour` | stb_truetype reads the point after a contour that starts off-curve, also when it is the glyph's last point | such glyphs are not drawn |
 | `sfnt/regress-cff-bounds-{1,2,3}` | stb_truetype takes every CFF table to be 512 MB long, so damaged offsets read anywhere behind the font | `npdf-sfnt.c` follows its CFF parser with the real length first, and limits charstring length |

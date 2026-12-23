@@ -442,7 +442,14 @@ int npdf_sfnt_cff_walk(const uint8_t *__counted_by(n) c, size_t n,
         end = return_end[depth];
         continue;
       case 0x0e: /* endchar; four operands name a base glyph and an accent */
-        return !marks || sp < 4;
+        if (!marks || sp < 4) return 1;
+        if (mark_count < NPDF_SFNT_MARKS + 2) return 0;
+        for (size_t k = 0; k < 2; ++k) {
+          float part = stack[sp - 2 + k];
+          if (!(part >= 0 && part < 256)) return 0;
+          marks[NPDF_SFNT_MARKS + k] = (uint8_t)part;
+        }
+        return 1;
       case 0x0c: /* flex operators */
         if (p < end) ++p;
         break;

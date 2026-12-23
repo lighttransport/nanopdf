@@ -58,4 +58,65 @@ int npdf_font_trim(const uint8_t *__counted_by(size) data, size_t size,
                    const uint8_t *__counted_by(NPDF_FONT_MARKS) used, int cmap,
                    npdf_sfnt_blob *out);
 
+/* What a PDF shows with a simple font whose glyphs have names. */
+#define NPDF_GLYPH_NAME 64
+#define NPDF_CODE_CHARS 6
+typedef struct {
+  char text[NPDF_GLYPH_NAME];
+} npdf_glyph_name;
+/* Returns 0, and sets no name, if the text is too long. */
+int npdf_glyph_name_set(npdf_glyph_name *to, const char *__null_terminated _Noescape from);
+typedef struct {
+  uint8_t shown[256];
+  /* Unicode it may stand for, 0 = none: two for what it should be, then others
+   * that some readers may take it for */
+  uint32_t chars[256][NPDF_CODE_CHARS];
+  npdf_glyph_name names[256];           /* from /Differences, or empty */
+} npdf_simple_text;
+
+/* Mark in `keep` the glyphs that `texts` may show: by name, by character, and
+ * by the font's own encoding `builtin` (glyph numbers, -1 = none). Glyph 0 is
+ * .notdef and always kept. Returns 0 if a code shows no glyph we know of; one
+ * known only from `builtin` does if `sure` is set. */
+int npdf_font_mark_names(const npdf_simple_text *__counted_by(text_count) texts,
+                         size_t text_count,
+                         const npdf_glyph_name *__counted_by(count) glyphs,
+                         size_t count, const int builtin[256], int sure,
+                         uint8_t *__counted_by(count) keep);
+
+/* The glyph with that name, or `count`. */
+size_t npdf_font_find_name(const npdf_glyph_name *__counted_by(count) glyphs,
+                           size_t count,
+                           const char *__null_terminated _Noescape name);
+
+/* The glyph (two bytes, 0 = not known) of each code of a simple font whose
+ * program is bare CFF: the one named in `wanted`, or else the one that the
+ * font's own encoding gives. If the PDF has a base encoding (`own` is 0), the
+ * latter is marked as unsure: characters go first then. */
+#define NPDF_GLYPH_UNSURE 0x8000
+int npdf_font_map_codes(const uint8_t *__counted_by(size) data, size_t size,
+                        const npdf_glyph_name wanted[256], int own,
+                        uint8_t map[512]);
+
+/* Remove the glyphs that `texts` does not show from a Type 1 font, or from a
+ * CFF font with glyph names, bare or in an OpenType font; the latter gives a
+ * bare CFF font. `list` gets the names of the glyphs left, as for /CharSet.
+ * `lengths` gets /Length1 to /Length3 of a Type 1 font, else zeros. Returns 0
+ * if the font is damaged, or if it is not clear which glyphs the text shows. */
+int npdf_font_trim_names(const uint8_t *__counted_by(size) data, size_t size,
+                         const npdf_simple_text *__counted_by(text_count) texts,
+                         size_t text_count, npdf_sfnt_blob *out,
+                         npdf_sfnt_blob *list, size_t lengths[3]);
+
+/* The Type 1 part of it. */
+int npdf_type1_trim(const uint8_t *__counted_by(size) data, size_t size,
+                    const npdf_simple_text *__counted_by(text_count) texts,
+                    size_t text_count, npdf_sfnt_blob *out,
+                    npdf_sfnt_blob *list, size_t lengths[3]);
+
+/* "/a/b/c" for the marked glyphs but the first. */
+int npdf_font_list_names(const npdf_glyph_name *__counted_by(count) glyphs,
+                         const uint8_t *__counted_by(count) keep, size_t count,
+                         npdf_sfnt_blob *list);
+
 #endif /* NPDF_FONT_SUBSET_H_ */

@@ -771,6 +771,7 @@ typedef struct {
   const npdf_value *_Nullable _Unchecked leaf; /* has the /FontDescriptor */
   size_t file;                    /* object with the font program, or SIZE_MAX */
   int composite, type3, scanned;
+  int named;                      /* finds its glyphs by name */
   int unclear;                    /* which glyphs the codes show */
   uint32_t unicode[256];          /* simple fonts, by the encoding */
   uint8_t codes[FONT_CODES / 8];
@@ -796,12 +797,15 @@ static const npdf_value *_Nullable entry(const shrink *s, const npdf_value *_Nul
 
 /* The object with the font program of a descriptor, if there is just one. */
 static size_t font_file(const shrink *s, const npdf_value *_Nullable leaf) {
-  size_t a = SIZE_MAX, b = SIZE_MAX;
+  size_t a = SIZE_MAX, b = SIZE_MAX, c = SIZE_MAX;
   const npdf_value *descriptor = entry(s, leaf, "FontDescriptor", NULL);
   const npdf_value *two = entry(s, descriptor, "FontFile2", &a);
   const npdf_value *three = entry(s, descriptor, "FontFile3", &b);
-  if (two && two->kind == NPDF_VALUE_STREAM && !three) return a;
-  if (three && three->kind == NPDF_VALUE_STREAM && !two) return b;
+  const npdf_value *one = entry(s, descriptor, "FontFile", &c);
+  if (!!one + !!two + !!three != 1) return SIZE_MAX;
+  if (two && two->kind == NPDF_VALUE_STREAM) return a;
+  if (three && three->kind == NPDF_VALUE_STREAM) return b;
+  if (one && one->kind == NPDF_VALUE_STREAM) return c;
   return SIZE_MAX;
 }
 
@@ -840,7 +844,8 @@ __unsafe static size_t set_font(shrink *s, font_scan *f, const npdf_value *_Null
     u->unclear = !has_name(map, "Identity-H") && !has_name(map, "Identity-V");
   } else if (!u->type3) {
     npdf_font loaded;
-    u->unclear = !has_name(kind, "TrueType");
+    u->named = has_name(kind, "Type1") || has_name(kind, "MMType1");
+    u->unclear = !u->named && !has_name(kind, "TrueType");
     if (!u->unclear && npdf_font_load(s->doc, resources, name, &loaded)) {
       for (size_t i = 0; i < 256; ++i) u->unicode[i] = loaded.encoding[i];
       npdf_font_destroy(&loaded);
@@ -1090,24 +1095,56 @@ static uint32_t same_character(uint32_t u) {
   return u;
 }
 
-/* Glyphs that a simple TrueType font may show. Readers differ in how they look
- * them up, so this takes all that come into question. */
+/* Characters that a code of a simple font may stand for. Readers differ in how
+ * they look up glyphs, so this takes all that come into question. */
+static void code_chars(const font_use *u, uint32_t c, uint32_t chars[NPDF_CODE_CHARS]) {
+  chars[0] = u->unicode[c];
+  chars[1] = same_character(u->unicode[c]);
+  chars[2] = c;
+  chars[3] = c == 0x27 ? 0x2019 : c == 0x60 ? 0x2018 : c;
+  chars[4] = c < 128 ? c : npdf_enc_mac_roman_high[c - 128];
+  chars[5] = c < 128 ? c : npdf_enc_standard_high[c - 128];
+}
+
+/* Glyphs that a simple TrueType font may show. */
 static int mark_codes(const font_use *u, const uint8_t *__counted_by(size) data, size_t size,
                       uint8_t *__counted_by(NPDF_FONT_MARKS) used) {
+  size_t cff_at = 0;
+  if (npdf_cff_is_raw_cff(data, size) || npdf_cff_find_in_sfnt(data, size, &cff_at)) return 0;
   for (uint32_t c = 0; c < 256; ++c) {
     if (!(u->codes[c >> 3] >> (c & 7) & 1)) continue;
     const uint32_t meant = u->unicode[c];
-    const uint32_t others[] = {meant, same_character(meant), c,
-                               c == 0x27 ? 0x2019 : c == 0x60 ? 0x2018 : c,
-                               c < 128 ? c : npdf_enc_mac_roman_high[c - 128],
-                               c < 128 ? c : npdf_enc_standard_high[c - 128]};
+    uint32_t others[NPDF_CODE_CHARS];
+    code_chars(u, c, others);
     size_t found = 0;
-    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i)
+    for (size_t i = 0; i < NPDF_CODE_CHARS; ++i)
       found += npdf_font_mark_code(data, size, c, others[i], used);
     /* Not by a cmap, then maybe by its name. */
     if (!found && c != 32 && meant != 32 && meant != 0xa0) return 0;
   }
   return 1;
+}
+
+/* What is shown with a font whose glyphs have names. */
+static void name_codes(const shrink *s, const font_use *u, const npdf_value *_Nullable font,
+                       npdf_simple_text *text) {
+  for (uint32_t c = 0; c < 256; ++c) {
+    text->shown[c] = u->codes[c >> 3] >> (c & 7) & 1;
+    code_chars(u, c, text->chars[c]);
+  }
+  const npdf_value *list = entry(s, entry(s, font, "Encoding", NULL), "Differences", NULL);
+  if (!list || list->kind != NPDF_VALUE_ARRAY) return;
+  int64_t code = -1;
+  for (size_t i = 0; i < npdf_value_array_length(list); ++i) {
+    const npdf_value *v = follow(s, npdf_value_array_get_const(list, i), NULL);
+    if (v && v->kind == NPDF_VALUE_NUMBER) {
+      code = npdf_value_as_integer(v);
+    } else if (v && v->kind == NPDF_VALUE_NAME && code >= 0 && code < 256) {
+      const char *name = npdf_value_name(v);
+      npdf_glyph_name *to = &text->names[code++];
+      if (!name || !npdf_glyph_name_set(to, name)) npdf_glyph_name_set(to, "?");
+    }
+  }
 }
 
 __unsafe static int set_name(npdf_value *v, const char *__counted_by(size) text, size_t size) {
@@ -1132,6 +1169,17 @@ static int tag_name(npdf_value *_Nullable dict, const char *__null_terminated _N
   return ok;
 }
 
+/* A descriptor that lists the glyphs of its font must do so rightly. */
+static int set_char_set(npdf_value *_Nullable descriptor, const npdf_sfnt_blob *list) {
+  if (!descriptor || !npdf_value_dict_get_const(descriptor, "CharSet")) return 1;
+  npdf_value v;
+  npdf_value_init(&v);
+  int ok = npdf_value_set_string(&v, npdf_bytes_view(list->data, list->size), list->size) &&
+           npdf_value_dict_set(descriptor, "CharSet", &v);
+  npdf_value_destroy(&v);
+  return ok;
+}
+
 /* Empty the glyphs of font program `file` that nothing shows. Returns 0 only
  * if memory runs out. */
 __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pdfa1,
@@ -1139,26 +1187,44 @@ __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pd
   shrink_object *o = &objects_of(s)[file];
   npdf_value *dict = npdf_value_stream_dict(&o->value);
   int seen = 0, simple = 0, tagged = 1;
+  size_t named = 0, fonts = 0;
   for (size_t i = 0; i < f->count; ++i) {
     const font_use *u = &uses_of(f)[i];
     if (u->file != file) continue;
     if (u->unclear) return 1;
+    /* The widths of an OpenType font do not come along with its CFF part. */
+    if (u->named && !entry(s, u->font, "Widths", NULL) &&
+        has_name(npdf_value_dict_get_const(dict, "Subtype"), "OpenType"))
+      return 1;
     const npdf_value *base = entry(s, u->font, "BaseFont", NULL);
     const char *name = base ? npdf_value_name(base) : NULL;
     if (!name || !strchr(name, '+')) tagged = 0;
     if (!u->composite) simple = 1;
+    named += u->named != 0;
+    ++fonts;
     seen = 1;
   }
   /* PDF/A-1 wants a list of the characters in fonts marked as subsets. */
+  if (named && named != fonts) return 1;
   if (!seen || (pdfa1 && !tagged) || npdf_value_dict_get_const(dict, "F")) return 1;
   npdf_decoded_stream d = {0};
   uint8_t *marks = (uint8_t *)calloc(NPDF_FONT_MARKS, 1);
   int ok = marks != NULL, good = ok;
-  npdf_sfnt_blob small = {0};
+  npdf_sfnt_blob small = {0}, list = {0};
+  size_t lengths[3] = {0, 0, 0};
   npdf_flate_out packed = {0};
   if (good)
     good = npdf_document_decode_stream(s->doc, &o->value, 0, 0, &d) && d.size > 0;
-  if (good) {
+  if (good && named) {
+    npdf_simple_text *texts = (npdf_simple_text *)calloc(named, sizeof(npdf_simple_text));
+    ok = good = texts != NULL;
+    npdf_simple_text *__bidi_indexable t = NPDF_VIEW(npdf_simple_text *, texts, texts ? named : 0);
+    for (size_t i = 0, k = 0; good && i < f->count && k < named; ++i)
+      if (uses_of(f)[i].file == file) name_codes(s, &uses_of(f)[i], uses_of(f)[i].font, &t[k++]);
+    good = good && npdf_font_trim_names(npdf_bytes_view(d.data, d.size), d.size, t, named,
+                                        &small, &list, lengths);
+    free(texts);
+  } else if (good) {
     const uint8_t *__bidi_indexable data = npdf_bytes_view(d.data, d.size);
     uint8_t *__bidi_indexable used = npdf_mut_bytes_view(marks, NPDF_FONT_MARKS);
     for (size_t i = 0; good && i < f->count; ++i) {
@@ -1181,11 +1247,15 @@ __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pd
       keep_smaller(&o->packed, &packed, before - before / 20)) {
     ok = set_filter(dict, "FlateDecode") && set_null(dict, "DecodeParms");
     if (npdf_value_dict_get_const(dict, "Length1"))
-      ok = ok && set_int(dict, "Length1", (int64_t)small.size);
-    if (has_name(npdf_value_dict_get_const(dict, "Subtype"), "OpenType")) {
+      ok = ok && set_int(dict, "Length1", (int64_t)(lengths[0] ? lengths[0] : small.size));
+    if (lengths[0])
+      ok = ok && set_int(dict, "Length2", (int64_t)lengths[1]) &&
+           set_int(dict, "Length3", (int64_t)lengths[2]);
+    if (has_name(npdf_value_dict_get_const(dict, "Subtype"), "OpenType") &&
+        npdf_cff_is_raw_cff(npdf_bytes_view(small.data, small.size), small.size)) {
       npdf_value v;
       npdf_value_init(&v);
-      ok = ok && npdf_value_set_name(&v, "CIDFontType0C") &&
+      ok = ok && npdf_value_set_name(&v, named ? "Type1C" : "CIDFontType0C") &&
            npdf_value_dict_set(dict, "Subtype", &v);
       npdf_value_destroy(&v);
     }
@@ -1196,11 +1266,13 @@ __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pd
       if (u->file != file) continue;
       ok = tag_name((npdf_value *)u->font, "BaseFont", tag) &&
            tag_name((npdf_value *)u->leaf, "BaseFont", tag) &&
-           tag_name((npdf_value *)entry(s, u->leaf, "FontDescriptor", NULL), "FontName", tag);
+           tag_name((npdf_value *)entry(s, u->leaf, "FontDescriptor", NULL), "FontName", tag) &&
+           (!named || set_char_set((npdf_value *)entry(s, u->leaf, "FontDescriptor", NULL), &list));
     }
     ++*reduced;
   }
   free(_Take(small.data));
+  free(_Take(list.data));
   drop(&packed);
   free(marks);
   npdf_decoded_stream_destroy(&d);

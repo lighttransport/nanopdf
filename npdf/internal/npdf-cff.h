@@ -67,8 +67,14 @@ size_t npdf_cff_cid_to_gid(const uint8_t *__counted_by(size) data, size_t size,
 size_t npdf_cff_find_in_sfnt(const uint8_t *__counted_by(size) data, size_t size,
                              size_t *offset);
 
+/* Name of a standard string, NULL if `sid` is not one (they end at 390). */
+const char *_Nullable _Static __null_terminated npdf_cff_standard_string(int sid);
+
+/* String number of a glyph's name in predefined charset 0 to 2, or -1. */
+int npdf_cff_predefined_sid(size_t charset, size_t glyph);
+
 /* Map a glyph name (AGL or uniXXXX / G<hex>) to a Unicode code point. */
-uint32_t npdf_cff_glyph_name_to_unicode(const char *name);
+uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated _Noescape name);
 
 /* Minimal "OTTO" wrapper with a single CFF table (not fully loadable by
  * stb_truetype, which needs metric tables). Used as last resort. */
