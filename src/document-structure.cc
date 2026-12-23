@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <set>
 #include <sstream>
 
 namespace nanopdf {
@@ -17,7 +18,20 @@ static std::string to_roman_numeral(uint32_t value, bool uppercase);
 static std::string to_letter_sequence(uint32_t value, bool uppercase);
 
 // Parse outline item (bookmark) recursively
+// `seen` holds the objects of the items so far: in a damaged file they can lead back to
+// each other.
+static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
+                                                       const Dictionary& outline_dict,
+                                                       std::set<uint32_t>& seen, int depth);
+
 std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary& outline_dict) {
+  std::set<uint32_t> seen;
+  return parse_outline_tree(pdf, outline_dict, seen, 0);
+}
+
+static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
+                                                       const Dictionary& outline_dict,
+                                                       std::set<uint32_t>& seen, int depth) {
   auto item = std::make_unique<OutlineItem>();
 
   // Title (required)
@@ -128,19 +142,21 @@ std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary
 
   // Parse children recursively
   auto first_it = outline_dict.find("First");
-  if (first_it != outline_dict.end() && first_it->second.type == Value::REFERENCE) {
+  if (first_it != outline_dict.end() && first_it->second.type == Value::REFERENCE && depth < 64 &&
+      seen.insert(first_it->second.ref_object_number).second) {
     auto resolved = resolve_reference(pdf, first_it->second.ref_object_number,
                                       first_it->second.ref_generation_number);
     if (resolved.success && resolved.value.type == Value::DICTIONARY) {
-      auto child = parse_outline_item(pdf, resolved.value.dict);
+      auto child = parse_outline_tree(pdf, resolved.value.dict, seen, depth + 1);
       if (child) {
         item->children.push_back(std::move(child));
 
         // Parse siblings
-        const Dictionary* current_dict = &resolved.value.dict;
+        Dictionary current_dict = resolved.value.dict;
         while (true) {
-          auto next_it = current_dict->find("Next");
-          if (next_it == current_dict->end() || next_it->second.type != Value::REFERENCE) {
+          auto next_it = current_dict.find("Next");
+          if (next_it == current_dict.end() || next_it->second.type != Value::REFERENCE ||
+              !seen.insert(next_it->second.ref_object_number).second) {
             break;
           }
 
@@ -150,12 +166,12 @@ std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary
             break;
           }
 
-          auto sibling = parse_outline_item(pdf, next_resolved.value.dict);
+          auto sibling = parse_outline_tree(pdf, next_resolved.value.dict, seen, depth + 1);
           if (sibling) {
             item->children.push_back(std::move(sibling));
           }
 
-          current_dict = &next_resolved.value.dict;
+          current_dict = std::move(next_resolved.value.dict);
         }
       }
     }
@@ -203,13 +219,15 @@ void parse_document_outline(const Pdf& pdf, DocumentCatalog& catalog) {
     auto resolved = resolve_reference(pdf, first_it->second.ref_object_number,
                                       first_it->second.ref_generation_number);
     if (resolved.success && resolved.value.type == Value::DICTIONARY) {
-      catalog.outline_root = parse_outline_item(pdf, resolved.value.dict);
+      std::set<uint32_t> seen{first_it->second.ref_object_number};
+      catalog.outline_root = parse_outline_tree(pdf, resolved.value.dict, seen, 0);
 
       // Parse sibling outline items at root level
-      const Dictionary* current_dict = &resolved.value.dict;
+      Dictionary current_dict = resolved.value.dict;
       while (true) {
-        auto next_it = current_dict->find("Next");
-        if (next_it == current_dict->end() || next_it->second.type != Value::REFERENCE) {
+        auto next_it = current_dict.find("Next");
+        if (next_it == current_dict.end() || next_it->second.type != Value::REFERENCE ||
+            !seen.insert(next_it->second.ref_object_number).second) {
           break;
         }
 
@@ -219,12 +237,12 @@ void parse_document_outline(const Pdf& pdf, DocumentCatalog& catalog) {
           break;
         }
 
-        auto sibling = parse_outline_item(pdf, next_resolved.value.dict);
+        auto sibling = parse_outline_tree(pdf, next_resolved.value.dict, seen, 0);
         if (sibling && catalog.outline_root) {
           catalog.outline_root->children.push_back(std::move(sibling));
         }
 
-        current_dict = &next_resolved.value.dict;
+        current_dict = std::move(next_resolved.value.dict);
       }
     }
   }

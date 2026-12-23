@@ -47,6 +47,11 @@ test('outline titles of an encrypted PDF are readable and lead to their pages', 
   assert.equal(Module._nanopdf_has_outline(), 1);
 });
 
+test('a PDF opens whose outline leads back to its start', async () => {
+  const { Module } = await open('encryption/outline-loop.pdf');
+  assert.equal(Module._nanopdf_get_outline_count(), 11);
+});
+
 test('a PDF without an outline has none', async () => {
   const { Module, json } = await open('visual/test_text_page.pdf');
   assert.equal(json('_nanopdf_get_outline').outline, null);

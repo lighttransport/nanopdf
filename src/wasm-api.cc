@@ -4588,6 +4588,117 @@ int nanopdf_split_pages(const char* page_indices_json) {
 // Signature Validation API
 // ============================================================
 
+// A value of the viewed document, with references followed and strings decrypted.
+class DocValue {
+ public:
+  explicit DocValue(const npdf_value* from) {
+    npdf_value_init(&value_);
+    if (from) npdf_resolve_copy(g_c11_pdf, from, &value_);
+  }
+  ~DocValue() { npdf_value_destroy(&value_); }
+  DocValue(const DocValue&) = delete;
+  DocValue& operator=(const DocValue&) = delete;
+
+  DocValue operator[](const char* key) const {
+    return DocValue(value_.kind == NPDF_VALUE_DICT ? npdf_value_dict_get_const(&value_, key) : nullptr);
+  }
+  DocValue operator[](size_t i) const {
+    return DocValue(i < size() ? npdf_value_array_get_const(&value_, i) : nullptr);
+  }
+  size_t size() const {
+    return value_.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&value_) : 0;
+  }
+  bool is_name(const char* name) const {
+    return value_.kind == NPDF_VALUE_NAME && std::strcmp(npdf_value_name(&value_), name) == 0;
+  }
+  bool is_string() const { return value_.kind == NPDF_VALUE_STRING; }
+  std::string bytes() const {
+    if (!is_string() || !npdf_value_string_data(&value_)) return {};
+    return std::string(reinterpret_cast<const char*>(npdf_value_string_data(&value_)),
+                       npdf_value_string_size(&value_));
+  }
+  std::string text() const {  // UTF-8
+    const std::string raw = bytes();
+    char* utf8 = npdf_pdf_string(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    std::string result = utf8 ? utf8 : "";
+    free(utf8);
+    return result;
+  }
+  double number() const {
+    return value_.kind == NPDF_VALUE_NUMBER ? npdf_value_as_real(&value_) : -1;
+  }
+
+ private:
+  npdf_value value_;
+};
+
+// Put readable texts from the form field `field` into `sig`.
+static void read_signature_texts(const DocValue& field, nanopdf::SignatureField& sig) {
+  const std::string name = field["T"].text();
+  if (!name.empty()) sig.name = name;
+  const DocValue dict = field["V"];
+  for (const char* key : {"Reason", "Location", "M", "ContactInfo", "Name"}) {
+    const DocValue text = dict[key];
+    if (!text.is_string()) continue;
+    nanopdf::Value& to = sig.signature_dict[key];
+    to.type = nanopdf::Value::STRING;
+    to.str = text.bytes();
+  }
+  if (!sig.signing_date.empty()) sig.signing_date = dict["M"].text();
+  if (sig.locked_fields.empty()) return;
+  sig.locked_fields.clear();
+  const DocValue references = dict["Reference"];
+  for (size_t i = 0; i < references.size(); ++i) {
+    const DocValue fields = references[i]["TransformParams"]["Fields"];
+    for (size_t j = 0; j < fields.size(); ++j) sig.locked_fields.push_back(fields[j].text());
+  }
+}
+
+// List the signature fields, once. The C++ core does not decrypt their texts, so these
+// come from nanopdf-c: for a signature, from the field with the same /ByteRange, and for
+// fields that are not signed, in the order of the form.
+static void load_signature_fields() {
+  auto& signatures = g_pdf->catalog.signature_fields;
+  if (!signatures.empty()) return;
+  g_pdf->parse_signature_fields();
+  if (signatures.empty() || !g_c11_pdf) return;
+
+  npdf_value reference = {};
+  npdf_value_init(&reference);
+  reference.kind = NPDF_VALUE_REFERENCE;
+  reference.ref.object_number = npdf_document_root_object(g_c11_pdf);
+  const DocValue fields = DocValue(&reference)["AcroForm"]["Fields"];
+  const auto same_range = [](const DocValue& range, const std::vector<uint64_t>& expected) {
+    if (range.size() != expected.size()) return false;
+    for (size_t i = 0; i < expected.size(); ++i)
+      if (range[i].number() != static_cast<double>(expected[i])) return false;
+    return true;
+  };
+  std::vector<bool> done(signatures.size());
+  std::vector<size_t> unsigned_fields;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const DocValue field = fields[i];
+    if (!field["FT"].is_name("Sig")) continue;
+    const DocValue range = field["V"]["ByteRange"];
+    if (range.size() == 0) {
+      unsigned_fields.push_back(i);
+      continue;
+    }
+    for (size_t k = 0; k < signatures.size(); ++k) {
+      if (done[k] || !same_range(range, signatures[k].byte_range)) continue;
+      read_signature_texts(field, signatures[k]);
+      done[k] = true;
+      break;
+    }
+  }
+  std::vector<size_t> rest;
+  for (size_t k = 0; k < signatures.size(); ++k)
+    if (signatures[k].byte_range.empty()) rest.push_back(k);
+  if (rest.size() != unsigned_fields.size()) return;  // some are unusual: no telling which
+  for (size_t i = 0; i < rest.size(); ++i)
+    read_signature_texts(fields[unsigned_fields[i]], signatures[rest[i]]);
+}
+
 // Get all signature fields as JSON
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_signatures() {
@@ -4596,10 +4707,7 @@ const char* nanopdf_get_signatures() {
     return g_text_buffer.c_str();
   }
 
-  // Parse signature fields if not already done
-  if (g_pdf->catalog.signature_fields.empty()) {
-    g_pdf->parse_signature_fields();
-  }
+  load_signature_fields();
 
   std::string json = "{\"signatures\":[";
   for (size_t i = 0; i < g_pdf->catalog.signature_fields.size(); ++i) {
@@ -4736,9 +4844,7 @@ const char* nanopdf_validate_signature(int sig_index) {
     return g_text_buffer.c_str();
   }
 
-  if (g_pdf->catalog.signature_fields.empty()) {
-    g_pdf->parse_signature_fields();
-  }
+  load_signature_fields();
 
   if (sig_index < 0 || sig_index >= static_cast<int>(g_pdf->catalog.signature_fields.size())) {
     g_text_buffer = "{\"error\":\"Invalid signature index\"}";
@@ -4790,9 +4896,7 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
   }
-  if (g_pdf->catalog.signature_fields.empty()) {
-    g_pdf->parse_signature_fields();
-  }
+  load_signature_fields();
   if (sig_index < 0 ||
       sig_index >= static_cast<int>(g_pdf->catalog.signature_fields.size())) {
     g_text_buffer = "{\"error\":\"Invalid signature index\"}";
@@ -4870,7 +4974,7 @@ int nanopdf_keep_start() {
     g_last_error = "No PDF loaded";
     return -1;
   }
-  if (g_pdf->catalog.signature_fields.empty()) g_pdf->parse_signature_fields();
+  load_signature_fields();
   g_keep.active = true;
   npdf_document_validation_data(g_c11_pdf, &g_keep.data);
   int valid = 0;
@@ -5022,6 +5126,7 @@ const char* nanopdf_get_revision_history() {
     return g_text_buffer.c_str();
   }
 
+  load_signature_fields();  // whose names it takes
   nanopdf::RevisionHistory history = nanopdf::detect_revision_history(*g_pdf);
 
   auto append_object_array = [](std::string& json,

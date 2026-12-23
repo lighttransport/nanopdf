@@ -10613,7 +10613,20 @@ std::string generate_annotation_appearance(const Annotation& annot) {
 // Phase 4: Document Structure Implementation
 
 // Parse a single outline item (bookmark) and its children
+// `seen` holds the objects of the items so far: in a damaged file they can lead back to
+// each other.
+static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
+                                                       const Dictionary& outline_dict,
+                                                       std::set<uint32_t>& seen, int depth);
+
 std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary& outline_dict) {
+  std::set<uint32_t> seen;
+  return parse_outline_tree(pdf, outline_dict, seen, 0);
+}
+
+static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
+                                                       const Dictionary& outline_dict,
+                                                       std::set<uint32_t>& seen, int depth) {
   auto item = std::unique_ptr<OutlineItem>(new OutlineItem());
 
   // Get title
@@ -10746,8 +10759,9 @@ std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary
 
   // Parse children recursively
   auto first_it = outline_dict.find("First");
-  if (first_it != outline_dict.end()) {
-    if (first_it->second.type == Value::REFERENCE) {
+  if (first_it != outline_dict.end() && depth < 64) {
+    if (first_it->second.type == Value::REFERENCE &&
+        seen.insert(first_it->second.ref_object_number).second) {
       auto first_obj = resolve_reference(pdf, first_it->second.ref_object_number,
                                          first_it->second.ref_generation_number);
       if (first_obj.success && first_obj.value.type == Value::DICTIONARY) {
@@ -10756,14 +10770,15 @@ std::unique_ptr<OutlineItem> parse_outline_item(const Pdf& pdf, const Dictionary
 
         // Process all siblings
         while (has_more) {
-          auto child = parse_outline_item(pdf, curr_dict);
+          auto child = parse_outline_tree(pdf, curr_dict, seen, depth + 1);
           if (child) {
             item->children.push_back(std::move(child));
           }
 
           // Get next sibling
           auto next_it = curr_dict.find("Next");
-          if (next_it != curr_dict.end() && next_it->second.type == Value::REFERENCE) {
+          if (next_it != curr_dict.end() && next_it->second.type == Value::REFERENCE &&
+              seen.insert(next_it->second.ref_object_number).second) {
             auto next_obj = resolve_reference(pdf, next_it->second.ref_object_number,
                                              next_it->second.ref_generation_number);
             if (next_obj.success && next_obj.value.type == Value::DICTIONARY) {
@@ -10835,13 +10850,15 @@ void parse_document_outline(const Pdf& pdf, DocumentCatalog& catalog) {
   if (!first_obj.success || first_obj.value.type != Value::DICTIONARY) {
     return;
   }
-  catalog.outline_root = parse_outline_item(pdf, first_obj.value.dict);
+  std::set<uint32_t> seen{first_it->second.ref_object_number};
+  catalog.outline_root = parse_outline_tree(pdf, first_obj.value.dict, seen, 0);
 
   const Dictionary* current = &first_obj.value.dict;
   std::vector<Dictionary> sibling_dicts;  // keep resolved dicts alive
   while (catalog.outline_root) {
     auto next_it = current->find("Next");
-    if (next_it == current->end() || next_it->second.type != Value::REFERENCE) {
+    if (next_it == current->end() || next_it->second.type != Value::REFERENCE ||
+        !seen.insert(next_it->second.ref_object_number).second) {
       break;
     }
     auto next_obj = resolve_reference(pdf, next_it->second.ref_object_number,
@@ -10851,7 +10868,7 @@ void parse_document_outline(const Pdf& pdf, DocumentCatalog& catalog) {
     }
     sibling_dicts.push_back(std::move(next_obj.value.dict));
     const Dictionary& sib = sibling_dicts.back();
-    auto sibling = parse_outline_item(pdf, sib);
+    auto sibling = parse_outline_tree(pdf, sib, seen, 0);
     if (sibling) catalog.outline_root->children.push_back(std::move(sibling));
     current = &sib;
   }

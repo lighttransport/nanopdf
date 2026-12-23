@@ -220,6 +220,46 @@ TEST_SUITE("OutlineHierarchy") {
     }
 }
 
+TEST_SUITE("OutlineLoops") {
+    TEST_CASE("Items that lead back to each other are read once") {
+        // Object 4 has a child that is its own parent, and is followed by itself through 5.
+        const std::vector<std::string> objects = {
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R >>",
+            "<< /Type /Pages /Kids [7 0 R] /Count 1 >>",
+            "<< /Type /Outlines /First 4 0 R /Last 5 0 R >>",
+            "<< /Title (A) /First 6 0 R /Next 5 0 R >>",
+            "<< /Title (B) /Next 4 0 R >>",
+            "<< /Title (C) /First 4 0 R /Next 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"};
+        std::string file = "%PDF-1.7\n";
+        std::vector<size_t> offsets;
+        for (size_t i = 0; i < objects.size(); ++i) {
+            offsets.push_back(file.size());
+            file += std::to_string(i + 1) + " 0 obj\n" + objects[i] + "\nendobj\n";
+        }
+        const size_t start = file.size();
+        file += "xref\n0 8\n0000000000 65535 f \n";
+        for (size_t offset : offsets) {
+            const std::string digits = std::to_string(offset);
+            file += std::string(10 - digits.size(), '0') + digits + " 00000 n \n";
+        }
+        file += "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" + std::to_string(start) +
+                "\n%%EOF\n";
+
+        Pdf pdf;
+        REQUIRE(parse_from_memory(reinterpret_cast<const uint8_t*>(file.data()), file.size(), &pdf));
+        REQUIRE(pdf.load_document_structure());
+        pdf.ensure_outline_loaded();
+        const auto& root = pdf.catalog.outline_root;  // the first item, with those after it
+        REQUIRE(root != nullptr);
+        CHECK(root->title == "A");
+        REQUIRE(root->children.size() == 2);
+        CHECK(root->children[0]->title == "C");
+        CHECK(root->children[0]->children.empty());
+        CHECK(root->children[1]->title == "B");
+    }
+}
+
 #ifndef NANOPDF_TEST_SUITE_NO_MAIN
 int main() {
     return nanotest::run_all_tests();
