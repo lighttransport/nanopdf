@@ -483,26 +483,122 @@ static const uint8_t *__bidi_indexable npdf_parse_uint_ptr(const uint8_t *__bidi
 /* object offset cache build (port of Pdf::build_object_offset_cache)  */
 /* ------------------------------------------------------------------ */
 
-static void npdf_store_entry(npdf_document *doc, uint32_t object_number,
-                             uint16_t generation, uint64_t header_offset) {
-  if (header_offset >= doc->data_size) {
-    return;
-  }
+/* Marks an entry of object_offsets that must not be used: the object is not where
+ * the xref says, or a newer version of it is in an object stream. */
+#define NPDF_OFFSET_VOID 1
+
+/* Returns 0 if there is no such object at the offset. */
+static int npdf_store_entry(npdf_document *doc, uint32_t object_number,
+                            uint16_t generation, uint64_t header_offset) {
+  const uint64_t key = ((uint64_t)object_number << 32) | (uint64_t)generation;
   size_t body_offset = 0;
-  if (npdf_compute_object_body_offset(doc, (size_t)header_offset,
-                                      object_number, generation,
-                                      &body_offset)) {
-    uint64_t key = ((uint64_t)object_number << 32) |
-                   (uint64_t)generation;
-    /* The xref chain is walked from the newest revision on, so the first entry
-     * seen for an object wins, also over one of the other kind. */
-    if (!npdf_imap_contains(&doc->object_offsets, key) &&
-        !npdf_imap_contains(&doc->object_stream_entries, (uint64_t)object_number << 32)) {
-      npdf_imap_set(&doc->object_offsets, key, body_offset, 0);
-    }
-  }
+  const int found = header_offset < doc->data_size &&
+                    npdf_compute_object_body_offset(doc, (size_t)header_offset, object_number,
+                                                    generation, &body_offset);
+  /* Offset 0 is a common way to say that there is none. */
+  if (!found && header_offset == 0) return 0;
+  if (!found) doc->xref_damaged = 1;
+  /* The xref chain is walked from the newest revision on, so the first entry
+   * seen for an object wins, also over one of the other kind. */
+  if (!npdf_imap_contains(&doc->object_offsets, key) &&
+      !npdf_imap_contains(&doc->object_stream_entries, (uint64_t)object_number << 32))
+    npdf_imap_set(&doc->object_offsets, key, body_offset, found ? 0 : NPDF_OFFSET_VOID);
+  return found;
 }
 
+/* Read a classic table and its trailer; `at` is after the keyword. Offsets of older
+ * sections go to `worklist`. */
+static int npdf_read_xref_table(npdf_document *doc, size_t at, npdf_q64 *worklist,
+                                         int *any_entries) {
+  const uint8_t *__bidi_indexable begin = npdf_doc_data(doc);
+  const size_t data_size = doc->data_size;
+  const uint8_t *end = begin + data_size;
+  const uint8_t *p = begin + at;
+  p = npdf_skip_ws_ptr(p, end);
+
+  while (p < end) {
+    if (p[0] == '%') {
+      while (p < end && *p != '\n' && *p != '\r') {
+        p++;
+      }
+      p = npdf_skip_ws_ptr(p, end);
+      continue;
+    }
+
+    if (p + 7 <= end && npdf_memcmp_bytes(p, "trailer", 7) == 0) {
+      p += 7;
+      p = npdf_skip_ws_ptr(p, end);
+      size_t dict_offset = (size_t)(p - begin);
+      npdf_parser pp;
+      npdf_parser_init(&pp, npdf_doc_data(doc), doc->data_size);
+      pp.pos = dict_offset;
+      uint8_t ch1, ch2;
+      if (!npdf_parser_read(&pp, &ch1) || !npdf_parser_read(&pp, &ch2) ||
+          ch1 != '<' || ch2 != '<') return 0;
+      npdf_value trailer_val;
+      npdf_value_init(&trailer_val);
+      npdf_value_set_dict(&trailer_val);
+      if (!npdf_parse_dictionary(&pp, &trailer_val)) {
+        npdf_value_destroy(&trailer_val);
+        return 0;
+      }
+      npdf_handle_trailer_offsets(doc, &trailer_val, worklist);
+      npdf_value_destroy(&trailer_val);
+      return 1;
+    }
+
+    uint64_t first_obj = 0;
+    int ok = 0;
+    p = npdf_parse_uint_ptr(p, end, &first_obj, &ok);
+    if (!ok) {
+      break;
+    }
+    uint64_t count = 0;
+    p = npdf_parse_uint_ptr(p, end, &count, &ok);
+    if (!ok || count > 10000000ULL) return 0;
+    p = npdf_skip_ws_ptr(p, end);
+
+    for (uint64_t i = 0; i < count; ++i) {
+      if (p >= end) return 0;
+      uint64_t entry_offset = 0;
+      p = npdf_parse_u64_digits(p, end, &entry_offset, &ok);
+      if (!ok) return 0;
+      if (p >= end || *p != ' ') return 0;
+      p++;
+      uint64_t entry_gen = 0;
+      p = npdf_parse_u64_digits(p, end, &entry_gen, &ok);
+      if (!ok) return 0;
+      if (p >= end || *p != ' ') return 0;
+      p++;
+      if (p >= end) return 0;
+      char entry_type = (char)*p++;
+      while (p < end && (*p == ' ' || *p == '\t')) {
+        p++;
+      }
+      if (p < end && *p == '\r') {
+        p++;
+      }
+      if (p < end && *p == '\n') {
+        p++;
+      }
+
+      if (entry_type == 'n') {
+        size_t p_off = (size_t)(p - begin);
+        *any_entries |= npdf_store_entry(doc, (uint32_t)(first_obj + i), (uint16_t)entry_gen,
+                                         entry_offset);
+        /* Re-derive the input view: the call may have changed doc state. */
+        begin = npdf_doc_data(doc);
+        end = begin + data_size;
+        p = begin + p_off;
+      }
+    }
+    p = npdf_skip_ws_ptr(p, end);
+  }
+  return 0; /* no trailer */
+}
+
+/* Read the xref sections. Returns 0 if they are of no use; what is wrong with them
+ * otherwise is noted in xref_damaged. */
 __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
   const uint8_t *__bidi_indexable begin = npdf_doc_data(doc);
   const size_t data_size = doc->data_size;
@@ -627,131 +723,17 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
     }
     npdf_imap_set(&visited_offsets, current_offset, 1, 0);
 
+    /* Offsets to the line break before a section are common. */
+    current_offset = (uint64_t)(npdf_skip_ws_ptr(begin + current_offset, end) - begin);
     const uint8_t *ptr = begin + current_offset;
 
     /* --- traditional xref table --- */
     if (current_offset + 4 <= data_size && npdf_memcmp_bytes(ptr, "xref", 4) == 0) {
-      const uint8_t *p = ptr + 4;
-      p = npdf_skip_ws_ptr(p, end);
-
-      while (p < end) {
-        if (p[0] == '%') {
-          while (p < end && *p != '\n' && *p != '\r') {
-            p++;
-          }
-          p = npdf_skip_ws_ptr(p, end);
-          continue;
-        }
-
-        if (p + 7 <= end && npdf_memcmp_bytes(p, "trailer", 7) == 0) {
-          p += 7;
-          p = npdf_skip_ws_ptr(p, end);
-          size_t dict_offset = (size_t)(p - begin);
-          npdf_parser pp;
-          npdf_parser_init(&pp, npdf_doc_data(doc), doc->data_size);
-          pp.pos = dict_offset;
-          uint8_t ch1, ch2;
-          if (!npdf_parser_read(&pp, &ch1) || !npdf_parser_read(&pp, &ch2) ||
-              ch1 != '<' || ch2 != '<') {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          npdf_value trailer_val;
-          npdf_value_init(&trailer_val);
-          npdf_value_set_dict(&trailer_val);
-          if (!npdf_parse_dictionary(&pp, &trailer_val)) {
-            npdf_value_destroy(&trailer_val);
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          npdf_handle_trailer_offsets(doc, &trailer_val, &worklist);
-          npdf_value_destroy(&trailer_val);
-          /* Re-derive the input view: the call may have changed doc state. */
-          begin = npdf_doc_data(doc);
-          end = begin + data_size;
-          /* Continue the outer worklist loop: Prev/XRefStm offsets were
-           * pushed onto the worklist. */
-          break;
-        }
-
-        uint64_t first_obj = 0;
-        int ok = 0;
-        p = npdf_parse_uint_ptr(p, end, &first_obj, &ok);
-        if (!ok) {
-          break;
-        }
-        uint64_t count = 0;
-        p = npdf_parse_uint_ptr(p, end, &count, &ok);
-        if (!ok || count > 10000000ULL) {
-          npdf_q64_destroy(&worklist);
-          npdf_imap_destroy(&visited_offsets);
-          return 0;
-        }
-        p = npdf_skip_ws_ptr(p, end);
-
-        for (uint64_t i = 0; i < count; ++i) {
-          if (p >= end) {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          uint64_t entry_offset = 0;
-          p = npdf_parse_u64_digits(p, end, &entry_offset, &ok);
-          if (!ok || entry_offset >= data_size) {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          if (p >= end || *p != ' ') {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          p++;
-          uint64_t entry_gen = 0;
-          p = npdf_parse_u64_digits(p, end, &entry_gen, &ok);
-          if (!ok) {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          if (p >= end || *p != ' ') {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          p++;
-          if (p >= end) {
-            npdf_q64_destroy(&worklist);
-            npdf_imap_destroy(&visited_offsets);
-            return 0;
-          }
-          char entry_type = (char)*p++;
-          while (p < end && (*p == ' ' || *p == '\t')) {
-            p++;
-          }
-          if (p < end && *p == '\r') {
-            p++;
-          }
-          if (p < end && *p == '\n') {
-            p++;
-          }
-
-          if (entry_type == 'n') {
-            size_t p_off = (size_t)(p - begin);
-            npdf_store_entry(doc, (uint32_t)(first_obj + i),
-                             (uint16_t)entry_gen, entry_offset);
-            any_entries = 1;
-            /* Re-derive the input view: the call may have changed doc state. */
-            begin = npdf_doc_data(doc);
-            end = begin + data_size;
-            p = begin + p_off;
-          }
-        }
-        p = npdf_skip_ws_ptr(p, end);
-      }
+      if (!npdf_read_xref_table(doc, (size_t)current_offset + 4, &worklist, &any_entries))
+        doc->xref_damaged = 1;
+      /* Re-derive the input view: the call may have changed doc state. */
+      begin = npdf_doc_data(doc);
+      end = begin + data_size;
     } else {
       /* --- xref stream --- */
       npdf_parser pp;
@@ -762,23 +744,27 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
       npdf_value_init(&xref_obj);
       if (!npdf_parse_indirect_object(&pp, &xref_obj)) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
 
       if (xref_obj.kind != NPDF_VALUE_STREAM) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
 
       npdf_value *dict = npdf_value_stream_dict(&xref_obj);
       if (!dict) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
       const npdf_value *type_v = npdf_value_dict_get_const(dict, "Type");
       if (type_v && (type_v->kind != NPDF_VALUE_NAME ||
                      strcmp(npdf_name_cstr(type_v), "XRef") != 0)) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
 
@@ -786,6 +772,7 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
       if (!w_v || w_v->kind != NPDF_VALUE_ARRAY ||
           npdf_value_array_length(w_v) != 3) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
       int w[3] = {0, 0, 0};
@@ -805,12 +792,14 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
       }
       if (!w_ok) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
 
       const npdf_value *size_v = npdf_value_dict_get_const(dict, "Size");
       if (!size_v || size_v->kind != NPDF_VALUE_NUMBER) {
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
       uint64_t doc_size = (uint64_t)npdf_value_as_integer(size_v);
@@ -822,6 +811,7 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
         size_t arr_len = npdf_value_array_length(index_v);
         if (arr_len % 2 != 0) {
           npdf_value_destroy(&xref_obj);
+          doc->xref_damaged = 1;
           continue;
         }
         for (size_t i = 0; i < arr_len; ++i) {
@@ -849,6 +839,7 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
       if (!decoded.success) {
         npdf_decoded_stream_destroy(&decoded);
         npdf_value_destroy(&xref_obj);
+        doc->xref_damaged = 1;
         continue;
       }
 
@@ -885,8 +876,7 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
           }
 
           if (type_field == 1) {
-            npdf_store_entry(doc, (uint32_t)obj, (uint16_t)field3, field2);
-            any_entries = 1;
+            any_entries |= npdf_store_entry(doc, (uint32_t)obj, (uint16_t)field3, field2);
           } else if (type_field == 2) {
             uint32_t stream_object = (uint32_t)field2;
             uint32_t index = (uint32_t)field3;
@@ -912,162 +902,9 @@ __unsafe static int npdf_build_object_offset_cache(npdf_document *doc) {
   npdf_q64_destroy(&worklist);
   npdf_imap_destroy(&visited_offsets);
 
-  int need_fallback = 0;
-  if (!any_entries && npdf_imap_count(&doc->object_offsets) == 0 &&
-      npdf_imap_count(&doc->object_stream_entries) == 0) {
-    need_fallback = 1;
-  }
-
-  if (need_fallback) {
-    /* Scan for the trailer dictionary backwards. */
-    const char trailer_kw[] = "trailer";
-    const size_t trailer_len = sizeof(trailer_kw) - 1;
-    if (data_size >= trailer_len) {
-      for (size_t pos = data_size - trailer_len;; --pos) {
-        if (npdf_memcmp_bytes(begin + pos, trailer_kw, trailer_len) == 0) {
-          size_t dict_offset = pos + trailer_len;
-          while (dict_offset < data_size &&
-                 npdf_is_ws(begin[dict_offset])) {
-            dict_offset++;
-          }
-          npdf_parser pp;
-          npdf_parser_init(&pp, npdf_doc_data(doc), doc->data_size);
-          pp.pos = dict_offset;
-          uint8_t ch1, ch2;
-          if (npdf_parser_read(&pp, &ch1) && npdf_parser_read(&pp, &ch2) &&
-              ch1 == '<' && ch2 == '<') {
-            npdf_value trailer_val;
-            npdf_value_init(&trailer_val);
-            npdf_value_set_dict(&trailer_val);
-            if (npdf_parse_dictionary(&pp, &trailer_val)) {
-              npdf_update_trailer(doc, &trailer_val);
-            }
-            npdf_value_destroy(&trailer_val);
-          }
-          break;
-        }
-        if (pos == 0) {
-          break;
-        }
-      }
-    }
-
-    /* Scan the whole file for "N G obj" patterns. */
-    const uint8_t *ptr = begin;
-    while (ptr < end) {
-      const uint8_t *start = ptr;
-      if (!(ptr[0] >= '0' && ptr[0] <= '9')) {
-        ++ptr;
-        continue;
-      }
-      uint32_t obj = 0;
-      while (ptr < end && ptr[0] >= '0' && ptr[0] <= '9') {
-        obj = obj * 10 + (uint32_t)(ptr[0] - '0');
-        ++ptr;
-      }
-      if (ptr >= end || !npdf_is_ws(*ptr)) {
-        ptr = start + 1;
-        continue;
-      }
-      ++ptr;
-      if (ptr >= end || !(ptr[0] >= '0' && ptr[0] <= '9')) {
-        ptr = start + 1;
-        continue;
-      }
-      uint32_t gen = 0;
-      while (ptr < end && ptr[0] >= '0' && ptr[0] <= '9') {
-        gen = gen * 10 + (uint32_t)(ptr[0] - '0');
-        ++ptr;
-      }
-      if (ptr >= end || !npdf_is_ws(*ptr)) {
-        ptr = start + 1;
-        continue;
-      }
-      const uint8_t *keyword_ptr = ptr;
-      ++ptr;
-      if (keyword_ptr + 3 >= end) {
-        ptr = start + 1;
-        continue;
-      }
-      if (npdf_memcmp_bytes(keyword_ptr, " obj", 4) != 0) {
-        ptr = start + 1;
-        continue;
-      }
-      const uint8_t *body_ptr = keyword_ptr + 4;
-      while (body_ptr < end && npdf_is_ws(*body_ptr)) {
-        ++body_ptr;
-      }
-      if (body_ptr >= end) {
-        ptr = start + 1;
-        continue;
-      }
-      uint64_t key = ((uint64_t)obj << 32) | (uint64_t)gen;
-      npdf_imap_set(&doc->object_offsets, key, (uint64_t)(body_ptr - begin), 0);
-      any_entries = 1;
-      ptr = body_ptr;
-    }
-
-    if (doc->root == 0) {
-      uint32_t catalog_obj = 0;
-      size_t slot = 0;
-      /* npdf_imap_next() yields the first used slot >= *slot, so step past
-       * each visited slot (re-calling first() here looped forever). */
-      for (int more = npdf_imap_first(&doc->object_offsets, &slot); more;
-           ++slot, more = npdf_imap_next(&doc->object_offsets, &slot)) {
-        const npdf_imap_entry *e = npdf_imap_entry_at(&doc->object_offsets, slot);
-        if (!e) continue;
-        uint32_t obj_num = (uint32_t)(e->key >> 32);
-        uint64_t body_offset = e->v0;
-        if (body_offset >= data_size) {
-          continue;
-        }
-        size_t remaining = (size_t)(data_size - body_offset);
-        size_t sample_len = remaining < 256 ? remaining : 256;
-        /* Look for /Type /Catalog within the first 256 bytes. */
-        for (size_t i = 0; i + 13 < sample_len; ++i) {
-          if (npdf_memcmp_bytes(begin + body_offset + i, "/Type /Catalog", 14) == 0 ||
-              npdf_memcmp_bytes(begin + body_offset + i, "/Type/Catalog", 13) == 0) {
-            catalog_obj = obj_num;
-            break;
-          }
-        }
-        if (catalog_obj != 0) {
-          break;
-        }
-      }
-      if (catalog_obj != 0) {
-        doc->root = catalog_obj;
-      } else if (npdf_imap_count(&doc->object_offsets) > 0) {
-        size_t s0 = 0;
-        if (npdf_imap_first(&doc->object_offsets, &s0)) {
-          const npdf_imap_entry *ent = npdf_imap_entry_at(&doc->object_offsets, s0);
-          if (ent) doc->root = (uint32_t)(ent->key >> 32);
-        }
-      }
-    }
-
-    if (doc->size == 0) {
-      uint32_t max_obj = 0;
-      size_t slot = 0;
-      for (int more = npdf_imap_first(&doc->object_offsets, &slot); more;
-           ++slot, more = npdf_imap_next(&doc->object_offsets, &slot)) {
-        const npdf_imap_entry *ent = npdf_imap_entry_at(&doc->object_offsets, slot);
-        if (!ent) continue;
-        uint32_t obj_num = (uint32_t)(ent->key >> 32);
-        if (obj_num > max_obj) {
-          max_obj = obj_num;
-        }
-      }
-      if (max_obj > 0) {
-        doc->size = max_obj + 1;
-      }
-    }
-  }
-
-  return any_entries &&
-         (npdf_imap_count(&doc->object_offsets) > 0 ||
-          npdf_imap_count(&doc->object_stream_entries) > 0);
+  return any_entries;
 }
+
 
 /* ------------------------------------------------------------------ */
 /* decode params extraction (port of filters::parse_decode_params)     */
@@ -2027,6 +1864,56 @@ __unsafe static size_t npdf_use_indirect_length(npdf_document *doc, npdf_value *
   return p.pos;
 }
 
+/* Read a number of at most ten digits. Returns the offset after it, or 0. */
+static size_t npdf_scan_number(const uint8_t *__counted_by(size) d, size_t size, size_t at,
+                               uint64_t *out) {
+  const size_t start = at;
+  uint64_t v = 0;
+  for (; at < size && at - start < 10 && d[at] >= '0' && d[at] <= '9'; ++at)
+    v = v * 10 + (uint64_t)(d[at] - '0');
+  *out = v;
+  return at > start ? at : 0;
+}
+
+static size_t npdf_scan_space(const uint8_t *__counted_by(size) d, size_t size, size_t at) {
+  while (at < size && npdf_is_ws(d[at])) ++at;
+  return at;
+}
+
+/* If an object header "N G obj" starts at `at`: the offset of what follows it. */
+static size_t npdf_scan_header(const uint8_t *__counted_by(size) d, size_t size, size_t at,
+                               uint64_t *key) {
+  uint64_t number = 0, generation = 0;
+  size_t next = npdf_scan_number(d, size, at, &number);
+  at = next ? npdf_scan_space(d, size, next) : next;
+  if (at == next) return 0;
+  next = npdf_scan_number(d, size, at, &generation);
+  at = next ? npdf_scan_space(d, size, next) : next;
+  if (at == next || size - at < 3 || d[at] != 'o' || d[at + 1] != 'b' || d[at + 2] != 'j')
+    return 0;
+  if (number == 0 || number > UINT32_MAX || generation > UINT16_MAX) return 0;
+  *key = number << 32 | generation;
+  return npdf_scan_space(d, size, at + 3);
+}
+
+static int npdf_scan_word(const uint8_t *__counted_by(size) d, size_t size, size_t at,
+                                   const char *__null_terminated word) {
+  const size_t n = strlen(word);
+  return size - at >= n &&
+         npdf_memcmp_bytes(d + at, __null_terminated_to_indexable(word), n) == 0;
+}
+
+/* Whether an object that lacks its "endobj" is complete all the same: something else
+ * starts there, or the file ends. */
+static int npdf_object_ends_at(const npdf_document *doc, size_t at) {
+  const uint8_t *__bidi_indexable d = npdf_doc_data(doc);
+  uint64_t key = 0;
+  return at >= doc->data_size || npdf_scan_header(d, doc->data_size, at, &key) != 0 ||
+         npdf_scan_word(d, doc->data_size, at, "xref") ||
+         npdf_scan_word(d, doc->data_size, at, "trailer") ||
+         npdf_scan_word(d, doc->data_size, at, "startxref");
+}
+
 int npdf_document_load_object(npdf_document *doc,
                               uint32_t obj_num, uint16_t gen,
                               npdf_resolved_object *out) {
@@ -2061,10 +1948,10 @@ int npdf_document_load_object(npdf_document *doc,
   int have_offset = 0;
 
   const npdf_imap_entry *oe = npdf_imap_get(&doc->object_offsets, key);
-  if (!oe && gen != 0) {
+  if ((!oe || oe->v1) && gen != 0) {
     oe = npdf_imap_get(&doc->object_offsets, (uint64_t)obj_num << 32);
   }
-  if (oe) {
+  if (oe && !oe->v1) {
     body_offset = (size_t)oe->v0;
     have_offset = 1;
   }
@@ -2102,7 +1989,8 @@ int npdf_document_load_object(npdf_document *doc,
       return result->success;
     }
 
-    if (!npdf_find_indirect_object_body_offset(doc, obj_num, gen,
+    if (doc->scanned || /* then it is not there */
+        !npdf_find_indirect_object_body_offset(doc, obj_num, gen,
                                                &body_offset)) {
       result->error = "Failed to locate object";
       return result->success;
@@ -2134,7 +2022,8 @@ int npdf_document_load_object(npdf_document *doc,
     result->error = "Failed to parse object";
     return result->success;
   }
-  if (!npdf_parser_consume_keyword(&p, "endobj")) {
+  const size_t after = p.pos;
+  if (!npdf_parser_consume_keyword(&p, "endobj") && !npdf_object_ends_at(doc, after)) {
     npdf_value_destroy(&result->value);
     npdf_value_init(&result->value);
     result->error = "Missing endobj for object";
@@ -2216,6 +2105,320 @@ int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t s
                                 npdf_document_out *out) {
   return npdf_document_open_secured(data, size, password, NULL, out);
 }
+/* ------------------------------------------------------------------ */
+/* repair: an index made from the file itself                          */
+/* ------------------------------------------------------------------ */
+
+/* Object streams are decoded for the index only up to this many bytes in all. */
+#define NPDF_REPAIR_MAX_DECODED ((size_t)256 * 1024 * 1024)
+/* So many objects are tried as the catalog. */
+#define NPDF_REPAIR_MAX_ROOTS 2000
+
+typedef struct {
+  npdf_imap direct;  /* (obj<<32|gen) -> body offset of the last one in the file */
+  npdf_q64 packs;    /* object streams: number, body offset, ... */
+  npdf_q64 trailers; /* offsets of dictionaries and of xref streams */
+  npdf_q64 catalogs; /* numbers of objects that may be one */
+  size_t stream_end; /* the next "endstream", or SIZE_MAX */
+} npdf_scan;
+
+static void npdf_scan_init(npdf_scan *s) {
+  npdf_imap_init(&s->direct);
+  npdf_q64_init(&s->packs);
+  npdf_q64_init(&s->trailers);
+  npdf_q64_init(&s->catalogs);
+  s->stream_end = 0;
+}
+
+static void npdf_scan_destroy(npdf_scan *_Empties s) {
+  npdf_imap_destroy(&s->direct);
+  npdf_q64_destroy(&s->packs);
+  npdf_q64_destroy(&s->trailers);
+  npdf_q64_destroy(&s->catalogs);
+}
+
+/* Take note of the stream object with that body, and return where it ends: what is
+ * inside may look like objects. `at` is after the keyword "stream". */
+static size_t npdf_scan_stream(npdf_document *doc, npdf_scan *s, uint64_t key,
+                                        size_t body, size_t at) {
+  const size_t size = doc->data_size;
+  if (s->stream_end < at) {
+    const uint8_t *__bidi_indexable d = npdf_doc_data(doc);
+    size_t e = at;
+    while (e < size && !(d[e] == 'e' && npdf_scan_word(d, size, e, "endstream"))) ++e;
+    s->stream_end = e < size ? e : SIZE_MAX;
+  }
+  if (s->stream_end == SIZE_MAX) return at;
+  npdf_parser p;
+  npdf_parser_init(&p, npdf_doc_data(doc), doc->data_size);
+  p.borrow_stream_data = 1;
+  p.pos = body;
+  npdf_value v;
+  npdf_value_init(&v);
+  size_t end = s->stream_end;
+  if (npdf_parse_object(&p, &v) && v.kind == NPDF_VALUE_STREAM && p.pos > at) {
+    end = p.pos;
+    const npdf_value *dict = npdf_value_stream_dict_const(&v);
+    const npdf_value *type = dict ? npdf_value_dict_get_const(dict, "Type") : NULL;
+    if (type && type->kind == NPDF_VALUE_NAME) {
+      if (strcmp(npdf_name_cstr(type), "XRef") == 0) npdf_q64_push(&s->trailers, body);
+      if (strcmp(npdf_name_cstr(type), "ObjStm") == 0 &&
+          npdf_q64_push(&s->packs, key >> 32))
+        npdf_q64_push(&s->packs, body);
+    }
+  }
+  npdf_value_destroy(&v);
+  return end;
+}
+
+/* Find all objects and trailers of the file. The last of equal ones counts. */
+static void npdf_scan_file(npdf_document *doc, npdf_scan *s) {
+  const uint8_t *__bidi_indexable d = npdf_doc_data(doc);
+  const size_t size = doc->data_size;
+  uint64_t key = 0; /* the object that is open, if any */
+  size_t body = 0;
+  int looked = 0; /* at its stream */
+  for (size_t at = 0; at < size;) {
+    const uint8_t c = d[at];
+    if (c >= '0' && c <= '9') {
+      uint64_t found = 0;
+      const size_t next = npdf_scan_header(d, size, at, &found);
+      if (next) {
+        if (key) npdf_imap_set(&s->direct, key, body, 0);
+        key = found;
+        body = at = next;
+        looked = 0;
+      } else {
+        while (at < size && d[at] >= '0' && d[at] <= '9') ++at;
+      }
+    } else if (c == 'e' && npdf_scan_word(d, size, at, "endobj")) {
+      if (key) npdf_imap_set(&s->direct, key, body, 0);
+      key = 0;
+      at += 6;
+    } else if (c == 'e' && npdf_scan_word(d, size, at, "endstream")) {
+      at += 9;
+    } else if (c == 's' && key && !looked && npdf_scan_word(d, size, at, "stream")) {
+      looked = 1;
+      at = npdf_scan_stream(doc, s, key, body, at + 6);
+      d = npdf_doc_data(doc); /* the call may have changed doc state */
+    } else if (c == '/' && key && npdf_scan_word(d, size, at, "/Catalog")) {
+      npdf_q64_push(&s->catalogs, key >> 32);
+      at += 8;
+    } else if (c == 't' && npdf_scan_word(d, size, at, "trailer")) {
+      at = npdf_scan_space(d, size, at + 7);
+      npdf_q64_push(&s->trailers, at);
+    } else {
+      ++at;
+    }
+  }
+  /* One that is cut off is better than nothing, but not than an older one. */
+  if (key && !npdf_imap_contains(&s->direct, key)) npdf_imap_set(&s->direct, key, body, 0);
+}
+
+/* Entries that belong to an xref section rather than to the document. */
+static int npdf_is_section_key(const char *__null_terminated k) {
+  return strcmp(k, "Prev") == 0 || strcmp(k, "XRefStm") == 0 || strcmp(k, "Length") == 0 ||
+         strcmp(k, "Filter") == 0 || strcmp(k, "DecodeParms") == 0 || strcmp(k, "W") == 0 ||
+         strcmp(k, "Index") == 0 || strcmp(k, "Type") == 0;
+}
+
+/* Merge the trailers that were found; later ones replace what earlier ones say. */
+__unsafe static void npdf_repair_trailer(npdf_document *doc, npdf_scan *s) {
+  npdf_value merged;
+  npdf_value_init(&merged);
+  npdf_value_set_dict(&merged);
+  while (!npdf_q64_empty(&s->trailers)) {
+    npdf_parser p;
+    npdf_parser_init(&p, npdf_doc_data(doc), doc->data_size);
+    p.borrow_stream_data = 1;
+    p.pos = (size_t)npdf_q64_pop(&s->trailers);
+    npdf_value v;
+    npdf_value_init(&v);
+    const npdf_value *dict = NULL;
+    if (npdf_parse_object(&p, &v))
+      dict = v.kind == NPDF_VALUE_STREAM ? npdf_value_stream_dict_const(&v) : &v;
+    if (dict && dict->kind == NPDF_VALUE_DICT) {
+      const size_t count = npdf_value_dict_length(dict);
+      const npdf_dict_entry *__bidi_indexable entries = npdf_dict_entries_bidi(dict, count);
+      for (size_t i = 0; i < count; ++i) {
+        const char *__null_terminated k = entries[i].key;
+        const npdf_value *value = &entries[i].value;
+        if (!k || npdf_is_section_key(k)) continue;
+        if (strcmp(k, "Root") == 0 &&
+            (value->kind != NPDF_VALUE_REFERENCE || value->ref.object_number == 0))
+          continue;
+        npdf_value copy;
+        npdf_value_init(&copy);
+        if (npdf_value_copy(&copy, value)) npdf_value_dict_set(&merged, k, &copy);
+        npdf_value_destroy(&copy); /* no-op once moved */
+      }
+    }
+    npdf_value_destroy(&v);
+  }
+  npdf_update_trailer(doc, &merged);
+  npdf_value_destroy(&merged);
+}
+
+/* Drop all that is known about objects and the trailer. */
+__unsafe static void npdf_forget_objects(npdf_document *doc) {
+  npdf_value *__bidi_indexable cached = doc->cached_values;
+  for (size_t i = 0; i < doc->cached_count; ++i) npdf_value_destroy(&cached[i]);
+  doc->cached_count = 0;
+  npdf_osc_entry *__bidi_indexable packs = doc->osc_entries;
+  for (size_t i = 0; i < doc->osc_count; ++i) {
+    free(packs[i].data);
+    packs[i].data = NULL;
+    packs[i].size = 0;
+    packs[i].stream_num = 0;
+  }
+  doc->osc_count = doc->osc_order_count = 0;
+  npdf_imap_destroy(&doc->object_cache);
+  npdf_imap_init(&doc->object_cache);
+  npdf_imap_destroy(&doc->object_stream_cache);
+  npdf_imap_init(&doc->object_stream_cache);
+  npdf_imap_destroy(&doc->object_offsets);
+  npdf_imap_init(&doc->object_offsets);
+  npdf_imap_destroy(&doc->object_stream_entries);
+  npdf_imap_init(&doc->object_stream_entries);
+  npdf_value_destroy(&doc->trailer);
+  npdf_value_init(&doc->trailer);
+  doc->size = doc->root = doc->info = doc->encrypt = doc->prev = 0;
+}
+
+/* Take over the objects that stand by themselves. Unless `all`, only what the xref
+ * sections tell wrong or not at all. */
+static void npdf_repair_objects(npdf_document *doc, npdf_scan *s, int all) {
+  uint32_t last = 0;
+  size_t slot = 0;
+  for (int more = npdf_imap_first(&s->direct, &slot); more;
+       ++slot, more = npdf_imap_next(&s->direct, &slot)) {
+    const npdf_imap_entry *e = npdf_imap_entry_at(&s->direct, slot);
+    if (!e) continue;
+    const npdf_imap_entry *known = npdf_imap_get(&doc->object_offsets, e->key);
+    if (!all && ((known && !known->v1) ||
+                 npdf_imap_contains(&doc->object_stream_entries, e->key >> 32 << 32)))
+      continue;
+    npdf_imap_set(&doc->object_offsets, e->key, e->v0, 0);
+    if ((uint32_t)(e->key >> 32) > last) last = (uint32_t)(e->key >> 32);
+  }
+  if (all || !doc->root) npdf_repair_trailer(doc, s);
+  if (last < UINT32_MAX && doc->size <= last) doc->size = last + 1;
+}
+
+/* The same for the objects in object stream `number`, whose body is at `offset`.
+ * Returns the size of its contents. */
+__unsafe static size_t npdf_repair_pack(npdf_document *doc, npdf_scan *s, uint32_t number,
+                                        uint64_t offset, int all) {
+  const npdf_imap_entry *self = npdf_imap_get(&s->direct, (uint64_t)number << 32);
+  if (!self || self->v0 != offset) return 0; /* there is a newer one */
+  npdf_resolved_object o;
+  npdf_document_load_object(doc, number, 0, &o);
+  const npdf_value *dict =
+      o.success && o.value.kind == NPDF_VALUE_STREAM ? npdf_value_stream_dict_const(&o.value) : NULL;
+  const npdf_value *n = dict ? npdf_value_dict_get_const(dict, "N") : NULL;
+  const npdf_value *first = dict ? npdf_value_dict_get_const(dict, "First") : NULL;
+  npdf_osc_out out = {0};
+  if (!n || !first || n->kind != NPDF_VALUE_NUMBER || first->kind != NPDF_VALUE_NUMBER ||
+      npdf_value_as_integer(n) <= 0 || npdf_value_as_integer(first) <= 0 ||
+      !npdf_osc_get(doc, number, &o.value, &out)) {
+    npdf_resolved_object_destroy(&o);
+    return 0;
+  }
+  const uint8_t *__bidi_indexable d = npdf_stream_bytes(out.data, out.size);
+  const size_t count = (size_t)npdf_value_as_integer(n);
+  size_t limit = (size_t)npdf_value_as_integer(first);
+  if (limit > out.size) limit = out.size;
+  int catalog = 0;
+  for (size_t i = limit; d && i < out.size && !catalog; ++i)
+    catalog = d[i] == '/' && npdf_scan_word(d, out.size, i, "/Catalog");
+  size_t at = 0;
+  for (size_t i = 0; d && i < count; ++i) {
+    uint64_t id = 0, skipped = 0;
+    at = npdf_scan_number(d, limit, npdf_scan_space(d, limit, at), &id);
+    if (at) at = npdf_scan_number(d, limit, npdf_scan_space(d, limit, at), &skipped);
+    if (!at) break;
+    if (id == 0 || id >= UINT32_MAX) continue;
+    const uint64_t key = id << 32;
+    const npdf_imap_entry *alone = npdf_imap_get(&s->direct, key);
+    if (alone && alone->v0 > offset) continue;
+    const npdf_imap_entry *known = npdf_imap_get(&doc->object_offsets, key);
+    if (!all && ((known && !known->v1) || npdf_imap_contains(&doc->object_stream_entries, key)))
+      continue;
+    npdf_imap_set(&doc->object_stream_entries, key, number, i);
+    if (known) npdf_imap_set(&doc->object_offsets, key, 0, NPDF_OFFSET_VOID);
+    if (doc->size <= id) doc->size = (uint32_t)id + 1;
+    if (catalog) npdf_q64_push(&s->catalogs, id); /* any of them */
+  }
+  npdf_resolved_object_destroy(&o);
+  return out.size;
+}
+
+static void npdf_repair_packs(npdf_document *doc, npdf_scan *s, int all) {
+  size_t decoded = 0;
+  while (!npdf_q64_empty(&s->packs) && decoded < NPDF_REPAIR_MAX_DECODED) {
+    const uint32_t number = (uint32_t)npdf_q64_pop(&s->packs);
+    decoded += npdf_repair_pack(doc, s, number, npdf_q64_pop(&s->packs), all);
+  }
+}
+
+static int npdf_has_pages(npdf_document *doc) {
+  npdf_value pages;
+  npdf_value_init(&pages);
+  const int ok = npdf_document_get_pages(doc, &pages);
+  npdf_value_destroy(&pages);
+  return ok;
+}
+
+/* Look for a catalog that no trailer mentions: the last one that has pages. */
+static void npdf_repair_root(npdf_document *doc, npdf_scan *s) {
+  uint32_t best = doc->root;
+  for (int tries = 0; tries < NPDF_REPAIR_MAX_ROOTS && !npdf_q64_empty(&s->catalogs); ++tries) {
+    const uint32_t number = (uint32_t)npdf_q64_pop(&s->catalogs);
+    npdf_resolved_object o;
+    npdf_document_load_object(doc, number, 0, &o);
+    const npdf_value *type = o.success && o.value.kind == NPDF_VALUE_DICT
+                                 ? npdf_value_dict_get_const(&o.value, "Type")
+                                 : NULL;
+    if (type && type->kind == NPDF_VALUE_NAME && strcmp(npdf_name_cstr(type), "Catalog") == 0) {
+      doc->root = number;
+      if (npdf_has_pages(doc)) best = number;
+    }
+    npdf_resolved_object_destroy(&o);
+  }
+  doc->root = best;
+}
+
+/* Complete the index from the file if it is `partial`, or make it anew in a repaired
+ * document, and get ready to decrypt. */
+static void npdf_open_objects(npdf_document *doc, int partial,
+                              const char *__null_terminated password,
+                              const npdf_security *_Nullable known) {
+  const int scan = partial || doc->repaired;
+  npdf_scan found;
+  npdf_scan_init(&found);
+  if (doc->repaired) npdf_forget_objects(doc);
+  if (scan) {
+    doc->scanned = 1;
+    npdf_scan_file(doc, &found);
+    npdf_repair_objects(doc, &found, doc->repaired);
+  }
+  /* Initialize into a stack copy first: npdf_security_init resolves objects
+   * (mutating doc caches), and passing &doc->security alongside doc trips
+   * the same-owner rule. npdf_security holds no pointers, so the copy is
+   * a plain data move. */
+  npdf_security sec_init;
+  if (known && npdf_document_has_encryption(doc))
+    sec_init = *known;
+  else
+    npdf_security_init(&sec_init, doc, password);
+  doc->security = sec_init;
+  if (scan && !npdf_document_is_encrypted(doc)) {
+    npdf_repair_packs(doc, &found, doc->repaired);
+    if (doc->repaired && !npdf_has_pages(doc)) npdf_repair_root(doc, &found);
+  }
+  npdf_scan_destroy(&found);
+}
+
 int npdf_document_open_secured(const uint8_t *__counted_by(size) data, size_t size,
                                const char *__null_terminated password,
                                const npdf_security *_Nullable known,
@@ -2259,23 +2462,17 @@ int npdf_document_open_secured(const uint8_t *__counted_by(size) data, size_t si
     return 0;
   }
 
-  if (!npdf_build_object_offset_cache(doc)) {
+  const int usable = npdf_build_object_offset_cache(doc);
+  doc->xref_built = 1;
+  if (!usable) doc->repaired = 1;
+  npdf_open_objects(doc, usable && doc->xref_damaged, password, known);
+  if (!doc->repaired && !npdf_document_is_encrypted(doc) && !npdf_has_pages(doc)) {
+    doc->repaired = 1;
+    npdf_open_objects(doc, 0, password, known);
+  }
+  if (npdf_document_xref_count(doc) == 0) {
     npdf_document_close(doc);
     return 0;
-  }
-  doc->xref_built = 1;
-
-  {
-    /* Initialize into a stack copy first: npdf_security_init resolves objects
-     * (mutating doc caches), and passing &doc->security alongside doc trips
-     * the same-owner rule. npdf_security holds no pointers, so the copy is
-     * a plain data move. */
-    npdf_security sec_init;
-    if (known && npdf_document_has_encryption(doc))
-      sec_init = *known;
-    else
-      npdf_security_init(&sec_init, doc, password);
-    doc->security = sec_init;
   }
 
   out->doc = doc;
@@ -2355,6 +2552,10 @@ int npdf_document_version_major(const npdf_document *doc) {
 
 int npdf_document_version_minor(const npdf_document *doc) {
   return doc->version_minor;
+}
+
+int npdf_document_is_repaired(const npdf_document *doc) {
+  return doc->repaired ? 2 : doc->xref_damaged != 0;
 }
 
 int npdf_document_has_encryption(const npdf_document *doc) {

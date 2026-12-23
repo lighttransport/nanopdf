@@ -828,6 +828,36 @@ __unsafe int npdf_parse_dictionary(npdf_parser *p, npdf_value *out) {
   }
 }
 
+/* Whether a stream whose data starts here can be `length` bytes long. */
+static int npdf_stream_ends_after(const npdf_parser *p, size_t length) {
+  if (length > p->size - p->pos) return 0;
+  npdf_parser q;
+  npdf_parser_init(&q, npdf_parser_data(p), p->size);
+  q.pos = p->pos + length;
+  if (!npdf_parser_skip_whitespace(&q)) return 0;
+  const size_t at = q.pos;
+  if (npdf_parser_consume_keyword(&q, "endstream")) return 1;
+  q.pos = at;
+  return npdf_parser_consume_keyword(&q, "endobj");
+}
+
+/* Find the length of the stream data that starts here by the next "endstream" on a
+ * new line. The search is bounded, so that many such streams stay affordable. */
+static int npdf_find_stream_end(const npdf_parser *p, size_t *length) {
+  const uint8_t *__bidi_indexable d = npdf_parser_data(p) + p->pos;
+  const size_t left = p->size - p->pos, most = (size_t)64 << 20;
+  const size_t n = left < most ? left : most;
+  for (size_t i = 0; i + 9 <= n; ++i) {
+    if (d[i] != 'e' || npdf_memcmp_bytes(d + i, "endstream", 9) != 0) continue;
+    if (i > 0 && d[i - 1] != '\n' && d[i - 1] != '\r') continue;
+    size_t end = i > 0 ? i - 1 : 0;
+    if (end > 0 && d[end] == '\n' && d[end - 1] == '\r') --end;
+    *length = end;
+    return 1;
+  }
+  return 0;
+}
+
 __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
   if (!out || out->kind != NPDF_VALUE_DICT) {
     return 0;
@@ -853,55 +883,15 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
     return 0;
   }
 
-  /* Get stream length from the dictionary. */
-  npdf_value *length_val = npdf_value_dict_get(out, "Length");
-  if (!length_val) {
-    return 0;
-  }
-
+  /* An indirect length is left to the caller; one that is wrong or missing is of no
+   * use. In both cases look for the end. */
+  const npdf_value *length_val = npdf_value_dict_get(out, "Length");
   size_t length = 0;
-  if (length_val->kind == NPDF_VALUE_NUMBER) {
-    if (!npdf_double_to_size_t(npdf_value_as_real(length_val), &length)) {
-      /* Negative, NaN, Inf, or beyond size_t: reject. */
-      return 0;
-    }
-  } else if (length_val->kind == NPDF_VALUE_REFERENCE) {
-    /* Indirect Length: scan forward for "endstream" to find the real size.
-     * Bound the scan so a pathological number of indirect-length streams
-     * cannot cause quadratic CPU work. */
-    size_t stream_start = p->pos;
-    size_t remaining = p->size - stream_start;
-    const char *endstream_kw = "endstream";
-    const size_t endstream_len = 9;
-    const size_t max_scan = (remaining < (64u << 20)) ? remaining : (64u << 20);
-    int found = 0;
-
-    for (size_t i = 0; i + endstream_len <= max_scan; ++i) {
-      if (npdf_memcmp_bytes(npdf_parser_data(p) + stream_start + i, endstream_kw, endstream_len) == 0) {
-        if (i == 0) {
-          found = 1; /* an empty stream */
-          break;
-        }
-        if (i > 0) {
-          uint8_t before = npdf_parser_data(p)[stream_start + i - 1];
-          if (before == '\n' || before == '\r') {
-            found = 1;
-            length = i - 1;
-            if (length > 0 &&
-                npdf_parser_data(p)[stream_start + length - 1] == '\r' && before == '\n') {
-              length--;
-            }
-            break;
-          }
-        }
-      }
-    }
-    if (!found) {
-      return 0;
-    }
-  } else {
+  if (!(length_val && length_val->kind == NPDF_VALUE_NUMBER &&
+        npdf_double_to_size_t(npdf_value_as_real(length_val), &length) &&
+        npdf_stream_ends_after(p, length)) &&
+      !npdf_find_stream_end(p, &length))
     return 0;
-  }
 
   /* Move the dict out, read the raw bytes, then rebuild as a stream. */
   npdf_value dict_val;
@@ -933,9 +923,9 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
   if (!npdf_parser_skip_whitespace(p)) {
     return 0;
   }
-  if (!npdf_parser_consume_keyword(p, "endstream")) {
-    return 0;
-  }
+  /* Only "endobj" can follow instead. */
+  const size_t after = p->pos;
+  if (!npdf_parser_consume_keyword(p, "endstream")) p->pos = after;
   return 1;
 }
 
