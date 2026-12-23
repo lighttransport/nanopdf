@@ -104,6 +104,38 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
                                size_t evidence_size, int64_t now,
                                npdf_signature_trust *result);
 
+typedef enum {
+  NPDF_FETCH_CERTIFICATE = 0, /* GET: the certificate of an issuer */
+  NPDF_FETCH_CRL,             /* GET */
+  NPDF_FETCH_OCSP,            /* POST `body` as application/ocsp-request */
+} npdf_fetch_kind;
+
+typedef struct {
+  npdf_fetch_kind kind;
+  char url[512]; /* http or https; comes from a certificate that anyone can have made */
+  uint8_t body[256];
+  size_t body_size;
+} npdf_signature_fetch;
+
+/* What to download so that npdf_signature_check_trust can tell whether a certificate of
+ * this signature or its timestamp was revoked. This library downloads nothing. The
+ * parameters are those of npdf_signature_check_trust; `out` receives at most `max`
+ * entries. OCSP and CRL are both listed for a certificate: one of them will do.
+ *
+ * Add each answer with npdf_validation_data_add (npdf-dss.h) and call this again with the
+ * result as `evidence`, as the certificate of an issuer can lead to more, until it returns
+ * 0 or an answer that did not help is asked for again. Then store it with
+ * npdf_writer_add_validation_data. Returns how many entries there are, 0 for a signature
+ * that is not valid. */
+size_t npdf_signature_fetches(const uint8_t *__counted_by(size) pdf, size_t size,
+                              const size_t byte_range[4],
+                              const npdf_signature_range *_Nullable __counted_by(count) all,
+                              size_t count, const uint8_t *__counted_by(roots_size) roots,
+                              size_t roots_size,
+                              const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                              size_t evidence_size, int64_t now,
+                              npdf_signature_fetch *__counted_by(max) out, size_t max);
+
 #ifdef __cplusplus
 }
 #endif

@@ -369,3 +369,37 @@ nc_revocation nc_check_revocation(const nc_x509_cert* cert, const nc_x509_cert* 
   }
   return best;
 }
+
+size_t nc_ocsp_request(const nc_x509_cert* cert, const nc_x509_cert* issuer, uint8_t* out,
+                       size_t cap) {
+  uint8_t hash[NC_SHA1_LEN];
+  nc_buf id, whole;
+  size_t n = 0;
+  int i;
+  if (!cert->parsed || !cert->serial || !issuer->parsed || !issuer->key_bits) return 0;
+  nc_buf_init(&id);
+  nc_buf_init(&whole);
+  /* CertID; SHA-1 is what every responder knows, and nothing depends on its strength. */
+  nc_der_tlv(&whole, NC_ASN1_OID, kOidSha1, sizeof(kOidSha1));
+  nc_der_null(&whole);
+  nc_der_tlv(&id, NC_ASN1_SEQUENCE, whole.data, whole.len);
+  nc_sha1(issuer->subject, issuer->subject_len, hash);
+  nc_der_octet_string(&id, hash, sizeof(hash));
+  nc_sha1(issuer->key_bits, issuer->key_bits_len, hash);
+  nc_der_octet_string(&id, hash, sizeof(hash));
+  nc_der_tlv(&id, NC_ASN1_INTEGER, cert->serial, cert->serial_len);
+  /* OCSPRequest { TBSRequest { requestList { Request { CertID } } } } */
+  for (i = 0; i < 5; ++i) {
+    whole.len = 0;
+    nc_der_tlv(&whole, NC_ASN1_SEQUENCE, id.data, id.len);
+    id.len = 0;
+    nc_buf_put(&id, whole.data, whole.len);
+  }
+  if (!id.err && !whole.err && id.len <= cap) {
+    n = id.len;
+    memcpy(out, id.data, n);
+  }
+  nc_buf_free(&id);
+  nc_buf_free(&whole);
+  return n;
+}

@@ -29,6 +29,10 @@ nc_revocation nc_check_revocation(const nc_x509_cert* cert, const nc_x509_cert* 
                                   const uint8_t* evidence, size_t evidence_len, int64_t at,
                                   int* budget, nc_revocation_info* info);
 
+/* Write an OCSPRequest (DER) about @cert to @out. Returns its size, 0 if it does not fit. */
+size_t nc_ocsp_request(const nc_x509_cert* cert, const nc_x509_cert* issuer, uint8_t* out,
+                       size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

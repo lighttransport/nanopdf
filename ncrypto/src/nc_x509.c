@@ -101,6 +101,8 @@ static const uint8_t kOidTimeStamping[] = {0x2B, 0x06, 0x01, 0x05,
                                            0x05, 0x07, 0x03, 0x08};
 static const uint8_t kOidOcspSigning[] = {0x2B, 0x06, 0x01, 0x05,
                                           0x05, 0x07, 0x03, 0x09};
+static const uint8_t kOidInfoAccess[] = {0x2B, 0x06, 0x01, 0x05,
+                                         0x05, 0x07, 0x01, 0x01};
 static const uint8_t kOidCrlPoints[] = {0x55, 0x1D, 0x1F};
 static const uint8_t kOidSan[] = {0x55, 0x1D, 0x11};
 static const uint8_t kOidBasicConstraints[] = {0x55, 0x1D, 0x13};
@@ -301,6 +303,9 @@ static void parse_extensions(const uint8_t* b, const uint8_t* e,
         if (OIDEQ(kb, ke, kOidTimeStamping)) c->for_timestamps = 1;
         if (OIDEQ(kb, ke, kOidOcspSigning)) c->for_ocsp = 1;
       }
+    } else if (OIDEQ(ob, oe, kOidInfoAccess)) {
+      c->info_access = vb;
+      c->info_access_len = (size_t)(ve - vb);
     } else if (OIDEQ(ob, oe, kOidCrlPoints)) {
       c->crl_points = vb;
       c->crl_points_len = (size_t)(ve - vb);

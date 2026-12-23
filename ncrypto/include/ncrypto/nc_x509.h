@@ -71,6 +71,8 @@ typedef struct {
   size_t key_bits_len;
   const uint8_t* crl_points; /* cRLDistributionPoints value */
   size_t crl_points_len;
+  const uint8_t* info_access; /* authorityInfoAccess value */
+  size_t info_access_len;
 } nc_x509_cert;
 
 /* Parse a DER certificate. Returns 0 on success (c->parsed set), -1 on failure.

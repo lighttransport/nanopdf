@@ -256,3 +256,54 @@ int npdf_signature_check_trust(const uint8_t *__counted_by(size) pdf, size_t siz
               sizeof(result->timestamp_reason));
   return result->trusted;
 }
+
+#define MAX_FETCHES 32
+
+typedef struct {
+  nc_cms_fetch items[MAX_FETCHES];
+} fetch_buffer;
+
+__unsafe static size_t run_fetches(fetch_buffer *found,
+                                   const uint8_t *__counted_by(cms_size) cms, size_t cms_size,
+                                   const uint8_t *__counted_by(a_size) a, size_t a_size,
+                                   const uint8_t *__counted_by(b_size) b, size_t b_size,
+                                   const uint8_t *__counted_by(roots_size) roots,
+                                   size_t roots_size,
+                                   const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                                   size_t evidence_size, int64_t at, int64_t now) {
+  return nc_cms_list_fetches(cms, cms_size, a, a_size, b, b_size, roots, roots_size, evidence,
+                             evidence_size, at, now, found->items, MAX_FETCHES);
+}
+
+size_t npdf_signature_fetches(const uint8_t *__counted_by(size) pdf, size_t size,
+                              const size_t byte_range[4],
+                              const npdf_signature_range *_Nullable __counted_by(count) all,
+                              size_t count, const uint8_t *__counted_by(roots_size) roots,
+                              size_t roots_size,
+                              const uint8_t *_Nullable __counted_by(evidence_size) evidence,
+                              size_t evidence_size, int64_t now,
+                              npdf_signature_fetch *__counted_by(max) out, size_t max) {
+  /* When the certificates had to be good. */
+  npdf_signature_trust trust = {0};
+  npdf_signature_check_trust(pdf, size, byte_range, all, count, roots, roots_size, evidence,
+                             evidence_size, now, &trust);
+  cms_blob cms = {0};
+  size_t n = 0;
+  fetch_buffer *found = (fetch_buffer *)malloc(sizeof(*found));
+  if (found && load_signature(pdf, size, byte_range, &cms) == LOAD_OK && cms.data)
+    n = run_fetches(found, cms.data, cms.size, pdf, byte_range[1], pdf + byte_range[2],
+                    byte_range[3], roots, roots_size, evidence, evidence_size, trust.time, now);
+  if (n > max) n = max;
+  for (size_t i = 0; found && i < n; ++i) {
+    out[i] = (npdf_signature_fetch){0};
+    out[i].kind = found->items[i].kind == NC_FETCH_OCSP  ? NPDF_FETCH_OCSP
+                  : found->items[i].kind == NC_FETCH_CRL ? NPDF_FETCH_CRL
+                                                  : NPDF_FETCH_CERTIFICATE;
+    copy_name(out[i].url, found->items[i].url, sizeof(out[i].url));
+    npdf_memcpy_bytes(out[i].body, found->items[i].body, sizeof(out[i].body));
+    out[i].body_size = found->items[i].body_len;
+  }
+  free(found);
+  free(_Take(cms.data));
+  return n;
+}

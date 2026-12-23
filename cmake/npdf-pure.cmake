@@ -242,6 +242,12 @@ else()
     add_test(NAME nanopdf_c11_sign_verify COMMAND nanopdf_c11_sign_verify)
     set_tests_properties(nanopdf_c11_sign_verify PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+    add_executable(nanopdf_c11_validation_data tests/c/test_nanopdf_validation_data.c)
+    target_link_libraries(nanopdf_c11_validation_data PRIVATE nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_validation_data PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+    add_test(NAME nanopdf_c11_validation_data COMMAND nanopdf_c11_validation_data)
+    set_tests_properties(nanopdf_c11_validation_data PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
     add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
     target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
     target_include_directories(nanopdf_c11_image PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
