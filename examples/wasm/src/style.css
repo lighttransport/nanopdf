@@ -362,6 +362,7 @@ body {
 .sidebar-tabs {
   display: flex;
   border-bottom: 1px solid #eee;
+  flex-wrap: wrap;
 }
 .sidebar-tabs button {
   flex: 1;
@@ -1232,6 +1233,7 @@ body {
 }
 
 .url-dialog {
+  margin: auto;
   width: min(520px, calc(100vw - 32px));
   padding: 0;
   border: 0;
@@ -1252,6 +1254,13 @@ body {
 }
 .url-dialog input:focus { border-color: #007bff; outline: 2px solid rgba(0, 123, 255, 0.2); }
 .url-dialog p { margin: 10px 0 18px; color: #666; font-size: 13px; }
+.url-dialog #password-message { min-height: 1.3em; color: #b00020; }
+.layer-row, .layer-heading { display: flex; align-items: center; gap: 8px; min-height: 28px; font-size: 13px; }
+.layer-row { cursor: pointer; }
+.layer-row:has(input:disabled) { cursor: default; color: #767676; }
+.layer-row span, .layer-heading span { overflow-wrap: anywhere; }
+.layer-heading { font-weight: 600; }
+.layer-note { margin: 12px 0 0; color: #666; font-size: 12px; }
 .url-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .url-dialog-actions button { padding: 7px 16px; }
 .url-dialog-actions .primary { background: #007bff; border-color: #0062cc; color: #fff; }

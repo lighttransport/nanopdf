@@ -507,3 +507,51 @@ export function createByteBoundedLruCache(maxBytes, sizeOf = (value) =>
     get bytes() { return bytes; },
   };
 }
+
+// Whether a PDF may be encrypted: the reference to the encryption dictionary is
+// never compressed or encrypted itself.
+export function mentionsEncryption(bytes) {
+  const mark = [0x2f, 0x45, 0x6e, 0x63, 0x72, 0x79, 0x70, 0x74]; // "/Encrypt"
+  for (let i = bytes.indexOf(0x2f); i >= 0; i = bytes.indexOf(0x2f, i + 1)) {
+    if (mark.every((c, k) => bytes[i + k] === c)) return true;
+  }
+  return false;
+}
+
+// Try a password on a PDF with the full module. `status` is 1: unlocked, with the
+// plain PDF in `bytes`; 2: it opens as it is; -1: wrong password; 0: failed.
+export function unlockPdf(module, bytes, password) {
+  const passwordPtr = module.stringToNewUTF8(password);
+  let status;
+  try {
+    status = withWasmBytes(module, bytes,
+      (ptr, size) => module._nanopdf_unlock_pdf(ptr, size, passwordPtr),
+      { malloc: module._nanopdf_malloc, free: module._nanopdf_free, label: 'PDF data' });
+  } finally {
+    module._free(passwordPtr);
+  }
+  if (status !== 1) return { status, bytes: null };
+  const ptr = module._nanopdf_export_get_buffer();
+  const size = module._nanopdf_export_get_size();
+  return { status, bytes: module.HEAPU8.slice(ptr, ptr + size) };
+}
+
+// The layers to offer, in the author's order. Entries not meant for users are out.
+export function readLayers(module) {
+  if (!module || !module._nanopdf_get_layer_count) return [];
+  const layers = [];
+  const count = module._nanopdf_get_layer_count();
+  for (let index = 0; index < count; index++) {
+    const state = module._nanopdf_get_layer_state(index);
+    if (state < 0 || (state & 8)) continue;
+    layers.push({
+      index,
+      name: readWasmString(module, module._nanopdf_get_layer_name(index)) || `Layer ${index + 1}`,
+      depth: state >> 4,
+      visible: (state & 1) !== 0,
+      heading: (state & 2) !== 0,
+      locked: (state & 4) !== 0,
+    });
+  }
+  return layers;
+}

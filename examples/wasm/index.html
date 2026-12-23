@@ -31,6 +31,20 @@
     </form>
   </dialog>
 
+  <dialog id="password-dialog" class="url-dialog" aria-labelledby="password-title">
+    <form id="password-form" autocomplete="off">
+      <h2 id="password-title">Password needed</h2>
+      <label for="password-input" id="password-label">Password</label>
+      <input id="password-input" type="password" autocomplete="off" required
+             aria-describedby="password-message" />
+      <p id="password-message" role="alert"></p>
+      <div class="url-dialog-actions">
+        <button type="button" id="password-cancel">Cancel</button>
+        <button type="submit" class="primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="compose-dialog" class="author-dialog" aria-labelledby="compose-title">
     <form id="compose-form">
       <h2 id="compose-title">Create PDF</h2>
@@ -170,6 +184,7 @@
         <button data-tab="signatures">Signatures</button>
         <button data-tab="history">History</button>
         <button data-tab="files">Files</button>
+        <button data-tab="layers" id="layers-tab" hidden>Layers</button>
         <button data-tab="info">Info</button>
       </div>
       <div class="sidebar-content" id="sidebar-content">

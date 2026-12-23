@@ -636,8 +636,13 @@ __unsafe int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
                          ? (dx * p->advance_x + dy * p->advance_y) / adv - adv
                          : dx;
         if (gap > fmax(.5, g->size * .12) && b.size &&
-            npdf_buf_data(&b)[b.size - 1] != ' ' && g->text[0] != ' ')
-          npdf_buffer_puts(&b, " ");
+            npdf_buf_data(&b)[b.size - 1] != ' ' && g->text[0] != ' ') {
+          /* A column beside a line; but not the upright figures within a column. */
+          if (g->vertical != p->vertical && gap > fmax(g->size, p->size))
+            npdf_buffer_puts(&b, "\n");
+          else
+            npdf_buffer_puts(&b, " ");
+        }
       }
     }
     npdf_buffer_puts(&b, g->text);

@@ -214,6 +214,30 @@ static void check_opens(const char *__null_terminated name,
   npdf_document_close(doc);
 }
 
+/* A copy without encryption, however small the file was. */
+static void check_removed(const char *__null_terminated name,
+                          const uint8_t *__counted_by(size) data, size_t size,
+                          const char *__null_terminated password, uint64_t want) {
+  npdf_shrink_options opt = {0};
+  opt.keep_streams = opt.keep_fonts = opt.remove_encryption = 1;
+  npdf_shrink_report report = {0};
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t out_size = 0;
+  CHECK(npdf_shrink_password(data, size, password, &opt, &out, &out_size, &report), name);
+  CHECK(out && !report.unchanged, name);
+  if (out) {
+    npdf_document_out opened = {0};
+    CHECK(npdf_document_open(npdf_bytes_view(out, out_size), out_size, &opened), name);
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    if (doc) {
+      CHECK(!npdf_document_has_encryption(doc) && !npdf_document_is_repaired(doc), name);
+      CHECK(page_hash(doc) == want && title_is_plain(doc) && metadata_is_plain(doc), name);
+      npdf_document_close(doc);
+    }
+  }
+  free(_Take(out));
+}
+
 /* A smaller file stays encrypted, and opens with the same passwords only. */
 static void check_shrink(const char *__null_terminated name, const char *__null_terminated user,
                          const char *__null_terminated owner, uint64_t want) {
@@ -252,6 +276,8 @@ static void check_shrink(const char *__null_terminated name, const char *__null_
     }
     free(_Take(out));
   }
+  check_removed(name, npdf_bytes_view(file.data, file.size), file.size, user, want);
+  check_removed(name, npdf_bytes_view(file.data, file.size), file.size, owner, want);
   free(_Take(file.data));
 }
 
