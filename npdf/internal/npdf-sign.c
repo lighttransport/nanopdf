@@ -12,6 +12,7 @@
 #include "npdf-document.h"
 #include "npdf-forms.h"
 #include "npdf-object.h"
+#include "npdf-render.h"
 #include "npdf-text-util.h"
 
 /* Fixed-width /ByteRange placeholder: patched in place after writing. */
@@ -180,11 +181,26 @@ static int sign_next_line(const char *__counted_by(n) text, size_t n, size_t *po
   return 1;
 }
 
-/* Write the appearance of a `width` x `height` signature showing `text`. The
- * text is as large as fits, up to 12 units. Returns its object number. */
-static uint32_t sign_add_appearance(npdf_writer *w, double width, double height, int font,
+/* Write the appearance of a `width` x `height` signature showing `text`, for a page
+ * turned by `rotation`. The text is as large as fits, up to 12 units. Returns its
+ * object number. */
+static uint32_t sign_add_appearance(npdf_writer *w, double width, double height,
+                                    int rotation, int font,
                                     const char *__counted_by(n) text, size_t n) {
   const double margin = 3;
+  /* The text runs along the box as it is shown, and is turned back. */
+  char matrix[128] = "";
+  if (rotation == 90 || rotation == 270) {
+    double swap = width;
+    width = height;
+    height = swap;
+  }
+  if (rotation == 90)
+    snprintf(matrix, sizeof(matrix), "/Matrix [0 1 -1 0 %.3f 0] ", height);
+  else if (rotation == 180)
+    snprintf(matrix, sizeof(matrix), "/Matrix [-1 0 0 -1 %.3f %.3f] ", width, height);
+  else if (rotation == 270)
+    snprintf(matrix, sizeof(matrix), "/Matrix [0 -1 1 0 0 %.3f] ", width);
   char line[512] = {0};
   double widest = 0;
   size_t pos = 0, lines = 0;
@@ -209,7 +225,7 @@ static uint32_t sign_add_appearance(npdf_writer *w, double width, double height,
   if (!font_object) return 0;
 
   npdf_buffer c = {0}, b = {0};
-  char part[256];
+  char part[512];
   snprintf(part, sizeof(part), "q 0.6 G 0.5 w 0.25 0.25 %.3f %.3f re S Q\n", width - 0.5,
            height - 0.5);
   npdf_buffer_puts(&c, part);
@@ -225,9 +241,9 @@ static uint32_t sign_add_appearance(npdf_writer *w, double width, double height,
     npdf_buffer_puts(&c, "ET");
   }
   snprintf(part, sizeof(part),
-           "<</Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] /Resources <</Font "
+           "<</Type /XObject /Subtype /Form /BBox [0 0 %.3f %.3f] %s/Resources <</Font "
            "<</F0 %u 0 R>>>> /Length %zu>>\nstream\n",
-           width, height, font_object, c.size);
+           width, height, matrix, font_object, c.size);
   npdf_buffer_puts(&b, part);
   uint32_t num = sign_add_stream(w, &b, &c);
   sign_free(&c);
@@ -282,6 +298,12 @@ static int sign_draw(npdf_writer *w, npdf_document *doc, npdf_value *widget,
   double width = fabs(rect[2] - rect[0]), height = fabs(rect[3] - rect[1]);
   if (!(width >= 1 && height >= 1 && width < 1e5 && height < 1e5)) return 1;
 
+  npdf_page_view view = {0};
+  const npdf_value *p = npdf_value_dict_get_const(widget, "P");
+  if (p && p->kind == NPDF_VALUE_REFERENCE)
+    npdf_document_page_view(
+        doc, npdf_document_page_index_of_object(doc, p->ref.object_number), &view);
+
   npdf_buffer text = {0};
   __unsafe {
     if (o->text)
@@ -292,7 +314,7 @@ static int sign_draw(npdf_writer *w, npdf_document *doc, npdf_value *widget,
   uint32_t drawing =
       text.failed || !text.size
           ? 0
-          : sign_add_appearance(w, width, height, o->font, sign_chars(&text), text.size);
+          : sign_add_appearance(w, width, height, view.rotation, o->font, sign_chars(&text), text.size);
   sign_free(&text);
   npdf_value ap;
   npdf_value_init(&ap);

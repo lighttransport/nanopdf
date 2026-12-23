@@ -34,7 +34,9 @@ typedef struct {
    * is then used instead of page_index and rect). */
   const char *_Nullable _Unchecked __null_terminated field_name;
   uint32_t page_index;
-  double rect[4]; /* x0, y0, x1, y1 on the page; empty = invisible */
+  /* x0, y0, x1, y1 on the page; empty = invisible. In the page's own coordinates,
+   * see npdf_document_page_view; the text is upright on a rotated page. */
+  double rect[4];
   /* Font from npdf_writer_add_unicode_font for the visible text. 0 =
    * Helvetica, not embedded, which only has Latin-1 characters. */
   int font;

@@ -3731,6 +3731,47 @@ static std::string free_signature_name() {
   }
 }
 
+static uint8_t* g_sign_page = nullptr;
+
+EMSCRIPTEN_KEEPALIVE
+void nanopdf_sign_page_release() {
+  std::free(g_sign_page);
+  g_sign_page = nullptr;
+}
+
+// Size and place of a page as it is shown, for placing the signature, as JSON (see
+// npdf_page_view), and its picture of at most `max_pixels` a side in
+// nanopdf_sign_page_pixels, as RGBA. pixelWidth is 0 if it cannot be drawn.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_sign_page_view(int page, int max_pixels) {
+  nanopdf_sign_page_release();
+  npdf_page_view view = {};
+  if (!g_c11_pdf || page < 0 || max_pixels <= 0 ||
+      !npdf_document_page_view(g_c11_pdf, static_cast<uint32_t>(page), &view))
+    return nullptr;
+  uint32_t width = 0, height = 0;
+  size_t size = 0;
+  if (npdf_render_context* context = npdf_render_context_create(g_c11_pdf, 0)) {
+    if (!npdf_render_context_page(context, static_cast<uint32_t>(page),
+                                  max_pixels / std::max(view.width, view.height),
+                                  static_cast<uint32_t>(max_pixels) + 1, NPDF_PIXEL_FORMAT_RGBA,
+                                  &g_sign_page, &width, &height, &size))
+      width = height = 0;
+    npdf_render_context_destroy(context);
+  }
+  const double* m = view.to_page;
+  char json[512];
+  snprintf(json, sizeof(json),
+           "{\"width\":%.17g,\"height\":%.17g,\"toPage\":[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],"
+           "\"pixelWidth\":%u,\"pixelHeight\":%u}",
+           view.width, view.height, m[0], m[1], m[2], m[3], m[4], m[5], width, height);
+  g_text_buffer = json;
+  return g_text_buffer.c_str();
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint8_t* nanopdf_sign_page_pixels() { return g_sign_page; }
+
 // The signer's name in a certificate file, or null if the file cannot be used.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_sign_signer_name(const uint8_t* p12, size_t p12_size, const char* password) {

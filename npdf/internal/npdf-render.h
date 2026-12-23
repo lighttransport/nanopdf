@@ -53,6 +53,17 @@ int npdf_render_context_region(npdf_render_context* context,
                                npdf_pixel_format format, uint8_t *_Owned _Nullable *out,
                                uint32_t* width, uint32_t* height, size_t* size);
 
+/* A page as it is shown: cropped, turned by /Rotate and scaled by /UserUnit. */
+typedef struct {
+  double width, height; /* in points */
+  int rotation;         /* clockwise: 0, 90, 180 or 270 */
+  /* From shown points, measured from the top left corner, to the page's own
+   * coordinates: x' = m[0] x + m[2] y + m[4], y' = m[1] x + m[3] y + m[5]. */
+  double to_page[6];
+} npdf_page_view;
+/* Returns 0 if there is no such page or it has no area. */
+int npdf_document_page_view(npdf_document* doc, uint32_t page_index, npdf_page_view* view);
+
 /* Rasterize a page into an 8-bit RGB framebuffer (width*height*3 bytes).
  * Renders at the page's CropBox (falling back to MediaBox) scaled to `scale`
  * (1.0 = 1 pixel per point; 1.5 gives a 150%-sized image). `out` is malloc'd
