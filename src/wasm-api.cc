@@ -3703,6 +3703,11 @@ struct SignSession {
   uint64_t nonce = 0;
 };
 static SignSession g_sign_session;
+static std::string g_signer_name;
+static size_t g_sign_missing_glyphs = 0;
+
+static const char kBadCertificateFile[] =
+    "Wrong certificate password, or a file without an RSA key or from an old program";
 
 static const char* timestamp_error(npdf_timestamp_status status) {
   switch (status) {
@@ -3726,14 +3731,34 @@ static std::string free_signature_name() {
   }
 }
 
+// The signer's name in a certificate file, or null if the file cannot be used.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_sign_signer_name(const uint8_t* p12, size_t p12_size, const char* password) {
+  char name[256] = {0};
+  if (npdf_pkcs12_signer_name(p12, p12_size, password ? password : "", name) != NPDF_SIGN_OK) {
+    g_last_error = kBadCertificateFile;
+    return nullptr;
+  }
+  g_signer_name = name;
+  return g_signer_name.c_str();
+}
+
+// How many characters of the last visible signature its font does not have.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_sign_missing_glyphs() { return static_cast<int>(g_sign_missing_glyphs); }
+
 // Sign the viewed document, or the locked original that it was unlocked from, which
 // `pdf_password` opens. The signature shows on `page` at (x, y) in points from the lower
-// left; it is invisible if width or height is 0. Returns 1 on success.
+// left; it is invisible if width or height is 0. `font`, if given, is a TrueType or OpenType
+// font for its text, of which the characters shown are embedded; without it, only Latin-1
+// characters can be shown. Returns 1 on success.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_password,
                      const char* pdf_password, const char* reason, const char* location,
                      int page, double x, double y, double width, double height, int timestamp,
-                     uint32_t nonce_lo, uint32_t nonce_hi) {
+                     uint32_t nonce_lo, uint32_t nonce_hi, const uint8_t* font,
+                     size_t font_size) {
+  g_sign_missing_glyphs = 0;
   g_sign_output.clear();
   g_sign_tsreq.clear();
   g_sign_session = SignSession();
@@ -3767,6 +3792,25 @@ int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_passwo
   options.reason = reason && reason[0] ? reason : nullptr;
   options.location = location && location[0] ? location : nullptr;
   options.timestamp_capacity = timestamp ? 32768 : 0;
+  if (font && font_size && width > 0 && height > 0) {
+    char signer[256] = {0};
+    if (npdf_pkcs12_signer_name(p12, p12_size, p12_password ? p12_password : "", signer) !=
+        NPDF_SIGN_OK) {
+      g_last_error = kBadCertificateFile;
+      return 0;
+    }
+    options.font = npdf_writer_add_unicode_font(writer.get(), "SignatureFont", font, font_size);
+    if (!options.font) {
+      g_last_error = "The font for the visible signature cannot be used";
+      return 0;
+    }
+    for (const char* text : {static_cast<const char*>(signer), reason, location}) {
+      size_t missing = 0;
+      if (text && text[0])
+        std::free(npdf_writer_font_text(writer.get(), options.font, text, &missing));
+      g_sign_missing_glyphs += missing;
+    }
+  }
   uint8_t* out = nullptr;
   size_t size = 0;
   const npdf_sign_status status =
@@ -3777,8 +3821,7 @@ int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_passwo
   std::free(out);
   if (status != NPDF_SIGN_OK || pdf.empty()) {
     g_last_error = status == NPDF_SIGN_BAD_CERTIFICATE_FILE
-                       ? "Wrong certificate password, or a file without an RSA key or from an "
-                         "old program"
+                       ? kBadCertificateFile
                        : "Could not sign this PDF";
     return 0;
   }

@@ -289,6 +289,12 @@ static void check_sign(const char *_Nullable dir) {
     CHECK(npdf_writer_sign_pkcs12(w, &o, pdf.data, pdf.size, "test", &out, &size) ==
           NPDF_SIGN_BAD_CERTIFICATE_FILE);
     CHECK(!out && size == 0);
+    char name[256] = {0};
+    CHECK(npdf_pkcs12_signer_name(p12.data, p12.size, "test", name) == NPDF_SIGN_OK);
+    CHECK(memcmp(name, "\xe5\xb1\xb1\xe7\x94\xb0 \xe5\xa4\xaa\xe9\x83\x8e", 14) == 0);
+    CHECK(npdf_pkcs12_signer_name(p12.data, p12.size, "wrong", name) ==
+          NPDF_SIGN_BAD_CERTIFICATE_FILE);
+    CHECK(!name[0]);
     /* The failures left the writer usable. */
     CHECK(npdf_writer_sign_pkcs12(w, &o, p12.data, p12.size, "test", &out, &size) ==
           NPDF_SIGN_OK);
