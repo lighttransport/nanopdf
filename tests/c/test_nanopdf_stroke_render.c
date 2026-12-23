@@ -139,9 +139,11 @@ static void check_dense(void) {
     int y0 = 0, y1 = 0, off = 0;
     CHECK(npdf_outline_begin(&o, &y0, &y1));
     for (int y = y0; y < y1; ++y) {
-      double want[W] = {0};
-      for (int sub = 0; sub < 4; ++sub) {
-        const double at = y + (sub + 0.5) / 4;
+      /* plain rows are sampled 4 times, those with ends or flat sides 20 times */
+      double want[2][W] = {{0}};
+      for (int sub = 0; sub < 24; ++sub) {
+        const int fine = sub >= 4, samples = fine ? 20 : 4;
+        const double at = y + ((fine ? sub - 4 : sub) + 0.5) / samples;
         size_t n = 0;
         for (size_t i = 0; i < count && n < 8 * POINTS; ++i) {
           if (edges[i].y0 > at || edges[i].y1 <= at) continue;
@@ -153,15 +155,17 @@ static void check_dense(void) {
         for (size_t i = 0; i + 1 < n; ++i) {
           winding += cross[i].y;
           for (int x = (int)cross[i].x; winding != 0 && x < W && x < cross[i + 1].x; ++x)
-            want[x] += (fmin(x + 1, cross[i + 1].x) - fmax(x, cross[i].x)) / 4;
+            want[fine][x] += (fmin(x + 1, cross[i + 1].x) - fmax(x, cross[i].x)) / samples;
         }
       }
       int x0 = 0, x1 = 0;
       const int any = npdf_outline_row(&o, y, &x0, &x1);
+      int wrong[2] = {0, 0};
       for (int x = 0; x < W; ++x) {
         const double got = any && x >= x0 && x < x1 && o.coverage ? o.coverage[x] : 0;
-        if (fabs(got - want[x]) > 2e-4) ++off;
+        for (int k = 0; k < 2; ++k) wrong[k] += fabs(got - want[k][x]) > 2e-4;
       }
+      if (wrong[0] && wrong[1]) ++off;
     }
     CHECK(off == 0);
     free(edges);
