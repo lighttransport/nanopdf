@@ -421,7 +421,15 @@ Embedded fonts lose the outlines nothing in the file shows (`npdf_font_trim`; gl
 numbers stay the same), unless `keep_fonts` is set. This covers TrueType fonts, and
 CFF ones in composite fonts with Identity encodings. Fonts of a form's `/DR` stay
 whole, and all do if some text cannot be tied to its font. Type 1 fonts and simple
-CFF ones are left alone.
+CFF ones, whose glyphs have names, lose unused glyphs and names altogether
+(`npdf_font_trim_names`, `npdf-type1-trim.c`; unused Type 1 subroutines just return).
+Such a font stays whole if a code shows no glyph we can name, or if it is an OpenType
+font whose widths or character map the PDF relies on.
+The renderer now finds glyphs of simple CFF fonts by name and by the font's own
+encoding, not only by character, and knows the whole Adobe Glyph List; its table of
+StandardEncoding was wrong from code 161 on, which gave Type 1 letters wrong accents.
+It also reads fractions in CFF numbers: fonts with other than 1000 units per em were
+drawn at the wrong size.
 In files with several cross-reference streams the loader now takes the newest version
 of each object, and a missing last digit of a hexadecimal string in content is 0.
 The loader now honors an indirect `/Length`, so stream data that ends in a line break

@@ -46,6 +46,9 @@ size_t npdf_type1_memory_size(const npdf_type1* t1);
 int npdf_type1_glyph_name(const npdf_type1* t1, int code,
                           const char* _Unchecked *name);
 
+/* Glyph name of a code in Adobe StandardEncoding, NULL if it has none. */
+const char *_Nullable _Static __null_terminated npdf_type1_standard_name(int code);
+
 /* Override one code-to-name mapping (used for a PDF font dictionary's
  * /Encoding /Differences). The name is copied. */
 int npdf_type1_set_glyph_name(npdf_type1* t1, int code, const char* name);

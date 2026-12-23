@@ -116,7 +116,7 @@ if(NPDF_VENDORED_LINK_LIBS)
 endif()
 
 add_library(nanopdf-c STATIC ${NPDF_READER_SOURCES_EFFECTIVE} ${NPDF_RASTER_SOURCES_EFFECTIVE} npdf/internal/npdf-writer.c
-  npdf/internal/npdf-font-subset.c)
+  npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
 npdf_configure_c(nanopdf-c)
 if(NPDF_VENDORED_LINK_LIBS)
   target_link_libraries(nanopdf-c PUBLIC ${NPDF_VENDORED_LINK_LIBS})
@@ -320,7 +320,7 @@ if(NANOPDF_BUILD_FUZZERS)
   endif()
   set(_npdf_fuzz_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1)
   add_library(nanopdf-c-fuzz STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} npdf/internal/npdf-writer.c
-  npdf/internal/npdf-font-subset.c)
+  npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
   npdf_configure_c(nanopdf-c-fuzz)
   target_compile_options(nanopdf-c-fuzz PRIVATE -fsanitize=fuzzer-no-link ${_npdf_fuzz_flags})
   # stb_truetype assembles 32-bit values with `byte << 24` on int, which UBSan

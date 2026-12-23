@@ -1,0 +1,30 @@
+%!PS-AdobeFont-1.0: Seed
+/FontMatrix [0.001 0 0 0.001 0 0] readonly def
+/Encoding 256 array
+0 1 255 {1 index exch /.notdef put} for
+dup 65 /A put
+dup 66 /breve put
+readonly def
+currentfile eexec
+0000dup /Private 8 dict dup begin
+/Subrs 9 array
+dup 0 5 RD ¿1pù NP
+dup 1 5 RD ¿1pù NP
+dup 2 5 RD ¿1pù NP
+dup 3 5 RD ¿1pù NP
+dup 4 5 RD ¿1pù NP
+dup 5 8 RD ¿1pyß6› NP
+dup 6 5 RD ¿1pù NP
+dup 7 8 RD ¿1pyß6› NP
+dup 8 17 RD ¿1py»§|ŠQïÕ[qo¼^ NP
+ND
+2 index /CharStrings 5 dict dup begin
+/.notdef 9 RD ¿1pyÇMw ND
+/A 26 RD ¿1pyÈK’Şõ>úaR§ıìáƒŞT5[‹ ND
+/acute 26 RD ¿1pyÈK’Şõ>úaR§ıìáƒŞT5[‹ ND
+/breve 26 RD ¿1pyÈK’Şõ>úaR§ıìáƒŞT5[‹ ND
+/Aacute 16 RD ¿1pyÈK’Şõ§ìSô ND
+end
+end
+readonly put
+mark currentfile closefile

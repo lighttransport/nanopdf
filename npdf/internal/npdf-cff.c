@@ -119,8 +119,7 @@ static size_t cff_parse_dict(const uint8_t *__counted_by(size) data, size_t size
       int done = 0;
       double value = 0;
       int neg = 0;
-      double frac = 0;
-      int frac_on = 0;
+      int places = 0, frac_on = 0;
       double exp = 0;
       int exp_neg = 0;
       int exp_on = 0;
@@ -132,12 +131,14 @@ static size_t cff_parse_dict(const uint8_t *__counted_by(size) data, size_t size
           switch (nibble) {
             case 0x0: case 0x1: case 0x2: case 0x3: case 0x4:
             case 0x5: case 0x6: case 0x7: case 0x8: case 0x9:
-              if (exp_on)
-                exp = exp * 10 + nibble;
-              else if (frac_on)
-                frac = frac * 0.1 + nibble * 0.1;
-              else
+              if (exp_on) {
+                if (exp < 1000) exp = exp * 10 + nibble;
+              } else if (value < 1e15) {
                 value = value * 10 + nibble;
+                places += frac_on;
+              } else {
+                places -= !frac_on;
+              }
               break;
             case 0xA: frac_on = 1; break;
             case 0xB: exp_on = 1; break;
@@ -149,11 +150,10 @@ static size_t cff_parse_dict(const uint8_t *__counted_by(size) data, size_t size
         }
       }
       if (n < 32) {
-        if (exp_on) {
-          double e = 1.0;
-          for (int k = 0; k < (int)exp; ++k) e *= 10.0;
-          value *= exp_neg ? (1.0 / e) : e;
-        }
+        int power = (exp_neg ? -(int)exp : (int)exp) - places;
+        double e = 1.0;
+        for (int k = 0; k < 300 && k < abs(power); ++k) e *= 10.0;
+        value = power < 0 ? value / e : value * e;
         out[n++] = neg ? -value : value;
       }
     } else {
@@ -229,7 +229,9 @@ __unsafe static void cff_parse_top_dict(const uint8_t *__counted_by(size) data, 
     } else {
       double ops[32];
       int n = 0;
-      dpos = cff_parse_dict(data, dict_end, dpos, ops, &n);
+      size_t next = cff_parse_dict(data, dict_end, dpos, ops, &n);
+      if (next == dpos) break; /* cut off, or a byte with no meaning */
+      dpos = next;
       info->n_operands = n;
       for (int i = 0; i < n && i < 32; ++i) info->operands[i] = ops[i];
     }
@@ -244,10 +246,24 @@ __unsafe static void cff_parse_top_dict(const uint8_t *__counted_by(size) data, 
 }
 
 /* Standard string lookup (SID < 391). Returns pointer into static table. */
-static const char *_Nullable cff_std_string(int sid) {
+static const char *_Nullable _Static cff_std_string(int sid) {
   if (sid >= 0 && sid < npdf_cff_std_strings_count)
     return npdf_cff_std_strings[sid];
   return NULL;
+}
+
+const char *_Nullable _Static __null_terminated npdf_cff_standard_string(int sid) {
+  return cff_std_string(sid);
+}
+
+int npdf_cff_predefined_sid(size_t charset, size_t glyph) {
+  if (charset == 0 && glyph < (size_t)npdf_cff_ISOAdobeCharset_size)
+    return npdf_cff_ISOAdobeCharset[glyph];
+  if (charset == 1 && glyph < (size_t)npdf_cff_ExpertCharset_size)
+    return npdf_cff_ExpertCharset[glyph];
+  if (charset == 2 && glyph < (size_t)npdf_cff_ExpertSubsetCharset_size)
+    return npdf_cff_ExpertSubsetCharset[glyph];
+  return -1;
 }
 
 /* Look up a string by SID, consulting the static table and (if present) the
@@ -484,7 +500,7 @@ size_t npdf_cff_find_in_sfnt(const uint8_t *__counted_by(size) data, size_t size
   return 0;
 }
 
-uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated name) {
+uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated _Noescape name) {
   const char *__bidi_indexable namev = __null_terminated_to_indexable(name);
   if (!name || !namev[0]) return 0;
   size_t len = strlen(name);

@@ -9,6 +9,7 @@
 #include "npdf-cff.h"
 #include "npdf-encodings.h"
 #include "npdf-sfnt-internal.h"
+#include "npdf-type1.h"
 
 #define TAG_CFF 0x43464620u
 #define TAG_OS2 0x4f532f32u
@@ -611,6 +612,28 @@ static void write_subrs(out_buf *b, const uint8_t *__counted_by(n) c, size_t n,
   write_index(b, c, n, pieces, count);
 }
 
+/* The Private DICT that a DICT refers to, with its subroutines behind it. */
+static int write_private(out_buf *b, const uint8_t *__counted_by(n) c, size_t n,
+                         npdf_sfnt_span dict, const uint8_t *__counted_by(65536) used,
+                         npdf_sfnt_span *__counted_by(65536) pieces, size_t *length) {
+  npdf_sfnt_span subrs = {0, 0}, item;
+  uint32_t loc[2] = {0, 0}, op = 0;
+  if (!npdf_sfnt_cff_dict_ints(c, n, dict, 18, 2, loc) ||
+      !npdf_sfnt_cff_subrs(c, n, dict, &subrs) || loc[1] > n || loc[0] > n - loc[1])
+    return 0;
+  size_t at = b->size, p = loc[1];
+  while (dict_next(c, n, &p, (size_t)loc[1] + loc[0], &item, &op))
+    if (op != 19) out_add(b, c + item.at, item.len);
+  *length = b->size - at;
+  if (npdf_sfnt_cff_count(c, n, subrs)) {
+    *length += 6;
+    dict_int(b, (uint32_t)*length);
+    out_int(b, 19, 1);
+    write_subrs(b, c, n, subrs, used, pieces);
+  }
+  return 1;
+}
+
 /* With `used`, only marked glyphs keep their outline. With `cids`, those are
  * the CIDs of the glyphs and the font stays in its character collection. */
 static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
@@ -741,33 +764,14 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
     npdf_sfnt_span dict = f.fdselect ? npdf_sfnt_cff_element(
                                            c, n, f.fontdicts, fd_used[k])
                                      : f.top;
-    npdf_sfnt_span subrs = {0, 0};
-    uint32_t loc[2] = {0, 0};
-    if (!npdf_sfnt_cff_dict_ints(c, n, dict, 18, 2, loc) ||
-        !npdf_sfnt_cff_subrs(c, n, dict, &subrs) || loc[1] > n ||
-        loc[0] > n - loc[1])
-      return 0;
-    size_t private_at = b->size, p = loc[1];
-    npdf_sfnt_span item;
-    uint32_t op = 0;
-    while (dict_next(c, n, &p, (size_t)loc[1] + loc[0], &item, &op))
-      if (op != 19) out_add(b, c + item.at, item.len);
-    size_t private_len = b->size - private_at;
-    if (npdf_sfnt_cff_count(c, n, subrs)) {
-      private_len += 6;
-      dict_int(b, (uint32_t)private_len);
-      out_int(b, 19, 1);
-      npdf_memset_bytes(marks + 65536, 0, 65536);
-      for (size_t i = 0; i < count; ++i) {
-        if (used && !used[glyphs[i]]) continue;
-        if (f.fdselect &&
-            npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) != fd_used[k])
-          continue;
-        if (!npdf_sfnt_cff_walk(c, n, glyphs[i], marks, NPDF_SFNT_MARKS))
-          return 0;
-      }
-      write_subrs(b, c, n, subrs, marks + 65536, pieces);
+    npdf_memset_bytes(marks + 65536, 0, 65536);
+    for (size_t i = 0; i < count; ++i) {
+      if (used && !used[glyphs[i]]) continue;
+      if (f.fdselect && npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) != fd_used[k]) continue;
+      if (!npdf_sfnt_cff_walk(c, n, glyphs[i], marks, NPDF_SFNT_MARKS)) return 0;
     }
+    size_t private_at = b->size, private_len = 0;
+    if (!write_private(b, c, n, dict, marks + 65536, pieces, &private_len)) return 0;
     dict_at[k].at = dicts->size;
     if (f.fdselect) copy_operator(dicts, c, n, dict, 0x107);
     dict_int(dicts, (uint32_t)private_len);
@@ -921,6 +925,471 @@ int npdf_font_trim(const uint8_t *__counted_by(size) data, size_t size,
   free(keep);
   free(_Take(x.data));
   free(_Take(y.data));
+  if (ok && b.data) {
+    uint8_t *_Owned _Nullable done = _Take(b.data);
+    out->size = b.size;
+    out->data = done;
+    return 1;
+  }
+  free(_Take(b.data));
+  return 0;
+}
+
+/* ---- fonts with glyph names ---- */
+
+static int same_text(const npdf_glyph_name *a, const npdf_glyph_name *b) {
+  for (size_t i = 0; i < NPDF_GLYPH_NAME; ++i) {
+    if (a->text[i] != b->text[i]) return 0;
+    if (!a->text[i]) return 1;
+  }
+  return 1;
+}
+
+/* Returns 0 if the name is too long or not one. */
+static int copy_text(npdf_glyph_name *to, const uint8_t *__counted_by(n) from, size_t n) {
+  if (!n || n >= NPDF_GLYPH_NAME) return 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (from[i] <= 32 || from[i] >= 127) return 0;
+    to->text[i] = (char)from[i];
+  }
+  to->text[n] = 0;
+  return 1;
+}
+
+int npdf_glyph_name_set(npdf_glyph_name *to, const char *__null_terminated _Noescape from) {
+  size_t n = strlen(from);
+  to->text[0] = 0;
+  if (n >= NPDF_GLYPH_NAME) return 0;
+  const char *__bidi_indexable f = __null_terminated_to_indexable(from);
+  for (size_t i = 0; i < n; ++i) to->text[i] = f[i];
+  to->text[n] = 0;
+  return 1;
+}
+
+static uint32_t name_char(const npdf_glyph_name *name) {
+  char text[NPDF_GLYPH_NAME];
+  for (size_t i = 0; i < NPDF_GLYPH_NAME; ++i) text[i] = name->text[i];
+  text[NPDF_GLYPH_NAME - 1] = 0;
+  return npdf_cff_glyph_name_to_unicode(text);
+}
+
+size_t npdf_font_find_name(const npdf_glyph_name *__counted_by(count) glyphs,
+                           size_t count,
+                           const char *__null_terminated _Noescape name) {
+  npdf_glyph_name wanted = {{0}};
+  if (!npdf_glyph_name_set(&wanted, name)) return count;
+  for (size_t i = 0; i < count; ++i)
+    if (same_text(&glyphs[i], &wanted)) return i;
+  return count;
+}
+
+int npdf_font_mark_names(const npdf_simple_text *__counted_by(text_count) texts,
+                         size_t text_count,
+                         const npdf_glyph_name *__counted_by(count) glyphs,
+                         size_t count, const int builtin[256], int sure,
+                         uint8_t *__counted_by(count) keep) {
+  static const npdf_glyph_name notdef = {".notdef"};
+  if (!count) return 0;
+  uint32_t *chars = (uint32_t *)calloc(count, sizeof(uint32_t));
+  if (!chars) return 0;
+  for (size_t i = 0; i < count; ++i) chars[i] = name_char(&glyphs[i]);
+  int ok = 1;
+  for (size_t t = 0; ok && t < text_count; ++t) {
+    const npdf_simple_text *text = &texts[t];
+    for (size_t code = 0; ok && code < 256; ++code) {
+      if (!text->shown[code]) continue;
+      const npdf_glyph_name *name = &text->names[code];
+      /* spaces may have no glyph */
+      int found = code == 32 || same_text(name, &notdef);
+      for (size_t k = 0; k < NPDF_CODE_CHARS; ++k)
+        found |= text->chars[code][k] == 32 || text->chars[code][k] == 0xa0;
+      int own = builtin[code];
+      if (own > 0 && (size_t)own < count) {
+        keep[own] = 1;
+        found |= sure && !name->text[0];
+      }
+      for (size_t i = 0; i < count; ++i) {
+        int hit = name->text[0] && same_text(name, &glyphs[i]) ? 2 : 0;
+        for (size_t k = 0; k < NPDF_CODE_CHARS && !hit; ++k)
+          if (chars[i] && chars[i] == text->chars[code][k]) hit = k < 2 ? 2 : 1;
+        if (hit) keep[i] = 1;
+        found |= hit == 2;
+      }
+      ok = found;
+    }
+  }
+  free(chars);
+  keep[0] = 1;
+  return ok;
+}
+
+int npdf_font_list_names(const npdf_glyph_name *__counted_by(count) glyphs,
+                         const uint8_t *__counted_by(count) keep, size_t count,
+                         npdf_sfnt_blob *list) {
+  free(_Take(list->data));
+  list->size = 0;
+  list->data = NULL;
+  size_t room = 1;
+  for (size_t i = 1; i < count; ++i)
+    if (keep[i]) room += NPDF_GLYPH_NAME;
+  uint8_t *_Owned _Nullable text = (uint8_t *)malloc(room);
+  if (!text) return 0;
+  size_t n = 0;
+  for (size_t i = 1; i < count; ++i) {
+    if (!keep[i] || glyphs[i].text[0] == '.') continue;
+    text[n++] = '/';
+    for (size_t k = 0; k < NPDF_GLYPH_NAME - 1 && glyphs[i].text[k]; ++k)
+      text[n++] = (uint8_t)glyphs[i].text[k];
+  }
+  list->size = n;
+  list->data = text;
+  return 1;
+}
+
+typedef struct {
+  npdf_sfnt_span strings;
+  size_t count;
+  uint16_t number[65536]; /* new number of each own string, 0 = not used */
+  uint16_t order[65536];
+  size_t used;
+} cff_strings;
+
+/* The new number of a string; the ones in use move up. */
+static uint32_t string_number(cff_strings *t, uint32_t sid) {
+  if (sid < 391) return sid;
+  size_t i = sid - 391;
+  if (i >= t->count) return 0;
+  if (!t->number[i]) {
+    t->order[t->used++] = (uint16_t)i;
+    t->number[i] = (uint16_t)(390 + t->used);
+  }
+  return t->number[i];
+}
+
+/* String numbers of the glyphs' names. */
+static int cff_charset(const uint8_t *__counted_by(n) c, size_t n, size_t at,
+                       uint16_t *__counted_by(count) sids, size_t count) {
+  if (at <= 2) {
+    for (size_t i = 0; i < count; ++i) {
+      int sid = npdf_cff_predefined_sid(at, i);
+      if (sid < 0) return 0;
+      sids[i] = (uint16_t)sid;
+    }
+    return 1;
+  }
+  if (at >= n) return 0;
+  uint32_t format = c[at++];
+  size_t width = format == 0 ? 2 : format == 1 ? 3 : 4;
+  if (format > 2) return 0;
+  sids[0] = 0;
+  for (size_t i = 1; i < count;) {
+    if (n - at < width) return 0;
+    uint32_t sid = get16(c + at);
+    uint32_t more = format == 0 ? 0 : format == 1 ? c[at + 2] : get16(c + at + 2);
+    at += width;
+    for (uint32_t k = 0; k <= more && i < count; ++k) {
+      if (sid + k > 0xffff) return 0;
+      sids[i++] = (uint16_t)(sid + k);
+    }
+  }
+  return 1;
+}
+
+/* Glyph of each code in the font's own encoding. */
+static int cff_encoding(const uint8_t *__counted_by(n) c, size_t n, size_t at,
+                        const uint16_t *__counted_by(count) sids,
+                        const npdf_glyph_name *__counted_by(count) names,
+                        size_t count, int builtin[256]) {
+  if (at == 0) {
+    for (int code = 0; code < 256; ++code) {
+      const char *name = npdf_type1_standard_name(code);
+      size_t glyph = name ? npdf_font_find_name(names, count, name) : count;
+      if (glyph < count) builtin[code] = (int)glyph;
+    }
+    return 1;
+  }
+  if (at == 1) return 1; /* for experts; only /Differences help then */
+  if (at >= n || n - at < 2) return 0;
+  uint32_t format = c[at], entries = c[at + 1];
+  at += 2;
+  size_t glyph = 1, width = (format & 127) ? 2 : 1;
+  if ((format & 127) > 1) return 0;
+  for (uint32_t i = 0; i < entries; ++i) {
+    if (n - at < width) return 0;
+    uint32_t code = c[at], more = width == 2 ? c[at + 1] : 0;
+    at += width;
+    for (uint32_t k = 0; k <= more; ++k, ++glyph)
+      if (code + k < 256 && glyph < count) builtin[code + k] = (int)glyph;
+  }
+  if (!(format & 128)) return 1;
+  if (at >= n) return 0;
+  entries = c[at++];
+  for (uint32_t i = 0; i < entries; ++i, at += 3) {
+    if (n - at < 3) return 0;
+    uint32_t sid = get16(c + at + 1);
+    for (size_t g = 1; g < count; ++g)
+      if (sids[g] == sid) builtin[c[at]] = (int)g;
+  }
+  return 1;
+}
+
+/* Names of all glyphs, their string numbers, and the font's own encoding. */
+static int cff_names(const uint8_t *__counted_by(n) c, size_t n, const npdf_sfnt_cff *f,
+                     uint16_t *__counted_by(count) sids,
+                     npdf_glyph_name *__counted_by(count) names, size_t count,
+                     int builtin[256]) {
+  npdf_sfnt_span strings;
+  uint32_t charset_at[1] = {0}, encoding_at[1] = {0};
+  for (size_t i = 0; i < 256; ++i) builtin[i] = -1;
+  if (!npdf_sfnt_cff_index(c, n, f->top.at + f->top.len, &strings) ||
+      !npdf_sfnt_cff_dict_ints(c, n, f->top, 15, 1, charset_at) ||
+      !npdf_sfnt_cff_dict_ints(c, n, f->top, 16, 1, encoding_at) ||
+      !cff_charset(c, n, charset_at[0], sids, count))
+    return 0;
+  size_t own = npdf_sfnt_cff_count(c, n, strings);
+  for (size_t i = 0; i < count; ++i) {
+    const char *standard = npdf_cff_standard_string(sids[i]);
+    if (standard) {
+      if (!npdf_glyph_name_set(&names[i], standard)) return 0;
+      continue;
+    }
+    size_t k = (size_t)sids[i] - 391;
+    if (k >= own) return 0;
+    npdf_sfnt_span s = npdf_sfnt_cff_element(c, n, strings, k);
+    if (s.at > n || s.len > n - s.at || !copy_text(&names[i], c + s.at, s.len)) return 0;
+  }
+  return cff_encoding(c, n, encoding_at[0], sids, names, count, builtin);
+}
+
+int npdf_font_map_codes(const uint8_t *__counted_by(size) data, size_t size,
+                        const npdf_glyph_name wanted[256], int own,
+                        uint8_t map[512]) {
+  npdf_sfnt_cff f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+  npdf_memset_bytes(map, 0, 512);
+  if (!npdf_sfnt_cff_open(data, size, &f) || f.fdselect) return 0;
+  size_t count = npdf_sfnt_cff_count(data, size, f.charstrings);
+  if (!count || count > NPDF_GLYPH_UNSURE) return 0;
+  uint16_t *sids = (uint16_t *)calloc(count, sizeof(uint16_t));
+  npdf_glyph_name *names = (npdf_glyph_name *)calloc(count, sizeof(npdf_glyph_name));
+  int builtin[256], ok = 0;
+  if (sids && names) ok = cff_names(data, size, &f, sids, names, count, builtin);
+  for (size_t code = 0; ok && names && code < 256; ++code) {
+    size_t glyph = builtin[code] > 0 ? (size_t)builtin[code] : 0;
+    if (glyph && !own) glyph |= NPDF_GLYPH_UNSURE;
+    if (wanted[code].text[0]) {
+      glyph = 0;
+      for (size_t i = 1; i < count && !glyph; ++i)
+        if (same_text(&names[i], &wanted[code])) glyph = i;
+    }
+    map[code * 2] = (uint8_t)(glyph >> 8);
+    map[code * 2 + 1] = (uint8_t)glyph;
+  }
+  free(sids);
+  free(names);
+  return ok;
+}
+
+/* Glyphs that are left, those with a code first, as an Encoding needs them. */
+static size_t cff_order(const uint8_t *__counted_by(count) keep, size_t count,
+                        const int builtin[256], uint16_t *__counted_by(count) order,
+                        uint8_t first[256], size_t *coded) {
+  size_t n = 0;
+  order[n++] = 0;
+  *coded = 0;
+  for (size_t code = 0; code < 256; ++code) {
+    int g = builtin[code];
+    if (g <= 0 || (size_t)g >= count || !keep[g]) continue;
+    int seen = 0;
+    for (size_t k = 1; k < n; ++k) seen |= order[k] == g;
+    if (seen || n > 255 || n >= count) continue;
+    first[*coded] = (uint8_t)code;
+    ++*coded;
+    order[n++] = (uint16_t)g;
+  }
+  size_t with_code = n;
+  for (size_t g = 1; g < count && n < count; ++g) {
+    int seen = !keep[g];
+    for (size_t k = 1; k < with_code && !seen; ++k) seen = order[k] == g;
+    if (!seen) order[n++] = (uint16_t)g;
+  }
+  return n;
+}
+
+/* `bare`: not in an OpenType font, whose cmap readers may use instead. */
+static int cff_trim_names(const uint8_t *__counted_by(n) c, size_t n, int bare,
+                          const npdf_simple_text *__counted_by(text_count) texts,
+                          size_t text_count, uint16_t *__counted_by(count) sids,
+                          uint16_t *__counted_by(count) order,
+                          npdf_glyph_name *__counted_by(count) names,
+                          uint8_t *__counted_by(count) keep, size_t count,
+                          uint8_t *__counted_by(NPDF_SFNT_MARKS + 2) marks,
+                          npdf_sfnt_span *__counted_by(65536) pieces,
+                          cff_strings *strings, out_buf *b) {
+  npdf_sfnt_cff f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+  npdf_sfnt_span name;
+  uint32_t encoding_at[1] = {0};
+  int builtin[256];
+  if (!npdf_sfnt_cff_open(c, n, &f) || f.fdselect || n < 4 ||
+      !npdf_sfnt_cff_index(c, n, c[2], &name) ||
+      !npdf_sfnt_cff_index(c, n, f.top.at + f.top.len, &strings->strings) ||
+      !npdf_sfnt_cff_dict_ints(c, n, f.top, 16, 1, encoding_at) ||
+      !cff_names(c, n, &f, sids, names, count, builtin) ||
+      !npdf_font_mark_names(texts, text_count, names, count, builtin, bare, keep))
+    return 0;
+  strings->count = npdf_sfnt_cff_count(c, n, strings->strings);
+  if (strings->count > 65535 - 391) return 0;
+
+  /* subroutines in use, and the parts of accented letters */
+  npdf_memset_bytes(marks, 0, NPDF_SFNT_MARKS + 2);
+  for (int again = 1; again;) {
+    again = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (keep[i] != 1) continue;
+      keep[i] = 2;
+      marks[NPDF_SFNT_MARKS] = marks[NPDF_SFNT_MARKS + 1] = 0;
+      if (!npdf_sfnt_cff_walk(c, n, (uint32_t)i, marks, NPDF_SFNT_MARKS + 2)) return 0;
+      for (size_t k = 0; k < 2; ++k) {
+        int code = marks[NPDF_SFNT_MARKS + k];
+        if (!code) continue;
+        const char *part = npdf_type1_standard_name(code);
+        size_t g = part ? npdf_font_find_name(names, count, part) : count;
+        if (g >= count) return 0;
+        if (keep[g]) continue;
+        keep[g] = 1;
+        again = 1;
+      }
+    }
+  }
+  uint8_t first[256];
+  size_t coded = 0, left = cff_order(keep, count, builtin, order, first, &coded);
+
+  /* header, Name INDEX, Top DICT INDEX, String INDEX, global subroutines */
+  static const uint8_t header[] = {1, 0, 4, 4};
+  out_add(b, header, sizeof(header));
+  out_add(b, c + name.at, name.len);
+  out_int(b, 1, 2);
+  out_int(b, 2, 1);
+  out_int(b, 1, 2);
+  size_t top_end = b->size;
+  out_int(b, 0, 2);
+  size_t top = b->size, p = f.top.at;
+  npdf_sfnt_span item;
+  uint32_t op = 0;
+  while (dict_next(c, n, &p, f.top.at + f.top.len, &item, &op)) {
+    if ((op >= 13 && op <= 18)) continue; /* offsets, and IDs of the whole font */
+    if (op == 0x114 || op == 0x11e) return 0;
+    if (op <= 4 || op == 0x100 || op == 0x115 || op == 0x116) {
+      uint32_t sid[1] = {0};
+      if (!npdf_sfnt_cff_dict_ints(c, n, f.top, op, 1, sid)) return 0;
+      dict_int(b, string_number(strings, sid[0]));
+      out_int(b, op < 0x100 ? op : 0x0c00 | (op & 255), op < 0x100 ? 1 : 2);
+    } else {
+      out_add(b, c + item.at, item.len);
+    }
+  }
+  size_t charset = dict_int(b, 0);
+  out_int(b, 15, 1);
+  size_t encoding = dict_int(b, encoding_at[0]);
+  out_int(b, 16, 1);
+  size_t charstrings = dict_int(b, 0);
+  out_int(b, 17, 1);
+  size_t private_size = dict_int(b, 0), private_offset = dict_int(b, 0);
+  out_int(b, 18, 1);
+  if (b->size - top + 1 > 0xffff) return 0;
+  out_patch(b, top_end, (uint32_t)(b->size - top + 1), 2);
+  for (size_t i = 0; i < left; ++i) sids[order[i]] = (uint16_t)string_number(strings, sids[order[i]]);
+  for (size_t i = 0; i < strings->used; ++i)
+    pieces[i] = npdf_sfnt_cff_element(c, n, strings->strings, strings->order[i]);
+  write_index(b, c, n, pieces, strings->used);
+  write_subrs(b, c, n, f.gsubrs, marks, pieces);
+
+  out_patch(b, charset, (uint32_t)b->size, 4);
+  size_t runs = 0;
+  for (size_t i = 1; i < left; ++i)
+    runs += i == 1 || sids[order[i]] != sids[order[i - 1]] + 1;
+  int ranges = runs * 4 < (left - 1) * 2;
+  out_int(b, ranges ? 2 : 0, 1);
+  for (size_t i = 1, next; i < left; i = next) {
+    next = i + 1;
+    while (ranges && next < left && sids[order[next]] == sids[order[i]] + (next - i)) ++next;
+    out_int(b, sids[order[i]], 2);
+    if (ranges) out_int(b, (uint32_t)(next - i - 1), 2);
+  }
+
+  if (encoding_at[0] > 1) {
+    out_patch(b, encoding, (uint32_t)b->size, 4);
+    size_t at = b->size, more = 0;
+    out_int(b, 0, 1);
+    out_int(b, (uint32_t)coded, 1);
+    out_add(b, first, coded);
+    size_t more_at = b->size;
+    out_int(b, 0, 1);
+    for (size_t code = 0; code < 256; ++code) {
+      int g = builtin[code];
+      if (g <= 0 || (size_t)g >= count || !keep[g]) continue;
+      int is_first = 0;
+      for (size_t k = 0; k < coded; ++k) is_first |= first[k] == code;
+      if (is_first) continue;
+      if (more == 255) return 0;
+      out_int(b, (uint32_t)code, 1);
+      out_int(b, sids[g], 2);
+      ++more;
+    }
+    out_patch(b, at, more ? 128 : 0, 1);
+    out_patch(b, more_at, (uint32_t)more, 1);
+  }
+
+  out_patch(b, charstrings, (uint32_t)b->size, 4);
+  for (size_t i = 0; i < left; ++i)
+    pieces[i] = npdf_sfnt_cff_element(c, n, f.charstrings, order[i]);
+  write_index(b, c, n, pieces, left);
+
+  size_t private_len = 0;
+  out_patch(b, private_offset, (uint32_t)b->size, 4);
+  if (!write_private(b, c, n, f.top, marks + 65536, pieces, &private_len)) return 0;
+  out_patch(b, private_size, (uint32_t)private_len, 4);
+  return !b->failed;
+}
+
+int npdf_font_trim_names(const uint8_t *__counted_by(size) data, size_t size,
+                         const npdf_simple_text *__counted_by(text_count) texts,
+                         size_t text_count, npdf_sfnt_blob *out,
+                         npdf_sfnt_blob *list, size_t lengths[3]) {
+  free(_Take(out->data));
+  out->size = 0;
+  out->data = NULL;
+  for (size_t i = 0; i < 3; ++i) lengths[i] = 0;
+  npdf_sfnt_span cff = {0, size};
+  if (!npdf_cff_is_raw_cff(data, size)) {
+    if (size < 4 || get32(data) != 0x4f54544fu)
+      return npdf_type1_trim(data, size, texts, text_count, out, list, lengths);
+    cff = table_span(data, size, TAG_CFF);
+  }
+  npdf_sfnt_cff f = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, 0};
+  const uint8_t *__bidi_indexable c = data + cff.at;
+  if (!cff.len || !npdf_sfnt_cff_open(c, cff.len, &f)) return 0;
+  size_t count = npdf_sfnt_cff_count(c, cff.len, f.charstrings);
+  if (!count || count > 65535) return 0;
+  uint16_t *sids = (uint16_t *)calloc(count, sizeof(uint16_t));
+  uint16_t *order = (uint16_t *)calloc(count, sizeof(uint16_t));
+  npdf_glyph_name *names = (npdf_glyph_name *)calloc(count, sizeof(npdf_glyph_name));
+  uint8_t *keep = (uint8_t *)calloc(count, 1);
+  uint8_t *marks = (uint8_t *)malloc(NPDF_SFNT_MARKS + 2);
+  npdf_sfnt_span *pieces = (npdf_sfnt_span *)malloc(65536 * sizeof(npdf_sfnt_span));
+  cff_strings *strings = (cff_strings *)calloc(1, sizeof(cff_strings));
+  out_buf b = {0};
+  int ok = 0;
+  if (sids && order && names && keep && marks && pieces && strings)
+    ok = cff_trim_names(c, cff.len, cff.len == size, texts, text_count, sids, order, names, keep, count,
+                        marks, pieces, strings, &b) &&
+         npdf_font_list_names(names, keep, count, list);
+  free(sids);
+  free(order);
+  free(names);
+  free(keep);
+  free(marks);
+  free(pieces);
+  free(strings);
   if (ok && b.data) {
     uint8_t *_Owned _Nullable done = _Take(b.data);
     out->size = b.size;

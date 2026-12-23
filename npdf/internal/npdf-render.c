@@ -18,6 +18,7 @@
 #include "npdf-color.h"
 #include "npdf-jpeg-write.h"
 #include "npdf-content.h"
+#include "npdf-font-subset.h"
 #include "npdf-font.h"
 #include "npdf-function.h"
 #include "npdf-annot-appearance.h"
@@ -5065,6 +5066,52 @@ __unsafe static void npdf_render_apply_type1_encoding(npdf_renderer* r,
   npdf_value_destroy(&owned);
 }
 
+/* Names in a simple CFF font need not stand for characters: find the glyphs of
+ * all codes by the names in /Differences and by the font's own encoding. */
+__unsafe static void npdf_render_load_cff_names(npdf_renderer* r, const npdf_value* font_dict,
+                                                const uint8_t* __counted_by(size) cff,
+                                                size_t size) {
+  npdf_glyph_name* names = (npdf_glyph_name*)calloc(256, sizeof(npdf_glyph_name));
+  uint8_t* map = (uint8_t*)malloc(512);
+  npdf_value enc, list;
+  npdf_value_init(&enc);
+  npdf_value_init(&list);
+  int own = 1;
+  if (names && npdf_resolve_copy(r->doc, npdf_value_dict_get_const(font_dict, "Encoding"), &enc)) {
+    npdf_glyph_name* __bidi_indexable to = NPDF_VIEW(npdf_glyph_name*, names, 256);
+    if (enc.kind == NPDF_VALUE_NAME) own = 0;
+    if (enc.kind == NPDF_VALUE_DICT) {
+      own = npdf_value_dict_get_const(&enc, "BaseEncoding") == NULL;
+      npdf_resolve_copy(r->doc, npdf_value_dict_get_const(&enc, "Differences"), &list);
+    }
+    int64_t code = -1;
+    size_t n = list.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&list) : 0;
+    for (size_t i = 0; i < n; ++i) {
+      const npdf_value* v = npdf_value_array_get_const(&list, i);
+      if (v && v->kind == NPDF_VALUE_NUMBER) {
+        code = npdf_value_as_integer(v);
+      } else if (v && v->kind == NPDF_VALUE_NAME && code >= 0 && code < 256) {
+        const char* name = npdf_value_name(v);
+        if (name) npdf_glyph_name_set(&to[code], name);
+        ++code;
+      }
+    }
+  }
+  if (names && map &&
+      npdf_font_map_codes(cff, size, NPDF_VIEW(npdf_glyph_name*, names, 256), own,
+                          npdf_mut_bytes_view(map, 512))) {
+    uint8_t* __bidi_indexable view = npdf_mut_bytes_view(map, 512);
+    free(r->cid_to_gid);
+    r->cid_to_gid_size = 512;
+    r->cid_to_gid = view;
+    map = NULL;
+  }
+  free(map);
+  free(names);
+  npdf_value_destroy(&list);
+  npdf_value_destroy(&enc);
+}
+
 /* Whether a CIDSystemInfo /Ordering string names a CJK character collection. */
 static int npdf_is_cjk_ordering(const npdf_value* v) {
   static const char* const _Static names[] = {"Japan1", "GB1", "CNS1", "Korea1",
@@ -5501,10 +5548,12 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
             r->font_valid = 1;
             r->font_is_cid = is_cid_truetype ? 1 : is_cid_cff ? 2 : 0;
             size_t cff_off = 0;
-            size_t cff_len =
-                is_cid_cff ? npdf_cff_find_in_sfnt(copy, dec.size, &cff_off) : 0;
-            if (cff_len)
+            size_t cff_len = is_cid_truetype
+                                 ? 0 : npdf_cff_find_in_sfnt(copy, dec.size, &cff_off);
+            if (cff_len && is_cid_cff)
               npdf_render_load_cff_cid_map(r, copy + cff_off, cff_len);
+            else if (cff_len)
+              npdf_render_load_cff_names(r, &font_obj, copy + cff_off, cff_len);
           } else if (npdf_cff_is_raw_cff(copy, dec.size)) {
             /* Raw CFF (Type1C / CIDFontType0C): synthesize an OpenType-CFF
              * sfnt so stb_truetype can rasterize the embedded glyphs. */
@@ -5546,6 +5595,8 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
                 double u = 1.0 / cinfo.font_matrix[0];
                 if (u >= 16.0 && u <= 65535.0) upem = (uint16_t)(u + 0.5);
               }
+              if (ug && un == 0) un = 1; /* not loadable without any */
+              npdf_render_load_cff_names(r, &font_obj, copy, dec.size);
               wrapped = npdf_cff_build_simple_opentype(
                   copy, dec.size, ug, un, (uint16_t)cinfo.num_glyphs, upem,
                   &wrapped_size);
@@ -6009,10 +6060,15 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
       } else {
         uint32_t cp = r->semantic->encoding[code & 255];
         int raw = NPDF_SFNT_RAW_CODE_BASE + (int)(code & 255);
+        size_t off = (size_t)(code & 255) * 2;
         glyph = r->font_raw_codes == 2
                     ? npdf_render_glyph_index(r, (uint32_t)raw)
                     : 0;
+        int named = r->cid_to_gid && off + 1 < r->cid_to_gid_size
+                        ? ((int)r->cid_to_gid[off] << 8) | r->cid_to_gid[off + 1] : 0;
+        if (named && !(named & NPDF_GLYPH_UNSURE)) glyph = named;
         if (!glyph) glyph = npdf_render_glyph_index(r, (uint32_t)cp);
+        if (!glyph) glyph = named & ~NPDF_GLYPH_UNSURE;
         if (!glyph && r->font_raw_codes)
           glyph = npdf_render_glyph_index(r, (uint32_t)raw);
         if (!glyph) glyph = npdf_render_glyph_index(r, (uint32_t)code);
