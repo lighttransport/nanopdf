@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-document-impl.h"
+#include "npdf-imap.h"
+#include "npdf-text-util.h"
+
 /* Copy dict[key], following a reference; undefined if missing. */
 static void npdf_layers_entry(npdf_document *doc, const npdf_value *dict,
                               const char *__null_terminated key,
@@ -31,73 +35,280 @@ static int npdf_layers_is_name(const npdf_value *_Nullable v,
   return have && strcmp(have, name) == 0;
 }
 
-void npdf_layers_load(npdf_document *doc, npdf_layers *out) {
+/* ---- the list ---- */
+
+/* Index of a group, or SIZE_MAX. */
+static size_t npdf_layers_find(const npdf_document *doc, uint32_t number) {
+  size_t index = SIZE_MAX;
+  const npdf_imap_entry *_Nullable e = npdf_imap_get(&doc->layer_index, number);
+  if (e) index = (size_t)e->v0;
+  return index < doc->layer_total ? index : SIZE_MAX;
+}
+
+/* __unsafe: the checker can't see that the old entries own nothing any more. */
+__unsafe static int npdf_layers_reserve(npdf_document *doc) {
+  if (doc->layer_total < doc->layer_cap) return 1;
+  size_t cap = doc->layer_cap ? doc->layer_cap * 2 : 16;
+  if (cap > 1u << 20) return 0;
+  npdf_layer *_Owned _Nullable grown = (npdf_layer *)calloc(cap, sizeof(npdf_layer));
+  if (!grown) return 0;
+  npdf_layer *_Nullable __bidi_indexable old = doc->layers;
+  for (size_t i = 0; old && i < doc->layer_total; ++i) {
+    grown[i].number = old[i].number;
+    grown[i].depth = old[i].depth;
+    grown[i].listed = old[i].listed;
+    grown[i].on = old[i].on;
+    grown[i].initial = old[i].initial;
+    grown[i].locked = old[i].locked;
+    grown[i].heading = _Take(old[i].heading);
+  }
+  free(_Take(doc->layers));
+  doc->layer_cap = cap;
+  doc->layers = grown;
+  return 1;
+}
+
+/* Append a group, unless it is known, or a heading (number 0). Returns its
+ * index, or SIZE_MAX. */
+static size_t npdf_layers_add(npdf_document *doc, uint32_t number, int depth, int listed) {
+  if (number) {
+    size_t known = npdf_layers_find(doc, number);
+    if (known != SIZE_MAX) return known;
+  }
+  if (!npdf_layers_reserve(doc) || !doc->layers) return SIZE_MAX;
+  size_t index = doc->layer_total;
+  if (number) {
+    if (!npdf_imap_set(&doc->layer_index, number, index, 0)) return SIZE_MAX;
+  }
+  npdf_layer *layer = &doc->layers[index];
+  layer->number = number;
+  layer->depth = depth;
+  layer->listed = listed;
+  layer->on = layer->initial = !doc->layers_base_off;
+  doc->layer_total = index + 1;
+  return index;
+}
+
+/* __unsafe: string values expose unsized data. */
+__unsafe static char *_Owned _Nullable __null_terminated npdf_layers_text(const npdf_value *v) {
+  size_t n = v->kind == NPDF_VALUE_STRING ? npdf_value_string_size(v) : 0;
+  if (!n) return npdf_pdf_string((const uint8_t *)"", 0);
+  return npdf_pdf_string(NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n), n);
+}
+
+static void npdf_layers_add_heading(npdf_document *doc, const npdf_value *text, int depth) {
+  char *_Owned _Nullable __null_terminated title = npdf_layers_text(text);
+  size_t index = npdf_layers_add(doc, 0, depth, 1);
+  if (index == SIZE_MAX || !doc->layers) {
+    free(title);
+    return;
+  }
+  free(_Take(doc->layers[index].heading));
+  doc->layers[index].heading = title;
+}
+
+/* /Order: groups, and arrays of what is below the group before them or below
+ * their first element, a title. `budget` bounds arrays that share parts. */
+static void npdf_layers_order(npdf_document *doc, const npdf_value *list, int depth,
+                              int nesting, int *budget) {
+  if (list->kind != NPDF_VALUE_ARRAY || nesting > 16) return;
+  for (size_t i = 0; i < npdf_value_array_length(list); ++i) {
+    if (--*budget < 0) return;
+    const npdf_value *_Nullable item = npdf_value_array_get_const(list, i);
+    if (!item) continue;
+    if (item->kind == NPDF_VALUE_STRING) {
+      if (i == 0 && nesting > 0) {
+        npdf_layers_add_heading(doc, item, depth - 1);
+      }
+    } else if (item->kind == NPDF_VALUE_ARRAY) {
+      npdf_layers_order(doc, item, depth + 1, nesting + 1, budget);
+    } else if (item->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object ro;
+      npdf_document_load_object(doc, item->ref.object_number, item->ref.generation, &ro);
+      if (ro.success && ro.value.kind == NPDF_VALUE_ARRAY)
+        npdf_layers_order(doc, &ro.value, depth + 1, nesting + 1, budget);
+      else if (ro.success && ro.value.kind == NPDF_VALUE_DICT)
+        npdf_layers_add(doc, item->ref.object_number, depth, 1);
+      npdf_resolved_object_destroy(&ro);
+    }
+  }
+}
+
+typedef enum { LAYERS_KNOWN, LAYERS_SWITCHED, LAYERS_LOCKED } npdf_layers_role;
+
+/* Go through an array of groups that says something about them. */
+static void npdf_layers_list(npdf_document *doc, const npdf_value *dict,
+                             const char *__null_terminated key, npdf_layers_role role) {
+  npdf_value list;
+  npdf_layers_entry(doc, dict, key, &list);
+  size_t n = list.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&list) : 0;
+  for (size_t i = 0; i < n; ++i) {
+    const npdf_value *_Nullable v = npdf_value_array_get_const(&list, i);
+    if (!v || v->kind != NPDF_VALUE_REFERENCE) continue;
+    size_t index = role == LAYERS_LOCKED
+                       ? npdf_layers_find(doc, v->ref.object_number)
+                       : npdf_layers_add(doc, v->ref.object_number, 0, 0);
+    if (index == SIZE_MAX || !doc->layers) continue;
+    npdf_layer *layer = &doc->layers[index];
+    if (role == LAYERS_SWITCHED) layer->on = layer->initial = doc->layers_base_off;
+    if (role == LAYERS_LOCKED) layer->locked = 1;
+  }
+  npdf_value_destroy(&list);
+}
+
+/* /OCProperties and its default configuration; undefined if missing. */
+static void npdf_layers_config(npdf_document *doc, npdf_value *props, npdf_value *config) {
+  npdf_value_init(props);
+  npdf_value_init(config);
   uint32_t root = npdf_document_root_object(doc);
   if (!root) return;
   npdf_resolved_object catalog;
   npdf_document_load_object(doc, root, 0, &catalog);
-  npdf_value props, config, base, listed;
-  npdf_value_init(&props);
-  npdf_value_init(&config);
-  npdf_value_init(&base);
-  npdf_value_init(&listed);
-  if (catalog.success)
-    npdf_layers_entry(doc, &catalog.value, "OCProperties", &props);
+  if (catalog.success) npdf_layers_entry(doc, &catalog.value, "OCProperties", props);
+  npdf_resolved_object_destroy(&catalog);
+  npdf_layers_entry(doc, props, "D", config);
+}
+
+static void npdf_layers_build(npdf_document *doc) {
+  if (doc->layers_built) return;
+  doc->layers_built = 1;
+  npdf_value props, config, base, order;
+  npdf_layers_config(doc, &props, &config);
+  npdf_layers_entry(doc, &config, "BaseState", &base);
+  npdf_layers_entry(doc, &config, "Order", &order);
   if (props.kind == NPDF_VALUE_DICT) {
-    out->present = 1;
-    npdf_layers_entry(doc, &props, "D", &config);
-    npdf_layers_entry(doc, &config, "BaseState", &base);
-    out->base_off = npdf_layers_is_name(&base, "OFF");
-    npdf_layers_entry(doc, &config, out->base_off ? "ON" : "OFF", &listed);
-  }
-  if (listed.kind == NPDF_VALUE_ARRAY && npdf_value_array_length(&listed) > 0) {
-    size_t n = npdf_value_array_length(&listed);
-    uint32_t *_Owned _Nullable numbers = (uint32_t *)calloc(n, sizeof(uint32_t));
-    if (numbers) {
-      size_t count = 0;
-      for (size_t i = 0; i < n; ++i) {
-        const npdf_value *_Nullable v = npdf_value_array_get_const(&listed, i);
-        if (v && v->kind == NPDF_VALUE_REFERENCE)
-          numbers[count++] = v->ref.object_number;
-      }
-      free(_Take(out->listed));
-      out->cap = n;
-      out->listed = numbers;
-      out->count = count;
-    }
+    int budget = 100000;
+    doc->layers_present = 1;
+    doc->layers_base_off = npdf_layers_is_name(&base, "OFF");
+    npdf_layers_order(doc, &order, 0, 0, &budget);
+    npdf_layers_list(doc, &props, "OCGs", LAYERS_KNOWN);
+    doc->layer_count = doc->layer_total;
+    npdf_layers_list(doc, &config, doc->layers_base_off ? "ON" : "OFF", LAYERS_SWITCHED);
+    npdf_layers_list(doc, &config, "Locked", LAYERS_LOCKED);
   }
   npdf_value_destroy(&props);
   npdf_value_destroy(&config);
   npdf_value_destroy(&base);
-  npdf_value_destroy(&listed);
-  npdf_resolved_object_destroy(&catalog);
+  npdf_value_destroy(&order);
 }
 
-void npdf_layers_destroy(npdf_layers *_Empties layers) {
-  free(_Take(layers->listed));
-  layers->cap = 0;
-  layers->listed = NULL;
-  layers->count = 0;
+uint32_t npdf_document_layer_count(npdf_document *doc) {
+  npdf_layers_build(doc);
+  return (uint32_t)doc->layer_count;
 }
 
-static int npdf_layers_group_on(const npdf_layers *layers, uint32_t number) {
-  const uint32_t *_Nullable __bidi_indexable listed = layers->listed;
-  for (size_t i = 0; listed && i < layers->count; ++i)
-    if (listed[i] == number) return layers->base_off;
-  return !layers->base_off;
+int npdf_document_layer_info(npdf_document *doc, uint32_t index, npdf_layer_info *out) {
+  npdf_memset_bytes(out, 0, sizeof(*out));
+  npdf_layers_build(doc);
+  if (index >= doc->layer_count || !doc->layers) return 0;
+  const npdf_layer *layer = &doc->layers[index];
+  out->object_number = layer->number;
+  out->depth = layer->depth;
+  out->heading = layer->number == 0;
+  out->listed = layer->listed;
+  out->visible = layer->on;
+  out->initially_visible = layer->initial;
+  out->locked = layer->locked;
+  return 1;
+}
+
+static uint32_t npdf_layers_number(npdf_document *doc, uint32_t index) {
+  npdf_layers_build(doc);
+  return index < doc->layer_count && doc->layers ? doc->layers[index].number : 0;
+}
+
+char *_Owned _Nullable __null_terminated npdf_document_layer_name(npdf_document *doc,
+                                                                           uint32_t index) {
+  uint32_t number = npdf_layers_number(doc, index);
+  if (index >= doc->layer_count) return NULL;
+  if (!number) {
+    const char *_Nullable __null_terminated title = doc->layers ? doc->layers[index].heading : NULL;
+    npdf_buffer copy = {0};
+    npdf_buffer_puts(&copy, title ? title : "");
+    return npdf_buffer_take(&copy);
+  }
+  npdf_resolved_object group;
+  npdf_value name;
+  npdf_document_load_object(doc, number, 0, &group);
+  npdf_value_init(&name);
+  if (group.success) npdf_layers_entry(doc, &group.value, "Name", &name);
+  char *_Owned _Nullable __null_terminated text = npdf_layers_text(&name);
+  npdf_value_destroy(&name);
+  npdf_resolved_object_destroy(&group);
+  return text;
+}
+
+static void npdf_layers_switch(npdf_document *doc, uint32_t number, int on) {
+  size_t index = npdf_layers_find(doc, number);
+  if (index != SIZE_MAX && doc->layers) doc->layers[index].on = on;
+}
+
+/* Switch off what may not be shown along with a group. */
+static void npdf_layers_exclude(npdf_document *doc, uint32_t number) {
+  npdf_value props, config, sets;
+  npdf_layers_config(doc, &props, &config);
+  npdf_layers_entry(doc, &config, "RBGroups", &sets);
+  size_t count = sets.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&sets) : 0;
+  for (size_t i = 0; i < count; ++i) {
+    const npdf_value *_Nullable item = npdf_value_array_get_const(&sets, i);
+    npdf_value set;
+    npdf_value_init(&set);
+    if (item) npdf_resolve_copy(doc, item, &set);
+    size_t n = set.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&set) : 0;
+    int member = 0;
+    for (int pass = 0; pass < 2; ++pass)
+      for (size_t k = 0; k < n; ++k) {
+        const npdf_value *_Nullable v = npdf_value_array_get_const(&set, k);
+        if (!v || v->kind != NPDF_VALUE_REFERENCE) continue;
+        if (pass == 0)
+          member |= v->ref.object_number == number;
+        else if (member && v->ref.object_number != number)
+          npdf_layers_switch(doc, v->ref.object_number, 0);
+      }
+    npdf_value_destroy(&set);
+  }
+  npdf_value_destroy(&props);
+  npdf_value_destroy(&config);
+  npdf_value_destroy(&sets);
+}
+
+int npdf_document_set_layer_visible(npdf_document *doc, uint32_t index, int visible) {
+  uint32_t number = npdf_layers_number(doc, index);
+  if (!number) return 0;
+  if (visible) npdf_layers_exclude(doc, number);
+  npdf_layers_switch(doc, number, visible != 0);
+  return 1;
+}
+
+void npdf_document_reset_layers(npdf_document *doc) {
+  npdf_layer *_Nullable __bidi_indexable layers = doc->layers;
+  for (size_t i = 0; layers && i < doc->layer_total; ++i) layers[i].on = layers[i].initial;
+}
+
+/* ---- visibility ---- */
+
+int npdf_layers_present(npdf_document *doc) {
+  npdf_layers_build(doc);
+  return doc->layers_present;
+}
+
+static int npdf_layers_group_on(const npdf_document *doc, uint32_t number) {
+  size_t index = npdf_layers_find(doc, number);
+  if (index != SIZE_MAX && doc->layers) return doc->layers[index].on;
+  return !doc->layers_base_off;
 }
 
 /* Visibility expression: a group, or [/And|/Or|/Not operand...]. `budget`
  * bounds the work on expressions that share parts or contain themselves. */
-static int npdf_layers_expression(npdf_document *doc, const npdf_layers *layers,
+static int npdf_layers_expression(npdf_document *doc, 
                                   const npdf_value *e, int depth, int *budget) {
   if (depth > 16 || --*budget < 0) return 1;
   if (e->kind == NPDF_VALUE_REFERENCE) {
     npdf_resolved_object ro;
     npdf_document_load_object(doc, e->ref.object_number, e->ref.generation, &ro);
     int on = ro.success && ro.value.kind == NPDF_VALUE_ARRAY
-                 ? npdf_layers_expression(doc, layers, &ro.value, depth + 1, budget)
-                 : npdf_layers_group_on(layers, e->ref.object_number);
+                 ? npdf_layers_expression(doc, &ro.value, depth + 1, budget)
+                 : npdf_layers_group_on(doc, e->ref.object_number);
     npdf_resolved_object_destroy(&ro);
     return on;
   }
@@ -108,7 +319,7 @@ static int npdf_layers_expression(npdf_document *doc, const npdf_layers *layers,
   size_t n = invert ? 2 : npdf_value_array_length(e);
   for (size_t i = 1; i < n; ++i) {
     const npdf_value *_Nullable part = npdf_value_array_get_const(e, i);
-    int on = part ? npdf_layers_expression(doc, layers, part, depth + 1, budget) : 1;
+    int on = part ? npdf_layers_expression(doc, part, depth + 1, budget) : 1;
     if (invert) return !on;
     if (on != all) return on; /* decided */
   }
@@ -117,15 +328,14 @@ static int npdf_layers_expression(npdf_document *doc, const npdf_layers *layers,
 
 /* Membership dictionary: an expression, or a policy over some groups. */
 static int npdf_layers_member_visible(npdf_document *doc,
-                                      const npdf_layers *layers,
-                                      const npdf_value *dict) {
+    const npdf_value *dict) {
   npdf_value expression, policy;
   npdf_layers_entry(doc, dict, "VE", &expression);
   npdf_layers_entry(doc, dict, "P", &policy);
   int visible = 1;
   if (expression.kind == NPDF_VALUE_ARRAY) {
     int budget = 10000;
-    visible = npdf_layers_expression(doc, layers, &expression, 0, &budget);
+    visible = npdf_layers_expression(doc, &expression, 0, &budget);
   } else {
     const npdf_value *_Nullable groups = npdf_value_dict_get_const(dict, "OCGs");
     size_t on = 0, off = 0;
@@ -135,14 +345,14 @@ static int npdf_layers_member_visible(npdf_document *doc,
       for (size_t i = 0; i < npdf_value_array_length(&list); ++i) {
         const npdf_value *_Nullable g = npdf_value_array_get_const(&list, i);
         if (!g || g->kind != NPDF_VALUE_REFERENCE) continue;
-        if (npdf_layers_group_on(layers, g->ref.object_number))
+        if (npdf_layers_group_on(doc, g->ref.object_number))
           ++on;
         else
           ++off;
       }
     } else if (groups && groups->kind == NPDF_VALUE_REFERENCE &&
                list.kind == NPDF_VALUE_DICT) {
-      if (npdf_layers_group_on(layers, groups->ref.object_number))
+      if (npdf_layers_group_on(doc, groups->ref.object_number))
         ++on;
       else
         ++off;
@@ -164,21 +374,34 @@ static int npdf_layers_member_visible(npdf_document *doc,
   return visible;
 }
 
-int npdf_layers_visible(npdf_document *doc, const npdf_layers *layers,
+int npdf_layers_visible(npdf_document *doc, 
                         const npdf_value *oc) {
-  if (!layers->present) return 1;
+  if (!npdf_layers_present(doc)) return 1;
   if (oc->kind == NPDF_VALUE_DICT)
-    return npdf_layers_member_visible(doc, layers, oc);
+    return npdf_layers_member_visible(doc, oc);
   if (oc->kind != NPDF_VALUE_REFERENCE) return 1;
   npdf_resolved_object ro;
   npdf_document_load_object(doc, oc->ref.object_number, oc->ref.generation, &ro);
   int visible = 1;
   if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
     if (npdf_layers_is_name(npdf_value_dict_get_const(&ro.value, "Type"), "OCMD"))
-      visible = npdf_layers_member_visible(doc, layers, &ro.value);
+      visible = npdf_layers_member_visible(doc, &ro.value);
     else
-      visible = npdf_layers_group_on(layers, oc->ref.object_number);
+      visible = npdf_layers_group_on(doc, oc->ref.object_number);
   }
   npdf_resolved_object_destroy(&ro);
+  return visible;
+}
+
+int npdf_layers_named_visible(npdf_document *doc, const npdf_value *_Nullable resources,
+                              const char *__null_terminated name) {
+  if (!resources || resources->kind != NPDF_VALUE_DICT || !npdf_layers_present(doc)) return 1;
+  npdf_value properties;
+  npdf_layers_entry(doc, resources, "Properties", &properties);
+  const npdf_value *_Nullable oc = properties.kind == NPDF_VALUE_DICT
+                                       ? npdf_value_dict_get_const(&properties, name)
+                                       : NULL;
+  int visible = !oc || npdf_layers_visible(doc, oc);
+  npdf_value_destroy(&properties);
   return visible;
 }

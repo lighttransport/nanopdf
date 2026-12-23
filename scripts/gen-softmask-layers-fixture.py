@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate tests/fixtures/visual/test_softmask_groups.pdf and
-test_layers.pdf / test_layers_base_off.pdf.
+test_layers.pdf / test_layers_base_off.pdf / test_layers_switch.pdf.
 
 Soft masks from graphics state dictionaries and optional content. Checked by
 tests/c/test_nanopdf_softmask_layers.c, which knows the positions used here.
@@ -137,3 +137,27 @@ def layers(name, config):
 
 layers('test_layers.pdf', '/OFF[4 0 R]')
 layers('test_layers_base_off.pdf', '/BaseState/OFF/ON[3 0 R]')
+
+# --- layers to switch, listed with a title and below each other, two of them
+# exclusive; and one annotation and form field
+objs = [
+    '<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[9 0 R]/DA(/Helv 9 Tf 0 g)>>'
+    '/OCProperties<</OCGs[3 0 R 4 0 R 5 0 R 6 0 R 7 0 R]/D<</OFF[4 0 R 6 0 R 99 0 R]'
+    '/Order[3 0 R[4 0 R][(Lang\\351)5 0 R 6 0 R]]'
+    '/RBGroups[[5 0 R 6 0 R]]/Locked[3 0 R]>>>>>>',
+    '',
+    '<</Type/OCG/Name(Base)>>', '<</Type/OCG/Name<FEFF56F3>>>',             # 3, 4
+    '<</Type/OCG/Name(English)>>', '<</Type/OCG/Name(German)>>',            # 5, 6
+    '<</Type/OCG/Name(Unlisted)>>',                                         # 7
+    '<</Type/Annot/Subtype/Square/Rect[140 10 160 30]/IC[1 0 0]/C[1 0 0]/F 4>>',
+    '<</Type/Annot/Subtype/Widget/FT/Btn/Ff 65536/T(b)/Rect[170 10 190 30]/MK<</BG[0 0 1]>>/F 4>>',
+    form('BT /F 10 Tf 10 10 Td (Form) Tj ET', '/OC 6 0 R/Resources<</Font<</F 11 0 R>>>>'),
+    '<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>',
+]
+pages(objs, [
+    'BT /F 10 Tf 10 80 Td (All) Tj '
+    '/OC /En BDC ( Hello) Tj EMC /OC /De BDC /Span <</ActualText(Hallo)>> BDC ( Hxllo) Tj EMC EMC '
+    '( end) Tj ET /OC /Ja BDC 1 0 0 rg 10 40 20 20 re f EMC /X Do',
+], '<</Font<</F 11 0 R>>/Properties<</En 5 0 R/De 6 0 R/Ja 4 0 R>>/XObject<</X 10 0 R>>>>',
+   '/Annots[8 0 R 9 0 R]')
+write('test_layers_switch.pdf', objs)

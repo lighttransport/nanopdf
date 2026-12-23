@@ -22,6 +22,16 @@ typedef struct {
 } npdf_osc_entry;
 
 typedef struct {
+  uint32_t number; /* 0 for a heading */
+  int depth;
+  int listed; /* in /Order */
+  int on;
+  int initial;
+  int locked;
+  char *_Owned _Nullable __null_terminated heading;
+} npdf_layer;
+
+typedef struct {
   uint32_t number;
   uint16_t generation;
   uint32_t node; /* index of its parent in page_nodes */
@@ -58,6 +68,18 @@ struct npdf_document {
   npdf_flate_context *_Nullable _Owned flate_context; /* reused across stream decodes */
 
   npdf_fallback_fonts *_Nullable _Owned fallback_fonts; /* renderer settings */
+
+  /* optional content, lazily built (npdf-layers.c) */
+  int layers_built;
+  int layers_present;
+  int layers_base_off; /* a group is off unless known otherwise */
+  size_t layer_cap;
+  npdf_layer *_Nullable _Owned __counted_by_or_null(layer_cap) layers;
+  size_t layer_total;
+  size_t layer_count;   /* without groups that are only in /ON or /OFF */
+  npdf_imap layer_index; /* object number -> index */
+
+  unsigned hidden_annotations; /* npdf_annotation_kinds */
 
   /* document outline (bookmarks), lazily built */
   uint32_t outline_cap;

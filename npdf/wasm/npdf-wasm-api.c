@@ -466,6 +466,43 @@ nanopdf_extract_text(int page_index) {
   return out ? out : "";
 }
 
+/* Layers: titles and switches, in the order to list them in. */
+EMSCRIPTEN_KEEPALIVE int nanopdf_get_layer_count(void) {
+  npdf_document *doc = state_document();
+  return doc ? (int)npdf_document_layer_count(doc) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *_Static __null_terminated nanopdf_get_layer_name(int index) {
+  state_clear_text();
+  npdf_document *doc = state_document();
+  if (!doc || index < 0) return "";
+  char *_Owned _Nullable __null_terminated name = npdf_document_layer_name(doc, (uint32_t)index);
+  if (!name) return "";
+  const char *out = state_adopt_text(_Take(name));
+  return out ? out : "";
+}
+
+/* -1 if there is none, else its depth * 16, plus 1: visible, 2: a heading,
+ * 4: locked, 8: not meant to be listed. */
+EMSCRIPTEN_KEEPALIVE int nanopdf_get_layer_state(int index) {
+  npdf_document *doc = state_document();
+  npdf_layer_info info;
+  if (!doc || index < 0 || !npdf_document_layer_info(doc, (uint32_t)index, &info)) return -1;
+  return info.depth * 16 + (info.visible ? 1 : 0) + (info.heading ? 2 : 0) +
+         (info.locked ? 4 : 0) + (info.listed ? 0 : 8);
+}
+
+EMSCRIPTEN_KEEPALIVE int nanopdf_set_layer_visible(int index, int visible) {
+  npdf_document *doc = state_document();
+  return doc && index >= 0 && npdf_document_set_layer_visible(doc, (uint32_t)index, visible);
+}
+
+/* 1: markup, 2: form fields, 3: both, 0: show them again. */
+EMSCRIPTEN_KEEPALIVE void nanopdf_hide_annotations(int kinds) {
+  npdf_document *doc = state_document();
+  if (doc) npdf_document_hide_annotations(doc, (unsigned)kinds);
+}
+
 #ifndef NPDF_NO_RENDER
 EMSCRIPTEN_KEEPALIVE int nanopdf_has_rendering(void) { return 1; }
 

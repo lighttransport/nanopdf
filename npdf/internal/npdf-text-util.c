@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "npdf-text-util.h"
+#include "npdf-document-impl.h" /* npdf-layers.c, which has it too, calls in here */
 
 #include <math.h>
 #include <stdarg.h>

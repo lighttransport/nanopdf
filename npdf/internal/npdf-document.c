@@ -2370,6 +2370,10 @@ __unsafe void npdf_document_close(npdf_document *_Owned doc) {
     }
   }
   free(doc->outline_items);
+  for (size_t i = 0; doc->layers && i < doc->layer_total; ++i)
+    free(_Take(doc->layers[i].heading));
+  free(_Take(doc->layers));
+  npdf_imap_destroy(&doc->layer_index);
   free(doc->page_obj_numbers);
   free(_Take(doc->page_refs));
   for (size_t i = 0; doc->page_nodes && i < doc->page_node_count; ++i)
@@ -2396,6 +2400,14 @@ __unsafe void npdf_document_close(npdf_document *_Owned doc) {
   npdf_flate_context_destroy(doc->flate_context);
   npdf_fallback_fonts_destroy(doc->fallback_fonts);
   free(doc);
+}
+
+void npdf_document_hide_annotations(npdf_document *doc, unsigned kinds) {
+  doc->hidden_annotations = kinds;
+}
+
+unsigned npdf_document_hidden_annotations(const npdf_document *doc) {
+  return doc->hidden_annotations;
 }
 
 int npdf_document_version_major(const npdf_document *doc) {
