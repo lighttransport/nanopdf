@@ -20,6 +20,8 @@ typedef struct {
    * does lose detail; 150 suits screens, 300 print. */
   int image_dpi;
   int jpeg_quality; /* 1 to 100, 0 for 80 */
+  int keep_streams; /* only leave out what is not in use, which is fast: no stream is
+                     * packed and nothing is merged; the options above don't apply */
   int keep_fonts;   /* leave characters in embedded fonts that no page uses */
 } npdf_shrink_options;
 

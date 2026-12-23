@@ -426,9 +426,11 @@ Since then, pixel rows in which a side ends or runs flat are sampled 20 times in
 cannot be read through them, `npdf_document_open` makes the index from the objects it finds
 in the file, object streams included; of several versions the last one counts. If only
 some entries are wrong, just those are replaced. `npdf_document_is_repaired` tells. Streams
-with a wrong `/Length` and objects without `endobj` are read as well. The writer refuses
-files whose index had to be made anew, as an update refers to the old one; `npdf_shrink`
-turns them into sound files first, and leaves out what cannot be read. Test
+with a wrong `/Length` and objects without `endobj` are read as well. An update
+cannot refer to a lost index, so the writer first makes a sound copy of such a file
+(`npdf_shrink` with `keep_streams`, which is fast) and updates that;
+`npdf_writer_is_rewritten` tells. What cannot be read is left out, and damaged files that
+are signed are refused. Test
 `nanopdf_c11_repair`.
 
 **Cut-off files (done):** of a file that ends too early, every page whose object is still
