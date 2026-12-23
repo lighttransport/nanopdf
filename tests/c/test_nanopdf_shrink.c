@@ -397,6 +397,27 @@ __unsafe static void check_refused(const char *__null_terminated _Noescape body,
   release_file(&f);
 }
 
+/* A damaged file whose trailer points to no catalog: the pages must stay all the same. */
+__unsafe static void check_wrong_root(void) {
+  file f = {0};
+  result r;
+  object(&f, "<</Type/Catalog/Pages 2 0 R>>");
+  object(&f, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+  object(&f, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>");
+  content(&f, "0 0 5 5 re f                                                                      ");
+  object(&f, "<</Title(Not the catalog)>>");
+  finish(&f, "/Root 0 0 R/Info 5 0 R");
+  /* Lose the xref table too: only then does the loader look for a catalog. */
+  uint8_t *__bidi_indexable d = npdf_mut_bytes_view(f.b.data, f.b.size);
+  for (size_t i = f.b.size - 1; i > 0 && d[i] != 'f'; --i)
+    if (d[i] >= '0' && d[i] <= '9') d[i] = '1';
+  uint64_t before = page_hash(f.b.data, f.b.size);
+  shrink_bytes(f.b.data, f.b.size, NULL, &r);
+  CHECK(before && r.ok && page_hash(r.data, r.size) == before);
+  release(&r);
+  release_file(&f);
+}
+
 __unsafe static void check_edges(void) {
   check_refused("<</Type/Sig/ByteRange[0 1 2 3]>>", "/Root 1 0 R", "the file is signed");
   check_refused("<</Open", "/Root 1 0 R", "an object cannot be read");
@@ -793,6 +814,7 @@ int main(void) {
   check_empty();
   check_images();
   check_edges();
+  check_wrong_root();
   if (failures) fprintf(stderr, "%d failure(s)\n", failures);
   return failures ? 1 : 0;
 }

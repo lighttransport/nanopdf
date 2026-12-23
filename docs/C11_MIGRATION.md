@@ -79,7 +79,7 @@ The highest-risk, highest-value phase.
 
 **Status: implemented** in `npdf/internal/npdf-{object,parser,imap,xref→document}` plus the
 standard security handler (`npdf-security.c`, RC4/AES-128/AES-256 R5+R6, streams and
-strings, user and owner passwords; incremental updates of encrypted files are refused).
+strings, user and owner passwords; incremental updates are encrypted like the file).
 `nanopdf-c` builds as a pure-C11 library (no C++ linkage; AES/SHA from `ncrypto`). The
 `nanopdf_differential` test loads every `data/*.pdf` with both cores and asserts equal page
 counts + first-page dimensions; 13/16 corpus PDFs compare exactly, the rest are encrypted
@@ -408,6 +408,12 @@ CMYK. Not ported: PDF/A-4, output intents other than sRGB. Test
 `nanopdf_c11_pdfa`, fuzzers `fuzz_pdfa` and `fuzz_xmp`.
 `npdf_pdfa_check_password` looks into files that need a password. They cannot pass, as
 PDF/A forbids encryption; without the password that is all the report says (`locked`).
+
+**Editing encrypted files (done):** `npdf_writer_load_existing_password` opens them for
+new pages, form values, annotations, metadata and signatures. The writer encrypts the
+whole update in one pass before it writes the xref table; only the signature itself stays
+readable, as the format demands. Checking the permissions is up to the caller. Test
+`nanopdf_c11_encrypted_edit`.
 
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal

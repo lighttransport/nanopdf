@@ -900,7 +900,7 @@ static int object_cipher(const npdf_security *sec, uint32_t obj_num, uint16_t ge
 int npdf_security_decrypt_stream(const npdf_security *sec,
                                  const uint8_t *__counted_by(size) data,
                                  size_t size, uint32_t obj_num, uint16_t gen,
-                                 const char *__null_terminated crypt_filter_name,
+                                 const char *__null_terminated _Noescape crypt_filter_name,
                                  uint8_t *_Owned _Nullable *out,
                                  size_t *out_size) {
   { uint8_t *_Owned _Nullable _prev = _Take(*out); free(_prev); }
@@ -971,7 +971,7 @@ int npdf_security_decrypt_stream(const npdf_security *sec,
 
 int npdf_security_encrypt(const npdf_security *sec, const uint8_t *__counted_by(size) data,
                           size_t size, uint32_t obj_num, uint16_t gen,
-                          const char *__null_terminated crypt_filter_name, uint64_t serial,
+                          const char *__null_terminated _Noescape crypt_filter_name, uint64_t serial,
                           uint8_t *_Owned _Nullable *out, size_t *out_size) {
   { uint8_t *_Owned _Nullable _prev = _Take(*out); free(_prev); }
   *out_size = 0;

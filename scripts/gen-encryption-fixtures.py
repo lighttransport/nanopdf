@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate tests/fixtures/encryption/*.pdf: one page, encrypted by qpdf with
 every scheme of the standard security handler and an empty user password
-(owner-r*.pdf: only the owner password is empty). Test-only, fixed IVs."""
+(owner-r*.pdf: only the owner password is empty). form-*.pdf is the form of
+tests/fixtures/forms/fields.pdf, for editing. Test-only, fixed IVs."""
 import os
 import subprocess
 import sys
@@ -67,3 +68,10 @@ for name, enc in CASES.items():
         subprocess.run(["qpdf", "--allow-weak-crypto", "--password-mode=bytes", "--static-id", "--static-aes-iv",
                         "--object-streams=" + objstm[1], "--encrypt", *enc, plain,
                         os.path.join(out, name + objstm[0] + ".pdf")], check=True)
+
+form = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/forms/fields.pdf")
+for name, enc, objstm in (("rc4-40-r2", ["40"], "disable"), ("rc4-128-r3", ["128", "--use-aes=n"], "disable"),
+                          ("aes-128-r4", ["128", "--use-aes=y", "--cleartext-metadata"], "generate"),
+                          ("aes-256-r6", ["256"], "generate")):
+    subprocess.run(["qpdf", "--allow-weak-crypto", "--static-id", "--static-aes-iv", "--object-streams=" + objstm,
+                    "--encrypt", "usr", "own", *enc, "--", form, os.path.join(out, "form-" + name + ".pdf")], check=True)

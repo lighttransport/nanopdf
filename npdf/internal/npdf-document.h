@@ -64,6 +64,12 @@ int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf
 int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t size,
                                 const char *__null_terminated password,
                                 npdf_document_out *out);
+/* Open another revision of a file whose encryption state is already `known`: the
+ * password is not checked again, which is slow by design. */
+typedef struct npdf_security npdf_security;
+int npdf_document_open_secured(const uint8_t *__counted_by(size) data, size_t size,
+                               const char *__null_terminated password,
+                               const npdf_security *_Nullable known, npdf_document_out *out);
 /* Leave annotations out of rendering and export (npdf_annotation_kinds, 0 for
  * none). Those that are hidden in the file never show. */
 typedef enum {
@@ -155,7 +161,7 @@ typedef struct {
   uint32_t page_index;
 } npdf_named_destination;
 
-void npdf_named_destination_destroy(npdf_named_destination *d);
+void npdf_named_destination_destroy(npdf_named_destination *_Empties d);
 
 uint32_t npdf_document_named_destination_count(npdf_document *doc);
 int npdf_document_get_named_destination(npdf_document *doc, uint32_t index,
@@ -179,7 +185,7 @@ typedef struct {
   uint32_t page_index; /* first page this label applies to */
 } npdf_page_label;
 
-void npdf_page_label_destroy(npdf_page_label *label);
+void npdf_page_label_destroy(npdf_page_label *_Empties label);
 
 uint32_t npdf_document_page_label_count(npdf_document *doc);
 int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
@@ -236,7 +242,7 @@ typedef struct {
   char *_Nullable _Owned __null_terminated uri; /* owned, NUL-terminated */
 } npdf_annotation;
 
-void npdf_annotation_destroy(npdf_annotation *a);
+void npdf_annotation_destroy(npdf_annotation *_Empties a);
 
 /* Number of /Annots entries on the page (0 when none). */
 uint32_t npdf_page_annotation_count(npdf_document *doc,

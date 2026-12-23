@@ -204,7 +204,12 @@ static int set_null(npdf_value *dict, const char *__null_terminated _Noescape ke
 
 /* Everything reachable, breadth first. */
 __unsafe static int collect(shrink *s, uint64_t root, uint64_t info) {
-  if (!add_object(s, root) || (info && !add_object(s, info))) return 0;
+  if (!add_object(s, root)) return 0;
+  if (s->count == 0) { /* everything else hangs on it */
+    s->error = "an object cannot be read";
+    return 0;
+  }
+  if (info && !add_object(s, info)) return 0;
   for (size_t i = 0; i < s->count; ++i) {
     npdf_value v; /* the array may move meanwhile */
     npdf_value_init(&v);
@@ -1697,8 +1702,10 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
   /* The generations are nearly always 0; the trailer has the exact ones. */
   const npdf_value *trailer = npdf_document_trailer(s->doc);
   const npdf_value *ref = trailer ? npdf_value_dict_get_const(trailer, "Root") : NULL;
-  uint64_t root_key =
-      ref && ref->kind == NPDF_VALUE_REFERENCE ? key_of(ref) : (uint64_t)root << 32;
+  /* In a damaged file the loader may have found another catalog than that. */
+  uint64_t root_key = ref && ref->kind == NPDF_VALUE_REFERENCE && ref->ref.object_number == root
+                          ? key_of(ref)
+                          : (uint64_t)root << 32;
   ref = trailer ? npdf_value_dict_get_const(trailer, "Info") : NULL;
   uint64_t info_key = ref && ref->kind == NPDF_VALUE_REFERENCE ? key_of(ref) : 0;
   if (!collect(s, root_key, info_key)) return 0;

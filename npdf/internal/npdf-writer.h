@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-document.h"
 #include "npdf-safec.h"
 
 #ifdef __cplusplus
@@ -85,6 +86,12 @@ uint32_t npdf_writer_font_object(npdf_writer *w, int font);
 int npdf_writer_load_existing(npdf_writer *w, const uint8_t *__counted_by(size) data,
                               size_t size);
 
+/* The same for an encrypted PDF, with the user's or the owner's password (UTF-8), or
+ * "" if it opens without. Updates are encrypted as the file is. Whether
+ * npdf_document_permissions() allows them is for the caller to check. */
+int npdf_writer_load_existing_password(npdf_writer *w, const uint8_t *__counted_by(size) data,
+                                       size_t size, const char *__null_terminated password);
+
 /* Append a revision to the loaded PDF: the current set of added pages is
  * appended (via a new xref section + trailer carrying /Prev and /ID) after
  * the original bytes. Caller frees *out_data. Returns 1 on success. */
@@ -105,6 +112,9 @@ int npdf_writer_replace_object(npdf_writer *w, uint32_t num, uint16_t gen,
  * pending update (a fresh copy; caller frees). Readers use it so a second
  * change to an object starts from the pending version. Returns 1 on success. */
 int npdf_writer_current_bytes(npdf_writer *w, uint8_t *_Owned _Nullable *out, size_t *out_size);
+/* Open bytes from npdf_writer_current_bytes(), encrypted or not. */
+int npdf_writer_open_revision(npdf_writer *w, const uint8_t *__counted_by(size) data, size_t size,
+                              npdf_document_out *out);
 /* The loaded document bytes (borrowed; valid while `w` lives), or NULL. */
 const uint8_t *_Nullable __counted_by_or_null(*size) npdf_writer_existing_data(npdf_writer *w,
                                                                       size_t *size);

@@ -493,7 +493,7 @@ int npdf_writer_prepare_signature_ex(npdf_writer *w, const npdf_signature_option
   int ok = npdf_writer_current_bytes(w, &bytes, &size);
   if (!bytes) return 0;
   npdf_document_out opened = {0};
-  if (ok) ok = npdf_document_open(npdf_bytes_view(bytes, size), size, &opened);
+  if (ok) ok = npdf_writer_open_revision(w, npdf_bytes_view(bytes, size), size, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (doc) {
     if (ok) ok = sign_prepare_doc(w, doc, options);

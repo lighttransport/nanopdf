@@ -223,6 +223,13 @@ else()
     add_test(NAME nanopdf_c11_form_data COMMAND nanopdf_c11_form_data)
     set_tests_properties(nanopdf_c11_form_data PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+    add_executable(nanopdf_c11_encrypted_edit tests/c/test_nanopdf_encrypted_edit.c)
+    target_link_libraries(nanopdf_c11_encrypted_edit PRIVATE npdf-sign-test-helper nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_encrypted_edit PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests/c)
+    add_test(NAME nanopdf_c11_encrypted_edit COMMAND nanopdf_c11_encrypted_edit)
+    set_tests_properties(nanopdf_c11_encrypted_edit PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
     add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
     target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
     target_include_directories(nanopdf_c11_image PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)

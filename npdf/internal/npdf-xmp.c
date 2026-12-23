@@ -413,7 +413,7 @@ int npdf_writer_set_metadata(npdf_writer *w, const npdf_xmp *xmp) {
   }
   npdf_document_out opened = {0};
   int ok = 0;
-  if (bytes) ok = npdf_document_open(npdf_bytes_view(bytes, size), size, &opened);
+  if (bytes) ok = npdf_writer_open_revision(w, npdf_bytes_view(bytes, size), size, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (doc) {
     ok = ok && xmp_update(w, doc, xmp);

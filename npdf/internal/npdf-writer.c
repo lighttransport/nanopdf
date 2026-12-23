@@ -14,8 +14,12 @@
 #include "npdf-document.h"
 #include "npdf-flate.h"
 #include "npdf-font-subset.h"
+#include "npdf-forms.h"
+#include "npdf-imap.h"
 #include "npdf-ncrypto-legacy.h"
+#include "npdf-parser.h"
 #include "npdf-safemath.h"
+#include "npdf-security.h"
 #include "npdf-text-util.h"
 
 /* A character used with a Unicode font; its place in the list is its code. */
@@ -91,6 +95,10 @@ struct npdf_writer {
   uint8_t doc_id2[16];
   size_t doc_id1_len;
   size_t doc_id2_len;
+  /* The loaded file is encrypted, and so will the update be. */
+  int encrypted;
+  npdf_security security;
+  npdf_value encrypt; /* the trailer's entry */
 };
 
 __unsafe static uint8_t *__bidi_indexable npdf_w_data(npdf_writer *w) {
@@ -142,6 +150,7 @@ __unsafe void npdf_writer_destroy(npdf_writer *_Owned w) {
   free(w->existing_kids_gen);
   for (size_t i = 0; i < w->object_count; ++i) free(npdf_w_objects(w)[i].body);
   free(w->objects);
+  npdf_value_destroy(&w->encrypt);
   free(w);
 }
 
@@ -703,6 +712,9 @@ int npdf_writer_set_pdfa(npdf_writer *w, int part, char conformance) {
 }
 
 __unsafe static void w_buffer_free(npdf_buffer *b) { free(b->data); }
+static const uint8_t *__bidi_indexable w_buffer_view(const npdf_buffer *b) {
+  __unsafe { return npdf_bytes_view(b->data, b->size); }
+}
 
 /* The XMP metadata as object `num` and the sRGB profile as the next. */
 static int w_pdfa_objects(npdf_writer *w, size_t num, size_t *metadata, size_t *profile) {
@@ -977,9 +989,22 @@ static size_t w_parse_hex(const char *__null_terminated s,
   return n;
 }
 
-__unsafe int npdf_writer_load_existing(npdf_writer *w,
-                              const uint8_t *__counted_by(size) data,
+int npdf_writer_load_existing(npdf_writer *w, const uint8_t *__counted_by(size) data,
                               size_t size) {
+  return npdf_writer_load_existing_password(w, data, size, "");
+}
+
+int npdf_writer_open_revision(npdf_writer *w, const uint8_t *__counted_by(size) data, size_t size,
+                              npdf_document_out *out) {
+  if (!w->encrypted) return npdf_document_open(data, size, out);
+  npdf_security known = w->security;
+  return npdf_document_open_secured(data, size, "", &known, out);
+}
+
+__unsafe int npdf_writer_load_existing_password(npdf_writer *w,
+                                                const uint8_t *__counted_by(size) data,
+                                                size_t size,
+                                                const char *__null_terminated password) {
   if (!w || !data || size < 20 || w->has_existing || w->page_count > 0) {
     return 0;
   }
@@ -989,11 +1014,9 @@ __unsafe int npdf_writer_load_existing(npdf_writer *w,
 
   npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
-  if (!npdf_document_open(data, size, &_doc_out)) return 0;
+  if (!npdf_document_open_password(data, size, password, &_doc_out)) return 0;
   doc = _doc_out.doc;
-  /* Appended objects would have to be encrypted, which is not implemented;
-   * plain ones would read back as garbage. */
-  if (npdf_document_has_encryption(doc)) {
+  if (npdf_document_is_encrypted(doc)) { /* and not with this password */
     npdf_document_close(doc);
     return 0;
   }
@@ -1102,6 +1125,12 @@ __unsafe int npdf_writer_load_existing(npdf_writer *w,
     npdf_value_destroy(&pages_node);
     npdf_value_destroy(&pages_ref);
   }
+  if (ok && npdf_document_has_encryption(doc)) {
+    const npdf_value *encrypt = npdf_value_dict_get_const(&trailer, "Encrypt");
+    ok = encrypt && npdf_value_copy(&w->encrypt, encrypt);
+    w->security = *npdf_document_security(doc);
+    w->encrypted = ok;
+  }
   npdf_value_destroy(&trailer);
   npdf_document_close(doc);
   if (!ok) return 0;
@@ -1150,6 +1179,166 @@ __unsafe static void w_write_hex_id(npdf_writer *w,
     w_bytes(w, b, 2);
   }
   w_bytes(w, ">", 1);
+}
+
+/* The entries of a dictionary without those that sign_patch() and the signature
+ * itself need as they are. */
+static int w_signature_rest(const npdf_value *dict, npdf_value *rest) {
+  npdf_value_set_dict(rest);
+  size_t n = npdf_value_dict_length(dict);
+  const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(dict);
+  for (size_t i = 0; i < n && e; ++i) {
+    const char *_Nullable __null_terminated key = NULL;
+    __unsafe { key = e[i].key; }
+    if (!key || strcmp(key, "ByteRange") == 0 || strcmp(key, "Contents") == 0) continue;
+    npdf_value copy;
+    npdf_value_init(&copy);
+    int ok = npdf_value_copy(&copy, &e[i].value) && npdf_value_dict_set(rest, key, &copy);
+    npdf_value_destroy(&copy);
+    if (!ok) return 0;
+  }
+  return 1;
+}
+
+/* Where "/ByteRange [...] /Contents <...>" is in an object, both parts being the
+ * room for a signature. Returns its length, or 0. */
+static size_t w_signature_room(const uint8_t *__counted_by(size) d, size_t size, size_t *at) {
+  static const char kRange[] = "/ByteRange [", kContents[] = "] /Contents <";
+  size_t i = 0;
+  while (i + sizeof(kRange) <= size && npdf_memcmp_bytes(d + i, kRange, sizeof(kRange) - 1) != 0)
+    ++i;
+  if (i + sizeof(kRange) > size) return 0;
+  size_t k = i + sizeof(kRange) - 1;
+  while (k < size && ((d[k] >= '0' && d[k] <= '9') || d[k] == ' ')) ++k;
+  if (size - k < sizeof(kContents) ||
+      npdf_memcmp_bytes(d + k, kContents, sizeof(kContents) - 1) != 0)
+    return 0;
+  k += sizeof(kContents) - 1;
+  while (k < size && d[k] != '>') ++k;
+  if (k == size) return 0;
+  *at = i;
+  return k + 1 - i;
+}
+
+static int w_put_stream(npdf_buffer *b, npdf_value *dict, const uint8_t *__counted_by(size) data,
+                        size_t size) {
+  npdf_value length;
+  npdf_value_init(&length);
+  npdf_value_set_integer(&length, (int64_t)size);
+  int ok = npdf_value_dict_set(dict, "Length", &length) && npdf_value_serialize(dict, b);
+  npdf_value_destroy(&length);
+  npdf_buffer_puts(b, "\nstream\n");
+  npdf_buffer_append(b, data, size);
+  npdf_buffer_puts(b, "\nendstream");
+  return ok;
+}
+
+/* One object's value, encrypted. `raw` is how it was written. */
+static int w_encrypt_value(const npdf_security *sec, npdf_buffer *b, npdf_value *v, uint32_t num,
+                           uint16_t gen, const uint8_t *__counted_by(raw_size) raw,
+                           size_t raw_size) {
+  if (v->kind == NPDF_VALUE_STREAM) {
+    npdf_value dict;
+    npdf_value_init(&dict);
+    const npdf_value *original = npdf_value_stream_dict_const(v);
+    int ok = original && npdf_value_copy(&dict, original);
+    char filter[32];
+    int secret = ok && npdf_security_stream_filter(sec, &dict, filter);
+    ok = ok && npdf_security_encrypt_strings(sec, &dict, num, gen);
+    size_t n = npdf_value_stream_size(v), size = 0;
+    const uint8_t *__bidi_indexable data = npdf_bytes_view(npdf_value_stream_data(v), n);
+    if (secret) {
+      uint8_t *__single _Owned _Nullable out = NULL;
+      ok = ok && npdf_security_encrypt(sec, data, n, num, gen, filter, 0, &out, &size);
+      if (out) {
+        ok = ok && w_put_stream(b, &dict, npdf_bytes_view(out, size), size);
+      } else {
+        ok = 0;
+      }
+      free(_Take(out));
+    } else {
+      ok = ok && w_put_stream(b, &dict, data, n);
+    }
+    npdf_value_destroy(&dict);
+    return ok;
+  }
+  size_t at = 0, room = 0;
+  if (v->kind == NPDF_VALUE_DICT && npdf_value_dict_get_const(v, "ByteRange"))
+    room = w_signature_room(raw, raw_size, &at);
+  if (!room) return npdf_security_encrypt_strings(sec, v, num, gen) && npdf_value_serialize(v, b);
+  npdf_value rest;
+  npdf_value_init(&rest);
+  npdf_buffer text = {0};
+  int ok = w_signature_rest(v, &rest) && npdf_security_encrypt_strings(sec, &rest, num, gen) &&
+           npdf_value_serialize(&rest, &text) && text.size >= 4;
+  if (ok) {
+    const uint8_t *__bidi_indexable t = w_buffer_view(&text);
+    npdf_buffer_puts(b, "<<");
+    npdf_buffer_append(b, raw + at, room);
+    npdf_buffer_puts(b, " ");
+    npdf_buffer_append(b, t + 2, text.size - 2);
+  }
+  w_buffer_free(&text);
+  npdf_value_destroy(&rest);
+  return ok;
+}
+
+/* Encrypt the objects written so far, which all lie one after the other. `moved`
+ * gets the new place of each by its old one. */
+static int w_encrypt_update(npdf_writer *w, npdf_imap *moved) {
+  npdf_buffer b = {0};
+  size_t size = w->size;
+  const npdf_security sec = w->security;
+  const uint8_t *__bidi_indexable d = npdf_bytes_view(w->data, size);
+  uint32_t skip = w->encrypt.kind == NPDF_VALUE_REFERENCE ? w->encrypt.ref.object_number : 0;
+  npdf_parser p;
+  npdf_parser_init(&p, d, size);
+  int ok = 1;
+  while (ok && p.pos < size) {
+    size_t start = p.pos;
+    uint32_t num = 0, gen = 0;
+    ok = npdf_parser_read_uint32_ws(&p, &num) && npdf_parser_read_uint32_ws(&p, &gen) &&
+         gen <= UINT16_MAX && npdf_parser_skip_whitespace(&p) &&
+         npdf_parser_consume_keyword(&p, "obj") && npdf_parser_skip_whitespace(&p);
+    if (!ok) break;
+    size_t body = p.pos;
+    npdf_value v;
+    npdf_value_init(&v);
+    ok = npdf_parse_object(&p, &v);
+    size_t end = p.pos;
+    ok = ok && npdf_parser_skip_whitespace(&p) && npdf_parser_consume_keyword(&p, "endobj") &&
+         npdf_imap_set(moved, start, b.size, 0);
+    if (ok) {
+      char head[40];
+      snprintf(head, sizeof(head), "%u %u obj\n", num, gen);
+      npdf_buffer_puts(&b, head);
+      if (num == skip)
+        npdf_buffer_append(&b, d + body, end - body);
+      else
+        ok = w_encrypt_value(&sec, &b, &v, num, (uint16_t)gen, d + body, end - body);
+      npdf_buffer_puts(&b, "\nendobj\n");
+    }
+    npdf_value_destroy(&v);
+    while (p.pos < size && (d[p.pos] == '\n' || d[p.pos] == '\0')) ++p.pos;
+  }
+  ok = ok && !b.failed;
+  if (ok) {
+    w->size = 0;
+    ok = w_bytes(w, w_buffer_view(&b), b.size);
+  }
+  w_buffer_free(&b);
+  return ok;
+}
+
+/* New places for `n` objects that w_encrypt_update moved. */
+static int w_move_offsets(const npdf_imap *moved, size_t base, size_t *__counted_by(n) offsets,
+                          size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    const npdf_imap_entry *e = npdf_imap_get(moved, offsets[i] - base);
+    if (!e) return 0;
+    offsets[i] = base + (size_t)e->v0;
+  }
+  return 1;
 }
 
 __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Nullable *out_data,
@@ -1294,6 +1483,28 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
     w_printf(w, "] /Count %zu >>\nendobj\n", total_kids);
   }
 
+  if (w->encrypted) {
+    npdf_imap moved;
+    npdf_imap_init(&moved);
+    int ok = w_encrypt_update(w, &moved) &&
+             w_move_offsets(&moved, base, NPDF_VIEW(size_t *, offsets, new_total), new_total) &&
+             w_move_offsets(&moved, base, NPDF_VIEW(size_t *, obj_offsets, w->object_count),
+                            w->object_count) &&
+             (P == 0 || w_move_offsets(&moved, base, &pages_offset, 1));
+    for (size_t i = 0; ok && i < F; ++i) {
+      npdf_writer_font *f = &npdf_w_fonts(w)[i];
+      if (f->reserved) ok = w_move_offsets(&moved, base, f->offsets, w_font_object_count(f));
+    }
+    npdf_imap_destroy(&moved);
+    if (!ok) {
+      free(new_objs);
+      free(offsets);
+      free(page_objs);
+      free(obj_offsets);
+      return 0;
+    }
+  }
+
   /* Build the update body: xref subsections for the redefined Pages object,
    * each object-API object, and the brand-new page/font objects, then a
    * trailer carrying /Prev + /ID. */
@@ -1325,9 +1536,26 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
            w->existing_root_obj, w->existing_root_gen);
   if (w->existing_info_obj)
     w_printf(w, " /Info %u %u R", w->existing_info_obj, w->existing_info_gen);
-  if (w->doc_id1_len > 0 || w->doc_id2_len > 0) {
+  if (w->encrypted) {
+    npdf_buffer entry = {0};
+    int ok = npdf_value_serialize(&w->encrypt, &entry) && !entry.failed &&
+             w_bytes(w, " /Encrypt ", 10) &&
+             w_bytes(w, w_buffer_view(&entry), entry.size);
+    w_buffer_free(&entry);
+    if (!ok) {
+      free(new_objs);
+      free(offsets);
+      free(page_objs);
+      free(obj_offsets);
+      return 0;
+    }
+  }
+  if (w->encrypted || w->doc_id1_len > 0 || w->doc_id2_len > 0) {
     w_bytes(w, " /ID [", 6);
-    w_write_hex_id(w, w->doc_id1, w->doc_id1_len ? w->doc_id1_len : 16);
+    if (w->encrypted) /* exactly as it was, since the key may depend on it */
+      w_write_hex_id(w, w->security.file_id, w->security.file_id_len);
+    else
+      w_write_hex_id(w, w->doc_id1, w->doc_id1_len ? w->doc_id1_len : 16);
     w_bytes(w, " ", 1);
     w_write_hex_id(w, w->doc_id2, w->doc_id2_len ? w->doc_id2_len : 16);
     w_bytes(w, "]", 1);
