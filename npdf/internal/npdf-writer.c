@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * npdf-writer — Pure C11 minimal PDF writer
  */
+#include "npdf-shrink.h"
 #include "npdf-writer.h"
 #include "npdf-icc.h"
 #include "npdf-xmp.h"
@@ -79,6 +80,7 @@ struct npdf_writer {
   uint8_t *_Nullable _Owned _Unchecked existing_pdf; /* copy of the original document */
   size_t existing_size;
   int has_existing;
+  int rewritten; /* the base is a sound copy of a damaged file */
   size_t prev_xref_offset; /* original startxref */
   uint32_t existing_root_obj;
   uint16_t existing_root_gen;
@@ -1001,6 +1003,27 @@ int npdf_writer_open_revision(npdf_writer *w, const uint8_t *__counted_by(size) 
   return npdf_document_open_secured(data, size, "", &known, out);
 }
 
+/* Load a file whose index had to be made anew: an update would point readers to the old
+ * one, so take a sound copy as the base. Refuses signed files, like npdf_shrink. */
+static int w_load_rewritten(npdf_writer *w, const uint8_t *__counted_by(size) data, size_t size,
+                            const char *__null_terminated password) {
+  npdf_shrink_options options = {0};
+  options.keep_streams = options.keep_fonts = 1;
+  uint8_t *__single _Owned _Nullable sound = NULL;
+  size_t sound_size = 0;
+  int ok = npdf_shrink_password(data, size, password, &options, &sound, &sound_size, NULL);
+  w->rewritten = ok; /* before loading, so that this happens once */
+  if (!sound) return 0;
+  if (ok)
+    ok = npdf_writer_load_existing_password(w, npdf_bytes_view(sound, sound_size), sound_size,
+                                            password);
+  free(sound);
+  w->rewritten = ok;
+  return ok;
+}
+
+int npdf_writer_is_rewritten(const npdf_writer *w) { return w && w->has_existing && w->rewritten; }
+
 __unsafe int npdf_writer_load_existing_password(npdf_writer *w,
                                                 const uint8_t *__counted_by(size) data,
                                                 size_t size,
@@ -1008,19 +1031,20 @@ __unsafe int npdf_writer_load_existing_password(npdf_writer *w,
   if (!w || !data || size < 20 || w->has_existing || w->page_count > 0) {
     return 0;
   }
-  if (npdf_memcmp_bytes(data, "%PDF-", 5) != 0) return 0;
-  size_t xref_off = 0;
-  if (!w_find_startxref(data, size, &xref_off)) return 0;
 
   npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
   if (!npdf_document_open_password(data, size, password, &_doc_out)) return 0;
   doc = _doc_out.doc;
-  /* Encrypted, and not with this password; or damaged, so that an update would point
-   * readers to an index of no use. */
-  if (npdf_document_is_encrypted(doc) || npdf_document_is_repaired(doc) == 2) {
+  if (npdf_document_is_encrypted(doc)) { /* and not with this password */
     npdf_document_close(doc);
     return 0;
+  }
+  size_t xref_off = 0;
+  if (npdf_document_is_repaired(doc) == 2 || npdf_memcmp_bytes(data, "%PDF-", 5) != 0 ||
+      !w_find_startxref(data, size, &xref_off)) {
+    npdf_document_close(doc);
+    return !w->rewritten && w_load_rewritten(w, data, size, password);
   }
 
   npdf_value trailer;

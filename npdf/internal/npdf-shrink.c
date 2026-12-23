@@ -1719,7 +1719,7 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
   if (pdfa1) classic = 1;
   npdf_xmp_destroy(&xmp);
 
-  if (!merge(s, &report->merged)) return 0;
+  if (!opt->keep_streams && !merge(s, &report->merged)) return 0;
   if (opt->image_dpi > 0) scan_pages(s);
   /* before streams are packed, which changes their dictionaries */
   if (!opt->keep_fonts && !trim_fonts(s, pdfa1, &report->fonts_reduced)) return 0;
@@ -1743,7 +1743,7 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
         has_name(npdf_value_dict_get_const(d, "Subtype"), "Image") &&
         !shrink_image(s, &o[i], opt, &report->images_reduced))
       return 0;
-    if (!o[i].packed.data && !pack_stream(s, &o[i])) return 0;
+    if (!opt->keep_streams && !o[i].packed.data && !pack_stream(s, &o[i])) return 0;
     if (o[i].packed.data) ++report->streams_packed;
   }
 
@@ -1780,6 +1780,7 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
   npdf_shrink_report local = {0};
   npdf_shrink_options opt = {0};
   if (options) opt = *options;
+  if (opt.keep_streams) opt.image_dpi = 0;
   if (opt.jpeg_quality <= 0) opt.jpeg_quality = 80;
   *out = NULL;
   *out_size = 0;

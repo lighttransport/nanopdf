@@ -82,7 +82,12 @@ uint32_t npdf_writer_font_object(npdf_writer *w, int font);
 
 /* Load an existing PDF (bytes are copied) so subsequent writes can append an
  * incremental update instead of rewriting the whole file. The writer must be
- * otherwise empty (no pages added yet). Returns 1 on success. */
+ * otherwise empty (no pages added yet). Returns 1 on success.
+ *
+ * A damaged file whose index had to be made anew is rewritten first, as an update could
+ * not refer to that; npdf_writer_is_rewritten() tells. Its objects have other numbers
+ * then: take those for npdf_writer_replace_object() from npdf_writer_existing_data().
+ * What cannot be read is left out. Damaged files that are signed are refused. */
 int npdf_writer_load_existing(npdf_writer *w, const uint8_t *__counted_by(size) data,
                               size_t size);
 
@@ -91,6 +96,8 @@ int npdf_writer_load_existing(npdf_writer *w, const uint8_t *__counted_by(size) 
  * npdf_document_permissions() allows them is for the caller to check. */
 int npdf_writer_load_existing_password(npdf_writer *w, const uint8_t *__counted_by(size) data,
                                        size_t size, const char *__null_terminated password);
+
+int npdf_writer_is_rewritten(const npdf_writer *w);
 
 /* Append a revision to the loaded PDF: the current set of added pages is
  * appended (via a new xref section + trailer carrying /Prev and /ID) after

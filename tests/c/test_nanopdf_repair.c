@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-annot-write.h"
 #include "npdf-document.h"
+#include "npdf-forms.h"
 #include "npdf-safec.h"
 #include "npdf-shrink.h"
 #include "npdf-writer.h"
@@ -203,6 +205,70 @@ static void check_shrink(void) {
   free(out);
 }
 
+static int has_value(const uint8_t *__counted_by(size) data, size_t size,
+                     const char *__null_terminated password, const char *__null_terminated value) {
+  npdf_document_out opened = {0};
+  int found = 0;
+  npdf_document_open_password(data, size, password, &opened);
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  if (!doc) return 0;
+  const uint32_t n = npdf_document_form_field_count(doc);
+  for (uint32_t i = 0; i < n; ++i) {
+    npdf_form_field_info info;
+    if (npdf_document_get_form_field(doc, i, &info) &&
+        !strcmp(info.value, value))
+      found = 1;
+  }
+  npdf_document_close(doc);
+  return found;
+}
+
+/* An update would refer to the lost index, so the writer starts from a sound copy. */
+static void check_edit(const uint8_t *__counted_by(size) data, size_t size,
+                       const char *__null_terminated password, int width, int rewritten) {
+  static const double rect[4] = {10, 10, 30, 30};
+  npdf_writer *w = npdf_writer_create();
+  CHECK(w != NULL);
+  if (!w) return;
+  CHECK(!npdf_writer_is_rewritten(w));
+  CHECK(npdf_writer_load_existing_password(w, data, size, password));
+  CHECK(npdf_writer_is_rewritten(w) == rewritten);
+  CHECK(npdf_writer_add_annotation(w, 0, "Text", rect, NULL, "a note") != 0);
+  CHECK(npdf_writer_set_field_value(w, "name", "Filled in"));
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t out_size = 0;
+  CHECK(npdf_writer_write_incremental(w, &out, &out_size));
+  npdf_writer_destroy(w);
+  int repaired = 1;
+  if (out) {
+    CHECK(width_of(npdf_bytes_view(out, out_size), out_size, password, &repaired) == width);
+    CHECK(!repaired);
+    CHECK(has_value(npdf_bytes_view(out, out_size), out_size, password, "Filled in"));
+    /* and once more, now as an ordinary update */
+    npdf_writer *again = npdf_writer_create();
+    if (again) {
+      CHECK(npdf_writer_load_existing_password(again, npdf_bytes_view(out, out_size), out_size, password));
+      CHECK(!npdf_writer_is_rewritten(again));
+      npdf_writer_destroy(again);
+    }
+  }
+  free(out);
+}
+
+/* What a signature covers would change, so damaged signed files are left alone. */
+static void check_signed(void) {
+  const char *__null_terminated text =
+      HEAD CATALOG LEAF(5, 3, 1) "6 0 obj\n<</Type/Page/Parent 3 0 R/V 7 0 R/MediaBox[0 0 2 9]>>\nendobj\n"
+      "7 0 obj\n<</Type/Sig/ByteRange[0 1 2 3]/Contents<00>>>\nendobj\n";
+  const size_t n = strlen(text);
+  npdf_writer *w = npdf_writer_create();
+  CHECK(w != NULL);
+  if (!w) return;
+  CHECK(!npdf_writer_load_existing(w, npdf_bytes_view(__null_terminated_to_indexable(text), n), n));
+  CHECK(!npdf_writer_is_rewritten(w));
+  npdf_writer_destroy(w);
+}
+
 static void check_file(const char *__null_terminated path, const char *__null_terminated password) {
   enum { ROOM = 1 << 20 };
   FILE *f = fopen(path, "rb");
@@ -223,12 +289,8 @@ static void check_file(const char *__null_terminated path, const char *__null_te
   CHECK(end > 9);
   CHECK(width_of(data, end, password, &repaired) == width && repaired == 2);
 
-  /* An update would refer to the lost index, so there is none; shrinking makes a new one. */
-  npdf_writer *w = npdf_writer_create();
-  if (w) {
-    CHECK(!npdf_writer_load_existing_password(w, data, end, password));
-    npdf_writer_destroy(w);
-  }
+  check_edit(data, size, password, width, 0);
+  check_edit(data, end, password, width, 1);
   uint8_t *__single _Owned _Nullable out = NULL;
   size_t out_size = 0;
   npdf_shrink_report report = {0};
@@ -246,6 +308,7 @@ int main(void) {
   check_partly();
   check_cut();
   check_shrink();
+  check_signed();
   check_file("tests/fixtures/forms/fields.pdf", "");
   check_file("tests/fixtures/encryption/form-rc4-40-r2.pdf", "usr");
   check_file("tests/fixtures/encryption/form-aes-256-r6.pdf", "usr");
