@@ -436,7 +436,15 @@ there is shown. The lost nodes of the page tree, its root and the catalog are ma
 from what the pages say about their parents, under the original numbers where those are
 known, with the pages in the order of the file. Pages that an intact node no longer
 mentions were deleted and stay out. A stream without an end is read as far as it goes.
-Text whose font was in the lost part is not drawn.
+
+**Lost fonts (done):** if the object of a font is missing, `npdf-lost-font.[ch]` looks at
+all text its content stream shows with it. If that reads like ASCII (words of letters with
+a fair share of vowels) it is drawn with the substitute for Times, exported and extracted;
+otherwise (two-byte codes, symbols, codes made up for a subset, too little text) it is left
+out, and extraction reports the characters as unmapped. Of the other codes only quotes,
+dashes and bullets at 0x91 to 0x97 are used: ligatures and accents differ from font to
+font. On 2,750 intact files with the fonts hidden, 1,213,813 characters came out right, 85
+wrong, and 14% of what is ASCII was left out. Test `nanopdf_c11_lost_font`.
 
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal

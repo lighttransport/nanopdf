@@ -23,6 +23,7 @@
 #include "npdf-function.h"
 #include "npdf-annot-appearance.h"
 #include "npdf-layers.h"
+#include "npdf-lost-font.h"
 #include "npdf-stroke.h"
 #include "npdf-vector.h"
 #include "npdf-safemath.h"
@@ -750,6 +751,11 @@ typedef struct {
   int font_raw_codes;
   npdf_type1* _Owned _Nullable type1;   /* Type1 program (owned) */
   npdf_type3* _Owned _Nullable type3;   /* owned */
+  /* The content stream that runs, and what it shows with each font: looked at only if
+   * a font is missing. */
+  const uint8_t* _Nullable _Unchecked content;
+  size_t content_size;
+  npdf_lost_fonts* _Nullable _Unchecked lost_fonts;
   /* Inside a Type 3 glyph; 2 once it declared (d1) that it has no colors of
    * its own, so that color operators are ignored. */
   int in_type3;
@@ -1196,7 +1202,7 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
       for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++) {
         npdf_cached_font* f = &fcv[i];
         size_t bytes = font_bytes(f);
-        if (f->font_name[0] != '#' || bytes > context->budget - retained)
+        if ((f->font_name[0] != '#' && f->font_name[0] != '?') || bytes > context->budget - retained)
           npdf_cached_font_clear(f);
         else
           retained += bytes;
@@ -4701,7 +4707,8 @@ static void npdf_render_forget_direct_fonts(npdf_renderer* r) {
   npdf_cached_font *_Nullable __bidi_indexable fonts = npdf_cached_fonts(r);
   if (!fonts) return;
   for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++)
-    if (fonts[i].font_name[0] != '#') npdf_cached_font_clear(&fonts[i]);
+    if (fonts[i].font_name[0] != '#' && fonts[i].font_name[0] != '?')
+      npdf_cached_font_clear(&fonts[i]);
 }
 
 __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name,
@@ -5301,25 +5308,62 @@ static npdf_type3* _Owned _Nullable npdf_type3_load(
   return t;
 }
 
+/* Select a substitute for a font that is missing altogether, if the text shown with it
+ * can be told. That is up to each content stream, whatever others show: a page must not
+ * depend on the ones before. */
+__unsafe static void npdf_render_lost_font(npdf_renderer* r, const char* name) {
+  if (!r->lost_fonts && r->content) {
+    r->lost_fonts = (npdf_lost_fonts*)malloc(sizeof(*r->lost_fonts));
+    if (r->lost_fonts)
+      npdf_lost_fonts_scan(r->lost_fonts, npdf_bytes_view(r->content, r->content_size),
+                           r->content_size);
+  }
+  const char* key = "?"; /* one substitute serves all of them */
+  if (r->font_valid && strcmp(r->font_name, key) != 0) npdf_render_stash_current_font(r);
+  const int ascii = r->lost_fonts && npdf_lost_font_is_ascii(r->lost_fonts, name);
+  if (r->font_valid) {
+    if (!ascii) npdf_render_stash_current_font(r);
+    return;
+  }
+  npdf_render_text_clear_font(r);
+  if (!ascii || npdf_render_restore_cached_font(r, key)) return;
+  npdf_value font, base;
+  npdf_value_init(&font);
+  npdf_value_init(&base);
+  npdf_value_set_dict(&font);
+  r->semantic = (npdf_font*)calloc(1, sizeof(*r->semantic));
+  /* Times is narrow, so that its words hardly run into what comes next. */
+  if (r->semantic && npdf_value_set_name(&base, "Times-Roman") &&
+      npdf_value_dict_set(&font, "BaseFont", &base)) {
+    npdf_lost_font_prepare(r->semantic, 1);
+    npdf_render_load_fallback_font(r, &font, &font);
+  }
+  npdf_value_destroy(&base);
+  npdf_value_destroy(&font);
+  if (r->font_valid) snprintf(r->font_name, sizeof(r->font_name), "%s", key);
+}
+
 __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
                                      const npdf_value* resources,
                                      const char* name) {
-  if (!name || !name[0] || !resources || resources->kind != NPDF_VALUE_DICT)
+  if (!name || !name[0]) return;
+  if (!resources || resources->kind != NPDF_VALUE_DICT) {
+    npdf_render_lost_font(r, name);
     return;
+  }
   const npdf_value* font_dict_v = npdf_value_dict_get_const(resources, "Font");
   npdf_value fonts_owned;
   npdf_value_init(&fonts_owned);
   if (font_dict_v && font_dict_v->kind == NPDF_VALUE_REFERENCE) {
-    if (!npdf_resolve_copy(r->doc, font_dict_v, &fonts_owned)) return;
+    npdf_resolve_copy(r->doc, font_dict_v, &fonts_owned);
     font_dict_v = &fonts_owned;
   }
-  if (!font_dict_v || font_dict_v->kind != NPDF_VALUE_DICT) {
-    npdf_value_destroy(&fonts_owned);
-    return;
-  }
-  const npdf_value* font_ref = npdf_value_dict_get_const(font_dict_v, name);
+  const npdf_value* font_ref = font_dict_v && font_dict_v->kind == NPDF_VALUE_DICT
+                                   ? npdf_value_dict_get_const(font_dict_v, name)
+                                   : NULL;
   if (!font_ref) {
     npdf_value_destroy(&fonts_owned);
+    npdf_render_lost_font(r, name);
     return;
   }
   char cache_key[64];
@@ -5357,6 +5401,7 @@ __unsafe static void npdf_render_resolve_font(npdf_renderer* r,
   npdf_value_destroy(&fonts_owned);
   if (font_obj.kind != NPDF_VALUE_DICT) {
     npdf_value_destroy(&font_obj);
+    npdf_render_lost_font(r, name);
     return;
   }
   const npdf_value* kind = npdf_value_dict_get_const(&font_obj, "Subtype");
@@ -6221,6 +6266,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     double width = npdf_font_width(r->semantic, code) / 1000 * r->gs.font_size;
     if (!r->semantic->has_widths && !r->semantic->composite)
       width = cg->advance / upem * r->gs.font_size;
+    if (r->semantic->no_metrics && r->font_is_fallback && glyph)
+      width = cg->advance / upem * r->gs.font_size;
     if (r->vec && !unmapped && unicode && text_len)
       npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y, width);
     double advance = (width + r->gs.text_spacing +
@@ -6619,6 +6666,12 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
   double pen_x = 0, pen_y = 0;
   int in_text = 0;
   double tlm_x = 0, tlm_y = 0;
+  const uint8_t* outer = r->content;
+  const size_t outer_size = r->content_size;
+  npdf_lost_fonts* outer_lost = r->lost_fonts;
+  r->content = content;
+  r->content_size = content_size;
+  r->lost_fonts = NULL;
 
   for (;;) {
     npdf_content_token tok;
@@ -7096,6 +7149,10 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
     /* Number/operator/dictionary tokens do not own storage. Names, strings,
      * and arrays are released in their dedicated branches above. */
   }
+  free(r->lost_fonts);
+  r->lost_fonts = outer_lost;
+  r->content = outer;
+  r->content_size = outer_size;
   return 1;
 }
 
