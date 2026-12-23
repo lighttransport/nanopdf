@@ -1,5 +1,6 @@
 // Keeping signatures checkable after their certificates have expired: collect revocation
-// data, store it in the PDF and add a timestamp for the whole document. Browsers block many
+// data, store it in the PDF and add a timestamp for the whole document. The timestamp alone
+// shows when a PDF without signatures existed. Browsers block many
 // of the services involved, so everything can also be done with files.
 
 import { readWasmString, withWasmBytes } from './viewer-utils.js';
@@ -184,21 +185,24 @@ function makeDialog() {
         <button type="button" data-id="close">Close</button>
       </div>
       <div class="long-term-body">
-        <p>Certificates expire, and then nobody can tell any more whether a signature was good.
+        <p data-id="intro">Certificates expire, and then nobody can tell any more whether a signature was good.
           This saves a copy of the PDF with the proof inside. The signatures stay as they are.</p>
+        <p>Changes that you have not saved yet are not included.</p>
         <p data-id="warning" hidden></p>
-        <h3>1. Were the certificates revoked?</h3>
-        <p data-id="summary"></p>
-        <ul data-id="requests"></ul>
-        <div>
-          <button type="button" data-id="download">Download</button>
-          <button type="button" data-id="load">Load files…</button>
-          <input type="file" data-id="files" multiple hidden />
-        </div>
-        <h3>2. When was that?</h3>
+        <section data-id="revocation">
+          <h3>1. Were the certificates revoked?</h3>
+          <p data-id="summary"></p>
+          <ul data-id="requests"></ul>
+          <div>
+            <button type="button" data-id="download">Download</button>
+            <button type="button" data-id="load">Load files…</button>
+            <input type="file" data-id="files" multiple hidden />
+          </div>
+        </section>
+        <h3 data-id="when">2. When was that?</h3>
         <label><input type="checkbox" data-id="stamp" checked /> Add a timestamp from this service
           (it receives a checksum, not the document). The addresses named in its certificates
-          are then asked as in step 1:</label>
+          are then asked whether they were revoked:</label>
         <input type="text" data-id="url" value="https://freetsa.org/tsr" aria-label="Timestamp service" />
         <div data-id="manual" hidden>
           <p>To do this without the browser: save the request, send it with the command below,
@@ -227,11 +231,29 @@ function saveFile(bytes, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** `save(bytes, name)` receives the finished PDF. */
-export function openLongTermDialog({ Module, name, password, save: deliver }) {
+/** For a PDF without signatures, only the timestamp is left. */
+function withoutSignatures(el) {
+  const $ = (id) => el.querySelector(`[data-id="${id}"]`);
+  const title = 'Prove when this PDF existed';
+  el.setAttribute('aria-label', title);
+  el.querySelector('.organize-title').textContent = title;
+  $('intro').textContent = 'This saves a copy of the PDF with a timestamp. It proves that the '
+    + 'PDF existed at that time and shows later changes, but not who wrote it.';
+  $('revocation').hidden = true;
+  $('revocation').querySelector('h3').textContent = 'Were the certificates of the timestamp revoked?';
+  $('when').hidden = true;
+  $('stamp').hidden = true;
+}
+
+/**
+ * `signed` tells whether the PDF has signatures; `save(bytes, name)` receives the finished
+ * PDF.
+ */
+export function openLongTermDialog({ Module, name, password, signed, save: deliver }) {
   document.getElementById('long-term-dialog')?.remove();
   const before = document.activeElement;
   const el = makeDialog();
+  if (!signed) withoutSignatures(el);
   const $ = (id) => el.querySelector(`[data-id="${id}"]`);
   const failed = new Map();
   const closing = new AbortController();
@@ -307,6 +329,7 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
     $('stamp').disabled = true;
     $('url').disabled = true;
     $('by-file').hidden = true;
+    if (longTermRequests(Module).length) $('revocation').hidden = false;
     done(pdf);
   };
 
@@ -382,7 +405,7 @@ export function openLongTermDialog({ Module, name, password, save: deliver }) {
 
   const valid = Module._nanopdf_keep_start();
   if (valid < 0) throw new Error(lastError(Module));
-  if (!valid) {
+  if (signed && !valid) {
     $('warning').textContent = 'None of the signatures in this PDF is valid, so there is no '
       + 'proof to collect for them.';
     $('warning').hidden = false;

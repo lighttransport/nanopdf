@@ -698,14 +698,16 @@ function renderSignaturesTab() {
     ? signatureData.signatures
     : [];
 
-  if (signatures.length === 0) {
-    sidebarContent.innerHTML = '<div class="empty-sidebar-message">No signature fields in this document.</div>';
-    return;
-  }
-
   let html = '';
-  if (hasSignatures() && Module._nanopdf_keep_start) {
-    html += '<button type="button" id="long-term-btn" class="validate-signature-btn" title="Store what is needed to check these signatures after their certificates have expired">Keep checkable for years…</button>';
+  if (Module._nanopdf_keep_start) {
+    html += hasSignatures()
+      ? '<button type="button" id="long-term-btn" class="validate-signature-btn" title="Store what is needed to check these signatures after their certificates have expired">Keep checkable for years…</button>'
+      : '<button type="button" id="long-term-btn" class="validate-signature-btn" title="Save a copy that proves that this PDF existed today">Add a timestamp…</button>';
+  }
+  if (signatures.length === 0) {
+    sidebarContent.innerHTML = `${html}<div class="empty-sidebar-message">No signature fields in this document.</div>`;
+    document.getElementById('long-term-btn')?.addEventListener('click', openLongTerm);
+    return;
   }
   html += '<div class="signature-list">';
   signatures.forEach((sig, index) => {
@@ -758,18 +760,30 @@ function renderSignaturesTab() {
   html += '</div>';
 
   sidebarContent.innerHTML = html;
-  document.getElementById('long-term-btn')?.addEventListener('click', () => openLongTermDialog({
-    Module,
-    name: `${fileName.replace(/\.pdf$/i, '')}_long_term.pdf`,
-    password: lockedPassword,
-    save: downloadNamedPdf,
-  }));
+  document.getElementById('long-term-btn')?.addEventListener('click', openLongTerm);
   sidebarContent.querySelectorAll('.signature-card .validate-signature-btn').forEach(btn => {
     btn.addEventListener('click', () => validateSignature(parseInt(btn.dataset.signatureIndex, 10)));
   });
   sidebarContent.querySelectorAll('.trust-signature-btn').forEach(btn => {
     btn.addEventListener('click', () => checkSignatureTrust(parseInt(btn.dataset.signatureIndex, 10)));
   });
+}
+
+function openLongTerm() {
+  const signed = hasSignatures();
+  try {
+    // What is saved comes from the locked file; it has been passed on if there are signatures.
+    if (lockedPdfBytes && !signed) passOnLockedOriginal();
+    openLongTermDialog({
+      Module,
+      name: `${fileName.replace(/\.pdf$/i, '')}_${signed ? 'long_term' : 'timestamped'}.pdf`,
+      password: lockedPassword,
+      signed,
+      save: downloadNamedPdf,
+    });
+  } catch (e) {
+    setStatus(e.message, true);
+  }
 }
 
 function renderHistoryTab() {
@@ -5457,6 +5471,14 @@ function hasSignatures() {
     signatureData.signatures.some((sig) => sig.signaturePresent);
 }
 
+function passOnLockedOriginal() {
+  const ok = withWasmBytes(Module, lockedPdfBytes,
+    (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
+    { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free,
+      label: 'locked PDF', transferOwnership: true });
+  if (!ok) throw new Error('Could not use the locked PDF');
+}
+
 function loadSignatureInfo() {
   signatureData = null;
   if (!Module || !Module._nanopdf_get_signatures) return;
@@ -5466,12 +5488,7 @@ function loadSignatureInfo() {
     const data = JSON.parse(sigStr);
     signatureData = data.error ? null : data;
     // The signatures are for the file as it came, not for the decrypted copy.
-    if (lockedPdfBytes && hasSignatures()) {
-      withWasmBytes(Module, lockedPdfBytes,
-        (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
-        { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free,
-          label: 'signed PDF', transferOwnership: true });
-    }
+    if (lockedPdfBytes && hasSignatures()) passOnLockedOriginal();
   } catch (e) {
     console.error('Signature parse error:', e);
     signatureData = null;
