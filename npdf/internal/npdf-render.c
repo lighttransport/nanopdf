@@ -6181,6 +6181,15 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     }
     double ux = *pen_x + r->text_matrix[2] * r->gs.text_rise,
            uy = *pen_y + r->text_matrix[3] * r->gs.text_rise;
+    double down = 0; /* how far vertical text goes on */
+    if (r->semantic->vertical) {
+      double vx, vy;
+      npdf_font_vertical_metrics(r->semantic, code, &vx, &vy, &down);
+      vx *= r->gs.font_size * r->gs.text_hscale / 1000;
+      vy *= r->gs.font_size / 1000;
+      ux -= r->text_matrix[0] * vx + r->text_matrix[2] * vy;
+      uy -= r->text_matrix[1] * vx + r->text_matrix[3] * vy;
+    }
     double tx = r->gs.a * ux + r->gs.c * uy + r->gs.e,
            ty = r->gs.b * ux + r->gs.d * uy + r->gs.f, dx, dy;
     npdf_view_map(&r->view, tx, ty, &dx, &dy);
@@ -6280,7 +6289,8 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
                       (code == 32 && consumed == 1 ? r->gs.text_word : 0)) *
                      r->gs.text_hscale;
     if (r->semantic->vertical) {
-      advance = -r->gs.font_size - r->gs.text_spacing;
+      advance = down / 1000 * r->gs.font_size + r->gs.text_spacing +
+                (code == 32 && consumed == 1 ? r->gs.text_word : 0);
       *pen_x += r->text_matrix[2] * advance;
       *pen_y += r->text_matrix[3] * advance;
     } else {
@@ -6738,10 +6748,11 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
             npdf_render_show_text(r, npdf_ctok_elements(&tok)[i].str,
                                   npdf_ctok_elements(&tok)[i].str_len, &pen_x, &pen_y);
           } else if (npdf_ctok_elements(&tok)[i].kind == NPDF_CTOK_NUMBER) {
+            const int down = r->semantic && r->semantic->vertical;
             double adjust = -npdf_ctok_elements(&tok)[i].number / 1000.0 * r->gs.font_size *
-                            r->gs.text_hscale;
-            pen_x += r->text_matrix[0] * adjust;
-            pen_y += r->text_matrix[1] * adjust;
+                            (down ? 1 : r->gs.text_hscale);
+            pen_x += r->text_matrix[down ? 2 : 0] * adjust;
+            pen_y += r->text_matrix[down ? 3 : 1] * adjust;
           }
         }
       } else {

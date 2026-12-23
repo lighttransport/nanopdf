@@ -13,7 +13,7 @@ typedef struct {
   unsigned len;
 } npdf_codespace;
 typedef struct {
-  npdf_value dictionary, widths;
+  npdf_value dictionary, widths, vertical_widths;
   size_t map_count, map_cap;
   npdf_unicode_entry *_Nullable _Owned __counted_by_or_null(map_cap) map;
   npdf_codespace spaces[64];
@@ -21,6 +21,7 @@ typedef struct {
   uint32_t encoding[256];
   uint8_t encoding_known[256];
   double simple_widths[256], default_width, ascent, descent;
+  double vertical_y, vertical_advance; /* DW2 */
   int composite, vertical, has_widths;
   int no_metrics; /* composite, and the CIDFont with the widths is missing */
   int code_is_unicode; /* composite with a Uni*-UCS2/UTF16 CMap */
@@ -35,4 +36,9 @@ size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s,
                         uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[8],
                         int* unmapped, size_t *_Nullable text_len);
 double npdf_font_width(const npdf_font* font, uint32_t code);
+/* For vertical text, in thousandths: from the point where a glyph is placed at the top
+ * of its column to the glyph's own origin (x, y), and how far the text goes on, which is
+ * negative for down. */
+void npdf_font_vertical_metrics(const npdf_font* font, uint32_t code, double* x, double* y,
+                                double* advance);
 #endif

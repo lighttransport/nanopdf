@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "npdf-font.h"
+#include "npdf-fallback-font.h"
+#include "npdf-std-widths.h"
 #include "npdf-encodings.h"
 
 #include <math.h>
@@ -301,6 +303,7 @@ __unsafe void npdf_font_destroy(npdf_font* f) {
   f->map = NULL;
   npdf_value_destroy(&f->dictionary);
   npdf_value_destroy(&f->widths);
+  npdf_value_destroy(&f->vertical_widths);
   npdf_memset_bytes(f, 0, sizeof(*f));
 }
 /* Base encoding of a simple font: `name` is /Encoding or its /BaseEncoding. */
@@ -345,10 +348,43 @@ static void base_encoding(npdf_font* f, const char *_Nullable __null_terminated 
   }
 }
 
+/* The widths of a font that the reader has to know, as far as a substitute has them. */
+static void standard_widths(npdf_font* f, const npdf_value* descriptor) {
+  const npdf_value* base = npdf_value_dict_get_const(&f->dictionary, "BaseFont");
+  int face = NPDF_FACE_SANS;
+  __unsafe {
+    const char *__null_terminated name =
+        base && base->kind == NPDF_VALUE_NAME && base->name ? base->name : "";
+    face = npdf_fallback_font_match(name, (uint32_t)npdf_dict_number(descriptor, "Flags", 0),
+                                    (int)npdf_dict_number(descriptor, "FontWeight", 0), 0);
+  }
+  if (face >= NPDF_FACE_MONO && face < NPDF_FACE_SYMBOL) {
+    for (int i = 0; i < 256; ++i) f->simple_widths[i] = 600;
+    return;
+  }
+  if (face >= NPDF_FACE_SYMBOL) return;
+  /* The columns of the table: slanted sans is as wide as upright. */
+  const int column = 1 + (face >= NPDF_FACE_SERIF ? 2 + (face - NPDF_FACE_SERIF) : face % 2);
+  const size_t count = sizeof(kStdWidths) / sizeof(kStdWidths[0]);
+  for (int i = 0; i < 256; ++i) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+      const size_t mid = (lo + hi) / 2;
+      if (kStdWidths[mid][0] < f->encoding[i])
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < count && kStdWidths[lo][0] == f->encoding[i])
+      f->simple_widths[i] = kStdWidths[lo][column];
+  }
+}
 __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* name, npdf_font* f) {
   npdf_memset_bytes(f, 0, sizeof(*f));
   f->default_width = 500;
+  f->vertical_y = 880;
+  f->vertical_advance = -1000;
   f->ascent = 800;
   f->descent = -200;
   static const uint16_t win[32] = {
@@ -390,6 +426,15 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     f->no_metrics = cid.kind != NPDF_VALUE_DICT;
     f->default_width = npdf_dict_number(metrics, "DW", 1000);
     npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "W"), &f->widths);
+    npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "W2"), &f->vertical_widths);
+    npdf_value dw2;
+    npdf_value_init(&dw2);
+    npdf_resolve_copy(doc, npdf_value_dict_get_const(metrics, "DW2"), &dw2);
+    if (dw2.kind == NPDF_VALUE_ARRAY && npdf_value_array_length(&dw2) >= 2) {
+      f->vertical_y = npdf_value_as_real(npdf_value_array_get_const(&dw2, 0));
+      f->vertical_advance = npdf_value_as_real(npdf_value_array_get_const(&dw2, 1));
+    }
+    npdf_value_destroy(&dw2);
   } else {
     npdf_value w;
     npdf_value_init(&w);
@@ -469,6 +514,13 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
         }
       }
   }
+  const int type3_font = sub && sub->kind == NPDF_VALUE_NAME && !strcmp(sub->name, "Type3");
+  if (!f->composite && !f->has_widths && !type3_font &&
+      f->dictionary.kind == NPDF_VALUE_DICT &&
+      !npdf_value_dict_get_const(&desc, "FontFile") &&
+      !npdf_value_dict_get_const(&desc, "FontFile2") &&
+      !npdf_value_dict_get_const(&desc, "FontFile3"))
+    standard_widths(f, &desc);
   if (npdf_resolve_copy(
           doc, npdf_value_dict_get_const(&f->dictionary, "ToUnicode"), &tu) &&
       tu.kind == NPDF_VALUE_STREAM) {
@@ -560,4 +612,44 @@ __unsafe double npdf_font_width(const npdf_font* f, uint32_t code) {
       }
     }
   return f->default_width;
+}
+void npdf_font_vertical_metrics(const npdf_font* f, uint32_t code, double* x, double* y,
+                                double* advance) {
+  *x = npdf_font_width(f, code) / 2;
+  *y = f->vertical_y;
+  *advance = f->vertical_advance;
+  const npdf_value* w = &f->vertical_widths;
+  const size_t count = w->kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(w) : 0;
+  for (size_t i = 0; i + 1 < count;) {
+    const npdf_value *first = npdf_value_array_get_const(w, i),
+                     *second = npdf_value_array_get_const(w, i + 1);
+    if (!first || !second) return;
+    const int64_t lo = npdf_value_as_integer(first);
+    const npdf_value* from = NULL; /* the array with the three numbers, */
+    size_t at = 0;                 /* and where they are in it */
+    if (second->kind == NPDF_VALUE_ARRAY) {
+      if (code >= lo && (uint64_t)(code - lo) < npdf_value_array_length(second) / 3) {
+        from = second;
+        at = (size_t)(code - lo) * 3;
+      }
+      i += 2;
+    } else {
+      if (i + 4 >= count) return;
+      if (code >= lo && code <= npdf_value_as_integer(second)) {
+        from = w;
+        at = i + 2;
+      }
+      i += 5;
+    }
+    if (!from) continue;
+    const npdf_value *a = npdf_value_array_get_const(from, at),
+                     *b = npdf_value_array_get_const(from, at + 1),
+                     *c = npdf_value_array_get_const(from, at + 2);
+    if (a && b && c) {
+      *advance = npdf_value_as_real(a);
+      *x = npdf_value_as_real(b);
+      *y = npdf_value_as_real(c);
+    }
+    return;
+  }
 }

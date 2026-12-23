@@ -32,6 +32,13 @@ typedef struct {
   double tm[6], tlm[6];
   font_slot* _Unchecked fonts[256];
   size_t font_count;
+  /* Fonts by the names used last, which saves looking them up in the file. */
+  struct {
+    uint64_t scope;
+    char name[64];
+    font_slot* _Nullable _Unchecked slot;
+  } recent[16];
+  size_t next_recent;
   uint64_t scope, next_scope;
   struct {
     size_t first;
@@ -99,12 +106,28 @@ __unsafe static npdf_rule *__bidi_indexable npdf_rules(npdf_text_page_data *d) {
   return NPDF_VIEW(npdf_rule *, d->rules,
                                        d->rule_capacity ? d->rule_capacity : 1);
 }
+/* What `v` is or refers to, in `copy` if it had to be loaded. NULL if there is none. */
+__unsafe static const npdf_value* _Nullable resolved(text_context* c, const npdf_value* _Nullable v,
+                                                     npdf_value* copy) {
+  if (!v || v->kind != NPDF_VALUE_REFERENCE) return v;
+  return npdf_resolve_copy(c->doc, v, copy) ? copy : NULL;
+}
+__unsafe static npdf_font* remember(text_context* c, const char* name, font_slot* slot) {
+  const size_t i = c->next_recent++ % 16;
+  c->recent[i].scope = c->scope;
+  snprintf(c->recent[i].name, sizeof(c->recent[i].name), "%.63s", name);
+  c->recent[i].slot = slot;
+  return &slot->font;
+}
 __unsafe static npdf_font* font_for(text_context* c, const npdf_value* res,
                            const char* name) {
+  for (size_t i = 0; i < 16; i++)
+    if (c->recent[i].slot && c->recent[i].scope == c->scope && !strcmp(c->recent[i].name, name))
+      return &c->recent[i].slot->font;
   npdf_value fs;
   npdf_value_init(&fs);
-  npdf_resolve_copy(c->doc, npdf_value_dict_get_const(res, "Font"), &fs);
-  const npdf_value* v = npdf_value_dict_get_const(&fs, name);
+  const npdf_value* found = resolved(c, npdf_value_dict_get_const(res, "Font"), &fs);
+  const npdf_value* v = found ? npdf_value_dict_get_const(found, name) : NULL;
   uint32_t id =
       v && v->kind == NPDF_VALUE_REFERENCE ? v->ref.object_number : 0;
   uint16_t gen =
@@ -114,7 +137,7 @@ __unsafe static npdf_font* font_for(text_context* c, const npdf_value* res,
     if ((id && s->id == id && s->gen == gen) ||
         (!id && !s->id && s->scope == c->scope && !strcmp(s->name, name))) {
       npdf_value_destroy(&fs);
-      return &s->font;
+      return remember(c, name, s);
     }
   }
   npdf_value_destroy(&fs);
@@ -146,7 +169,7 @@ __unsafe static npdf_font* font_for(text_context* c, const npdf_value* res,
   s->scope = c->scope;
   snprintf(s->name, sizeof(s->name), "%.63s", name);
   c->fonts[c->font_count++] = s;
-  return &s->font;
+  return remember(c, name, s);
 }
 static void shift_text(text_context* c, double distance) {
   int vertical = 0;
@@ -180,7 +203,15 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
     double advance = (width + c->gs.spacing +
                       (code == 32 && consumed == 1 ? c->gs.word : 0)) *
                      c->gs.hscale;
-    if (c->gs.font->vertical) advance = -c->gs.size - c->gs.spacing;
+    double down_x = 0, down_y = 0; /* from the pen to the origin of a glyph in a column */
+    if (c->gs.font->vertical) {
+      double vx, vy, w1;
+      npdf_font_vertical_metrics(c->gs.font, code, &vx, &vy, &w1);
+      down_x = -vx / 1000 * c->gs.size * c->gs.hscale;
+      down_y = -vy / 1000 * c->gs.size;
+      advance = w1 / 1000 * c->gs.size + c->gs.spacing +
+                (code == 32 && consumed == 1 ? c->gs.word : 0);
+    }
     if (c->hidden_from) {
       shift_text(c, advance);
       continue;
@@ -211,7 +242,7 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
     double y[4] = {desc + c->gs.rise, desc + c->gs.rise, asc + c->gs.rise,
                    asc + c->gs.rise};
     for (int j = 0; j < 4; j++)
-      npdf_matrix_point(m, x[j], y[j], &g->quad[j * 2], &g->quad[j * 2 + 1]);
+      npdf_matrix_point(m, x[j] + down_x, y[j] + down_y, &g->quad[j * 2], &g->quad[j * 2 + 1]);
     g->size = fabs(c->gs.size) * hypot(m[2], m[3]);
     g->font_id = c->gs.font->object_number;
     g->source_index = (uint32_t)c->out->count;
@@ -259,6 +290,10 @@ __unsafe static void end_marked(text_context* c) {
       }
       free(npdf_glyphs(c->out)[i].text);
     }
+    const npdf_text_glyph* end = &npdf_glyphs(c->out)[c->out->count - 1];
+    const double end_x = end->x + end->advance_x, end_y = end->y + end->advance_y;
+    g->advance_x = end_x - g->x;
+    g->advance_y = end_y - g->y;
     g->text = text;
     text = NULL;
     double q[8] = {x0, y0, x1, y0, x1, y1, x0, y1};
@@ -288,9 +323,9 @@ __unsafe static int form(text_context* c, const npdf_value* res, const char* nam
   double tm[6], tlm[6];
   const npdf_value *dict;
   const npdf_value *sub;
-  if (!npdf_resolve_copy(c->doc, npdf_value_dict_get_const(res, "XObject"),
-                         &xs) ||
-      !npdf_resolve_copy(c->doc, npdf_value_dict_get_const(&xs, name), &xo) ||
+  const npdf_value *xobjects = resolved(c, npdf_value_dict_get_const(res, "XObject"), &xs);
+  if (!xobjects ||
+      !npdf_resolve_copy(c->doc, npdf_value_dict_get_const(xobjects, name), &xo) ||
       xo.kind != NPDF_VALUE_STREAM)
     goto done;
   dict = npdf_value_stream_dict(&xo);
@@ -312,10 +347,9 @@ __unsafe static int form(text_context* c, const npdf_value* res, const char* nam
     npdf_matrix_concat(c->gs.ctm, a);
   }
   const npdf_value* resources = res;
-  if (npdf_resolve_copy(c->doc, npdf_value_dict_get_const(dict, "Resources"),
-                        &rs) &&
-      rs.kind == NPDF_VALUE_DICT) {
-    resources = &rs;
+  const npdf_value* own = resolved(c, npdf_value_dict_get_const(dict, "Resources"), &rs);
+  if (own && own->kind == NPDF_VALUE_DICT) {
+    resources = own;
     c->scope = xo.object_number ? xo.object_number
                                 : ((UINT64_C(1) << 32) | ++c->next_scope);
   }
