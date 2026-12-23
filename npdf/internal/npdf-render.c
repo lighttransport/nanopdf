@@ -766,7 +766,6 @@ typedef struct {
   int pending_clip; /* after W (1) or W* (2), until the path is painted */
   /* Optional content: nesting of marked content, and the level at which it
    * became hidden (0: visible). */
-  const npdf_layers* _Nullable _Unchecked layers;
   int marked_depth;
   int hidden_from;
   /* Pool of resolved color spaces allocated during a render (freed at end). */
@@ -1025,9 +1024,6 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
   npdf_path_init(&r.path);
   r.doc = doc;
   r.context = context;
-  npdf_layers layers = {0};
-  npdf_layers_load(doc, &layers);
-  if (layers.present) r.layers = &layers;
   npdf_matrix_identity(r.text_matrix);
   r.gs.text_hscale = 1;
   npdf_value_init(&r.pending_cs_obj);
@@ -1104,7 +1100,6 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
       r.view.fw == 0 || r.view.fh == 0 || r.view.fw > NPDF_FB_MAX_DIM ||
       r.view.fh > NPDF_FB_MAX_DIM) {
     npdf_renderer_release(&r);
-    npdf_layers_destroy(&layers);
     if (res_owned_used) npdf_value_destroy(&res_owned);
     return 0;
   }
@@ -1119,7 +1114,6 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
           : !npdf_fb_prepare(&r.fb, r.view.fw, r.view.fh, (uint32_t)format, storage,
                              storage_capacity)) {
     npdf_renderer_release(&r);
-    npdf_layers_destroy(&layers);
     if (res_owned_used) npdf_value_destroy(&res_owned);
     return 0;
   }
@@ -1166,7 +1160,6 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     }
   }
   npdf_renderer_release(&r);
-  npdf_layers_destroy(&layers);
   if (res_owned_used) npdf_value_destroy(&res_owned);
   return 1;
 }
@@ -2309,7 +2302,6 @@ __unsafe static void npdf_vec_tiling(npdf_renderer* r, const double box[4],
     npdf_gstate_default(&tr.gs);
     npdf_path_init(&tr.path);
     tr.doc = r->doc;
-    tr.layers = r->layers;
     tr.resources = resources;
     tr.tile_depth = r->tile_depth + 1;
     tr.vec = r->vec;
@@ -4004,7 +3996,6 @@ __unsafe static void npdf_render_draw_tiling_pattern(npdf_renderer* r, const cha
   npdf_gstate_default(&tr.gs);
   npdf_path_init(&tr.path);
   tr.doc = r->doc;
-  tr.layers = r->layers;
   tr.tile_depth = r->tile_depth + 1;
   tr.resources = res;
   tr.view.x0 = bx0;
@@ -4558,10 +4549,10 @@ __unsafe static void npdf_render_draw_xobject(npdf_renderer* r, const char* name
     xobj = entry;
   }
   const npdf_value* oc =
-      xobj && xobj->kind == NPDF_VALUE_STREAM && r->layers
+      xobj && xobj->kind == NPDF_VALUE_STREAM
           ? npdf_value_dict_get_const(npdf_value_stream_dict_const(xobj), "OC")
           : NULL;
-  if (oc && !npdf_layers_visible(r->doc, r->layers, oc)) xobj = NULL;
+  if (oc && !npdf_layers_visible(r->doc, oc)) xobj = NULL;
   if (xobj && xobj->kind == NPDF_VALUE_STREAM) {
     const npdf_value* dict = npdf_value_stream_dict((npdf_value*)xobj);
     const npdf_value* sub = npdf_value_dict_get_const(dict, "Subtype");
@@ -6005,23 +5996,6 @@ static int npdf_dict_real(const npdf_value* dict, const char* __null_terminated 
   return 1;
 }
 
-/* Whether a /Properties entry, as named by BDC, is switched on. */
-static int npdf_render_layer_visible(npdf_renderer* r,
-                                              const npdf_value* resources,
-                                              const char* name) {
-  if (!r->layers || !resources || resources->kind != NPDF_VALUE_DICT) return 1;
-  npdf_value properties;
-  npdf_value_init(&properties);
-  __unsafe { npdf_resolve_entry(r->doc, resources, "Properties", &properties); }
-  const npdf_value* oc = properties.kind == NPDF_VALUE_DICT
-                             ? npdf_value_dict_get_const(&properties, name)
-                             : NULL;
-  int visible = 1;
-  __unsafe { visible = !oc || npdf_layers_visible(r->doc, r->layers, oc); }
-  npdf_value_destroy(&properties);
-  return visible;
-}
-
 /* /BC of a luminosity mask: what is behind the group, as a color of the
  * group's color space; black unless given. */
 __unsafe static void npdf_soft_backdrop(npdf_renderer* r, const npdf_value* mask,
@@ -6422,7 +6396,7 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
         r->marked_depth++;
         if (!r->hidden_from && npdf_tok_op_eq(&tok, "BDC", 3) &&
             strcmp(tag, "OC") == 0 &&
-            !npdf_render_layer_visible(r, resources, pending_xobj))
+            !npdf_layers_named_visible(r->doc, resources, pending_xobj))
           r->hidden_from = r->marked_depth;
       } else if (ol == 3 && npdf_tok_op_eq(&tok, "EMC", 3)) {
         if (r->hidden_from == r->marked_depth) r->hidden_from = 0;
@@ -7003,13 +6977,18 @@ static void npdf_render_annotations(npdf_renderer* r, npdf_document* doc,
         sub && sub->kind == NPDF_VALUE_NAME ? npdf_value_name(sub) : NULL;
     const npdf_value* oc = npdf_value_dict_get_const(&annot, "OC");
     int off = 0;
-    __unsafe { off = oc && r->layers && !npdf_layers_visible(doc, r->layers, oc); }
+    off = oc && !npdf_layers_visible(doc, oc);
     /* Hidden and NoView annotations; pop-ups belong to the viewer. */
     if (!type || off || (f & (2u | 32u)) || strcmp(type, "Popup") == 0) {
       npdf_value_destroy(&annot);
       continue;
     }
     int widget = strcmp(type, "Widget") == 0;
+    if (npdf_document_hidden_annotations(doc) &
+        (widget ? NPDF_ANNOTATIONS_FIELDS : NPDF_ANNOTATIONS_MARKUP)) {
+      npdf_value_destroy(&annot);
+      continue;
+    }
     if (widget && !have_form) {
       have_form = 1;
       npdf_value_destroy(&acroform);

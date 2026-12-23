@@ -10,6 +10,7 @@
 #include "npdf-analysis.h"
 #include "npdf-content.h"
 #include "npdf-font.h"
+#include "npdf-layers.h"
 
 typedef struct {
   double ctm[6], size, spacing, word, hscale, leading, rise;
@@ -36,6 +37,7 @@ typedef struct {
     char* _Nullable _Unchecked text;
   } marked[64];
   size_t marked_count;
+  size_t hidden_from; /* the marked_count at which a layer that is off began */
   size_t operations;
   int failed;
 } text_context;
@@ -164,6 +166,10 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
                       (code == 32 && consumed == 1 ? c->gs.word : 0)) *
                      c->gs.hscale;
     if (c->gs.font->vertical) advance = -c->gs.size - c->gs.spacing;
+    if (c->hidden_from) {
+      shift_text(c, advance);
+      continue;
+    }
     if (c->out->count >= 4000000 ||
         !(c->out->glyphs = (npdf_text_glyph *)grow(
               c->out->glyphs, &c->out->capacity, c->out->count,
@@ -206,6 +212,7 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
 }
 __unsafe static int add_rule(text_context* c, double x0, double y0, double x1,
                     double y1) {
+  if (c->hidden_from) return 1;
   if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1))
     return 1;
   if (hypot(x1 - x0, y1 - y0) < 2) return 1;
@@ -220,6 +227,7 @@ __unsafe static int add_rule(text_context* c, double x0, double y0, double x1,
 }
 __unsafe static void end_marked(text_context* c) {
   if (!c->marked_count) return;
+  if (c->hidden_from == c->marked_count) c->hidden_from = 0;
   size_t index = --c->marked_count, first = c->marked[index].first;
   char* text = c->marked[index].text;
   if (text && first < c->out->count) {
@@ -253,6 +261,7 @@ __unsafe static int form(text_context* c, const npdf_value* res, const char* nam
     c->out->warnings++;
     return 1;
   }
+  if (c->hidden_from) return 1;
   npdf_value xs, xo, rs;
   npdf_value_init(&xs);
   npdf_value_init(&xo);
@@ -272,6 +281,9 @@ __unsafe static int form(text_context* c, const npdf_value* res, const char* nam
   dict = npdf_value_stream_dict(&xo);
   sub = npdf_value_dict_get_const(dict, "Subtype");
   if (!sub || sub->kind != NPDF_VALUE_NAME || strcmp(sub->name, "Form"))
+    goto done;
+  if (npdf_value_dict_get_const(dict, "OC") &&
+      !npdf_layers_visible(c->doc, npdf_value_dict_get_const(dict, "OC")))
     goto done;
   npdf_memcpy_bytes(tm, c->tm, sizeof(tm));
   npdf_memcpy_bytes(tlm, c->tlm, sizeof(tlm));
@@ -318,7 +330,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
   npdf_parser_init(&p, data_view, size);
   double args[8] = {0};
   size_t argc = 0;
-  char name[64] = "";
+  char name[64] = "", tag[64] = ""; /* the last two names */
   npdf_content_token pending = {0};
   npdf_value props;
   npdf_value_init(&props);
@@ -342,6 +354,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
     if (t.kind == NPDF_CTOK_NUMBER) {
       if (argc < 8) args[argc++] = t.number;
     } else if (t.kind == NPDF_CTOK_NAME) {
+      npdf_memcpy_bytes(tag, name, sizeof(tag));
       strncpy(name, t.name, 63);
       name[63] = 0;
     } else if (t.kind == NPDF_CTOK_DICT) {
@@ -444,6 +457,9 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
             }
             c->marked[c->marked_count++].text = _ta;
           }
+          if (!c->hidden_from && OP("BDC") && strcmp(tag, "OC") == 0 &&
+              !npdf_layers_named_visible(c->doc, res, name))
+            c->hidden_from = c->marked_count;
           npdf_value_destroy(&named);
           npdf_value_destroy(&properties);
         }
@@ -508,6 +524,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
         have_path = 0;
       }
       argc = 0;
+      tag[0] = name[0] = 0;
       npdf_content_token_destroy(&pending);
       npdf_value_destroy(&props);
 #undef OP

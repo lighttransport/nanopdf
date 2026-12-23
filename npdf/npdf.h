@@ -16,6 +16,7 @@
 #include "internal/npdf-safec.h"
 #include "internal/npdf-object.h"
 #include "internal/npdf-document.h"
+#include "internal/npdf-layers.h"
 #include "internal/npdf-render.h"
 #include "internal/npdf-fallback-font.h"
 #include "internal/npdf-text.h"

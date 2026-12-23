@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * fuzz_document.c — libFuzzer harness: open a PDF, resolve/decode objects
- * (every stream filter incl. JBIG2/CCITT/DCT), extract page text and collect
+ * (every stream filter incl. JBIG2/CCITT/DCT), switch layers, extract page text and collect
  * page images, read embedded files, the structure tree and form fields,
  * fill the first form field, add/remove an annotation and prepare a
  * signature (placeholder + /ByteRange patch; visible, and in the form's own
@@ -17,6 +17,7 @@
 #include "npdf-document.h"
 #include "npdf-forms.h"
 #include "npdf-image.h"
+#include "npdf-layers.h"
 #include "npdf-sign.h"
 #include "npdf-structure.h"
 #include "npdf-text.h"
@@ -43,6 +44,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   if (!ok) {
     npdf_document_close(doc);
     return 0;
+  }
+
+  uint32_t layers = npdf_document_layer_count(doc);
+  if (layers > 16u) layers = 16u;
+  for (uint32_t i = 0; i < layers; i++) {
+    npdf_layer_info info;
+    free(npdf_document_layer_name(doc, i));
+    if (npdf_document_layer_info(doc, i, &info))
+      npdf_document_set_layer_visible(doc, i, !info.visible);
   }
 
   size_t nobj = npdf_document_size(doc);

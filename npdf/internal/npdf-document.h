@@ -64,6 +64,16 @@ int npdf_document_open(const uint8_t *__counted_by(size) data, size_t size, npdf
 int npdf_document_open_password(const uint8_t *__counted_by(size) data, size_t size,
                                 const char *__null_terminated password,
                                 npdf_document_out *out);
+/* Leave annotations out of rendering and export (npdf_annotation_kinds, 0 for
+ * none). Those that are hidden in the file never show. */
+typedef enum {
+  NPDF_ANNOTATIONS_MARKUP = 1, /* all but form fields */
+  NPDF_ANNOTATIONS_FIELDS = 2,
+  NPDF_ANNOTATIONS_ALL = 3
+} npdf_annotation_kinds;
+void npdf_document_hide_annotations(npdf_document *doc, unsigned kinds);
+unsigned npdf_document_hidden_annotations(const npdf_document *doc);
+
 void npdf_document_close(npdf_document *_Owned doc);
 /* SHA-256 of the original input, hex encoded (65-byte output). */
 void npdf_document_fingerprint(const npdf_document *doc,

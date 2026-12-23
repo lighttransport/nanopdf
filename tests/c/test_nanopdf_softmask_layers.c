@@ -162,6 +162,83 @@ static void test_layers(npdf_document *doc) {
   free(_Take(im.rgb));
 }
 
+static void check_text(npdf_document *doc, const char *__null_terminated want) {
+  char *__single _Owned _Nullable text = NULL;
+  size_t len = 0;
+  int ok = npdf_document_extract_page_text(doc, 0, &text, &len);
+  CHECK(ok && text);
+  size_t n = strlen(want);
+  CHECK(len == n);
+  if (text && len == n) {
+    const uint8_t *__bidi_indexable got = npdf_bytes_view(text, n);
+    const char *__bidi_indexable expected = __null_terminated_to_indexable(want);
+    int same = 1;
+    for (size_t i = 0; i < n; ++i) same &= got[i] == (uint8_t)expected[i];
+    CHECK(same);
+  }
+  free(text);
+}
+
+static void check_layer(npdf_document *doc, uint32_t index,
+                        const char *__null_terminated want, int depth, int visible) {
+  npdf_layer_info info;
+  CHECK(npdf_document_layer_info(doc, index, &info));
+  CHECK(info.depth == depth && info.visible == visible);
+  CHECK(info.heading == (info.object_number == 0));
+  CHECK(info.locked == (index == 0) && info.listed == (index < 5));
+  char *_Owned _Nullable __null_terminated name = npdf_document_layer_name(doc, index);
+  CHECK(name && strcmp(name, want) == 0);
+  free(name);
+}
+
+static void test_switch(npdf_document *doc) {
+  CHECK(npdf_document_layer_count(doc) == 6);
+  check_layer(doc, 0, "Base", 0, 1);
+  check_layer(doc, 1, "\u56f3", 1, 0);
+  check_layer(doc, 2, "Lang\u00e9", 0, 1);
+  check_layer(doc, 3, "English", 1, 1);
+  check_layer(doc, 4, "German", 1, 0);
+  check_layer(doc, 5, "Unlisted", 0, 1);
+  CHECK(!npdf_document_set_layer_visible(doc, 2, 0)); /* a heading */
+  CHECK(!npdf_document_set_layer_visible(doc, 6, 0));
+
+  image im = {0};
+  check_text(doc, "All Hello end");
+  render(doc, 0, &im);
+  CHECK(at(&im, 20, 50) == WHITE);
+  CHECK(at(&im, 150, 20) == RED);
+  CHECK(at(&im, 180, 20) == BLUE);
+
+  CHECK(npdf_document_set_layer_visible(doc, 1, 1));
+  CHECK(npdf_document_set_layer_visible(doc, 4, 1)); /* instead of English */
+  check_layer(doc, 3, "English", 1, 0);
+  check_text(doc, "All Hallo end\nForm");
+  render(doc, 0, &im);
+  CHECK(at(&im, 20, 50) == RED);
+  CHECK(npdf_document_set_layer_visible(doc, 4, 0)); /* now neither */
+  check_text(doc, "All end");
+
+  npdf_document_reset_layers(doc);
+  npdf_document_hide_annotations(doc, NPDF_ANNOTATIONS_MARKUP);
+  render(doc, 0, &im);
+  CHECK(at(&im, 20, 50) == WHITE);
+  CHECK(at(&im, 150, 20) == WHITE);
+  CHECK(at(&im, 180, 20) == BLUE);
+  npdf_document_hide_annotations(doc, NPDF_ANNOTATIONS_FIELDS);
+  render(doc, 0, &im);
+  CHECK(at(&im, 150, 20) == RED);
+  CHECK(at(&im, 180, 20) == WHITE);
+  npdf_document_hide_annotations(doc, NPDF_ANNOTATIONS_ALL);
+  render(doc, 0, &im);
+  CHECK(at(&im, 150, 20) == WHITE);
+  CHECK(at(&im, 180, 20) == WHITE);
+  npdf_document_hide_annotations(doc, 0);
+  render(doc, 0, &im);
+  CHECK(at(&im, 150, 20) == RED);
+  check_text(doc, "All Hello end");
+  free(_Take(im.rgb));
+}
+
 /* Open a fixture and check it. */
 static void with(const char *path, void (*check)(npdf_document *)) {
   npdf_font_blob pdf = {0};
@@ -184,6 +261,7 @@ int main(void) {
   with("tests/fixtures/visual/test_softmask_groups.pdf", test_masks);
   with("tests/fixtures/visual/test_layers.pdf", test_layers);
   with("tests/fixtures/visual/test_layers_base_off.pdf", test_layers);
+  with("tests/fixtures/visual/test_layers_switch.pdf", test_switch);
   if (failures) return 1;
   printf("soft masks and layers: OK\n");
   return 0;

@@ -325,8 +325,11 @@ dictionaries (alpha and luminosity, `/BC`, `/TR`) is rendered into a per-pixel
 mask that q/Q save with the clip; every painter and transparency group applies
 it. `npdf/internal/npdf-layers.{h,c}` evaluates `/OC` on marked content, forms,
 images and annotations against the default configuration (`/BaseState`, `/ON`,
-`/OFF`, membership policies and `/VE` expressions). Not evaluated: usage
-application (`/AS`), and there is no API to switch layers. Fixtures:
+`/OFF`, membership policies and `/VE` expressions). Applications
+can list and switch layers (`npdf_document_layer_info`,
+`npdf_document_set_layer_visible`; radio button groups are kept to) and hide markup
+or form fields (`npdf_document_hide_annotations`); rendering, export and, for
+layers, text extraction go by it. Not evaluated: usage application (`/AS`). Fixtures:
 `scripts/gen-softmask-layers-fixture.py`.
 
 **Split page contents (done):** `npdf_page_decode_contents` joins the streams of
