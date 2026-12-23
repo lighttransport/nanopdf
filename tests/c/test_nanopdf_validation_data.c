@@ -59,13 +59,15 @@ static int find_range(const uint8_t *__counted_by(size) d, size_t size, size_t r
   return 0;
 }
 
-/* The answer from the "network", appended to `to`. */
+/* The answer from the "network", appended to `to`. The issuer comes in a bundle if the
+ * lists are used. */
 static int download(const npdf_signature_fetch *f, int with_ocsp, npdf_validation_data *to) {
   file_blob got = {0};
   int ok = 0;
   if (strcmp(f->url, "http://ca.test/middle.cer") == 0) {
     ok = f->kind == NPDF_FETCH_CERTIFICATE &&
-         read_file("signatures/store-middle-certificate.der", &got);
+         (with_ocsp ? read_file("signatures/store-middle-certificate.der", &got)
+                    : read_file("signatures/store-middle.p7c", &got));
   } else if (strcmp(f->url, "http://ca.test/ocsp") == 0) {
     CHECK(f->body_size > 60 && f->body[0] == 0x30 && f->body[1] == f->body_size - 2);
     ok = with_ocsp && f->kind == NPDF_FETCH_OCSP &&
@@ -202,6 +204,37 @@ static void test_refused(void) {
   free(_Take(data.data));
 }
 
+/* Bundles give the same as the files that are in them. */
+static void test_bundles(void) {
+  npdf_validation_data data = {0}, parts = {0};
+  file_blob all = {0}, one = {0};
+  CHECK(read_file("signatures/store-all-ber.p7c", &all));
+  if (read_file("signatures/store-middle-certificate.der", &one) && one.data)
+    CHECK(npdf_validation_data_add(&parts, one.data, one.size));
+  if (read_file("signatures/store-root-crl.der", &one) && one.data)
+    CHECK(npdf_validation_data_add(&parts, one.data, one.size));
+  if (read_file("signatures/store-middle-crl.der", &one) && one.data)
+    CHECK(npdf_validation_data_add(&parts, one.data, one.size));
+  if (all.data) {
+    CHECK(npdf_validation_data_add(&data, all.data, all.size));
+    CHECK(data.data && parts.data && data.size == parts.size &&
+          npdf_memcmp_bytes(data.data, parts.data, data.size) == 0);
+    data.size = 0;
+    for (size_t n = 0; n < all.size; ++n) /* cut off */
+      if (npdf_validation_data_add(&data, all.data, n)) CHECK(!"cut off");
+    CHECK(data.size == 0);
+  }
+  /* A signature without certificates is no answer. */
+  static const uint8_t kNone[] = {0x30, 23,   6,    9, 0x2A, 0x86, 0x48, 0x86, 0xF7,
+                                  0x0D, 1,    7,    2, 0xA0, 10,   0x30, 8,    2,
+                                  1,    1,    0x31, 0, 0xA0, 1,    0};
+  CHECK(!npdf_validation_data_add(&data, kNone, sizeof(kNone)) && data.size == 0);
+  free(_Take(all.data));
+  free(_Take(one.data));
+  free(_Take(parts.data));
+  free(_Take(data.data));
+}
+
 /* In a locked file that is signed, the stored data is locked as well. */
 static void test_locked(void) {
   file_blob file = {0}, list = {0};
@@ -229,6 +262,7 @@ int main(void) {
   test_collect_and_store(1);
   test_collect_and_store(0);
   test_refused();
+  test_bundles();
   test_locked();
   if (failures) return 1;
   printf("validation data: OK\n");

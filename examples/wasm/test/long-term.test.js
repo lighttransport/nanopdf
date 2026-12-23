@@ -148,6 +148,13 @@ test('answers can be files in DER or PEM form', async () => {
   assert.equal(addAnswer(Module, answers.certificate.subarray(0, 100)), false);
   assert.equal(requestLink({ kind: 'ocsp', url: 'http://a.test/', body: new Uint8Array([251, 255]) }),
     'http://a.test/%2B%2F8%3D');
+  // Bundles of certificates, as some issuers have them.
+  Module._nanopdf_keep_start();
+  assert.equal(addAnswer(Module, fixture('signatures/store-middle.p7c')), true);
+  assert.notDeepEqual(longTermRequests(Module), before);
+  Module._nanopdf_keep_start();
+  assert.equal(addAnswer(Module, fixture('signatures/store-all-ber.p7c')), true);
+  assert.deepEqual(longTermRequests(Module), []);
   // Another document ends it.
   load(Module, fixture('encryption/plain.pdf'));
   assert.equal(addAnswer(Module, answers.certificate), false);

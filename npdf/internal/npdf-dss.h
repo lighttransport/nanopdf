@@ -25,7 +25,8 @@ size_t npdf_document_validation_data(npdf_document *doc, npdf_validation_data *o
 
 /* Append one certificate, OCSP response or revocation list (DER, not PEM), for example a
  * downloaded one. Returns 0 if it is something else, such as an OCSP response that only
- * reports an error, or out of memory. Its signature is not checked. */
+ * reports an error, or out of memory. Its signature is not checked. A PKCS#7 bundle (.p7c)
+ * is taken apart, and all its certificates and lists are added. */
 int npdf_validation_data_add(npdf_validation_data *to, const uint8_t *__counted_by(size) der,
                              size_t size);
 

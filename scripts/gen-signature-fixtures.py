@@ -304,6 +304,27 @@ def revocation_tools(run):
     return crl, ocsp
 
 
+def bundle(certificates, lists, ber=False):
+    """A PKCS#7 bundle (.p7c), with lengths left open if @ber."""
+    def box(tag, *parts):
+        body = b"".join(parts)
+        return bytes([tag, 0x80]) + body + b"\0\0" if ber else tlv(tag, body)
+    signed = box(0x30, b"\x02\x01\x01", b"\x31\0",
+                 box(0x30, bytes.fromhex("06092a864886f70d010701")),
+                 box(0xA0, *certificates), box(0xA1, *lists) if lists else b"", b"\x31\0")
+    return box(0x30, bytes.fromhex("06092a864886f70d010702"), box(0xA0, signed))
+
+
+def bundle_files(out):
+    """Bundles of the files that store_files wrote."""
+    def read(name):
+        with open(os.path.join(out, "store-" + name + ".der"), "rb") as f:
+            return f.read()
+    middle, lists = read("middle-certificate"), [read("root-crl"), read("middle-crl")]
+    write(os.path.join(out, "store-middle.p7c"), bundle([middle], []))
+    write(os.path.join(out, "store-all-ber.p7c"), bundle([middle], lists, ber=True))
+
+
 def store_files(certificate, sign, token, run, out):
     """A signed file whose certificates say where to ask about them, and the answers."""
     rsa = ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
@@ -316,6 +337,7 @@ def store_files(certificate, sign, token, run, out):
             "root-crl": crl({}), "middle-crl": crl({}, issuer="middle"),
             "middle-ocsp": ocsp({}, "middle", issuer="middle", about="stored")}.items():
         write(os.path.join(out, "store-" + name + ".der"), data)
+    bundle_files(out)
     file, first, second = pdf("to store", capacity=5000)
     cms = sign(file[:first] + file[second:], "stored", "sha256")
     write(os.path.join(out, "store.pdf"),
