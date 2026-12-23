@@ -140,13 +140,26 @@ int npdf_document_get_info(npdf_document *doc, npdf_value *out_info);
 
 /* --- document outline (bookmarks) --- */
 
+typedef enum {
+  NPDF_OUTLINE_NONE = 0, /* no action, or one of another kind */
+  NPDF_OUTLINE_GOTO,     /* dest_page, if it is known */
+  NPDF_OUTLINE_URI,      /* target is the address */
+  NPDF_OUTLINE_GOTO_R,   /* target is another file */
+  NPDF_OUTLINE_LAUNCH    /* target is a file */
+} npdf_outline_action;
+
 /* One outline item (flattened, depth-first document order). `title` is owned
- * (raw string bytes). `dest_page` is the 0-based page index or 0xFFFFFFFF. */
+ * (raw string bytes, see npdf_pdf_string()). `dest_page` is the 0-based page index or
+ * 0xFFFFFFFF. */
 typedef struct {
   uint8_t *_Nullable _Owned __null_terminated title;
   size_t title_len;
   uint32_t depth;
   uint32_t dest_page;
+  npdf_outline_action action;
+  char *_Nullable _Owned __null_terminated target; /* UTF-8, or NULL */
+  float color[3];
+  uint8_t bold, italic, closed; /* closed: the items below are not shown at first */
 } npdf_outline_item;
 
 __unsafe void npdf_outline_item_destroy(npdf_outline_item *_Empties item);

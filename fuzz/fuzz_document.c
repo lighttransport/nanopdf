@@ -211,6 +211,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     }
   }
 
+  uint32_t bookmarks = npdf_document_outline_count(doc);
+  for (uint32_t i = 0; i < bookmarks && i < 64; ++i) {
+    npdf_outline_item item = {0};
+    npdf_document_get_outline(doc, i, &item);
+    npdf_outline_item_destroy(&item);
+  }
   uint32_t destinations = npdf_document_named_destination_count(doc);
   for (uint32_t i = 0; i < destinations && i < 8u; i++) {
     npdf_named_destination d = {0};

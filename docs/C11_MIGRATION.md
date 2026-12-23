@@ -92,7 +92,7 @@ documents the C core parses structurally. ASan/UBSan clean.
 - **Exit:** text-extraction integration suite matches C++ output on the test corpus.
 
 **Status: started.** `npdf-content.c` tokenizes content streams; `npdf-text.c` extracts text
-through ToUnicode CMaps / WinAnsi with TJ word spacing, line breaks and Form-XObject (`Do`)
+through ToUnicode CMaps / WinAnsi / the Adobe-Japan1 numbers of glyphs with TJ word spacing, line breaks and Form-XObject (`Do`)
 traversal, plus position-aware text runs (`npdf_page_extract_text_runs`). The
 `nanopdf_text_differential` test compares normalized (alphanumeric-only) text against the
 C++ core: utofu/optalix/dcsdd pages reach 0.97–1.0 similarity.
@@ -103,8 +103,11 @@ The pure-C11 core also implements the document-level structure used by the C API
 
 - page tree (`npdf_document_page_count/get_page/get_pages`, destination → page index)
 - per-page text extraction (`npdf_document_extract_page_text`)
-- outlines / bookmarks (`npdf_document_outline_count/get_outline`)
-- named destinations, page labels, page annotations, `/Info` access
+- outlines / bookmarks (`npdf_document_outline_count/get_outline`): titles, decrypted; the
+  page of an item, also through names, references and indirect actions; addresses and
+  files; color and style. Items that lead back to each other are listed once. The web
+  viewer's outline comes from here
+- named destinations (the name tree, and the `/Dests` dictionary of PDF 1.1), page labels, page annotations, `/Info` access
 
 The `nanopdf_differential` test asserts page count, first-page size, outline count,
 page-label count and annotation totals all match the C++ core on `data/*.pdf`;

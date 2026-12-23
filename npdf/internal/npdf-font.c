@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "npdf-font.h"
 #include "npdf-fallback-font.h"
+#include "npdf-japan1.h"
 #include "npdf-std-widths.h"
 #include "npdf-encodings.h"
 
@@ -379,6 +380,22 @@ static void standard_widths(npdf_font* f, const npdf_value* descriptor) {
       f->simple_widths[i] = kStdWidths[lo][column];
   }
 }
+/* Whether a CIDFont numbers its glyphs as in Adobe-Japan1. */
+static int is_japan1(npdf_document* doc, const npdf_value* cid) {
+  npdf_value info, ordering;
+  npdf_value_init(&info);
+  npdf_value_init(&ordering);
+  int yes = 0;
+  __unsafe {
+    if (npdf_resolve_copy(doc, npdf_value_dict_get_const(cid, "CIDSystemInfo"), &info) &&
+        npdf_resolve_copy(doc, npdf_value_dict_get_const(&info, "Ordering"), &ordering) &&
+        ordering.kind == NPDF_VALUE_STRING && npdf_value_string_size(&ordering) == 6)
+      yes = npdf_memcmp_bytes(npdf_value_string_data(&ordering), "Japan1", 6) == 0;
+  }
+  npdf_value_destroy(&ordering);
+  npdf_value_destroy(&info);
+  return yes;
+}
 __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* name, npdf_font* f) {
   npdf_memset_bytes(f, 0, sizeof(*f));
@@ -489,6 +506,8 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     f->vertical = n >= 2 && ev[n - 2] == '-' && ev[n - 1] == 'V';
     f->code_is_unicode = f->composite && !strncmp(encoding, "Uni", 3) &&
                          (strstr(encoding, "UCS2") || strstr(encoding, "UTF16"));
+    f->code_is_japan1 = f->composite && !strncmp(encoding, "Identity", 8) &&
+                        is_japan1(doc, &cid);
   }
   if (!f->composite)
     base_encoding(f, encoding,
@@ -587,6 +606,15 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
   if (f->code_is_unicode && !(*code >= 0xd800 && *code <= 0xdfff)) cp = *code;
   if (f->map_count && !f->code_is_unicode && (f->composite || !f->encoding_known[*code & 255]))
     cp = 0xfffd;
+  if (f->code_is_japan1 && *code < sizeof(kJapan1) / sizeof(*kJapan1)) {
+    cp = kJapan1[*code];
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      *text = (const char*)&kJapan1Text[kJapan1Start[cp - 0xd800]];
+      if (text_len) *text_len = strlen(*text);
+      *unmapped = 0;
+      return len;
+    }
+  }
   *unmapped = cp == 0xfffd || cp == 0;
   size_t z = npdf_utf8_encode(cp ? cp : 0xfffd, scratch);
   scratch[z] = 0;

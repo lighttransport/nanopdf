@@ -3177,186 +3177,161 @@ const char* nanopdf_batch_extract_text_layout(const char* page_indices) {
 // Bookmark/Outline API
 // ============================================================
 
-// Helper to recursively serialize outline items to JSON
-static void serialize_outline_item(const nanopdf::OutlineItem* item,
-                                    std::string& json, bool first) {
-  if (!first) json += ",";
+struct Bookmark {
+  std::string title;
+  uint32_t depth = 0;
+  npdf_outline_action action = NPDF_OUTLINE_NONE;
+  uint32_t page = UINT32_MAX;  // unknown
+  std::string target;          // an address or a file
+  double color[3] = {};
+  bool bold = false, italic = false, open = true;
+};
 
-  json += "{\"title\":\"" + json_escape(item->title) + "\"";
-
-  // Action type
-  switch (item->action_type) {
-    case nanopdf::OutlineAction::GoTo:
-      json += ",\"action\":\"goto\"";
-      json += ",\"page\":" + std::to_string(item->dest_page);
-      if (!item->dest_position.empty()) {
-        json += ",\"position\":[";
-        for (size_t i = 0; i < item->dest_position.size(); i++) {
-          if (i > 0) json += ",";
-          json += std::to_string(item->dest_position[i]);
-        }
-        json += "]";
-      }
-      break;
-    case nanopdf::OutlineAction::URI:
-      json += ",\"action\":\"uri\"";
-      json += ",\"uri\":\"" + json_escape(item->uri) + "\"";
-      break;
-    case nanopdf::OutlineAction::GoToR:
-      json += ",\"action\":\"gotor\"";
-      json += ",\"file\":\"" + json_escape(item->file) + "\"";
-      json += ",\"page\":" + std::to_string(item->dest_page);
-      break;
-    case nanopdf::OutlineAction::Launch:
-      json += ",\"action\":\"launch\"";
-      json += ",\"file\":\"" + json_escape(item->file) + "\"";
-      break;
-    default:
-      json += ",\"action\":\"unknown\"";
-      break;
-  }
-
-  // Style
-  if (!item->color.empty() && item->color.size() >= 3) {
-    json += ",\"color\":[";
-    json += std::to_string(item->color[0]) + ",";
-    json += std::to_string(item->color[1]) + ",";
-    json += std::to_string(item->color[2]) + "]";
-  }
-  if (item->bold) json += ",\"bold\":true";
-  if (item->italic) json += ",\"italic\":true";
-  json += ",\"open\":" + std::string(item->open ? "true" : "false");
-
-  // Children
-  if (!item->children.empty()) {
-    json += ",\"children\":[";
-    bool child_first = true;
-    for (const auto& child : item->children) {
-      serialize_outline_item(child.get(), json, child_first);
-      child_first = false;
+static void add_bookmarks(const nanopdf::OutlineItem& parent, uint32_t depth,
+                          std::vector<Bookmark>& all) {
+  for (const auto& item : parent.children) {
+    Bookmark mark;
+    mark.title = item->title;
+    mark.depth = depth;
+    switch (item->action_type) {
+      case nanopdf::OutlineAction::GoTo:
+        mark.action = NPDF_OUTLINE_GOTO;
+        mark.page = item->dest_page;
+        break;
+      case nanopdf::OutlineAction::URI:
+        mark.action = NPDF_OUTLINE_URI;
+        mark.target = item->uri;
+        break;
+      case nanopdf::OutlineAction::GoToR:
+        mark.action = NPDF_OUTLINE_GOTO_R;
+        mark.target = item->file;
+        break;
+      case nanopdf::OutlineAction::Launch:
+        mark.action = NPDF_OUTLINE_LAUNCH;
+        mark.target = item->file;
+        break;
+      default:
+        break;
     }
-    json += "]";
+    for (size_t i = 0; i < 3 && item->color.size() >= 3; ++i) mark.color[i] = item->color[i];
+    mark.bold = item->bold;
+    mark.italic = item->italic;
+    mark.open = item->open;
+    all.push_back(std::move(mark));
+    add_bookmarks(*item, depth + 1, all);
   }
-
-  json += "}";
 }
 
-// Get document outline/bookmarks as JSON
-// Returns hierarchical structure of bookmarks
+// The outline, depth first. From nanopdf-c, which reads encrypted titles and finds the
+// pages of named targets; from the C++ core only for files that nanopdf-c cannot open.
+static std::vector<Bookmark> bookmarks() {
+  std::vector<Bookmark> all;
+  if (!g_c11_pdf) {
+    if (!g_pdf) return all;
+    g_pdf->ensure_outline_loaded();
+    if (g_pdf->catalog.outline_root) add_bookmarks(*g_pdf->catalog.outline_root, 0, all);
+    return all;
+  }
+  const uint32_t count = npdf_document_outline_count(g_c11_pdf);
+  all.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    npdf_outline_item item = {};
+    if (npdf_document_get_outline(g_c11_pdf, i, &item)) {
+      Bookmark mark;
+      if (item.title) {
+        char* title = npdf_pdf_string(item.title, item.title_len);
+        if (title) mark.title = title;
+        free(title);
+      }
+      mark.depth = item.depth;
+      mark.action = item.action;
+      mark.page = item.dest_page;
+      if (item.target) mark.target = item.target;
+      std::copy(item.color, item.color + 3, mark.color);
+      mark.bold = item.bold;
+      mark.italic = item.italic;
+      mark.open = !item.closed;
+      all.push_back(std::move(mark));
+    }
+    npdf_outline_item_destroy(&item);
+  }
+  return all;
+}
+
+static std::string bookmark_json(const Bookmark& mark) {
+  static const char* const kActions[] = {"unknown", "goto", "uri", "gotor", "launch"};
+  std::string json = "{\"title\":\"" + json_escape(mark.title) + "\",\"action\":\"" +
+                     kActions[mark.action] + "\"";
+  if (mark.page != UINT32_MAX) json += ",\"page\":" + std::to_string(mark.page);
+  if (!mark.target.empty())
+    json += std::string(mark.action == NPDF_OUTLINE_URI ? ",\"uri\":\"" : ",\"file\":\"") +
+            json_escape(mark.target) + "\"";
+  if (mark.color[0] || mark.color[1] || mark.color[2])
+    json += ",\"color\":[" + std::to_string(mark.color[0]) + "," +
+            std::to_string(mark.color[1]) + "," + std::to_string(mark.color[2]) + "]";
+  if (mark.bold) json += ",\"bold\":true";
+  if (mark.italic) json += ",\"italic\":true";
+  return json + ",\"open\":" + (mark.open ? "true" : "false");  // not closed
+}
+
+// The outline as JSON: a tree, or null without one. An item has a "page" only if it is known.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_outline() {
   if (!g_pdf) {
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
   }
-
-  // Ensure outline is loaded
-  g_pdf->ensure_outline_loaded();
-
-  if (!g_pdf->catalog.outline_root) {
+  const std::vector<Bookmark> all = bookmarks();
+  if (all.empty()) {
     g_text_buffer = "{\"outline\":null}";
     return g_text_buffer.c_str();
   }
-
   std::string json = "{\"outline\":[";
-  bool first = true;
-
-  // Serialize all top-level items
-  for (const auto& child : g_pdf->catalog.outline_root->children) {
-    serialize_outline_item(child.get(), json, first);
-    first = false;
+  uint32_t depth = 0;  // of the item before, whose object is still open
+  for (size_t i = 0; i < all.size(); ++i) {
+    // An item can be only one level below the one before it.
+    const uint32_t own = i ? std::min(all[i].depth, depth + 1) : 0;
+    if (i && own > depth) {
+      json += ",\"children\":[";
+    } else if (i) {
+      json += "}";
+      for (; depth > own; --depth) json += "]}";
+      json += ",";
+    }
+    json += bookmark_json(all[i]);
+    depth = own;
   }
-
-  json += "]}";
-
-  g_text_buffer = json;
+  json += "}";
+  for (; depth > 0; --depth) json += "]}";
+  g_text_buffer = json + "]}";
   return g_text_buffer.c_str();
 }
 
-// Get flat list of bookmarks (easier for simple navigation)
+// The outline as JSON: a list, with the "depth" of each item.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_outline_flat() {
   if (!g_pdf) {
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
   }
-
-  g_pdf->ensure_outline_loaded();
-
-  if (!g_pdf->catalog.outline_root) {
-    g_text_buffer = "{\"bookmarks\":[]}";
-    return g_text_buffer.c_str();
-  }
-
-  // Flatten outline with depth information
-  struct FlatItem {
-    const nanopdf::OutlineItem* item;
-    int depth;
-  };
-
-  std::vector<FlatItem> flat;
-  std::function<void(const nanopdf::OutlineItem*, int)> flatten =
-      [&](const nanopdf::OutlineItem* item, int depth) {
-        for (const auto& child : item->children) {
-          flat.push_back({child.get(), depth});
-          flatten(child.get(), depth + 1);
-        }
-      };
-
-  flatten(g_pdf->catalog.outline_root.get(), 0);
-
+  const std::vector<Bookmark> all = bookmarks();
   std::string json = "{\"bookmarks\":[";
-  bool first = true;
-
-  for (const auto& f : flat) {
-    if (!first) json += ",";
-    first = false;
-
-    json += "{\"title\":\"" + json_escape(f.item->title) + "\"";
-    json += ",\"depth\":" + std::to_string(f.depth);
-
-    if (f.item->action_type == nanopdf::OutlineAction::GoTo) {
-      json += ",\"page\":" + std::to_string(f.item->dest_page);
-    } else if (f.item->action_type == nanopdf::OutlineAction::URI) {
-      json += ",\"uri\":\"" + json_escape(f.item->uri) + "\"";
-    }
-
-    json += "}";
-  }
-
-  json += "],\"count\":" + std::to_string(flat.size()) + "}";
-
-  g_text_buffer = json;
+  for (size_t i = 0; i < all.size(); ++i)
+    json += (i ? "," : "") + bookmark_json(all[i]) +
+            ",\"depth\":" + std::to_string(all[i].depth) + "}";
+  g_text_buffer = json + "],\"count\":" + std::to_string(all.size()) + "}";
   return g_text_buffer.c_str();
 }
 
-// Check if document has outline/bookmarks
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_has_outline() {
-  if (!g_pdf) return 0;
-  g_pdf->ensure_outline_loaded();
-  return (g_pdf->catalog.outline_root &&
-          !g_pdf->catalog.outline_root->children.empty()) ? 1 : 0;
-}
-
-// Get bookmark count (total including nested)
+// The number of outline items, on all levels.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_outline_count() {
-  if (!g_pdf) return 0;
-  g_pdf->ensure_outline_loaded();
-  if (!g_pdf->catalog.outline_root) return 0;
-
-  std::function<int(const nanopdf::OutlineItem*)> count_items =
-      [&](const nanopdf::OutlineItem* item) -> int {
-        int count = 0;
-        for (const auto& child : item->children) {
-          count += 1 + count_items(child.get());
-        }
-        return count;
-      };
-
-  return count_items(g_pdf->catalog.outline_root.get());
+  if (g_c11_pdf) return static_cast<int>(npdf_document_outline_count(g_c11_pdf));
+  return static_cast<int>(bookmarks().size());
 }
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_has_outline() { return nanopdf_get_outline_count() > 0; }
 
 // ============================================================
 // Form Field Listing API

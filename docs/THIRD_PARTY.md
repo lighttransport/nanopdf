@@ -5,6 +5,11 @@
 - **Source**: Adobe (https://github.com/adobe-type-tools/agl-aglfn)
 - **License**: Permissive license included at the top of the data file (see data/adobe_glyph_list.txt)
 
+## Adobe-Japan1 character table
+- **Component**: npdf/internal/npdf-japan1.h (written by scripts/gen-japan1-table.py)
+- **Source**: Adobe CMap resource Adobe-Japan1-UCS2 (https://github.com/adobe-type-tools/mapping-resources-pdf)
+- **License**: BSD 3-Clause, Copyright 1990-2023 Adobe; the full text is at the top of the file
+
 ## Sample PDFs
 - **Component**: data/standardencoding/*.pdf
 - **Sources**:
