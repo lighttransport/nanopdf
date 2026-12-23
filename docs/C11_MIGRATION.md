@@ -415,6 +415,11 @@ whole update in one pass before it writes the xref table; only the signature its
 readable, as the format demands. Checking the permissions is up to the caller. Test
 `nanopdf_c11_encrypted_edit`.
 
+**Resolution chart (done):** `nanopdf_c11_resolution_chart` renders
+`data/iso-12233-resolution-chart-a4.pdf` at five sizes and measures grays, slanted edges,
+fine lines and a ruler against their known geometry. It showed that fills, strokes and
+text cut colors down to 8 bits instead of rounding them, up to one level too dark.
+
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal
 streams, fonts and color spaces, packs streams again (with PNG prediction where that

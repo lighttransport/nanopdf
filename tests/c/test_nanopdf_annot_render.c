@@ -122,7 +122,7 @@ int main(void) {
     CHECK(ink(&p, 80, 40, 120, 60) > 30 && ink(&p, 10, 40, 80, 60) == 0);
     CHECK(ink(&p, 140, 10, 190, 30) > 30 && ink(&p, 10, 10, 140, 30) == 0);
     render(doc, 5, &p); /* redrawn: gray instead of the stale red */
-    CHECK(at(&p, 185, 60) == 0xe5e5e5 && ink(&p, 0, 0, 200, 28) == 0);
+    CHECK(at(&p, 185, 60) == 0xe6e6e6 && ink(&p, 0, 0, 200, 28) == 0);
     int blue = 0;
     for (int x = 12; x < 120; ++x) blue += at(&p, x, 48) == BLUE;
     CHECK(blue > 3);
