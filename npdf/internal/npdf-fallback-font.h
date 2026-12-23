@@ -75,6 +75,14 @@ int npdf_fallback_font_match(const char *__null_terminated base_font,
 int npdf_fallback_font_load(const npdf_document *doc, int face,
                             npdf_font_blob *out);
 
+/* The faces that visible text needed but that could not be used, so that it was
+ * not drawn: a bit (1 << npdf_fallback_face) each. Covers what was rendered
+ * since the last call. */
+uint32_t npdf_fallback_font_take_missing(npdf_document *doc);
+
+/* For the renderer: add to them. */
+void npdf_fallback_font_note_missing(npdf_document *doc, uint32_t faces);
+
 /* Called by npdf_document_close. */
 void npdf_fallback_fonts_destroy(npdf_fallback_fonts *_Owned _Nullable fonts);
 

@@ -130,6 +130,16 @@ int npdf_fallback_font_match(const char *__null_terminated base_font,
   return face;
 }
 
+void npdf_fallback_font_note_missing(npdf_document *doc, uint32_t faces) {
+  doc->missing_faces |= faces;
+}
+
+uint32_t npdf_fallback_font_take_missing(npdf_document *doc) {
+  const uint32_t faces = doc->missing_faces;
+  doc->missing_faces = 0;
+  return faces;
+}
+
 int npdf_fallback_font_load(const npdf_document *doc, int face,
                             npdf_font_blob *out) {
   if (face < 0 || face >= NPDF_FACE_COUNT) return 0;

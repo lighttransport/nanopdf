@@ -234,24 +234,28 @@ export async function loadAllFonts(Module, basePath, onProgress) {
   return { standard, cjk };
 }
 
-/**
- * The Japanese font file, from the site's own fonts directory or else from the CDN.
- * @param {string} basePath - URL path to the fonts directory
- * @returns {Promise<Uint8Array>}
- */
-export async function fetchJapaneseFont(basePath) {
+export const CDN_JAPANESE_FONT = CDN_CJK_FONTS[0].url;
+
+/** The first of `urls` that has a TrueType or OpenType font. */
+export async function fetchFontFile(urls) {
   let error;
-  for (const url of [`${basePath}/noto-sans-jp/NotoSansJP-Regular.otf`, CDN_CJK_FONTS[0].url]) {
+  for (const url of urls) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
       if (!res.ok) throw new Error(`the server answered ${res.status}`);
       const data = new Uint8Array(await res.arrayBuffer());
       // Some servers answer with a web page when a file is missing.
-      if (String.fromCharCode(...data.subarray(0, 4)) !== 'OTTO') throw new Error('not a font');
+      const magic = String.fromCharCode(...data.subarray(0, 4));
+      if (!['OTTO', '\0\x01\0\0', 'true'].includes(magic)) throw new Error('not a font');
       return data;
     } catch (e) {
       error = e;
     }
   }
   throw error;
+}
+
+/** The Japanese font file, from the site's own fonts directory or else from the CDN. */
+export function fetchJapaneseFont(basePath) {
+  return fetchFontFile([`${basePath}/noto-sans-jp/NotoSansJP-Regular.otf`, CDN_JAPANESE_FONT]);
 }

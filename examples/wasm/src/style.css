@@ -1209,6 +1209,7 @@ body {
   max-width: 90vw;
 }
 .recovery-banner.hidden { display: none; }
+#font-notice { z-index: 1100; } /* above dialogs: they show pages too */
 .recovery-msg { color: #1a1a1a; }
 .recovery-btn {
   border: 1px solid #ccc;

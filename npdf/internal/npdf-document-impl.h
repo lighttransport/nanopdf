@@ -71,6 +71,7 @@ struct npdf_document {
   npdf_flate_context *_Nullable _Owned flate_context; /* reused across stream decodes */
 
   npdf_fallback_fonts *_Nullable _Owned fallback_fonts; /* renderer settings */
+  uint32_t missing_faces; /* see npdf_fallback_font_take_missing */
 
   /* optional content, lazily built (npdf-layers.c) */
   int layers_built;
