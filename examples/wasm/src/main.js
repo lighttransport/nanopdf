@@ -4295,6 +4295,7 @@ function loadFormFields() {
         rect: w.rect,
         value: f.value || '',
         checked: kind === 'checkbox' ? isCheckboxOn(f.value) : false,
+        stored: kind === 'checkbox' ? isCheckboxOn(f.value) : f.value || '',
         multiline: !!f.multiline,
         password: !!f.password,
         required: !!f.required,
@@ -4442,16 +4443,18 @@ async function saveEditableForm() {
     if (ok !== 1) {
       throw new Error(wasmLastError() || 'Failed to load form');
     }
-    // A field can have widgets on multiple pages; set each unique field once.
+    // Only what was changed. A field can have several widgets: set each field once.
     const done = new Set();
     let count = 0;
+    const missing = [];
     for (const page in formFieldsByPage) {
       for (const f of formFieldsByPage[page]) {
         const key = f.kind + ':' + f.name;
-        if (done.has(key)) continue;
+        if (done.has(key) || (f.kind === 'checkbox' ? f.checked : f.value) === f.stored) continue;
         done.add(key);
         const namePtr = Module.stringToNewUTF8(f.name);
         alloced.push(namePtr);
+        const before = count;
         if (f.kind === 'text') {
           const vp = Module.stringToNewUTF8(f.value || '');
           alloced.push(vp);
@@ -4463,15 +4466,17 @@ async function saveEditableForm() {
           alloced.push(vp);
           if (Module._nanopdf_form_set_choice(namePtr, vp)) count++;
         }
+        if (count === before) missing.push(f.name);
       }
     }
+    if (missing.length) throw new Error(`Cannot fill: ${missing.join(', ')}`);
     if (Module._nanopdf_form_save() !== 1) {
       throw new Error(wasmLastError() || 'Form save failed');
     }
     const out = copyWasmBuffer(Module._nanopdf_form_get_buffer, Module._nanopdf_form_get_size);
     if (!out) throw new Error('Empty form output');
     downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_filled.pdf');
-    setStatus(`Saved editable filled form (${count} field(s))`, 'success');
+    setStatus(`Saved editable filled form (${count} changed field(s))`, 'success');
   } catch (err) {
     setStatus('Form save error: ' + err.message, true);
     console.error(err);

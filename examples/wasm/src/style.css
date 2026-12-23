@@ -1102,13 +1102,13 @@ body {
 .annot-textbox.selected { border-color: #007bff; border-style: solid; }
 .annot-formfield {
   border: 1px solid rgba(0, 123, 255, 0.55);
-  background: rgba(0, 123, 255, 0.06);
+  background: #eef5ff;
   color: #111;
   padding: 0 2px;
 }
 .annot-formfield:focus {
   outline: 2px solid rgba(0, 86, 179, 0.7);
-  background: rgba(255, 255, 255, 0.85);
+  background: #eef5ff;
 }
 .annot-formfield-required {
   border-color: rgba(196, 60, 60, 0.55) !important;

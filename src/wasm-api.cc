@@ -17,6 +17,10 @@
 #include <map>
 #include <cmath>
 #include <memory>
+#include <utility>
+#include <tuple>
+#include <set>
+#include <functional>
 
 #include "nanopdf.hh"
 #include "npdf.h"
@@ -3337,166 +3341,275 @@ int nanopdf_has_outline() { return nanopdf_get_outline_count() > 0; }
 // Form Field Listing API
 // ============================================================
 
-// Get list of all form fields in the document
+// A value of a document, with references followed and strings decrypted.
+class DocValue {
+ public:
+  DocValue(npdf_document* doc, const npdf_value* from) : doc_(doc) {
+    npdf_value_init(&value_);
+    if (from) npdf_resolve_copy(doc, from, &value_);
+  }
+  ~DocValue() { npdf_value_destroy(&value_); }
+  DocValue(const DocValue&) = delete;
+  DocValue& operator=(const DocValue&) = delete;
+
+  static DocValue object(npdf_document* doc, uint32_t number) {
+    npdf_value reference = {};
+    npdf_value_init(&reference);
+    reference.kind = NPDF_VALUE_REFERENCE;
+    reference.ref.object_number = number;
+    return DocValue(doc, &reference);
+  }
+
+  DocValue operator[](const char* key) const { return DocValue(doc_, raw(key)); }
+  DocValue operator[](size_t i) const { return DocValue(doc_, raw(i)); }
+  // The number and generation of an entry that is a reference, else 0.
+  std::pair<uint32_t, uint16_t> ref(const char* key) const { return ref(raw(key)); }
+  std::pair<uint32_t, uint16_t> ref(size_t i) const { return ref(raw(i)); }
+  bool has(const char* key) const { return raw(key) != nullptr; }
+  bool is_dict() const { return value_.kind == NPDF_VALUE_DICT; }
+  bool is_string() const { return value_.kind == NPDF_VALUE_STRING; }
+  size_t size() const {
+    return value_.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&value_) : 0;
+  }
+  std::vector<std::string> keys() const {
+    std::vector<std::string> all;
+    const npdf_dict_entry* entries = is_dict() ? npdf_value_dict_entries(&value_) : nullptr;
+    for (size_t i = 0; entries && i < npdf_value_dict_length(&value_); ++i)
+      if (entries[i].key) all.push_back(entries[i].key);
+    return all;
+  }
+  std::string name() const {
+    const char* text = value_.kind == NPDF_VALUE_NAME ? npdf_value_name(&value_) : nullptr;
+    return text ? text : "";
+  }
+  std::string bytes() const {
+    if (!is_string() || !npdf_value_string_data(&value_)) return {};
+    return std::string(reinterpret_cast<const char*>(npdf_value_string_data(&value_)),
+                       npdf_value_string_size(&value_));
+  }
+  std::string text() const {  // UTF-8
+    const std::string raw = bytes();
+    char* utf8 = npdf_pdf_string(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    std::string result = utf8 ? utf8 : "";
+    free(utf8);
+    return result;
+  }
+  double number(double fallback) const {
+    return value_.kind == NPDF_VALUE_NUMBER ? npdf_value_as_real(&value_) : fallback;
+  }
+
+ private:
+  const npdf_value* raw(const char* key) const {
+    return is_dict() ? npdf_value_dict_get_const(&value_, key) : nullptr;
+  }
+  const npdf_value* raw(size_t i) const {
+    return i < size() ? npdf_value_array_get_const(&value_, i) : nullptr;
+  }
+  static std::pair<uint32_t, uint16_t> ref(const npdf_value* v) {
+    if (!v || v->kind != NPDF_VALUE_REFERENCE) return {0, 0};
+    return {v->ref.object_number, v->ref.generation};
+  }
+
+  npdf_document* doc_;
+  npdf_value value_;
+};
+
+// A form field that has no fields inside, with what it inherits from those around it. The
+// pointers are valid during the visit.
+struct FormNode {
+  std::string partial, name;  // name: parent.child
+  std::string type;           // Tx, Btn, Ch or Sig
+  uint32_t flags = 0;
+  int max_length = 0;
+  uint32_t object = 0;  // 0: not an object of its own
+  uint16_t generation = 0;
+  uint32_t value_object = 0;  // the field that has the value
+  uint16_t value_generation = 0;
+  const DocValue* value = nullptr;
+  const DocValue* options = nullptr;
+  const DocValue* dict = nullptr;
+  const DocValue* kids = nullptr;  // widgets; without any, the field is its own
+
+  bool is(nanopdf::FormFieldFlags flag) const { return flags & static_cast<uint32_t>(flag); }
+  size_t widgets() const { return std::max<size_t>(kids->size(), 1); }
+};
+
+using FormVisitor = std::function<void(const FormNode&)>;
+
+static void visit_form(const DocValue& dict, FormNode at, int depth, std::set<uint32_t>& seen,
+                       const FormVisitor& visitor) {
+  if (!dict.is_dict() || depth > 64) return;
+  const std::string partial = dict["T"].text();
+  if (!partial.empty()) {
+    at.partial = partial;
+    at.name += (at.name.empty() ? "" : ".") + partial;
+  }
+  const std::string type = dict["FT"].name();
+  if (!type.empty()) at.type = type;
+  at.flags = static_cast<uint32_t>(std::clamp(dict["Ff"].number(at.flags), 0.0, 4294967295.0));
+  at.max_length = static_cast<int>(std::clamp(dict["MaxLen"].number(at.max_length), 0.0, 1e9));
+  const DocValue value = dict["V"], options = dict["Opt"], kids = dict["Kids"];
+  if (dict.has("V")) {
+    at.value = &value;
+    at.value_object = at.object;
+    at.value_generation = at.generation;
+  }
+  if (dict.has("Opt")) at.options = &options;
+  bool fields_inside = false;
+  for (size_t i = 0; i < kids.size(); ++i) {
+    const auto [object, generation] = kids.ref(i);
+    const DocValue kid = kids[i];
+    if (!object || !kid.has("T")) continue;  // without a name it is a widget
+    fields_inside = true;
+    if (!seen.insert(object).second) continue;
+    FormNode inside = at;
+    inside.object = object;
+    inside.generation = generation;
+    visit_form(kid, inside, depth + 1, seen, visitor);
+  }
+  if (fields_inside || at.name.empty()) return;
+  at.dict = &dict;
+  at.kids = &kids;
+  visitor(at);
+}
+
+// Visit the fields of the form, in the order and with the names of
+// npdf_document_get_form_field().
+static void walk_form(npdf_document* doc, const FormVisitor& visitor) {
+  const DocValue fields =
+      DocValue::object(doc, npdf_document_root_object(doc))["AcroForm"]["Fields"];
+  std::set<uint32_t> seen;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    FormNode top;
+    std::tie(top.object, top.generation) = fields.ref(i);
+    if (top.object && seen.insert(top.object).second)
+      visit_form(fields[i], top, 0, seen, visitor);
+  }
+}
+
+// The options of a choice field: what is stored, and what is shown.
+static std::vector<std::pair<std::string, std::string>> form_options(const FormNode& field) {
+  std::vector<std::pair<std::string, std::string>> all;
+  for (size_t i = 0; field.options && i < field.options->size(); ++i) {
+    const DocValue option = (*field.options)[i];
+    if (option.is_string()) all.emplace_back(option.text(), option.text());
+    else if (option.size() >= 2) all.emplace_back(option[size_t{0}].text(), option[1].text());
+  }
+  return all;
+}
+
+// The widgets of the viewed document, with the page that each is on.
+class WidgetPages {
+ public:
+  int find(const DocValue& widget, uint32_t object) {
+    const uint32_t page = npdf_document_page_index_of_object(g_c11_pdf, widget.ref("P").first);
+    if (widget.has("P") && page != UINT32_MAX) return static_cast<int>(page);
+    if (!built_) {  // /P is optional
+      built_ = true;
+      const auto& pages = g_pdf->catalog.pages;
+      for (size_t i = 0; i < pages.size(); ++i) {
+        const DocValue annots = DocValue::object(g_c11_pdf, pages[i].object_number)["Annots"];
+        for (size_t k = 0; k < annots.size(); ++k)
+          pages_.emplace(annots.ref(k).first, static_cast<int>(i));
+      }
+    }
+    const auto it = pages_.find(object);
+    return object && it != pages_.end() ? it->second : -1;
+  }
+
+ private:
+  bool built_ = false;
+  std::map<uint32_t, int> pages_;
+};
+
+static std::string widget_json(const DocValue& widget, uint32_t object, WidgetPages& pages) {
+  const DocValue rect = widget["Rect"];
+  if (rect.size() < 4) return {};
+  const int page = pages.find(widget, object);
+  double v[4];
+  for (size_t i = 0; i < 4; ++i) v[i] = rect[i].number(0);
+  // x and y are the lower left corner.
+  double x = std::min(v[0], v[2]), y = std::min(v[1], v[3]);
+  double w = std::abs(v[2] - v[0]), h = std::abs(v[3] - v[1]);
+  if (page >= 0) viewed_page(page).rect(true, &x, &y, &w, &h);
+  return "{\"page\":" + std::to_string(page) + ",\"rect\":{\"x\":" + std::to_string(x) +
+         ",\"y\":" + std::to_string(y) + ",\"width\":" + std::to_string(w) +
+         ",\"height\":" + std::to_string(h) + "}}";
+}
+
+static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
+  using Flags = nanopdf::FormFieldFlags;
+  const auto quoted = [](const std::string& text) { return "\"" + json_escape(text) + "\""; };
+  const auto truth = [](bool yes) { return std::string(yes ? "true" : "false"); };
+  std::string value, details;
+  if (field.value) value = field.value->is_string() ? field.value->text() : field.value->name();
+  if (field.type == "Tx") {
+    details = ",\"type\":\"text\",\"maxLength\":" + std::to_string(field.max_length) +
+              ",\"multiline\":" + truth(field.is(Flags::Multiline)) +
+              ",\"password\":" + truth(field.is(Flags::Password));
+  } else if (field.type == "Btn") {
+    if (!field.value) value = (*field.dict)["AS"].name();
+    details = std::string(",\"type\":\"button\",\"buttonType\":\"") +
+              (field.is(Flags::Pushbutton) ? "push" : field.is(Flags::Radio) ? "radio" : "checkbox") +
+              "\"";
+  } else if (field.type == "Ch") {
+    details = ",\"type\":\"choice\",\"options\":[";
+    bool first = true, found = false;
+    const std::string stored = value;
+    for (const auto& [store, show] : form_options(field)) {
+      details += (first ? "" : ",") + quoted(show);
+      first = false;
+      if (!found && store == stored) {
+        value = show;
+        found = true;
+      }
+    }
+    details += "]";
+  } else {
+    details = field.type == "Sig" ? ",\"type\":\"signature\"" : ",\"type\":\"unknown\"";
+  }
+  std::string json = "{\"name\":" + quoted(field.partial) + ",\"fullName\":" + quoted(field.name) +
+                     ",\"value\":" + quoted(value) + details +
+                     ",\"readOnly\":" + truth(field.is(Flags::ReadOnly)) +
+                     ",\"required\":" + truth(field.is(Flags::Required)) + ",\"widgets\":[";
+  bool first = true;
+  for (size_t i = 0; i < field.widgets(); ++i) {
+    const std::string widget = field.kids->size()
+        ? widget_json((*field.kids)[i], field.kids->ref(i).first, pages)
+        : widget_json(*field.dict, field.object, pages);
+    if (widget.empty()) continue;
+    json += (first ? "" : ",") + widget;
+    first = false;
+  }
+  return json + "]}";
+}
+
+// All form fields as JSON, also those inside other fields. For choices, "value" and
+// "options" are the texts that are shown.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_form_fields() {
   if (!g_pdf) {
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
   }
-
-  g_pdf->ensure_acro_form_loaded();
-
-  if (g_pdf->catalog.form_fields.empty()) {
-    g_text_buffer = "{\"fields\":[]}";
-    return g_text_buffer.c_str();
-  }
-
-  // Map page object number -> 0-based page index so widget /P references can be
-  // resolved to a page the viewer can position an overlay on.
-  std::map<uint32_t, int> page_index_by_obj;
-  for (size_t i = 0; i < g_pdf->catalog.pages.size(); ++i) {
-    page_index_by_obj[g_pdf->catalog.pages[i].object_number] = static_cast<int>(i);
-  }
-
-  std::string json = "{\"fields\":[";
-  bool first = true;
-
-  for (const auto& field : g_pdf->catalog.form_fields) {
-    if (!first) json += ",";
-    first = false;
-
-    json += "{\"name\":\"" + json_escape(field->partial_name) + "\"";
-    json += ",\"fullName\":\"" + json_escape(field->full_name) + "\"";
-
-    // Current field value as a string (text -> string, button -> state name).
-    std::string value_str;
-    if (field->field_value.type == nanopdf::Value::STRING) {
-      value_str = field->field_value.str;
-    } else if (field->field_value.type == nanopdf::Value::NAME) {
-      value_str = field->field_value.name;
-    }
-    json += ",\"value\":\"" + json_escape(value_str) + "\"";
-
-    // Field type
-    switch (field->type) {
-      case nanopdf::FieldType::Text:
-        json += ",\"type\":\"text\"";
-        {
-          const auto* tf = static_cast<const nanopdf::TextField*>(field.get());
-          json += ",\"maxLength\":" + std::to_string(tf->max_length);
-          // Check multiline/password via field flags
-          bool multiline = (tf->flags & static_cast<uint32_t>(nanopdf::FormFieldFlags::Multiline)) != 0;
-          bool password = (tf->flags & static_cast<uint32_t>(nanopdf::FormFieldFlags::Password)) != 0;
-          json += ",\"multiline\":" + std::string(multiline ? "true" : "false");
-          json += ",\"password\":" + std::string(password ? "true" : "false");
-        }
-        break;
-      case nanopdf::FieldType::Button:
-        json += ",\"type\":\"button\"";
-        {
-          const auto* bf = static_cast<const nanopdf::ButtonField*>(field.get());
-          json += ",\"buttonType\":\"";
-          switch (bf->button_type) {
-            case nanopdf::ButtonField::PushButton: json += "push"; break;
-            case nanopdf::ButtonField::CheckBox: json += "checkbox"; break;
-            case nanopdf::ButtonField::RadioButton: json += "radio"; break;
-          }
-          json += "\"";
-        }
-        break;
-      case nanopdf::FieldType::Choice:
-        json += ",\"type\":\"choice\"";
-        {
-          const auto* cf = static_cast<const nanopdf::ChoiceField*>(field.get());
-          json += ",\"options\":[";
-          bool first_opt = true;
-          for (const auto& opt : cf->options) {
-            if (!first_opt) json += ",";
-            first_opt = false;
-            json += "\"" + json_escape(opt) + "\"";
-          }
-          json += "]";
-          if (!cf->selected_indices.empty()) {
-            json += ",\"selected\":[";
-            bool first_sel = true;
-            for (int idx : cf->selected_indices) {
-              if (!first_sel) json += ",";
-              first_sel = false;
-              json += std::to_string(idx);
-            }
-            json += "]";
-          }
-        }
-        break;
-      case nanopdf::FieldType::Signature:
-        json += ",\"type\":\"signature\"";
-        break;
-      default:
-        json += ",\"type\":\"unknown\"";
-        break;
-    }
-
-    // Common field properties via flags
-    bool read_only = (field->flags & static_cast<uint32_t>(nanopdf::FormFieldFlags::ReadOnly)) != 0;
-    bool required = (field->flags & static_cast<uint32_t>(nanopdf::FormFieldFlags::Required)) != 0;
-    json += ",\"readOnly\":" + std::string(read_only ? "true" : "false");
-    json += ",\"required\":" + std::string(required ? "true" : "false");
-
-    // Widget info if available
-    if (!field->widgets.empty()) {
-      json += ",\"widgets\":[";
-      bool first_w = true;
-      for (const auto& widget : field->widgets) {
-        if (!first_w) json += ",";
-        first_w = false;
-        json += "{";
-        int widget_page = -1;
-        auto pidx_it = page_index_by_obj.find(widget->page_ref);
-        if (pidx_it != page_index_by_obj.end()) widget_page = pidx_it->second;
-        json += "\"page\":" + std::to_string(widget_page);
-        if (widget->rect.size() >= 4) {
-          // Normalize so x/y is the lower-left corner regardless of rect order.
-          double x0 = std::min(widget->rect[0], widget->rect[2]);
-          double y0 = std::min(widget->rect[1], widget->rect[3]);
-          double w = std::abs(widget->rect[2] - widget->rect[0]);
-          double h = std::abs(widget->rect[3] - widget->rect[1]);
-          if (widget_page >= 0) viewed_page(widget_page).rect(true, &x0, &y0, &w, &h);
-          json += ",\"rect\":{";
-          json += "\"x\":" + std::to_string(x0) + ",";
-          json += "\"y\":" + std::to_string(y0) + ",";
-          json += "\"width\":" + std::to_string(w) + ",";
-          json += "\"height\":" + std::to_string(h) + "}";
-        }
-        json += "}";
-      }
-      json += "]";
-    }
-
-    json += "}";
-  }
-
-  json += "],\"count\":" + std::to_string(g_pdf->catalog.form_fields.size()) + "}";
-
-  g_text_buffer = json;
+  std::string list;
+  size_t count = 0;
+  WidgetPages pages;
+  if (g_c11_pdf)
+    walk_form(g_c11_pdf, [&](const FormNode& field) {
+      list += (count++ ? "," : "") + form_field_json(field, pages);
+    });
+  g_text_buffer = "{\"fields\":[" + list + "],\"count\":" + std::to_string(count) + "}";
   return g_text_buffer.c_str();
 }
 
-// Check if document has form fields
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_has_form_fields() {
-  if (!g_pdf) return 0;
-  g_pdf->ensure_acro_form_loaded();
-  return g_pdf->catalog.form_fields.empty() ? 0 : 1;
-}
-
-// Get form field count
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_form_field_count() {
-  if (!g_pdf) return 0;
-  g_pdf->ensure_acro_form_loaded();
-  return static_cast<int>(g_pdf->catalog.form_fields.size());
+  return g_c11_pdf ? static_cast<int>(npdf_document_form_field_count(g_c11_pdf)) : 0;
 }
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_has_form_fields() { return nanopdf_get_form_field_count() > 0; }
 
 // ============================================================
 // Embedded Fonts API
@@ -3951,75 +4064,142 @@ uint8_t* nanopdf_cjk_fonts_load(const char* /*name*/) {
 // Form Fill API (for existing PDFs)
 // ============================================================
 
-// Merge output buffer for form save / incremental writes
 static std::vector<uint8_t> g_form_output;
+
+// A PDF whose form is being filled: what its fields can hold, and their new values.
+struct FormFill {
+  struct Field {
+    std::string type;
+    std::vector<std::pair<std::string, std::string>> options;
+    std::string on = "Yes";  // the state of a checked box
+  };
+  std::vector<uint8_t> pdf;
+  std::map<std::string, Field> fields;
+  std::map<std::string, std::string> values;
+
+  int set(const char* name, const std::string& value, const char* type) {
+    const auto it = fields.find(name ? name : "");
+    if (it == fields.end() || it->second.type != type) {
+      g_last_error = "The form has no such field";
+      return 0;
+    }
+    values[name] = value;
+    return 1;
+  }
+};
+static std::unique_ptr<FormFill> g_form_fill;
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_set_text(const char* field_name, const char* value) {
-  if (!g_writer || !field_name || !value) {
-    g_last_error = "Writer not initialized or invalid arguments";
-    return 0;
-  }
-  return g_writer->set_field_value(field_name, value) ? 1 : 0;
+  return g_form_fill && value ? g_form_fill->set(field_name, value, "Tx") : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_set_checkbox(const char* field_name, int checked) {
-  if (!g_writer || !field_name) {
-    g_last_error = "Writer not initialized or invalid arguments";
-    return 0;
-  }
-  return g_writer->set_field_checked(field_name, checked != 0) ? 1 : 0;
+  if (!g_form_fill || !field_name) return 0;
+  const auto it = g_form_fill->fields.find(field_name);
+  if (it == g_form_fill->fields.end()) return 0;
+  return g_form_fill->set(field_name, checked ? it->second.on : "Off", "Btn");
 }
 
+// `value` is the text of an option as it is shown.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_set_choice(const char* field_name, const char* value) {
-  if (!g_writer || !field_name || !value) {
-    g_last_error = "Writer not initialized or invalid arguments";
-    return 0;
-  }
-  return g_writer->set_field_choice(field_name, value) ? 1 : 0;
+  if (!g_form_fill || !field_name || !value) return 0;
+  std::string stored = value;
+  const auto it = g_form_fill->fields.find(field_name);
+  if (it != g_form_fill->fields.end())
+    for (const auto& [store, show] : it->second.options)
+      if (show == value) {
+        stored = store;
+        break;
+      }
+  return g_form_fill->set(field_name, stored, "Ch");
 }
 
-// Load existing PDF into writer for form editing
+// Start filling the form of a PDF, which must open without a password.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_load(const uint8_t* data, size_t size) {
-  if (!data || size == 0) {
-    g_last_error = "Invalid input data";
+  g_form_fill.reset();
+  npdf_document* doc = data && size ? open_c11(data, size) : nullptr;
+  if (!doc) {
+    g_last_error = "Failed to load PDF for editing";
     return 0;
   }
-
-  if (g_writer) {
-    delete g_writer;
-  }
-  g_writer = new nanopdf::PdfWriter();
-
-  std::vector<uint8_t> pdf_data(data, data + size);
-  std::string error;
-  if (!g_writer->load_existing(pdf_data, &error)) {
-    g_last_error = "Failed to load PDF for editing: " + error;
-    delete g_writer;
-    g_writer = nullptr;
-    return 0;
-  }
+  g_form_fill = std::make_unique<FormFill>();
+  g_form_fill->pdf.assign(data, data + size);
+  walk_form(doc, [](const FormNode& field) {
+    FormFill::Field& to = g_form_fill->fields[field.name];
+    to.type = field.type;
+    if (field.type == "Ch") to.options = form_options(field);
+    if (field.type != "Btn") return;
+    for (size_t i = 0; i < field.widgets(); ++i) {
+      const DocValue states = field.kids->size() ? (*field.kids)[i]["AP"]["N"]
+                                                 : (*field.dict)["AP"]["N"];
+      for (const std::string& state : states.keys())
+        if (state != "Off") {
+          to.on = state;
+          return;
+        }
+    }
+  });
+  npdf_document_close(doc);
   return 1;
 }
 
-// Save form edits via incremental update
+// Write the PDF with the new values added to it, encrypted as it was.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_save() {
-  if (!g_writer) {
-    g_last_error = "Writer not initialized";
-    return 0;
-  }
-
   g_form_output.clear();
-  auto result = g_writer->write_incremental(g_form_output);
-  if (!result.success) {
-    g_last_error = "Form save failed: " + result.error;
+  if (!g_form_fill) {
+    g_last_error = "No form loaded";
     return 0;
   }
-  return 1;
+  const FormFill& form = *g_form_fill;
+  if (form.values.empty()) {
+    g_form_output = form.pdf;
+    return 1;
+  }
+  std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
+                                                             npdf_writer_destroy);
+  if (!writer || !npdf_writer_load_existing_password(writer.get(), form.pdf.data(),
+                                                     form.pdf.size(), "")) {
+    g_last_error = "Form save failed: the PDF cannot be added to";
+    return 0;
+  }
+  // In one go as FDF, which is much faster than one by one.
+  std::string fdf = "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [\n";
+  uint32_t expected = 0;
+  bool ok = true;
+  for (const auto& [name, value] : form.values) {
+    if (name.size() > 250) {  // FDF import cuts off longer ones
+      ok = ok && npdf_writer_set_field_value(writer.get(), name.c_str(), value.c_str());
+      continue;
+    }
+    npdf_value entry = {};
+    npdf_value_init(&entry);
+    npdf_value_set_dict(&entry);
+    npdf_buffer text = {};
+    ok = ok && npdf_dict_set_text(&entry, "T", name.c_str()) &&
+         npdf_dict_set_text(&entry, "V", value.c_str()) && npdf_value_serialize(&entry, &text);
+    if (ok) fdf.append(reinterpret_cast<const char*>(text.data), text.size);
+    fdf += "\n";
+    free(text.data);
+    npdf_value_destroy(&entry);
+    ++expected;
+  }
+  fdf += "] >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+  uint32_t filled = 0, skipped = 0;
+  if (ok && expected)
+    ok = npdf_writer_import_fdf(writer.get(), reinterpret_cast<const uint8_t*>(fdf.data()),
+                                fdf.size(), &filled, &skipped) && filled == expected;
+  uint8_t* out = nullptr;
+  size_t size = 0;
+  if (ok) ok = npdf_writer_write_incremental(writer.get(), &out, &size) && out;
+  if (ok) g_form_output.assign(out, out + size);
+  free(out);
+  if (!ok) g_last_error = "Form save failed: a value could not be stored";
+  return ok;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -4588,55 +4768,11 @@ int nanopdf_split_pages(const char* page_indices_json) {
 // Signature Validation API
 // ============================================================
 
-// A value of the viewed document, with references followed and strings decrypted.
-class DocValue {
- public:
-  explicit DocValue(const npdf_value* from) {
-    npdf_value_init(&value_);
-    if (from) npdf_resolve_copy(g_c11_pdf, from, &value_);
-  }
-  ~DocValue() { npdf_value_destroy(&value_); }
-  DocValue(const DocValue&) = delete;
-  DocValue& operator=(const DocValue&) = delete;
-
-  DocValue operator[](const char* key) const {
-    return DocValue(value_.kind == NPDF_VALUE_DICT ? npdf_value_dict_get_const(&value_, key) : nullptr);
-  }
-  DocValue operator[](size_t i) const {
-    return DocValue(i < size() ? npdf_value_array_get_const(&value_, i) : nullptr);
-  }
-  size_t size() const {
-    return value_.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&value_) : 0;
-  }
-  bool is_name(const char* name) const {
-    return value_.kind == NPDF_VALUE_NAME && std::strcmp(npdf_value_name(&value_), name) == 0;
-  }
-  bool is_string() const { return value_.kind == NPDF_VALUE_STRING; }
-  std::string bytes() const {
-    if (!is_string() || !npdf_value_string_data(&value_)) return {};
-    return std::string(reinterpret_cast<const char*>(npdf_value_string_data(&value_)),
-                       npdf_value_string_size(&value_));
-  }
-  std::string text() const {  // UTF-8
-    const std::string raw = bytes();
-    char* utf8 = npdf_pdf_string(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-    std::string result = utf8 ? utf8 : "";
-    free(utf8);
-    return result;
-  }
-  double number() const {
-    return value_.kind == NPDF_VALUE_NUMBER ? npdf_value_as_real(&value_) : -1;
-  }
-
- private:
-  npdf_value value_;
-};
-
-// Put readable texts from the form field `field` into `sig`.
-static void read_signature_texts(const DocValue& field, nanopdf::SignatureField& sig) {
-  const std::string name = field["T"].text();
-  if (!name.empty()) sig.name = name;
-  const DocValue dict = field["V"];
+// Put the texts of `field` into `sig`, readable also if the file is encrypted.
+static void read_signature_texts(const FormNode& field, nanopdf::SignatureField& sig) {
+  sig.name = field.name;
+  if (!field.value) return;
+  const DocValue& dict = *field.value;
   for (const char* key : {"Reason", "Location", "M", "ContactInfo", "Name"}) {
     const DocValue text = dict[key];
     if (!text.is_string()) continue;
@@ -4654,49 +4790,38 @@ static void read_signature_texts(const DocValue& field, nanopdf::SignatureField&
   }
 }
 
-// List the signature fields, once. The C++ core does not decrypt their texts, so these
-// come from nanopdf-c: for a signature, from the field with the same /ByteRange, and for
-// fields that are not signed, in the order of the form.
+// List the signature fields, once. The C++ core finds only those that are not inside other
+// fields, and does not decrypt their texts, so nanopdf-c finds and reads them.
 static void load_signature_fields() {
   auto& signatures = g_pdf->catalog.signature_fields;
   if (!signatures.empty()) return;
-  g_pdf->parse_signature_fields();
-  if (signatures.empty() || !g_c11_pdf) return;
-
-  npdf_value reference = {};
-  npdf_value_init(&reference);
-  reference.kind = NPDF_VALUE_REFERENCE;
-  reference.ref.object_number = npdf_document_root_object(g_c11_pdf);
-  const DocValue fields = DocValue(&reference)["AcroForm"]["Fields"];
-  const auto same_range = [](const DocValue& range, const std::vector<uint64_t>& expected) {
-    if (range.size() != expected.size()) return false;
-    for (size_t i = 0; i < expected.size(); ++i)
-      if (range[i].number() != static_cast<double>(expected[i])) return false;
-    return true;
-  };
-  std::vector<bool> done(signatures.size());
-  std::vector<size_t> unsigned_fields;
-  for (size_t i = 0; i < fields.size(); ++i) {
-    const DocValue field = fields[i];
-    if (!field["FT"].is_name("Sig")) continue;
-    const DocValue range = field["V"]["ByteRange"];
-    if (range.size() == 0) {
-      unsigned_fields.push_back(i);
-      continue;
-    }
-    for (size_t k = 0; k < signatures.size(); ++k) {
-      if (done[k] || !same_range(range, signatures[k].byte_range)) continue;
-      read_signature_texts(field, signatures[k]);
-      done[k] = true;
-      break;
-    }
+  if (!g_c11_pdf) {
+    g_pdf->parse_signature_fields();
+    return;
   }
-  std::vector<size_t> rest;
-  for (size_t k = 0; k < signatures.size(); ++k)
-    if (signatures[k].byte_range.empty()) rest.push_back(k);
-  if (rest.size() != unsigned_fields.size()) return;  // some are unusual: no telling which
-  for (size_t i = 0; i < rest.size(); ++i)
-    read_signature_texts(fields[unsigned_fields[i]], signatures[rest[i]]);
+  const auto dictionary = [](uint32_t object, uint16_t generation) {
+    const nanopdf::ResolvedObject found = nanopdf::resolve_reference(*g_pdf, object, generation);
+    return found.success && found.value.type == nanopdf::Value::DICTIONARY ? found.value.dict
+                                                                            : nanopdf::Dictionary();
+  };
+  walk_form(g_c11_pdf, [&](const FormNode& field) {
+    if (field.type != "Sig" || !field.object) return;
+    nanopdf::Dictionary dict = dictionary(field.object, field.generation);
+    if (dict.empty()) return;
+    if (!dict.count("V") && field.value_object) {
+      nanopdf::Dictionary above = dictionary(field.value_object, field.value_generation);
+      if (above.count("V")) dict["V"] = above["V"];
+    }
+    if (!dict.count("Rect") && field.kids->size()) {
+      const auto [object, generation] = field.kids->ref(size_t{0});
+      nanopdf::Dictionary widget = dictionary(object, generation);
+      for (const char* key : {"Rect", "P", "F"})
+        if (widget.count(key)) dict[key] = widget[key];
+    }
+    nanopdf::SignatureField sig = nanopdf::Pdf::parse_signature_field(*g_pdf, dict);
+    read_signature_texts(field, sig);
+    signatures.push_back(std::move(sig));
+  });
 }
 
 // Get all signature fields as JSON
