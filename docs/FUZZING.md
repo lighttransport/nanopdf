@@ -16,7 +16,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
 | `fuzz_export.c` | page 0 as SVG or as a canvas script (by input size), limited to 16 MB of output |
 | `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
-| `fuzz_cms.c` | checking signatures: input = the CMS signature of a small file |
+| `fuzz_cms.c` | checking signatures: input = the CMS signature of a small file, or the answer of a timestamp authority |
 | `fuzz_revocation.c` | revocation lists and OCSP responses: input = two certificates and what is said about the second |
 
 ## Replay (always on, every build)

@@ -9,7 +9,9 @@
 #include <string.h>
 
 #include "ncrypto/nc_cms.h"
+#include "ncrypto/nc_hash.h"
 #include "ncrypto/nc_rsa.h"
+#include "ncrypto/nc_x509.h"
 
 static const char* kKeyPem =
     "-----BEGIN PRIVATE KEY-----\n"
@@ -60,6 +62,28 @@ static const char* kCertPem =
     "lCK++t4OtfcnF2BI4ojEddtoT0cVofSeM8B2x0rXOGwkYzbpgJhtzyUvkcln5k8L\n"
     "s26vQcyO5gntm9+0V47y/MdqCu1qJIyWEiPr27PNRzZsEmdlYizACuF9BNbgNJtf\n"
     "RlRH6r4zPsieBh4L0zJPNP+JSEMs3dPXhhEqQSKh/A==\n"
+    "-----END CERTIFICATE-----\n";
+
+/* For the same key, issued by the one above. */
+static const char* kTimestampCertPem =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIDBTCCAe2gAwIBAgIIWgECAwQFBgcwDQYJKoZIhvcNAQELBQAwHTEbMBkGA1UE\n"
+    "AwwSbmFub3BkZiBjbXMgc2lnbmVyMB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAw\n"
+    "MDAwMFowIjEgMB4GA1UEAwwXbmFub3BkZiB0ZXN0IHRpbWVzdGFtcHMwggEiMA0G\n"
+    "CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCV1/53XI0Ms7C2h3GqpHxt8fHjCAsu\n"
+    "cSCv40fTLf2yR+5Iwa63gZZekLTWy0aXYA+D4QfeUpVB+0VXENtYHcpzodWbiFhg\n"
+    "iAYRss4SIFxYVBknVK5Yrdu3jpS67HI2gdlU3lkgpkzClZWVhCDCnMT9UVIlsNPa\n"
+    "v4tIeI/bPWhC6arBi+t8I4H4qN3pOheRGn63U1QZe//SfYUJCo3UkaWck/81iJJO\n"
+    "FOvmfzV6ybfFABCq7Qv3lG9opZuRgI2iOyZx4SIq4gKasTrGn2NOlMy3MyT4Ifgb\n"
+    "1m3ebNVA1Kmd0phC87AHXcdf6i/mma1WJQLZi08ClPLfpat6X1KnLZD/AgMBAAGj\n"
+    "RDBCMAkGA1UdEwQCMAAwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwHQYDVR0OBBYE\n"
+    "FJ3HG8hjkxMtaDfP8B+TFi0A6xYPMA0GCSqGSIb3DQEBCwUAA4IBAQBOIM02fyj4\n"
+    "bBcV0Wx+hM509ZAIvCTMIlZVpk60LSQHDEmAt0EJNrNbINf2d7I2kYfUhMG1U7MU\n"
+    "1lmfVKDFDp5dH6QE0WjqYLI50fLt9At5FXkLZqW65oqU6ckawotNSqWF2yupljVm\n"
+    "caO/WXIKHwAPJFyC1bWNpcRj+jjaIt0xpHTEa3l8Bmm0azFYe8RMClp/LmIf/Q+W\n"
+    "azdBc5ykkYii93Yd2AQ41hNzsGWAQQpSxPpOtoxFQHsQ9u7eyufyacrCh3aCY7+N\n"
+    "ISxxIGAW+M6HpXNNELAq4KrCOKFNfokD4cKspoO1BWY8+KiE+pt1FsLk9TUtw7My\n"
+    "/53hmmrIEBxl\n"
     "-----END CERTIFICATE-----\n";
 
 static size_t pem_to_der(const char* pem, uint8_t* out, size_t outcap) {
@@ -178,4 +202,144 @@ int sign_helper_verify_pdf(const uint8_t* pdf, size_t size, const size_t br[4]) 
   free(content);
   free(cms);
   return ok;
+}
+
+size_t sign_helper_root(uint8_t* out, size_t cap) {
+  size_t n = strlen(kCertPem);
+  if (n > cap) return 0;
+  memcpy(out, kCertPem, n);
+  return n;
+}
+
+/* Replace @b by itself in an element with @tag. */
+static void wrap(nc_buf* b, uint8_t tag) {
+  nc_buf t;
+  nc_buf_init(&t);
+  nc_der_tlv(&t, tag, b->data, b->len);
+  nc_buf_free(b);
+  *b = t;
+}
+
+static void put(nc_buf* to, nc_buf* from) {
+  nc_buf_put(to, from->data, from->len);
+  nc_buf_free(from);
+}
+
+static void put_attribute(nc_buf* to, const char* oid, nc_buf* value) {
+  nc_buf a;
+  nc_buf_init(&a);
+  nc_der_oid(&a, oid);
+  wrap(value, NC_ASN1_SET);
+  put(&a, value);
+  wrap(&a, NC_ASN1_SEQUENCE);
+  put(to, &a);
+}
+
+size_t sign_helper_timestamp(const uint8_t* request, size_t len, const char* time,
+                             uint8_t* out, size_t cap) {
+  static const char kTst[] = "1.2.840.113549.1.9.16.1.4";
+  static const char kSha256[] = "2.16.840.1.101.3.4.2.1";
+  uint8_t cert[4096], md[32], sig[512];
+  size_t cert_len = pem_to_der(kTimestampCertPem, cert, sizeof(cert)), n = 0;
+  nc_x509_cert c;
+  nc_rsa_privkey key;
+  nc_der_reader r;
+  const uint8_t *b, *e, *imprint;
+  size_t imprint_len;
+  nc_buf tst, v, attrs, alg, si, sd, x;
+  int sig_len;
+  if (!cert_len || nc_x509_parse(&c, cert, cert_len) != 0 ||
+      nc_rsa_parse_privkey_pem(&key, kKeyPem, NULL) != 0)
+    return 0;
+  nc_der_reader_init(&r, request, len);
+  if (nc_der_read(&r, &b, &e) != NC_ASN1_SEQUENCE) return 0;
+  nc_der_reader_init(&r, b, (size_t)(e - b));
+  nc_der_read(&r, NULL, NULL); /* version */
+  imprint = r.p;
+  if (nc_der_read(&r, NULL, NULL) != NC_ASN1_SEQUENCE) return 0;
+  imprint_len = (size_t)(r.p - imprint);
+
+  nc_buf_init(&tst);
+  nc_der_uint(&tst, 1);
+  nc_der_oid(&tst, "1.2.3.4");
+  nc_buf_put(&tst, imprint, imprint_len);
+  nc_der_uint(&tst, 7);
+  nc_der_generalizedtime(&tst, time);
+  imprint = r.p; /* the nonce, if there is one */
+  if (nc_der_read(&r, NULL, NULL) == NC_ASN1_INTEGER)
+    nc_buf_put(&tst, imprint, (size_t)(r.p - imprint));
+  wrap(&tst, NC_ASN1_SEQUENCE);
+
+  nc_buf_init(&attrs);
+  nc_buf_init(&v);
+  nc_der_oid(&v, kTst);
+  put_attribute(&attrs, "1.2.840.113549.1.9.3", &v);
+  nc_sha256(tst.data, tst.len, md);
+  nc_buf_init(&v);
+  nc_der_octet_string(&v, md, 32);
+  put_attribute(&attrs, "1.2.840.113549.1.9.4", &v);
+  nc_buf_init(&x);
+  nc_der_tlv(&x, NC_ASN1_SET, attrs.data, attrs.len);
+  nc_sha256(x.data, x.len, md);
+  nc_buf_free(&x);
+  sig_len = nc_rsa_sign_sha256(&key, md, sig);
+
+  nc_buf_init(&alg);
+  nc_der_oid(&alg, kSha256);
+  nc_der_null(&alg);
+  wrap(&alg, NC_ASN1_SEQUENCE);
+
+  nc_buf_init(&si);
+  nc_der_uint(&si, 1);
+  nc_buf_init(&x);
+  nc_buf_put(&x, c.issuer, c.issuer_len);
+  nc_der_integer(&x, c.serial, c.serial_len);
+  wrap(&x, NC_ASN1_SEQUENCE);
+  put(&si, &x);
+  nc_buf_put(&si, alg.data, alg.len);
+  wrap(&attrs, 0xA0);
+  put(&si, &attrs);
+  nc_buf_init(&x);
+  nc_der_oid(&x, "1.2.840.113549.1.1.1");
+  nc_der_null(&x);
+  wrap(&x, NC_ASN1_SEQUENCE);
+  put(&si, &x);
+  nc_der_octet_string(&si, sig, sig_len > 0 ? (size_t)sig_len : 0);
+  wrap(&si, NC_ASN1_SEQUENCE);
+  wrap(&si, NC_ASN1_SET);
+
+  nc_buf_init(&sd);
+  nc_der_uint(&sd, 3);
+  wrap(&alg, NC_ASN1_SET);
+  put(&sd, &alg);
+  wrap(&tst, NC_ASN1_OCTET_STRING);
+  wrap(&tst, 0xA0);
+  nc_buf_init(&x);
+  nc_der_oid(&x, kTst);
+  put(&x, &tst);
+  wrap(&x, NC_ASN1_SEQUENCE);
+  put(&sd, &x);
+  nc_buf_init(&x);
+  nc_buf_put(&x, cert, cert_len);
+  wrap(&x, 0xA0);
+  put(&sd, &x);
+  put(&sd, &si);
+  wrap(&sd, NC_ASN1_SEQUENCE);
+  wrap(&sd, 0xA0);
+
+  nc_buf_init(&v);
+  nc_der_oid(&v, "1.2.840.113549.1.7.2");
+  put(&v, &sd);
+  wrap(&v, NC_ASN1_SEQUENCE);
+  nc_buf_init(&x);
+  nc_der_uint(&x, 0); /* granted */
+  wrap(&x, NC_ASN1_SEQUENCE);
+  put(&x, &v);
+  wrap(&x, NC_ASN1_SEQUENCE);
+  if (!x.err && x.len <= cap && sig_len > 0) {
+    n = x.len;
+    memcpy(out, x.data, n);
+  }
+  nc_buf_free(&x);
+  return n;
 }

@@ -45,6 +45,7 @@ typedef struct {
   const char *_Nullable _Unchecked __null_terminated signer_name;
   const char *_Nullable _Unchecked __null_terminated signing_time; /* "D:YYYYMMDDHHmmSSZ" */
   size_t contents_capacity; /* CMS size to reserve, e.g. 8192 */
+  int timestamp; /* room for a timestamp instead, see npdf_writer_prepare_timestamp */
 } npdf_signature_options;
 
 /* Prepare a signature. On success, *out holds the PDF (caller frees) and
@@ -67,6 +68,13 @@ int npdf_writer_prepare_signature(
     const char *_Nullable __null_terminated _Noescape signer_name,
     const char *_Nullable __null_terminated _Noescape signing_time, size_t contents_capacity,
     uint8_t *_Owned _Nullable *out, size_t *out_size, size_t byte_range[4]);
+
+/* Prepare for a timestamp of the whole document as it is now, in a new invisible field;
+ * see npdf-timestamp.h for the rest. `contents_capacity` 0 reserves 16 KiB, enough for
+ * most authorities. *out and byte_range are as above. Returns 1 on success. */
+int npdf_writer_prepare_timestamp(npdf_writer *w, size_t contents_capacity,
+                                  uint8_t *_Owned _Nullable *out, size_t *out_size,
+                                  size_t byte_range[4]);
 
 /* Write `cms` as hex into the /Contents placeholder of a prepared PDF (in
  * place). Fails when it does not fit or byte_range does not describe a

@@ -156,10 +156,10 @@ endfunction()
 npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
   ncrypto/src/nc_pkcs12.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
   ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
-  ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+  ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_rfc3161.c)
 target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
 add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c
-  npdf/internal/npdf-sign-verify.c)
+  npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c)
 npdf_configure_c(nanopdf-c-sign)
 target_link_libraries(nanopdf-c-sign PUBLIC npdf-sign-crypto nanopdf-c)
 
@@ -247,6 +247,13 @@ else()
     target_include_directories(nanopdf_c11_validation_data PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
     add_test(NAME nanopdf_c11_validation_data COMMAND nanopdf_c11_validation_data)
     set_tests_properties(nanopdf_c11_validation_data PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
+    add_executable(nanopdf_c11_timestamp tests/c/test_nanopdf_timestamp.c)
+    target_link_libraries(nanopdf_c11_timestamp PRIVATE npdf-sign-test-helper nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_timestamp PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
+      ${PROJECT_SOURCE_DIR}/tests/c)
+    add_test(NAME nanopdf_c11_timestamp COMMAND nanopdf_c11_timestamp)
+    set_tests_properties(nanopdf_c11_timestamp PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
     add_executable(nanopdf_c11_image tests/c/test_nanopdf_image.c)
     target_link_libraries(nanopdf_c11_image PRIVATE nanopdf-c)
@@ -381,6 +388,7 @@ if(NANOPDF_BUILD_FUZZERS)
   endforeach()
   # Checking signatures, with the public-key code of nanopdf-c-sign.
   add_executable(npdf_fuzz_cms fuzz/fuzz_cms.c npdf/internal/npdf-sign-verify.c
+    npdf/internal/npdf-timestamp.c ncrypto/src/nc_rfc3161.c
     ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
     ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
   target_include_directories(npdf_fuzz_cms PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal

@@ -393,7 +393,9 @@ older timestamps); else now. They must not have been revoked by then, according 
 and OCSP responses in the signature and in the document (`npdf_document_validation_data`);
 nothing is fetched, and the result says if nothing is known. `npdf_signature_fetches` lists
 what an app can download for that, and `npdf_writer_add_validation_data` stores the answers
-in the document (its /DSS) without breaking signatures. The web viewer uses them for
+in the document (its /DSS) without breaking signatures. `npdf-timestamp.h` adds a timestamp
+for the whole document, so that all this can still be checked when the certificates have
+ended; the app sends the request to the authority. The web viewer uses them for
 "Validate" and "Check trust". Test
 `nanopdf_c11_sign_verify` (files signed by OpenSSL and forgeries,
 `scripts/gen-signature-fixtures.py`), harness `fuzz_cms`. The C++
