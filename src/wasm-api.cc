@@ -80,6 +80,8 @@ struct KeepSession {
   std::vector<uint8_t> prepared;   // the PDF with room for a timestamp
   size_t byte_range[4] = {0, 0, 0, 0};
   uint64_t nonce = 0;
+  std::vector<uint8_t> stamped;  // the PDF with the timestamp, which goes on from there
+  npdf_signature_range stamp = {};
 };
 static KeepSession g_keep;
 static void close_keep_session() {
@@ -4454,7 +4456,9 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
 // Start with nanopdf_keep_start; download what nanopdf_keep_requests lists and pass each
 // answer to nanopdf_keep_add, until nothing new is listed; then nanopdf_keep_save makes
 // the PDF. With a timestamp, send nanopdf_sign_tsreq_buffer to the authority and pass its
-// answer to nanopdf_keep_finish. The PDF is in nanopdf_sign_get_buffer.
+// answer to nanopdf_keep_finish. The PDF is in nanopdf_sign_get_buffer. After that,
+// nanopdf_keep_requests also lists what is missing about the timestamp, and
+// nanopdf_keep_save without a timestamp stores it behind the timestamp.
 
 // Returns the number of signatures that are valid, -1 without a document.
 EMSCRIPTEN_KEEPALIVE
@@ -4473,6 +4477,13 @@ int nanopdf_keep_start() {
   return valid;
 }
 
+// The PDF that is being added to.
+static std::pair<const uint8_t*, size_t> keep_source() {
+  if (!g_keep.stamped.empty()) return {g_keep.stamped.data(), g_keep.stamped.size()};
+  if (g_signed_data) return {g_signed_data, g_signed_size};
+  return {g_pdf_data, g_pdf_size};
+}
+
 // [{"kind":"certificate"|"crl"|"ocsp","url":...,"body":hex}], for all signatures. The
 // addresses come from certificates that anyone can have made.
 EMSCRIPTEN_KEEPALIVE
@@ -4482,12 +4493,13 @@ const char* nanopdf_keep_requests() {
     std::vector<npdf_signature_range> all;
     for (const auto& sig : g_pdf->catalog.signature_fields)
       if (sig.signature_present && sig.byte_range.size() == 4) all.push_back(signed_range(sig));
+    if (!g_keep.stamped.empty()) all.push_back(g_keep.stamp);
+    const auto [pdf, pdf_size] = keep_source();
     std::vector<npdf_signature_fetch> found(16);
     std::vector<std::string> listed;
     for (const auto& range : all) {
       const size_t n = npdf_signature_fetches(
-          g_signed_data ? g_signed_data : g_pdf_data, g_signed_data ? g_signed_size : g_pdf_size,
-          range.byte_range, all.data(), all.size(), reinterpret_cast<const uint8_t*>(""), 0,
+          pdf, pdf_size, range.byte_range, all.data(), all.size(), reinterpret_cast<const uint8_t*>(""), 0,
           g_keep.data.data, g_keep.data.size, static_cast<int64_t>(std::time(nullptr)),
           found.data(), found.size());
       for (size_t i = 0; i < n && i < found.size(); ++i) {
@@ -4520,7 +4532,8 @@ int nanopdf_keep_add(const uint8_t* der, size_t size) {
 }
 
 // Returns 0 on failure, 1 on success, 2 if there is nothing to store and no timestamp was
-// asked for. `password` opens the original of an unlocked document.
+// asked for. `password` opens the original of an unlocked document. A new timestamp
+// takes the place of one that was made in this session.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_keep_save(const char* password, int timestamp, uint32_t nonce_lo,
                       uint32_t nonce_hi) {
@@ -4531,11 +4544,12 @@ int nanopdf_keep_save(const char* password, int timestamp, uint32_t nonce_lo,
     g_last_error = "The document was closed";
     return 0;
   }
+  if (timestamp) g_keep.stamped.clear();
+  const auto [source, source_size] = keep_source();
   std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
                                                              npdf_writer_destroy);
   if (!writer ||
-      !npdf_writer_load_existing_password(writer.get(), g_signed_data ? g_signed_data : g_pdf_data,
-                                          g_signed_data ? g_signed_size : g_pdf_size,
+      !npdf_writer_load_existing_password(writer.get(), source, source_size,
                                           password ? password : "")) {
     g_last_error = "This PDF cannot be added to; it may be damaged";
     return 0;
@@ -4587,8 +4601,10 @@ int nanopdf_keep_finish(const uint8_t* response, size_t size) {
   switch (npdf_timestamp_embed(g_keep.prepared.data(), g_keep.prepared.size(), g_keep.byte_range,
                                response, size, g_keep.nonce)) {
     case NPDF_TIMESTAMP_OK:
-      g_sign_output = std::move(g_keep.prepared);
+      g_sign_output = g_keep.prepared;
+      g_keep.stamped = std::move(g_keep.prepared);
       g_keep.prepared.clear();
+      std::copy(g_keep.byte_range, g_keep.byte_range + 4, g_keep.stamp.byte_range);
       return 1;
     case NPDF_TIMESTAMP_REFUSED:
       g_last_error = "The timestamp service declined the request";
