@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Timestamps for a whole document, with a function in place of the authority
+ * Timestamps for a whole document and in a signature, with a function in place of the authority
  * (sign_cms_helper.c).
  */
 #include <stdio.h>
@@ -8,6 +8,7 @@
 
 #include "npdf-dss.h"
 #include "npdf-forms.h"
+#include "npdf-sign-pkcs12.h"
 #include "npdf-sign-verify.h"
 #include "npdf-timestamp.h"
 #include "sign_cms_helper.h"
@@ -254,11 +255,117 @@ static void test_locked(void) {
   free(_Take(file.data));
 }
 
+/* Sign with room for a timestamp in the signature. */
+static int sign_file(file_blob *file, const char *__null_terminated password, size_t room,
+                     size_t range[4]) {
+  file_blob p12 = {0};
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t size = 0;
+  int ok = read_file("forms/signer.p12", &p12);
+  if (w) {
+    ok = ok && file->data && p12.data &&
+         npdf_writer_load_existing_password(w, file->data, file->size, password);
+    npdf_signature_options o = {0};
+    o.field_name = "Stamped";
+    o.timestamp_capacity = room;
+    if (ok && p12.data)
+      ok = npdf_writer_sign_pkcs12(w, &o, p12.data, p12.size, "test", &out, &size) == NPDF_SIGN_OK;
+    npdf_writer_destroy(w);
+  }
+  if (out) {
+    if (ok) take_output(file, npdf_bytes_view(out, size), size);
+  }
+  free(_Take(out));
+  free(_Take(p12.data));
+  return ok && file->data && find_range(file->data, file->size, range);
+}
+
+/* Is the signature valid, with a valid timestamp or none? */
+static int check_signed(const file_blob *file, const size_t range[4], int stamped) {
+  npdf_signature_check *check = (npdf_signature_check *)malloc(sizeof(*check));
+  if (!check) return 0;
+  int ok = file->data &&
+           npdf_signature_verify(file->data, file->size, range, check) == NPDF_SIGNATURE_VALID &&
+           !check->is_timestamp && check->has_timestamp == stamped &&
+           check->timestamp_valid == stamped;
+  if (ok && stamped)
+    ok = strcmp(check->timestamp_time, "20280101000000Z") == 0 &&
+         strcmp(check->timestamp_authority, "nanopdf test timestamps") == 0;
+  free(check);
+  return ok;
+}
+
+static void test_in_signature(const char *__null_terminated _Noescape name,
+                              const char *__null_terminated password) {
+  file_blob file = {0}, before = {0};
+  size_t range[4] = {0, 0, 0, 0};
+  uint8_t request[128], response[8192];
+  CHECK(read_file(name, &file) && sign_file(&file, password, 8192, range));
+  CHECK(check_signed(&file, range, 0));
+  if (file.data) {
+    uint8_t *__bidi_indexable pdf = file.data;
+    const size_t size = file.size;
+    take_output(&before, pdf, size);
+    size_t n = npdf_signature_timestamp_request(pdf, size, range, NONCE, request, 128);
+    size_t got = n ? answer(request, n, "20280101000000Z", response, sizeof(response)) : 0;
+    CHECK(got);
+    /* Refused: another nonce, damaged, for the document instead of the signature. */
+    CHECK(npdf_signature_timestamp_embed(pdf, size, range, response, got, 1) ==
+          NPDF_TIMESTAMP_BAD);
+    response[got - 5] ^= 1;
+    CHECK(npdf_signature_timestamp_embed(pdf, size, range, response, got, NONCE) ==
+          NPDF_TIMESTAMP_BAD);
+    n = npdf_timestamp_request(pdf, size, range, NONCE, request, 128);
+    got = answer(request, n, "20280101000000Z", response, sizeof(response));
+    CHECK(npdf_signature_timestamp_embed(pdf, size, range, response, got, NONCE) ==
+          NPDF_TIMESTAMP_BAD);
+    CHECK(before.data && npdf_memcmp_bytes(pdf, before.data, size) == 0);
+
+    n = npdf_signature_timestamp_request(pdf, size, range, NONCE, request, 128);
+    got = answer(request, n, "20280101000000Z", response, sizeof(response));
+    CHECK(npdf_signature_timestamp_embed(pdf, size, range, response, got, NONCE) ==
+          NPDF_TIMESTAMP_OK);
+    CHECK(check_signed(&file, range, 1));
+    /* Only one. */
+    CHECK(npdf_signature_timestamp_embed(pdf, size, range, response, got, NONCE) ==
+          NPDF_TIMESTAMP_ERROR);
+    CHECK(check_signed(&file, range, 1));
+  }
+  /* A timestamp for the whole document covers it, so nothing can be changed then. */
+  size_t next[4] = {0, 0, 0, 0};
+  CHECK(stamp(&file, password, NULL, "20340101000000Z", next));
+  CHECK(is_good_timestamp(&file, next, "20340101000000Z", 1) && check_signed(&file, range, 1));
+  if (file.data)
+    CHECK(npdf_signature_timestamp_request(file.data, file.size, range, NONCE, request, 128) == 0);
+  free(_Take(before.data));
+  free(_Take(file.data));
+}
+
+static void test_no_room(void) {
+  file_blob file = {0};
+  size_t range[4] = {0, 0, 0, 0};
+  uint8_t request[128], response[8192];
+  CHECK(read_file("encryption/plain.pdf", &file) && sign_file(&file, "", 0, range));
+  if (file.data) {
+    size_t n = npdf_signature_timestamp_request(file.data, file.size, range, 0, request, 128);
+    size_t got = n ? answer(request, n, "20280101000000Z", response, sizeof(response)) : 0;
+    CHECK(got && npdf_signature_timestamp_embed(file.data, file.size, range, response, got, 0) ==
+                     NPDF_TIMESTAMP_TOO_LARGE);
+  }
+  CHECK(check_signed(&file, range, 0));
+  CHECK(!sign_file(&file, "", NPDF_SIGN_MAX_CONTENTS, range));
+  free(_Take(file.data));
+}
+
 int main(void) {
+  test_in_signature("encryption/plain.pdf", "");
+  test_in_signature("encryption/locked-r6.pdf", "usr");
+  test_no_room();
   test_long_term();
   test_refused();
   test_locked();
   if (failures) return 1;
-  printf("document timestamps: OK\n");
+  printf("timestamps: OK\n");
   return 0;
 }

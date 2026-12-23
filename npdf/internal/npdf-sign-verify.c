@@ -54,16 +54,11 @@ static int read_gap(const uint8_t *__counted_by(size) pdf, size_t size, size_t f
   return n > 0;
 }
 
-typedef struct {
-  uint8_t *_Owned _Nullable __counted_by(size) data;
-  size_t size;
-} cms_blob;
-
 typedef enum { LOAD_OK, LOAD_NO_MEMORY, LOAD_BAD_RANGE, LOAD_BAD_GAP } load_status;
 
 /* The signature that `byte_range` leaves out, into the empty `out`. */
 static load_status load_signature(const uint8_t *__counted_by(size) pdf, size_t size,
-                                  const size_t byte_range[4], cms_blob *out) {
+                                  const size_t byte_range[4], npdf_signature_data *out) {
   const size_t first = byte_range[1], second = byte_range[2], rest = byte_range[3];
   if (byte_range[0] != 0 || first > size || second > size || first >= second ||
       rest > size - second)
@@ -80,6 +75,11 @@ static load_status load_signature(const uint8_t *__counted_by(size) pdf, size_t 
   out->data = _Take(data);
   out->size = n;
   return LOAD_OK;
+}
+
+int npdf_signature_contents(const uint8_t *__counted_by(size) pdf, size_t size,
+                            const size_t byte_range[4], npdf_signature_data *out) {
+  return load_signature(pdf, size, byte_range, out) == LOAD_OK;
 }
 
 /* Text of a plain C struct: ends in 0 within its array. */
@@ -112,7 +112,7 @@ npdf_signature_status npdf_signature_verify(const uint8_t *__counted_by(size) pd
                                             npdf_signature_check *result) {
   *result = (npdf_signature_check){0};
   const size_t first = byte_range[1], second = byte_range[2], rest = byte_range[3];
-  cms_blob cms = {0};
+  npdf_signature_data cms = {0};
   const load_status loaded = load_signature(pdf, size, byte_range, &cms);
   if (loaded != LOAD_OK || !cms.data) {
     free(_Take(cms.data));
@@ -169,7 +169,7 @@ static int trust_at(const uint8_t *__counted_by(size) pdf, size_t size, const si
                     const uint8_t *__counted_by(roots_size) roots, size_t roots_size,
                     const uint8_t *_Nullable __counted_by(evidence_size) evidence,
                     size_t evidence_size, int64_t at, nc_cms_trust_info *info) {
-  cms_blob cms = {0};
+  npdf_signature_data cms = {0};
   *info = (nc_cms_trust_info){0};
   if (load_signature(pdf, size, range, &cms) == LOAD_OK && cms.data)
     run_trust(info, cms.data, cms.size, pdf, range[1], pdf + range[2], range[3], roots,
@@ -287,7 +287,7 @@ size_t npdf_signature_fetches(const uint8_t *__counted_by(size) pdf, size_t size
   npdf_signature_trust trust = {0};
   npdf_signature_check_trust(pdf, size, byte_range, all, count, roots, roots_size, evidence,
                              evidence_size, now, &trust);
-  cms_blob cms = {0};
+  npdf_signature_data cms = {0};
   size_t n = 0;
   fetch_buffer *found = (fetch_buffer *)malloc(sizeof(*found));
   if (found && load_signature(pdf, size, byte_range, &cms) == LOAD_OK && cms.data)

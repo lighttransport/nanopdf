@@ -315,6 +315,8 @@ else()
       endif()
       if(harness STREQUAL "cms")
         target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c-sign)
+        target_include_directories(npdf_fuzz_replay_${harness} PRIVATE
+          ${PROJECT_SOURCE_DIR}/ncrypto/include)
       endif()
       target_link_libraries(npdf_fuzz_replay_${harness} PRIVATE nanopdf-c)
       target_include_directories(npdf_fuzz_replay_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)

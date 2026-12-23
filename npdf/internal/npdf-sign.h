@@ -45,6 +45,9 @@ typedef struct {
   const char *_Nullable _Unchecked __null_terminated signer_name;
   const char *_Nullable _Unchecked __null_terminated signing_time; /* "D:YYYYMMDDHHmmSSZ" */
   size_t contents_capacity; /* CMS size to reserve, e.g. 8192 */
+  /* Further room for a timestamp in the signature, e.g. 16384; it can be added after
+   * signing, see npdf_signature_timestamp_request. */
+  size_t timestamp_capacity;
   int timestamp; /* room for a timestamp instead, see npdf_writer_prepare_timestamp */
 } npdf_signature_options;
 
