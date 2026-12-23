@@ -428,8 +428,15 @@ in the file, object streams included; of several versions the last one counts. I
 some entries are wrong, just those are replaced. `npdf_document_is_repaired` tells. Streams
 with a wrong `/Length` and objects without `endobj` are read as well. The writer refuses
 files whose index had to be made anew, as an update refers to the old one; `npdf_shrink`
-turns them into sound files first. Files that lost their catalog stay without pages. Test
+turns them into sound files first, and leaves out what cannot be read. Test
 `nanopdf_c11_repair`.
+
+**Cut-off files (done):** of a file that ends too early, every page whose object is still
+there is shown. The lost nodes of the page tree, its root and the catalog are made again
+from what the pages say about their parents, under the original numbers where those are
+known, with the pages in the order of the file. Pages that an intact node no longer
+mentions were deleted and stay out. A stream without an end is read as far as it goes.
+Text whose font was in the lost part is not drawn.
 
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal

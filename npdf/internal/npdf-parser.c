@@ -842,20 +842,23 @@ static int npdf_stream_ends_after(const npdf_parser *p, size_t length) {
 }
 
 /* Find the length of the stream data that starts here by the next "endstream" on a
- * new line. The search is bounded, so that many such streams stay affordable. */
+ * new line. If there is none at all the file is cut off, and so is the stream. The search is bounded, so that many such streams stay affordable. */
 static int npdf_find_stream_end(const npdf_parser *p, size_t *length) {
   const uint8_t *__bidi_indexable d = npdf_parser_data(p) + p->pos;
   const size_t left = p->size - p->pos, most = (size_t)64 << 20;
   const size_t n = left < most ? left : most;
+  int any = 0;
   for (size_t i = 0; i + 9 <= n; ++i) {
     if (d[i] != 'e' || npdf_memcmp_bytes(d + i, "endstream", 9) != 0) continue;
+    any = 1;
     if (i > 0 && d[i - 1] != '\n' && d[i - 1] != '\r') continue;
     size_t end = i > 0 ? i - 1 : 0;
     if (end > 0 && d[end] == '\n' && d[end - 1] == '\r') --end;
     *length = end;
     return 1;
   }
-  return 0;
+  *length = left;
+  return !any && n == left;
 }
 
 __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
@@ -923,7 +926,7 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
   if (!npdf_parser_skip_whitespace(p)) {
     return 0;
   }
-  /* Only "endobj" can follow instead. */
+  /* Only "endobj", or the end of a cut-off file, can follow instead. */
   const size_t after = p->pos;
   if (!npdf_parser_consume_keyword(p, "endstream")) p->pos = after;
   return 1;

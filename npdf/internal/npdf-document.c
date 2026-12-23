@@ -1544,10 +1544,18 @@ __unsafe void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream) 
 /* ------------------------------------------------------------------ */
 
 #define NPDF_OBJECT_CACHE_MAX 1024
-__unsafe static int npdf_cache_object(npdf_document *doc, uint64_t key,
-                             const npdf_value *value) {
-  if (doc->cached_count >= NPDF_OBJECT_CACHE_MAX) {
-    return 0;
+/* Keep `value` as object `key`, in place of what is known about it. */
+__unsafe static int npdf_put_object(npdf_document *doc, uint64_t key, const npdf_value *value) {
+  const npdf_imap_entry *known = npdf_imap_get(&doc->object_cache, key);
+  if (known && known->v0 < doc->cached_count) {
+    npdf_value copy;
+    npdf_value_init(&copy);
+    if (!npdf_value_copy(&copy, value)) return 0;
+    npdf_value *__bidi_indexable all = NPDF_VIEW(npdf_value *, doc->cached_values, doc->cached_cap);
+    npdf_value_destroy(&all[known->v0]);
+    npdf_value_init(&all[known->v0]);
+    npdf_value_move(&all[known->v0], &copy);
+    return 1;
   }
   if (doc->cached_count >= doc->cached_cap) {
     size_t new_cap = doc->cached_cap ? doc->cached_cap * 2 : 16;
@@ -1574,6 +1582,10 @@ __unsafe static int npdf_cache_object(npdf_document *doc, uint64_t key,
   doc->cached_count++;
   npdf_imap_set(&doc->object_cache, key, index, 0);
   return 1;
+}
+
+static int npdf_cache_object(npdf_document *doc, uint64_t key, const npdf_value *value) {
+  return doc->cached_count < NPDF_OBJECT_CACHE_MAX && npdf_put_object(doc, key, value);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2119,15 +2131,22 @@ typedef struct {
   npdf_q64 packs;    /* object streams: number, body offset, ... */
   npdf_q64 trailers; /* offsets of dictionaries and of xref streams */
   npdf_q64 catalogs; /* numbers of objects that may be one */
+  npdf_imap pages;   /* number of an object that may be a page -> its first place */
   size_t stream_end; /* the next "endstream", or SIZE_MAX */
+  int cut_streams;   /* without an end that were looked at */
 } npdf_scan;
+
+/* A cut-off file has one stream without an end; some more may be damaged. */
+#define NPDF_REPAIR_MAX_CUT_STREAMS 8
 
 static void npdf_scan_init(npdf_scan *s) {
   npdf_imap_init(&s->direct);
   npdf_q64_init(&s->packs);
   npdf_q64_init(&s->trailers);
   npdf_q64_init(&s->catalogs);
+  npdf_imap_init(&s->pages);
   s->stream_end = 0;
+  s->cut_streams = 0;
 }
 
 static void npdf_scan_destroy(npdf_scan *_Empties s) {
@@ -2135,6 +2154,23 @@ static void npdf_scan_destroy(npdf_scan *_Empties s) {
   npdf_q64_destroy(&s->packs);
   npdf_q64_destroy(&s->trailers);
   npdf_q64_destroy(&s->catalogs);
+  npdf_imap_destroy(&s->pages);
+}
+
+/* Whether the name Page starts at `at`. */
+static int npdf_scan_page(const uint8_t *__counted_by(size) d, size_t size, size_t at) {
+  if (d[at] != '/' || !npdf_scan_word(d, size, at, "/Page")) return 0;
+  if (size - at == 5) return 1;
+  const uint8_t c = d[at + 5];
+  return npdf_is_ws(c) || c == '/' || c == '>' || c == '<' || c == '[' || c == '(' || c == '%';
+}
+
+/* Object `number`, the `index`th in the stream at `offset`, may be a page. */
+static void npdf_scan_note_page(npdf_scan *s, uint64_t number, size_t offset, size_t index) {
+  const size_t most = ((size_t)1 << 20) - 1;
+  const uint64_t place = (uint64_t)offset << 20 | (index < most ? index : most);
+  const npdf_imap_entry *known = npdf_imap_get(&s->pages, number);
+  if (!known || known->v0 > place) npdf_imap_set(&s->pages, number, place, 0);
 }
 
 /* Take note of the stream object with that body, and return where it ends: what is
@@ -2148,16 +2184,17 @@ static size_t npdf_scan_stream(npdf_document *doc, npdf_scan *s, uint64_t key,
     while (e < size && !(d[e] == 'e' && npdf_scan_word(d, size, e, "endstream"))) ++e;
     s->stream_end = e < size ? e : SIZE_MAX;
   }
-  if (s->stream_end == SIZE_MAX) return at;
+  const int cut = s->stream_end == SIZE_MAX;
+  if (cut && s->cut_streams++ >= NPDF_REPAIR_MAX_CUT_STREAMS) return at;
   npdf_parser p;
   npdf_parser_init(&p, npdf_doc_data(doc), doc->data_size);
   p.borrow_stream_data = 1;
   p.pos = body;
   npdf_value v;
   npdf_value_init(&v);
-  size_t end = s->stream_end;
+  size_t end = cut ? at : s->stream_end;
   if (npdf_parse_object(&p, &v) && v.kind == NPDF_VALUE_STREAM && p.pos > at) {
-    end = p.pos;
+    if (!cut || p.pos < size) end = p.pos;
     const npdf_value *dict = npdf_value_stream_dict_const(&v);
     const npdf_value *type = dict ? npdf_value_dict_get_const(dict, "Type") : NULL;
     if (type && type->kind == NPDF_VALUE_NAME) {
@@ -2204,6 +2241,9 @@ static void npdf_scan_file(npdf_document *doc, npdf_scan *s) {
     } else if (c == '/' && key && npdf_scan_word(d, size, at, "/Catalog")) {
       npdf_q64_push(&s->catalogs, key >> 32);
       at += 8;
+    } else if (c == '/' && key && npdf_scan_page(d, size, at)) {
+      npdf_scan_note_page(s, key >> 32, body, 0);
+      at += 5;
     } else if (c == 't' && npdf_scan_word(d, size, at, "trailer")) {
       at = npdf_scan_space(d, size, at + 7);
       npdf_q64_push(&s->trailers, at);
@@ -2331,12 +2371,18 @@ __unsafe static size_t npdf_repair_pack(npdf_document *doc, npdf_scan *s, uint32
   int catalog = 0;
   for (size_t i = limit; d && i < out.size && !catalog; ++i)
     catalog = d[i] == '/' && npdf_scan_word(d, out.size, i, "/Catalog");
-  size_t at = 0;
+  size_t at = 0, from = limit; /* the header; where to look for pages */
+  uint64_t last = 0;
   for (size_t i = 0; d && i < count; ++i) {
     uint64_t id = 0, skipped = 0;
     at = npdf_scan_number(d, limit, npdf_scan_space(d, limit, at), &id);
     if (at) at = npdf_scan_number(d, limit, npdf_scan_space(d, limit, at), &skipped);
     if (!at) break;
+    if (skipped >= out.size - limit) break; /* cut off */
+    int page = 0;
+    for (; from < limit + (size_t)skipped; ++from) page |= npdf_scan_page(d, out.size, from);
+    if (page && last) npdf_scan_note_page(s, last, (size_t)offset, i - 1);
+    last = id;
     if (id == 0 || id >= UINT32_MAX) continue;
     const uint64_t key = id << 32;
     const npdf_imap_entry *alone = npdf_imap_get(&s->direct, key);
@@ -2349,6 +2395,9 @@ __unsafe static size_t npdf_repair_pack(npdf_document *doc, npdf_scan *s, uint32
     if (doc->size <= id) doc->size = (uint32_t)id + 1;
     if (catalog) npdf_q64_push(&s->catalogs, id); /* any of them */
   }
+  int page = 0;
+  for (; d && from < out.size; ++from) page |= npdf_scan_page(d, out.size, from);
+  if (page && last) npdf_scan_note_page(s, last, (size_t)offset, count);
   npdf_resolved_object_destroy(&o);
   return out.size;
 }
@@ -2369,9 +2418,48 @@ static int npdf_has_pages(npdf_document *doc) {
   return ok;
 }
 
-/* Look for a catalog that no trailer mentions: the last one that has pages. */
+static int npdf_is_type(const npdf_value *_Nullable v, const char *__null_terminated name) {
+  const npdf_value *type = v && v->kind == NPDF_VALUE_DICT ? npdf_value_dict_get_const(v, "Type") : NULL;
+  return type && type->kind == NPDF_VALUE_NAME && strcmp(npdf_name_cstr(type), name) == 0;
+}
+
+/* Load object `number` if it is a dictionary. The caller destroys `out` in any case. */
+static int npdf_load_dict(npdf_document *doc, uint32_t number, npdf_resolved_object *out) {
+  npdf_document_load_object(doc, number, 0, out);
+  return out->success && out->value.kind == NPDF_VALUE_DICT;
+}
+
+/* The number of the object that entry `key` of `v` refers to, or 0. */
+static uint32_t npdf_ref_number(const npdf_value *v, const char *__null_terminated _Noescape key) {
+  const npdf_value *ref = npdf_value_dict_get_const(v, key);
+  return ref && ref->kind == NPDF_VALUE_REFERENCE ? ref->ref.object_number : 0;
+}
+
+/* Get what entry `key` of the dictionary that is object `number` refers to, 0 for
+ * nothing. Returns 0 if there is no such object. */
+static int npdf_load_ref(npdf_document *doc, uint32_t number, const char *__null_terminated _Noescape key,
+                         uint32_t *ref) {
+  npdf_resolved_object o;
+  const int ok = npdf_load_dict(doc, number, &o);
+  *ref = ok ? npdf_ref_number(&o.value, key) : 0;
+  npdf_resolved_object_destroy(&o);
+  return ok;
+}
+
+static int npdf_is_page(npdf_document *doc, uint32_t number) {
+  npdf_resolved_object o;
+  const int ok = npdf_load_dict(doc, number, &o) && npdf_is_type(&o.value, "Page");
+  npdf_resolved_object_destroy(&o);
+  return ok;
+}
+
+/* Look for a catalog that no trailer mentions: the last one that has pages, or else
+ * the last one if the trailer names none that is there. */
 static void npdf_repair_root(npdf_document *doc, npdf_scan *s) {
-  uint32_t best = doc->root;
+  uint32_t pages_of = 0;
+  uint32_t best = npdf_load_ref(doc, doc->root, "Pages", &pages_of) ? doc->root : 0;
+  const int none = best == 0;
+  int found = 0;
   for (int tries = 0; tries < NPDF_REPAIR_MAX_ROOTS && !npdf_q64_empty(&s->catalogs); ++tries) {
     const uint32_t number = (uint32_t)npdf_q64_pop(&s->catalogs);
     npdf_resolved_object o;
@@ -2381,11 +2469,277 @@ static void npdf_repair_root(npdf_document *doc, npdf_scan *s) {
                                  : NULL;
     if (type && type->kind == NPDF_VALUE_NAME && strcmp(npdf_name_cstr(type), "Catalog") == 0) {
       doc->root = number;
-      if (npdf_has_pages(doc)) best = number;
+      const int pages = npdf_has_pages(doc);
+      if (pages || (none && !found)) best = number;
+      found |= pages;
     }
     npdf_resolved_object_destroy(&o);
   }
   doc->root = best;
+}
+
+/* ---- pages of a file that has lost a part of its page tree ---- */
+
+#define NPDF_TREE_MAX_DEPTH 32
+
+static void npdf_sort_keys(uint64_t *__counted_by(n) keys, size_t n);
+
+typedef struct {
+  npdf_imap seen;     /* objects in the tree -> whether it is lost */
+  npdf_q64 lost;      /* those that are, in order */
+  npdf_imap placed;   /* objects that got a place */
+  npdf_imap above;    /* number of a node -> its parent or 0, and whether it is there */
+  npdf_imap index;    /* number of a node to be made -> index in `nodes` */
+  npdf_value nodes;   /* array of their kids; object_number is the node's, 0 for the root */
+} npdf_tree;
+
+/* Go through what is left of the tree below object `number`. */
+static void npdf_tree_mark(npdf_document *doc, npdf_tree *t, uint32_t number, int depth) {
+  npdf_resolved_object o;
+  const int ok = npdf_load_dict(doc, number, &o);
+  npdf_imap_set(&t->seen, number, !ok, 0);
+  if (!ok) npdf_q64_push(&t->lost, number);
+  const npdf_value *kids =
+      ok && !npdf_is_type(&o.value, "Page") ? npdf_value_dict_get_const(&o.value, "Kids") : NULL;
+  if (kids && kids->kind == NPDF_VALUE_ARRAY && depth < NPDF_TREE_MAX_DEPTH) {
+    const size_t n = npdf_value_array_length(kids);
+    for (size_t i = 0; i < n; ++i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids, i);
+      if (kid && kid->kind == NPDF_VALUE_REFERENCE &&
+          !npdf_imap_contains(&t->seen, kid->ref.object_number))
+        npdf_tree_mark(doc, t, kid->ref.object_number, depth + 1);
+    }
+  }
+  npdf_resolved_object_destroy(&o);
+}
+
+/* Add `kid` to the node at `index`. */
+static int npdf_tree_add(npdf_tree *t, size_t index, uint32_t kid) {
+  npdf_value *node = npdf_value_array_get(&t->nodes, index);
+  if (!node) return 0;
+  npdf_value ref;
+  npdf_value_init(&ref);
+  npdf_value_set_reference(&ref, kid, 0);
+  const int ok = npdf_value_array_push(node, &ref);
+  npdf_value_destroy(&ref);
+  return ok;
+}
+
+/* Start a node to be made. */
+static int npdf_tree_node(npdf_tree *t, uint32_t number) {
+  npdf_value kids;
+  npdf_value_init(&kids);
+  npdf_value_set_array(&kids);
+  kids.object_number = number;
+  const size_t index = npdf_value_array_length(&t->nodes);
+  const int ok = npdf_value_array_push(&t->nodes, &kids) && npdf_imap_set(&t->index, number, index, 0);
+  npdf_value_destroy(&kids);
+  return ok;
+}
+
+/* Find a place for a page: with the others of its nearest lost ancestor. One whose
+ * ancestors are all there but don't mention it was deleted. `top` is the lost root of
+ * the tree, or 0. */
+static void npdf_tree_place(npdf_document *doc, npdf_tree *t, uint32_t page, uint32_t top) {
+  if (!npdf_is_page(doc, page)) return;
+  uint32_t number = page, parent = 0;
+  npdf_load_ref(doc, page, "Parent", &parent);
+  int lost = 0;
+  for (int depth = 0; parent && !lost; ++depth) {
+    if (depth >= NPDF_TREE_MAX_DEPTH) return;
+    const npdf_imap_entry *seen = npdf_imap_get(&t->seen, parent);
+    if (seen && !seen->v0) return;
+    const npdf_imap_entry *known = npdf_imap_get(&t->above, parent);
+    if (!known) {
+      uint32_t above = 0;
+      const int there = npdf_load_ref(doc, parent, "Parent", &above);
+      npdf_imap_set(&t->above, parent, above, there);
+      known = npdf_imap_get(&t->above, parent);
+    }
+    lost = seen || !known || !known->v1;
+    if (!lost && known) {
+      number = parent;
+      parent = (uint32_t)known->v0;
+    }
+  }
+  if (npdf_imap_contains(&t->placed, number)) return;
+  npdf_imap_set(&t->placed, number, 1, 0);
+  if (!lost || parent == top) {
+    npdf_tree_add(t, 0, number);
+    return;
+  }
+  const npdf_imap_entry *node = npdf_imap_get(&t->index, parent);
+  if (!node) {
+    if (!npdf_tree_node(t, parent)) return;
+    if (!npdf_imap_contains(&t->seen, parent)) npdf_tree_add(t, 0, parent);
+    node = npdf_imap_get(&t->index, parent);
+  }
+  if (node) npdf_tree_add(t, (size_t)node->v0, number);
+}
+
+/* Make the counts below object `number` right and drop kids that are not there.
+ * Returns the number of pages. */
+static uint32_t npdf_tree_tidy(npdf_document *doc, npdf_imap *seen, uint32_t number, int depth) {
+  npdf_imap_set(seen, number, 0, 0);
+  npdf_resolved_object o;
+  uint32_t pages = 0;
+  const int ok = npdf_load_dict(doc, number, &o);
+  const npdf_value *kids = ok ? npdf_value_dict_get_const(&o.value, "Kids") : NULL;
+  if (ok && npdf_is_type(&o.value, "Page")) {
+    pages = 1;
+  } else if (kids && kids->kind == NPDF_VALUE_ARRAY && depth < NPDF_TREE_MAX_DEPTH) {
+    npdf_value kept, count;
+    npdf_value_init(&kept);
+    npdf_value_init(&count);
+    npdf_value_set_array(&kept);
+    const size_t n = npdf_value_array_length(kids);
+    for (size_t i = 0; i < n; ++i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids, i);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE || npdf_imap_contains(seen, kid->ref.object_number))
+        continue;
+      const uint32_t below = npdf_tree_tidy(doc, seen, kid->ref.object_number, depth + 1);
+      if (!below) continue;
+      pages += below;
+      npdf_value ref;
+      npdf_value_init(&ref);
+      npdf_value_set_reference(&ref, kid->ref.object_number, kid->ref.generation);
+      npdf_value_array_push(&kept, &ref);
+      npdf_value_destroy(&ref);
+    }
+    const npdf_value *said = npdf_value_dict_get_const(&o.value, "Count");
+    if (npdf_value_array_length(&kept) != n || !said || said->kind != NPDF_VALUE_NUMBER ||
+        npdf_value_as_integer(said) != (int64_t)pages) {
+      npdf_value_set_integer(&count, pages);
+      if (npdf_value_dict_set(&o.value, "Kids", &kept) && npdf_value_dict_set(&o.value, "Count", &count))
+        npdf_put_object(doc, (uint64_t)number << 32, &o.value);
+    }
+    npdf_value_destroy(&kept);
+    npdf_value_destroy(&count);
+  }
+  npdf_resolved_object_destroy(&o);
+  return pages;
+}
+
+/* Keep a dictionary of that type as object `number`, with one more entry. */
+static void npdf_put_typed(npdf_document *doc, uint32_t number, const char *__null_terminated type,
+                           const char *__null_terminated _Noescape key, npdf_value *value) {
+  npdf_value v, name;
+  npdf_value_init(&v);
+  npdf_value_init(&name);
+  npdf_value_set_dict(&v);
+  if (npdf_value_set_name(&name, type) && npdf_value_dict_set(&v, "Type", &name) &&
+      npdf_value_dict_set(&v, key, value)) {
+    v.object_number = number;
+    npdf_put_object(doc, (uint64_t)number << 32, &v);
+  }
+  npdf_value_destroy(&name);
+  npdf_value_destroy(&v);
+}
+
+/* Two object numbers that are free, from the returned one on, or 0. */
+static uint32_t npdf_free_numbers(npdf_document *doc) {
+  uint64_t last = doc->size;
+  size_t slot = 0;
+  for (int more = npdf_imap_first(&doc->object_offsets, &slot); more;
+       ++slot, more = npdf_imap_next(&doc->object_offsets, &slot)) {
+    const npdf_imap_entry *e = npdf_imap_entry_at(&doc->object_offsets, slot);
+    if (e && e->key >> 32 > last) last = e->key >> 32;
+  }
+  slot = 0;
+  for (int more = npdf_imap_first(&doc->object_stream_entries, &slot); more;
+       ++slot, more = npdf_imap_next(&doc->object_stream_entries, &slot)) {
+    const npdf_imap_entry *e = npdf_imap_entry_at(&doc->object_stream_entries, slot);
+    if (e && e->key >> 32 > last) last = e->key >> 32;
+  }
+  if (last > UINT32_MAX - 4) return 0;
+  doc->size = (uint32_t)last + 3;
+  return (uint32_t)last + 1;
+}
+
+/* Make the nodes for the pages that were found in the order of `places`. */
+static void npdf_tree_build(npdf_document *doc, npdf_tree *t, const npdf_imap *numbers,
+                            const uint64_t *__counted_by(n) places, size_t n) {
+  uint32_t top = 0;
+  const int catalog = npdf_load_ref(doc, doc->root, "Pages", &top) && top;
+  if (catalog) {
+    npdf_tree_mark(doc, t, top, 0);
+    if (npdf_q64_empty(&t->lost)) return; /* it is complete */
+  }
+  const npdf_imap_entry *seen = npdf_imap_get(&t->seen, top);
+  const int rooted = catalog && seen && !seen->v0;
+  if (!npdf_tree_node(t, 0)) return;
+  for (size_t i = 0; i < n; ++i) {
+    const npdf_imap_entry *e = npdf_imap_get(numbers, places[i]);
+    if (e && !npdf_imap_contains(&t->seen, e->v0)) npdf_tree_place(doc, t, (uint32_t)e->v0, rooted ? 0 : top);
+  }
+  const npdf_value *loose = npdf_value_array_get_const(&t->nodes, 0);
+  if (rooted) {
+    /* What is known to be in the tree has its place. For the rest take that of a node
+     * nothing is known about. */
+    top = 0;
+    while (!top && !npdf_q64_empty(&t->lost)) {
+      const uint32_t number = (uint32_t)npdf_q64_pop(&t->lost);
+      if (!npdf_imap_contains(&t->index, number)) top = number;
+    }
+  } else if (!loose || npdf_value_array_length(loose) == 0) {
+    return; /* no page at all */
+  } else if (!catalog) {
+    top = npdf_free_numbers(doc);
+    if (!top) return;
+    npdf_value ref;
+    npdf_value_init(&ref);
+    npdf_value_set_reference(&ref, top, 0);
+    npdf_put_typed(doc, top + 1, "Catalog", "Pages", &ref);
+    npdf_value_destroy(&ref);
+    doc->root = top + 1;
+  }
+  const size_t nodes = npdf_value_array_length(&t->nodes);
+  for (size_t i = 0; i < nodes; ++i) {
+    npdf_value *kids = npdf_value_array_get(&t->nodes, i);
+    const uint32_t number = !kids ? 0 : i ? kids->object_number : top;
+    if (kids && number && npdf_value_array_length(kids)) npdf_put_typed(doc, number, "Pages", "Kids", kids);
+  }
+  if (npdf_load_ref(doc, doc->root, "Pages", &top)) {
+    npdf_imap tidy;
+    npdf_imap_init(&tidy);
+    npdf_tree_tidy(doc, &tidy, top, 0);
+    npdf_imap_destroy(&tidy);
+  }
+}
+
+/* Give the pages that are not in the tree, because a part of it is lost, a place in it.
+ * What is missing is made: nodes, their root and the catalog. */
+static void npdf_repair_pages(npdf_document *doc, npdf_scan *s) {
+  const size_t most = npdf_imap_count(&s->pages);
+  if (!most) return;
+  uint64_t *places = (uint64_t *)calloc(most, sizeof(uint64_t));
+  if (!places) return;
+  npdf_imap numbers; /* place -> number */
+  npdf_imap_init(&numbers);
+  size_t n = 0, slot = 0;
+  for (int more = npdf_imap_first(&s->pages, &slot); more && n < most;
+       ++slot, more = npdf_imap_next(&s->pages, &slot)) {
+    const npdf_imap_entry *e = npdf_imap_entry_at(&s->pages, slot);
+    if (e && npdf_imap_set(&numbers, e->v0, e->key, 0)) places[n++] = e->v0;
+  }
+  npdf_sort_keys(places, n);
+  npdf_tree t;
+  npdf_imap_init(&t.seen);
+  npdf_q64_init(&t.lost);
+  npdf_imap_init(&t.placed);
+  npdf_imap_init(&t.above);
+  npdf_imap_init(&t.index);
+  npdf_value_init(&t.nodes);
+  npdf_value_set_array(&t.nodes);
+  npdf_tree_build(doc, &t, &numbers, places, n);
+  npdf_value_destroy(&t.nodes);
+  npdf_imap_destroy(&t.index);
+  npdf_imap_destroy(&t.above);
+  npdf_imap_destroy(&t.placed);
+  npdf_q64_destroy(&t.lost);
+  npdf_imap_destroy(&t.seen);
+  npdf_imap_destroy(&numbers);
+  free(places);
 }
 
 /* Complete the index from the file if it is `partial`, or make it anew in a repaired
@@ -2415,6 +2769,7 @@ static void npdf_open_objects(npdf_document *doc, int partial,
   if (scan && !npdf_document_is_encrypted(doc)) {
     npdf_repair_packs(doc, &found, doc->repaired);
     if (doc->repaired && !npdf_has_pages(doc)) npdf_repair_root(doc, &found);
+    if (doc->repaired) npdf_repair_pages(doc, &found);
   }
   npdf_scan_destroy(&found);
 }

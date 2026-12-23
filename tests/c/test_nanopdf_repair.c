@@ -114,6 +114,95 @@ static void check_partly(void) {
   CHECK(repaired == 0);
 }
 
+/* The widths of all pages, as digits. */
+static void check_pages(int line, const char *__null_terminated text, uint64_t widths) {
+  const size_t n = strlen(text);
+  npdf_document_out d = {0};
+  npdf_document_open(npdf_bytes_view(__null_terminated_to_indexable(text), n), n, &d);
+  npdf_document *doc = _Take(d.doc);
+  uint64_t found = 0;
+  if (doc) {
+    const uint32_t count = npdf_document_page_count(doc);
+    npdf_value pages;
+    npdf_value_init(&pages);
+    const int tree = npdf_document_get_pages(doc, &pages);
+    const npdf_value *said = tree ? npdf_value_dict_get_const(&pages, "Count") : NULL;
+    if (count && !(said && npdf_value_as_integer(said) == (int64_t)count)) {
+      printf("FAIL line %d: count\n", line);
+      ++failures;
+    }
+    npdf_value_destroy(&pages);
+    for (uint32_t i = 0; i < count; ++i) {
+      npdf_value page;
+      npdf_value_init(&page);
+      npdf_document_get_page(doc, i, &page);
+      const npdf_value *box = npdf_value_dict_get_const(&page, "MediaBox");
+      const npdf_value *right = box && box->kind == NPDF_VALUE_ARRAY ? npdf_value_array_get_const(box, 2) : NULL;
+      found = found * 10 + (right ? (uint64_t)npdf_value_as_integer(right) : 0);
+      npdf_value_destroy(&page);
+    }
+    npdf_document_close(doc);
+  }
+  if (found != widths) {
+    printf("FAIL line %d: pages %llu\n", line, (unsigned long long)found);
+    ++failures;
+  }
+}
+
+#define CHECK_PAGES(text, widths) check_pages(__LINE__, text, widths)
+#define LEAF(n, parent, w) \
+  #n " 0 obj\n<</Type/Page/Parent " #parent " 0 R/MediaBox[0 0 " #w " 9]>>\nendobj\n"
+#define ORPHAN(n, w) #n " 0 obj\n<</Type /Page /MediaBox[0 0 " #w " 9]>>\nendobj\n"
+#define NODE(n, kids, more) #n " 0 obj\n<</Type/Pages/Count 7/Kids[" kids "]" more ">>\nendobj\n"
+
+/* Files that end too early: what is lost of the page tree is made again. */
+static void check_cut(void) {
+  /* neither catalog nor tree; the order is that of the file */
+  CHECK_PAGES(HEAD LEAF(9, 2, 1) LEAF(4, 2, 2) LEAF(6, 2, 3), 123);
+  CHECK_PAGES(HEAD ORPHAN(9, 1) ORPHAN(4, 2), 12);
+  /* a version that came later doesn't move its page */
+  CHECK_PAGES(HEAD LEAF(5, 2, 1) LEAF(6, 2, 2) LEAF(5, 2, 3), 32);
+  /* only the catalog is lost: a page that the tree doesn't mention was deleted */
+  CHECK_PAGES(HEAD LEAF(5, 2, 1) LEAF(6, 2, 2) LEAF(7, 2, 3) NODE(2, "7 0 R 5 0 R", ""), 31);
+  /* only the root of the tree is lost */
+  CHECK_PAGES(HEAD CATALOG LEAF(5, 3, 1) LEAF(6, 3, 2) NODE(3, "5 0 R 6 0 R", "/Parent 2 0 R")
+                  LEAF(7, 4, 3) LEAF(8, 2, 4), 1234);
+  /* nodes in the middle are lost: they are made where the tree has them */
+  CHECK_PAGES(HEAD CATALOG LEAF(7, 4, 1) LEAF(8, 4, 2) LEAF(5, 3, 3) LEAF(6, 2, 4) LEAF(9, 2, 5)
+                  NODE(2, "3 0 R 6 0 R 4 0 R 11 0 R", ""), 3412);
+  /* or, if nothing says where, in place of one that nothing is known about */
+  CHECK_PAGES(HEAD CATALOG LEAF(7, 4, 1) LEAF(6, 2, 4) NODE(2, "3 0 R 6 0 R", ""), 14);
+  /* no page is made up */
+  CHECK_PAGES(HEAD CATALOG NODE(2, "3 0 R 6 0 R", "") LEAF(6, 2, 4), 4);
+  CHECK_PAGES(HEAD CATALOG "5 0 obj\n<</Type/Font>>\nendobj\n", 0);
+  /* a tree that goes in circles */
+  CHECK_PAGES(HEAD LEAF(7, 3, 1) NODE(3, "4 0 R 7 0 R", "/Parent 4 0 R") NODE(4, "3 0 R", "/Parent 3 0 R"), 0);
+  /* the last object stream is cut off: the first of its objects are still there */
+  CHECK_PAGES(HEAD "5 0 obj\n<</Type/ObjStm/N 3/First 16/Length 999>>\nstream\n"
+                   "3 0 4 56 7 112  "
+                   "<</Type/Page/Parent 2 0 R/MediaBox[0 0 1 9]>>           "
+                   "<</Type/Page/Parent 2 0 R/MediaBox[0 0 2 9]>>           "
+                   "<</Type/Page/Par", 12);
+}
+
+/* Shrinking makes a sound file even if there is nothing to gain. */
+static void check_shrink(void) {
+  const char *__null_terminated text =
+      HEAD CATALOG LEAF(5, 3, 1) "6 0 obj\n<</Type/Page/Parent 3 0 R/Annots 7 0 R/MediaBox[0 0 2 9]>>\nendobj\n"
+      "7 0 obj\n[<</Type/Annot/Rect[0 0";
+  const size_t n = strlen(text);
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t size = 0;
+  npdf_shrink_report report = {0};
+  const int ok = npdf_shrink(npdf_bytes_view(__null_terminated_to_indexable(text), n), n, NULL, &out,
+                             &size, &report);
+  CHECK(ok && !report.unchanged);
+  int repaired = 1;
+  if (out) CHECK(width_of(npdf_bytes_view(out, size), size, "", &repaired) == 1);
+  CHECK(!repaired);
+  free(out);
+}
+
 static void check_file(const char *__null_terminated path, const char *__null_terminated password) {
   enum { ROOM = 1 << 20 };
   FILE *f = fopen(path, "rb");
@@ -155,6 +244,8 @@ int main(void) {
   check_versions();
   check_packs();
   check_partly();
+  check_cut();
+  check_shrink();
   check_file("tests/fixtures/forms/fields.pdf", "");
   check_file("tests/fixtures/encryption/form-rc4-40-r2.pdf", "usr");
   check_file("tests/fixtures/encryption/form-aes-256-r6.pdf", "usr");
