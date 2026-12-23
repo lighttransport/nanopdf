@@ -1680,9 +1680,9 @@ static npdf_vector_paint npdf_vec_paint(const npdf_renderer* r, double opacity) 
 }
 
 static void npdf_vec_color(const npdf_renderer* r, int stroke, uint8_t rgb[3]) {
-  rgb[0] = (uint8_t)(clamp01(stroke ? r->gs.stroke_r : r->gs.fill_r) * 255);
-  rgb[1] = (uint8_t)(clamp01(stroke ? r->gs.stroke_g : r->gs.fill_g) * 255);
-  rgb[2] = (uint8_t)(clamp01(stroke ? r->gs.stroke_b : r->gs.fill_b) * 255);
+  rgb[0] = (uint8_t)(clamp01(stroke ? r->gs.stroke_r : r->gs.fill_r) * 255 + 0.5);
+  rgb[1] = (uint8_t)(clamp01(stroke ? r->gs.stroke_g : r->gs.fill_g) * 255 + 0.5);
+  rgb[2] = (uint8_t)(clamp01(stroke ? r->gs.stroke_b : r->gs.fill_b) * 255 + 0.5);
 }
 
 static void npdf_vec_path(const npdf_path* path, int stroke,
@@ -4412,9 +4412,9 @@ static void npdf_render_fill_plain(npdf_renderer* r, int even_odd) {
     npdf_vec_fill(r, even_odd);
     return;
   }
-  const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255),
-                            (uint8_t)(clamp01(r->gs.fill_g) * 255),
-                            (uint8_t)(clamp01(r->gs.fill_b) * 255)};
+  const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255 + 0.5),
+                            (uint8_t)(clamp01(r->gs.fill_g) * 255 + 0.5),
+                            (uint8_t)(clamp01(r->gs.fill_b) * 255 + 0.5)};
   const double opacity = r->gs.fill_opacity * r->gs.group_opacity;
   double box[4];
   if (npdf_path_box(&r->path, box)) {
@@ -4495,9 +4495,9 @@ __unsafe static void npdf_render_stroke(npdf_renderer* r) {
     npdf_clip_release(r->clip_mask);
     r->clip_mask = saved_clip;
   } else {
-    const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.stroke_r) * 255),
-                              (uint8_t)(clamp01(r->gs.stroke_g) * 255),
-                              (uint8_t)(clamp01(r->gs.stroke_b) * 255)};
+    const uint8_t color[3] = {(uint8_t)(clamp01(r->gs.stroke_r) * 255 + 0.5),
+                              (uint8_t)(clamp01(r->gs.stroke_g) * 255 + 0.5),
+                              (uint8_t)(clamp01(r->gs.stroke_b) * 255 + 0.5)};
     npdf_render_paint_outline(r, &outline, color,
                               r->gs.stroke_opacity * r->gs.group_opacity);
   }
@@ -6202,9 +6202,9 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
             double alpha = cov / 255.0 * r->gs.fill_opacity *
                            r->gs.group_opacity * npdf_render_veil(r, pixel);
             size_t off = pixel * r->fb.channels;
-            uint8_t colors[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255),
-                                 (uint8_t)(clamp01(r->gs.fill_g) * 255),
-                                 (uint8_t)(clamp01(r->gs.fill_b) * 255)};
+            uint8_t colors[3] = {(uint8_t)(clamp01(r->gs.fill_r) * 255 + 0.5),
+                                 (uint8_t)(clamp01(r->gs.fill_g) * 255 + 0.5),
+                                 (uint8_t)(clamp01(r->gs.fill_b) * 255 + 0.5)};
             uint8_t blended[3];
             npdf_blend_rgb(colors[0], colors[1], colors[2], npdf_fb_pixels(&r->fb)[off],
                            npdf_fb_pixels(&r->fb)[off + 1], npdf_fb_pixels(&r->fb)[off + 2],
