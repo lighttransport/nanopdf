@@ -111,6 +111,7 @@ struct npdf_document {
   npdf_named_destination *_Nullable _Owned __counted_by_or_null(named_dest_cap) named_dests;
   uint32_t named_dest_count;
   int named_dest_built;
+  npdf_imap named_dest_pages; /* hash of the name -> 0-based page */
 
   /* page labels (catalog /PageLabels number tree), lazily built */
   uint32_t page_label_cap;

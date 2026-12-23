@@ -231,6 +231,20 @@ static void vertical(npdf_document *doc) {
   npdf_text_page_destroy(&p);
 }
 
+/* Fonts that number their glyphs as in Adobe-Japan1 need not say which characters
+ * they show. */
+static void japan1(npdf_document *doc) {
+  npdf_text_page p = {0};
+  CHECK(npdf_document_text_page(doc, 3, &p));
+  CHECK(find(&p, "\xe3\x81\x82\xe4\xb8\x80", 0).found);             /* あ一 */
+  CHECK(find(&p, "\xe6\x9c\x89\xe9\x99\x90\xe4\xbc\x9a\xe7\xa4\xbe", 0).found); /* 有限会社 */
+  CHECK(find(&p, "X\xe4\xb8\x80", 0).found); /* the font's own map comes first */
+  npdf_text_page_destroy(&p);
+  CHECK(npdf_document_text_page(doc, 2, &p));
+  CHECK(p.count == 6 && !find(&p, "\xe6\xa2\xaf", 0).found); /* 梯 in Adobe-Japan1 */
+  npdf_text_page_destroy(&p);
+}
+
 int main(void) {
   bytes file = {0};
   CHECK(read_file("tests/fixtures/visual/test_text_page.pdf", &file));
@@ -238,6 +252,7 @@ int main(void) {
   if (file.data && npdf_document_open(file.data, file.size, &out) && out.doc) {
     horizontal(out.doc);
     vertical(out.doc);
+    japan1(out.doc);
     npdf_text_page none = {0};
     CHECK(!npdf_document_text_page(out.doc, 9, &none));
     npdf_text_page_destroy(&none);

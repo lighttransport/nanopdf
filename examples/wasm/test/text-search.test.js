@@ -118,6 +118,13 @@ test('search says which pages it cannot read', async () => {
   assert.match(describeUnreadablePages([0, 1, 2, 3, 4, 5, 6]), /pages 1, 2, 3, 4, 5 and 2 more/);
 });
 
+test('Japanese text is found by the glyph numbers of its font', async () => {
+  const { search } = await viewer('test_text_page.pdf');
+  for (const text of ['あ一', '有限会社']) {
+    assert.deepEqual(search(text).results.map((r) => r.page), [3], text);
+  }
+});
+
 test('scrolling shows the page, or the place on it', () => {
   const at = {
     pageTop: 1000, pageLeft: 20, pageHeight: 800, scrollTop: 300, scrollLeft: 0,

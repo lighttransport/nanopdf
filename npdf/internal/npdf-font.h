@@ -25,6 +25,7 @@ typedef struct {
   int composite, vertical, has_widths;
   int no_metrics; /* composite, and the CIDFont with the widths is missing */
   int code_is_unicode; /* composite with a Uni*-UCS2/UTF16 CMap */
+  int code_is_japan1;  /* composite, and codes are CIDs of Adobe-Japan1 */
   uint32_t object_number;
   uint16_t generation;
 } npdf_font;
