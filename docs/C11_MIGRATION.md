@@ -317,8 +317,15 @@ code of `npdf-stroke`; clips hold 0 to 255 per pixel. Upright rectangles take
 whole pixels, so touching tiles show no seams. `W` takes effect after the path
 is painted. Text rendering modes 1 to 7, text and lines in pattern colors, huge
 glyphs and negative font sizes are drawn from glyph outlines. Fixture:
-`scripts/gen-smooth-text-fixture.py`. Not yet: patterns for image masks and
-Type 3 glyphs.
+`scripts/gen-smooth-text-fixture.py`.
+
+**Pattern colors (done):** a tiling pattern's cell is drawn over white and over
+black, which tells what is transparent, at the resolution it appears at, with
+its overlapping neighbors, and is kept for the next use. Uncolored patterns
+(`/PaintType 2`) take the color given with them. Image masks and Type 3 glyphs that
+are shapes take their colors from a sheet, the pattern painted over the whole page
+once. A pattern keeps the resources and coordinate system it was set in. Fixture:
+`scripts/gen-pattern-fixture.py`.
 
 **Soft masks and optional content (done):** `/SMask` in graphics state
 dictionaries (alpha and luminosity, `/BC`, `/TR`) is rendered into a per-pixel
