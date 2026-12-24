@@ -490,6 +490,15 @@ dashes and bullets at 0x91 to 0x97 are used: ligatures and accents differ from f
 font. On 2,750 intact files with the fonts hidden, 1,213,813 characters came out right, 85
 wrong, and 14% of what is ASCII was left out. Test `nanopdf_c11_lost_font`.
 
+**Copying pages (done):** `npdf_copy_pages` (`npdf-pages.{h,c}`) makes a new file from pages of
+one or several open documents: merge, split, reorder, repeat, turn and crop. Unlike the C++
+`PdfWriter::import_pages_from` it keeps annotations, links between the chosen pages, form
+fields, bookmarks, page labels and layers. Fields and form fonts whose names are taken get new
+ones. Objects are copied as they are reached from the chosen pages and references to other
+pages become null, so nothing else gets in; shared resource lists are cut to what each page
+uses. Signatures are emptied; the tag structure, attached files, document scripts and XFA stay
+behind and are reported (`npdf_pages_loss`). Test `nanopdf_c11_pages`, fuzzer `fuzz_pages`.
+
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal
 streams, fonts and color spaces, packs streams again (with PNG prediction where that

@@ -1510,6 +1510,17 @@ static void npdf_contents_collect(npdf_document *doc, const npdf_value *v,
   }
 }
 
+int npdf_document_stream_is_empty(npdf_document *doc, const npdf_value *stream_obj,
+                                  uint32_t obj_num, uint16_t gen) {
+  size_t size = npdf_value_stream_size(stream_obj);
+  if (size == 0) return 1;
+  if (size > 64) return 0; /* 16 bytes for AES to start with, up to 16 to fill up, and Flate */
+  npdf_decoded_stream d = {0};
+  int empty = npdf_document_decode_stream(doc, stream_obj, obj_num, gen, &d) && d.size == 0;
+  npdf_decoded_stream_destroy(&d);
+  return empty;
+}
+
 int npdf_page_decode_contents(npdf_document *doc, const npdf_value *page_dict,
                               npdf_decoded_stream *out,
                               uint32_t *_Nullable failed) {
@@ -2940,6 +2951,8 @@ uint32_t npdf_document_permissions(const npdf_document *doc) {
   return doc->security.dict.permissions;
 }
 
+size_t npdf_document_file_size(const npdf_document *doc) { return doc->data_size; }
+
 size_t npdf_document_size(const npdf_document *doc) { return doc->size; }
 
 /* Shell sort: the keys are nearly in order as a rule. */
@@ -3376,6 +3389,12 @@ uint32_t npdf_document_page_index_of_object(npdf_document *doc,
     }
   }
   return 0xFFFFFFFF;
+}
+
+uint32_t npdf_document_object_of_page(npdf_document *doc, uint32_t index) {
+  npdf_document_page_index_of_object(doc, 0); /* makes the list */
+  return doc->page_obj_numbers && index < doc->page_obj_count && index < doc->page_obj_cap
+             ? doc->page_obj_numbers[index] : 0;
 }
 
 /* Read an outline item's /Title, resolving an indirect reference. */

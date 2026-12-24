@@ -13,6 +13,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_sfnt.c` | the checks in front of stb_truetype (`npdf-sfnt.c`): input = a TrueType or OpenType-CFF font, loaded and drawn as the renderer does, then cut down and embedded by the writer (`npdf-font-subset.c`); CFF and Type 1 fonts are also trimmed by glyph name (`npdf-type1-trim.c`), what follows `eexec` being taken as plain text |
 | `fuzz_fdf.c` | FDF import: input = an FDF file that fills a small built-in form; the result must open again |
 | `fuzz_pdfa.c` | the PDF/A checker for parts 1 to 3, with the document seeds |
+| `fuzz_pages.c` | copying pages: the result must open undamaged, have the pages asked for and be good for copying again |
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
 | `fuzz_export.c` | page 0 as SVG or as a canvas script (by input size), limited to 16 MB of output |
 | `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
@@ -23,7 +24,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
 `fuzz/replay_main.c` and registered as a ctest
-(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,cms,revocation}`). The tests replay the seed
+(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,pages,cms,revocation}`). The tests replay the seed
 corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
 `fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*`,
 `fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*`, `fuzz/corpus/fdf/*`,

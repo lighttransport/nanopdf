@@ -19,7 +19,8 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-annot-write.c
   npdf/internal/npdf-sign.c npdf/internal/npdf-dss.c npdf/internal/npdf-xml.c
   npdf/internal/npdf-xmp.c npdf/internal/npdf-pdfa.c npdf/internal/npdf-icc.c
-  npdf/internal/npdf-shrink.c npdf/internal/npdf-jpeg-write.c)
+  npdf/internal/npdf-shrink.c npdf/internal/npdf-jpeg-write.c
+  npdf/internal/npdf-pages.c)
 # Image codecs ported from PDFium/OpenJPEG-style C (JBIG2, JPX) are nanopdf
 # code but NOT yet Safe-C-annotated ("pending Safe-C port"); they build with
 # the host compiler in safe-c mode, like vendored code. Safe-C callers see only
