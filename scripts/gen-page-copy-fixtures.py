@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two PDFs for tests of the page copier (npdf-pages.c).
+"""PDFs for tests of the page copier (npdf-pages.c) and of drawing fields (npdf-forms.c).
 
 usage: gen-page-copy-fixtures.py OUTDIR
 """
@@ -111,6 +111,28 @@ other = {
     9: (b"/Type/XObject/Subtype/Form/BBox[0 0 130 50]", b"0 0 130 50 re S"),
 }
 
+# Fields without pictures: boxes that are on and off, one with an empty picture, two radio
+# buttons, a push button and a choice. One field is not an object of its own.
+W = b"/Type/Annot/Subtype/Widget/P 3 0 R/MK<</BC[0 0 0]"
+bare = {
+    1: b"<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[5 0 R 6 0 R 7 0 R 8 0 R 11 0 R 12 0 R]"
+       b"/DA(/Helv 12 Tf 0 g)/NeedAppearances true/DR<</Font<</Helv 4 0 R>>>>>>>>",
+    2: b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 300 300]>>",
+    3: b"<</Type/Page/Parent 2 0 R/Annots[5 0 R 6 0 R 7 0 R 9 0 R 10 0 R 11 0 R 12 0 R"
+       b"<<" + W + b">>/FT/Tx/T(direct)/V(direct text)/Rect[20 20 150 40]>>]>>",
+    4: b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+    5: b"<<" + W + b">>/FT/Btn/T(on)/V/Ja/AS/Ja/Rect[20 250 40 270]>>",
+    6: b"<<" + W + b">>/FT/Btn/T(off)/Rect[60 250 80 270]>>",
+    7: b"<<" + W + b">>/FT/Btn/T(empty)/V/1/AS/1/AP<</N<</1 13 0 R>>>>/Rect[100 250 120 270]>>",
+    8: b"<</FT/Btn/Ff 32768/T(radio)/Kids[9 0 R 10 0 R]>>",
+    9: b"<<" + W + b">>/Parent 8 0 R/Rect[20 200 40 220]>>",
+    10: b"<<" + W + b">>/Parent 8 0 R/Rect[60 200 80 220]>>",
+    11: b"<<" + W + b"/CA(Send)>>/FT/Btn/Ff 65536/T(push)/Rect[20 150 100 175]>>",
+    12: b"<<" + W + b">>/FT/Ch/Ff 131072/T(choice)/Opt[(One)(Two)]/V(Two)/Rect[20 100 100 120]>>",
+    13: (b"/Type/XObject/Subtype/Form/BBox[0 0 20 20]", b""),
+}
+
 if __name__ == "__main__":
     build(sys.argv[1] + "/copy-form.pdf", form, b"/Info 90 0 R")
     build(sys.argv[1] + "/copy-other.pdf", other)
+    build(sys.argv[1] + "/bare-fields.pdf", bare)

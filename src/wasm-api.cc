@@ -29,6 +29,8 @@
 #include "internal/npdf-text-page.h"
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
+#include "internal/npdf-pages.h"
+#include "internal/npdf-annot-appearance.h"
 #include "internal/npdf-forms.h"
 #include "internal/npdf-sign-pkcs12.h"
 #include "internal/npdf-sign-verify.h"
@@ -4679,13 +4681,21 @@ size_t nanopdf_sign_get_size() {
 // PDF Merge / Split API
 // ============================================================
 
-static std::unique_ptr<nanopdf::PdfWriter> g_merge_writer;
-static int g_merge_page_count = 0;
-static int g_merge_input_count = 0;
+// The documents whose pages go into the new one, and those pages in order.
+struct MergeSource {
+  std::vector<uint8_t> bytes;  // must stay where they are while `doc` is open
+  npdf_document* doc = nullptr;
+  MergeSource() = default;
+  MergeSource(const MergeSource&) = delete;
+  MergeSource& operator=(const MergeSource&) = delete;
+  ~MergeSource() { if (doc) npdf_document_close(doc); }
+};
+static bool g_merging = false;
+static std::vector<std::unique_ptr<MergeSource>> g_merge_sources;
+static std::vector<npdf_page_pick> g_merge_picks;
+static npdf_copy_pages_report g_merge_report;
 static std::vector<uint8_t> g_merge_output;
 
-// Page selections arrive as a small JSON array of zero-based indices. Reject
-// malformed input instead of silently importing a different set of pages.
 static bool parse_merge_page_indices(const char* text, std::vector<int>* out) {
   if (!text || !out) return false;
   out->clear();
@@ -4711,29 +4721,105 @@ static bool parse_merge_page_indices(const char* text, std::vector<int>* out) {
   }
 }
 
-EMSCRIPTEN_KEEPALIVE
-void nanopdf_merge_start() {
-  g_merge_writer = std::make_unique<nanopdf::PdfWriter>();
-  g_merge_page_count = 0;
-  g_merge_input_count = 0;
-  std::vector<uint8_t>().swap(g_merge_output);
+static void clear_merge() {
+  g_merging = false;
+  g_merge_picks.clear();
+  g_merge_sources.clear();
 }
 
 EMSCRIPTEN_KEEPALIVE
 void nanopdf_merge_clear() {
-  g_merge_writer.reset();
-  g_merge_page_count = 0;
-  g_merge_input_count = 0;
+  clear_merge();
+  g_merge_report = {};
   std::vector<uint8_t>().swap(g_merge_output);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void nanopdf_merge_start() {
+  nanopdf_merge_clear();
+  g_merging = true;
+}
+
+static bool has_form(const std::vector<uint8_t>& bytes) {
+  npdf_document* doc = open_c11(bytes.data(), bytes.size());
+  if (!doc) return false;
+  npdf_value form;
+  npdf_value_init(&form);
+  npdf_annot_acroform(doc, &form);
+  const bool has = form.kind == NPDF_VALUE_DICT;
+  npdf_value_destroy(&form);
+  npdf_document_close(doc);
+  return has;
+}
+
+// Store pictures of the fields that have none. A form can ask that programs draw its fields
+// themselves, which would apply to all forms in the new file, and spoil those with pictures.
+static void draw_fields(std::vector<uint8_t>* bytes) {
+  std::unique_ptr<npdf_writer, decltype(&npdf_writer_destroy)> writer(
+      npdf_writer_create(), &npdf_writer_destroy);
+  uint8_t* out = nullptr;
+  size_t size = 0;
+  uint32_t drawn = 0;
+  if (writer && npdf_writer_load_existing(writer.get(), bytes->data(), bytes->size()) &&
+      npdf_writer_draw_fields(writer.get(), &drawn) && drawn > 0 &&
+      npdf_writer_write_incremental(writer.get(), &out, &size) && out)
+    bytes->assign(out, out + size);
+  free(out);
+}
+
+// Returns the index of the source, or -1.
+static int add_merge_source(std::vector<uint8_t> bytes) {
+  if (has_form(bytes)) draw_fields(&bytes);
+  auto source = std::make_unique<MergeSource>();
+  source->bytes = std::move(bytes);
+  npdf_document_out opened = {};
+  const int ok = npdf_document_open(source->bytes.data(), source->bytes.size(), &opened);
+  source->doc = opened.doc;
+  if (source->doc && npdf_document_is_encrypted(source->doc)) {
+    g_last_error = "This PDF needs a password: open it first, and save it without one";
+    return -1;
+  }
+  if (!ok || !source->doc || npdf_document_page_count(source->doc) == 0) {
+    g_last_error = "Could not parse PDF input";
+    return -1;
+  }
+  g_merge_sources.push_back(std::move(source));
+  return static_cast<int>(g_merge_sources.size()) - 1;
+}
+
+// Make a PDF known to the merge without adding pages of it yet. Returns its index, or -1.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_source(const uint8_t* data, size_t size) {
+  if (!g_merging || !data || !size) {
+    g_last_error = "Invalid PDF data for merge";
+    return -1;
+  }
+  return add_merge_source(std::vector<uint8_t>(data, data + size));
+}
+
+// Add a page of a source, turned clockwise by `turn` degrees.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_page(int source, int page, int turn) {
+  if (!g_merging || source < 0 || source >= static_cast<int>(g_merge_sources.size())) {
+    g_last_error = "Invalid PDF data for merge";
+    return 0;
+  }
+  npdf_document* doc = g_merge_sources[source]->doc;
+  if (page < 0 || static_cast<uint32_t>(page) >= npdf_document_page_count(doc) || turn % 90 != 0) {
+    g_last_error = "Selected page is out of range";
+    return 0;
+  }
+  npdf_page_pick pick = {};
+  pick.doc = doc;
+  pick.page = static_cast<uint32_t>(page);
+  pick.turn = turn;
+  g_merge_picks.push_back(pick);
+  return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_add_pdf_pages(const uint8_t* data, size_t size,
                                 const char* page_indices_json) {
-  if (!g_merge_writer || !data || size == 0) {
-    g_last_error = "Invalid PDF data for merge";
-    return 0;
-  }
   std::vector<int> indices;
   if (page_indices_json &&
       !parse_merge_page_indices(page_indices_json, &indices)) {
@@ -4744,39 +4830,32 @@ int nanopdf_merge_add_pdf_pages(const uint8_t* data, size_t size,
     g_last_error = "No pages selected";
     return 0;
   }
-  nanopdf::Pdf source;
-  if (!nanopdf::parse_from_memory(data, size, &source)) {
-    g_last_error = "Could not parse PDF input";
-    return 0;
+  const int source = nanopdf_merge_add_source(data, size);
+  if (source < 0) return 0;
+  if (!page_indices_json) {
+    indices.resize(npdf_document_page_count(g_merge_sources[source]->doc));
+    for (size_t i = 0; i < indices.size(); ++i) indices[i] = static_cast<int>(i);
   }
-  adopt_rotation(&source, data, size);
-  const int page_count = static_cast<int>(source.catalog.pages.size());
+  const size_t before = g_merge_picks.size();
   for (int index : indices) {
-    if (index >= page_count) {
-      g_last_error = "Selected page is out of range";
+    if (!nanopdf_merge_add_page(source, index, 0)) {
+      g_merge_picks.resize(before);
+      g_merge_sources.pop_back();
       return 0;
     }
   }
-  const int imported = g_merge_writer->import_pages_from(source, indices);
-  if (imported <= 0 || (page_indices_json && !indices.empty() &&
-                        imported != static_cast<int>(indices.size()))) {
-    g_last_error = "Could not import selected PDF pages";
-    return 0;
-  }
-  g_merge_page_count += imported;
-  ++g_merge_input_count;
-  return imported;
+  return static_cast<int>(indices.size());
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_add_pdf(const uint8_t* data, size_t size) {
   return nanopdf_merge_add_pdf_pages(data, size, nullptr) > 0
-      ? g_merge_input_count : 0;
+      ? static_cast<int>(g_merge_sources.size()) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_add_image(const uint8_t* data, size_t size) {
-  if (!g_merge_writer || !data || !size) {
+  if (!g_merging || !data || !size) {
     g_last_error = "Invalid image input";
     return 0;
   }
@@ -4803,30 +4882,59 @@ int nanopdf_merge_add_image(const uint8_t* data, size_t size) {
     image.raw_data.swap(rgb);
     image.channels = 3;
   }
-  g_merge_writer->add_image_page_fit(image);
-  ++g_merge_page_count;
-  ++g_merge_input_count;
-  return 1;
+  nanopdf::PdfWriter writer;
+  writer.add_image_page_fit(image);
+  std::vector<uint8_t> page;
+  const auto result = writer.write_to_memory(page);
+  if (!result.success) {
+    g_last_error = result.error;
+    return 0;
+  }
+  const int source = add_merge_source(std::move(page));
+  return source >= 0 ? nanopdf_merge_add_page(source, 0, 0) : 0;
+}
+
+static int copy_picked_pages(const std::vector<npdf_page_pick>& picks) {
+  uint8_t* out = nullptr;
+  size_t size = 0;
+  g_merge_report = {};
+  const int ok = npdf_copy_pages(picks.data(), picks.size(), nullptr, &out, &size, &g_merge_report);
+  if (ok && out) g_merge_output.assign(out, out + size);
+  else g_last_error = std::string("Could not copy the pages: ") +
+      (g_merge_report.error ? g_merge_report.error : "out of memory");
+  free(out);
+  return ok ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_merge_finish() {
-  if (!g_merge_writer || !g_merge_page_count) {
+  if (!g_merging || g_merge_picks.empty()) {
     g_last_error = "No pages added for merge";
     return 0;
   }
-
   g_merge_output.clear();
-  auto result = g_merge_writer->write_to_memory(g_merge_output);
-  g_merge_writer.reset();
-  g_merge_page_count = 0;
-  g_merge_input_count = 0;
+  const int ok = copy_picked_pages(g_merge_picks);
+  clear_merge();
+  return ok;
+}
 
-  if (!result.success) {
-    g_last_error = "Merge failed: " + result.error;
-    return 0;
-  }
-  return 1;
+// What the last merge or split did with things that are not just content of the pages.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_merge_get_report() {
+  static std::string json;
+  const npdf_copy_pages_report& r = g_merge_report;
+  const auto lost = [&](unsigned what) { return r.losses & what ? "true" : "false"; };
+  json = "{\"pages\":" + std::to_string(r.pages) + ",\"fields\":" + std::to_string(r.fields) +
+      ",\"bookmarks\":" + std::to_string(r.bookmarks) +
+      ",\"renamedFields\":" + std::to_string(r.renamed_fields) +
+      ",\"droppedLinks\":" + std::to_string(r.dropped_links) +
+      ",\"unreadable\":" + std::to_string(r.unreadable) +
+      ",\"signatures\":" + lost(NPDF_PAGES_NO_SIGNATURES) +
+      ",\"structure\":" + lost(NPDF_PAGES_NO_STRUCTURE) +
+      ",\"attachments\":" + lost(NPDF_PAGES_NO_ATTACHMENTS) +
+      ",\"scripts\":" + lost(NPDF_PAGES_NO_SCRIPTS) +
+      ",\"xfa\":" + lost(NPDF_PAGES_NO_XFA) + "}";
+  return json.c_str();
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -4844,47 +4952,22 @@ size_t nanopdf_merge_get_size() {
 // page_indices_json: JSON array of 0-based page indices, e.g. "[0,2,5]"
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_split_pages(const char* page_indices_json) {
-  if (!g_pdf || !page_indices_json) {
-    g_last_error = "No PDF loaded or invalid arguments";
-    return 0;
-  }
-
-  // Simple JSON array parser for integers: [1,2,3]
   std::vector<int> indices;
-  std::string json(page_indices_json);
-  size_t pos = json.find('[');
-  if (pos == std::string::npos) {
-    g_last_error = "Invalid JSON array format";
+  if (!g_c11_pdf) {
+    g_last_error = "No PDF loaded, or it cannot be read";
     return 0;
   }
-  pos++;
-  while (pos < json.size() && json[pos] != ']') {
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == ',')) pos++;
-    if (pos < json.size() && json[pos] != ']') {
-      int idx = 0;
-      bool negative = false;
-      if (json[pos] == '-') { negative = true; pos++; }
-      while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
-        idx = idx * 10 + (json[pos] - '0');
-        pos++;
-      }
-      if (negative) idx = -idx;
-      indices.push_back(idx);
-    }
-  }
-
-  if (indices.empty()) {
-    g_last_error = "No page indices specified";
+  if (!parse_merge_page_indices(page_indices_json, &indices) || indices.empty()) {
+    g_last_error = "Invalid page selection";
     return 0;
   }
-
+  std::vector<npdf_page_pick> picks(indices.size());
+  for (size_t i = 0; i < indices.size(); ++i) {
+    picks[i].doc = g_c11_pdf;
+    picks[i].page = static_cast<uint32_t>(indices[i]);
+  }
   g_merge_output.clear();  // Reuse merge output buffer
-  auto result = nanopdf::PdfWriter::split_pages(*g_pdf, indices, g_merge_output);
-  if (!result.success) {
-    g_last_error = "Split failed: " + result.error;
-    return 0;
-  }
-  return 1;
+  return copy_picked_pages(picks);
 }
 
 // ============================================================

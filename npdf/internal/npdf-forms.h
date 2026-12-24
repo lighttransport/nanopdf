@@ -6,7 +6,7 @@
  * text value, and each widget gets an /AP that shows it (see
  * npdf-annot-appearance.h, and npdf_writer_set_form_font for text beyond
  * Latin). Button (/Btn) fields take a state name ("Off" or an on-state) applied
- * to /V and to each widget's /AS. Where that does not give a complete picture,
+ * to /V and to each widget's /AS, which gets a picture if it has none. Where that does not give a complete picture,
  * the form's /NeedAppearances is set to true, so that viewers draw their own.
  */
 #ifndef NPDF_INTERNAL_FORMS_H_
@@ -62,6 +62,14 @@ int npdf_document_get_form_field(npdf_document *doc, uint32_t index,
  * fit its type. */
 int npdf_writer_set_field_value(npdf_writer *w, const char *__null_terminated _Noescape name,
                                 const char *__null_terminated _Noescape value);
+
+/* Give each field on a page a stored picture (/AP) if it has none: text, choices, push
+ * buttons, and every state of check boxes and radio buttons. If the form has
+ * /NeedAppearances, text and choices are all drawn anew and it is taken away, unless a
+ * character could not be drawn. Programs then show the form alike, also after its pages
+ * were joined with those of others. `drawn` receives how many widgets were changed.
+ * Returns 1 also if there was nothing to do. */
+int npdf_writer_draw_fields(npdf_writer *w, uint32_t *_Nullable drawn);
 
 /* --- FDF (ISO 32000-1 12.7.7): form data without the form --- */
 

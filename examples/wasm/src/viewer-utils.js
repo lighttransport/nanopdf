@@ -640,6 +640,23 @@ export function describeUnreadablePages(pages) {
     'the PDF doesn\'t say which characters it shows';
 }
 
+// What to add to the message that a PDF was made from pages of others, from the report of
+// nanopdf_merge_get_report(): what the new file does without. Empty if nothing is missing.
+export function describeLeftOut(report) {
+  const missing = [
+    report.signatures && 'signatures',
+    report.structure && 'tags for screen readers',
+    report.attachments && 'attached files',
+    report.scripts && 'document scripts',
+    report.xfa && 'the XFA form',
+    report.droppedLinks > 0 && `${report.droppedLinks} link(s) to pages that are not in it`,
+    report.unreadable > 0 && `${report.unreadable} damaged part(s)`,
+  ].filter(Boolean);
+  return (missing.length ? `. Not included: ${missing.join(', ')}` : '') +
+    (report.renamedFields > 0
+      ? `. ${report.renamedFields} form field(s) got a new name, as theirs was taken` : '');
+}
+
 // Where to scroll to show the top or bottom of a page, or a rectangle on it. All sizes are
 // in CSS pixels, pageTop and pageLeft from the start of the scrolled content.
 export function pageScrollTarget({
