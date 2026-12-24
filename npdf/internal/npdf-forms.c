@@ -549,7 +549,8 @@ static int form_widget_state(npdf_document *doc, npdf_value *widget,
       npdf_document_load_object(doc, picture->ref.object_number, picture->ref.generation,
                                 &stream);
       pictured = stream.success && stream.value.kind == NPDF_VALUE_STREAM &&
-                 npdf_value_stream_size(&stream.value) > 0;
+                 !npdf_document_stream_is_empty(doc, &stream.value, picture->ref.object_number,
+                                                picture->ref.generation);
       npdf_resolved_object_destroy(&stream);
     }
   }

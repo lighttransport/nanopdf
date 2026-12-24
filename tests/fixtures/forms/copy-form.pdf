@@ -1,0 +1,243 @@
+%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R/Lang(en)/Names<</Dests 40 0 R/JavaScript<</Names[]>>>>/AcroForm<</Fields[20 0 R 23 0 R 26 0 R 28 0 R]/DA(/Helv 12 Tf 0 g)/Q 1/DR<</Font<</Helv 30 0 R/Own 31 0 R>>>>/CO[21 0 R 27 0 R]>>/Outlines 50 0 R/PageLabels<</Nums[0<</S/r>>2<</S/D/P(A-)/St 7>>]>>/OCProperties<</OCGs[60 0 R 61 0 R 62 0 R]/D<</OFF[61 0 R 62 0 R]/Order[60 0 R[(Hidden)61 0 R][(Gone)62 0 R]]>>>>/StructTreeRoot 70 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R 80 0 R]/Count 4/MediaBox[0 0 600 800]/Resources<</Font<</F 30 0 R>>/Properties<</On 60 0 R/Off 61 0 R>>>>>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/Contents 10 0 R/StructParents 0/Tabs/S/Annots[21 0 R 24 0 R 25 0 R 26 0 R]>>
+endobj
+4 0 obj
+<</Type/Page/Parent 80 0 R/Contents 11 0 R/Annots[32 0 R 33 0 R 34 0 R 35 0 R 36 0 R<</Type/Annot/Subtype/Link/Rect[50 100 90 120]/Dest[5 0 R/Fit]>><</Type/Annot/Subtype/Square/Rect[300 300 340 340]/C[1 0 0]/P 4 0 R>>]>>
+endobj
+5 0 obj
+<</Type/Page/Parent 80 0 R/Contents 12 0 R/Annots[27 0 R 37 0 R]>>
+endobj
+6 0 obj
+<</Type/Page/Parent 80 0 R/Contents 13 0 R/CropBox[100 100 500 700]/Rotate 90>>
+endobj
+10 0 obj
+<</Length 39>>
+stream
+BT /F 18 Tf 50 700 Td (Form page) Tj ET
+endstream
+endobj
+11 0 obj
+<</Length 128>>
+stream
+BT /F 18 Tf 50 700 Td (Link page) Tj ET /OC /On BDC 1 0 0 rg 400 600 50 50 re f EMC /OC /Off BDC 0 0 1 rg 400 400 50 50 re f EMC
+endstream
+endobj
+12 0 obj
+<</Length 41>>
+stream
+BT /F 18 Tf 50 700 Td (Secret page) Tj ET
+endstream
+endobj
+13 0 obj
+<</Length 41>>
+stream
+BT /F 18 Tf 50 400 Td (Turned page) Tj ET
+endstream
+endobj
+20 0 obj
+<</T(address)/Kids[21 0 R 27 0 R]>>
+endobj
+21 0 obj
+<</Type/Annot/Subtype/Widget/FT/Tx/T(street)/V(Main St)/Parent 20 0 R/P 3 0 R/Rect[50 600 250 620]>>
+endobj
+23 0 obj
+<</T(pick)/FT/Btn/Ff 49152/V/1/Kids[37 0 R 24 0 R 25 0 R]/Opt[(zero)(one)(two)]>>
+endobj
+24 0 obj
+<</Type/Annot/Subtype/Widget/Parent 23 0 R/P 3 0 R/Rect[50 550 70 570]/AS/1/AP<</N<</1 38 0 R/Off 39 0 R>>>>>>
+endobj
+25 0 obj
+<</Type/Annot/Subtype/Widget/Parent 23 0 R/P 3 0 R/Rect[80 550 100 570]/AS/Off/AP<</N<</2 38 0 R/Off 39 0 R>>>>>>
+endobj
+26 0 obj
+<</Type/Annot/Subtype/Widget/FT/Tx/T(own)/DA(/Own 9 Tf 0 g)/V(abc)/P 3 0 R/Rect[50 500 250 520]>>
+endobj
+27 0 obj
+<</Type/Annot/Subtype/Widget/FT/Tx/T(secret)/V(Hidden value)/Parent 20 0 R/P 5 0 R/Rect[50 600 250 620]>>
+endobj
+28 0 obj
+<</FT/Tx/T(nowhere)/V(No widget)>>
+endobj
+30 0 obj
+<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>
+endobj
+31 0 obj
+<</Type/Font/Subtype/Type1/BaseFont/Courier>>
+endobj
+32 0 obj
+<</Type/Annot/Subtype/Link/Rect[50 500 90 520]/Dest(first)>>
+endobj
+33 0 obj
+<</Type/Annot/Subtype/Link/Rect[50 450 90 470]/A<</S/GoTo/D[5 0 R/Fit]>>>>
+endobj
+34 0 obj
+<</Type/Annot/Subtype/Link/Rect[50 400 90 420]/A<</S/URI/URI(https://example.com/)>>>>
+endobj
+35 0 obj
+<</Type/Annot/Subtype/Text/Rect[50 350 70 370]/Contents(A note)/Popup 36 0 R/P 4 0 R>>
+endobj
+36 0 obj
+<</Type/Annot/Subtype/Popup/Rect[80 350 170 370]/Parent 35 0 R/P 4 0 R>>
+endobj
+37 0 obj
+<</Type/Annot/Subtype/Widget/Parent 23 0 R/P 5 0 R/Rect[80 550 100 570]/AS/Off/AP<</N<</0 38 0 R/Off 39 0 R>>>>>>
+endobj
+38 0 obj
+<</Type/XObject/Subtype/Form/BBox[0 0 20 20]/Length 14>>
+stream
+5 5 10 10 re f
+endstream
+endobj
+39 0 obj
+<</Type/XObject/Subtype/Form/BBox[0 0 20 20]/Length 0>>
+stream
+
+endstream
+endobj
+40 0 obj
+<</Kids[41 0 R]>>
+endobj
+41 0 obj
+<</Limits[(first)(secret)]/Names[(first)[3 0 R/XYZ 0 800 0](secret)<</D[5 0 R/Fit]>>]>>
+endobj
+50 0 obj
+<</Type/Outlines/First 51 0 R/Last 55 0 R/Count 5>>
+endobj
+51 0 obj
+<</Title(Part)/Parent 50 0 R/First 52 0 R/Last 53 0 R/Count 3/Next 55 0 R>>
+endobj
+52 0 obj
+<</Title(Form chapter)/Parent 51 0 R/Dest(first)/Next 53 0 R/C[1 0 0]/F 2>>
+endobj
+53 0 obj
+<</Title(Secret chapter)/Parent 51 0 R/Dest[5 0 R/Fit]/Prev 52 0 R/First 54 0 R/Last 54 0 R/Count -1>>
+endobj
+54 0 obj
+<</Title(Links)/Parent 53 0 R/A<</S/GoTo/D[4 0 R/FitH 500]>>>>
+endobj
+55 0 obj
+<</Title(Web)/Parent 50 0 R/Prev 51 0 R/A<</S/URI/URI(https://example.com/)>>>>
+endobj
+60 0 obj
+<</Type/OCG/Name(Shown layer)>>
+endobj
+61 0 obj
+<</Type/OCG/Name(Hidden layer)>>
+endobj
+62 0 obj
+<</Type/OCG/Name(Unused layer)>>
+endobj
+70 0 obj
+<</Type/StructTreeRoot>>
+endobj
+80 0 obj
+<</Type/Pages/Parent 2 0 R/Kids[4 0 R 5 0 R 6 0 R]/Count 3>>
+endobj
+90 0 obj
+<</Title(The form)>>
+endobj
+xref
+0 91
+0000000000 65535 f 
+0000000009 00000 n 
+0000000441 00000 n 
+0000000589 00000 n 
+0000000707 00000 n 
+0000000943 00000 n 
+0000001025 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001120 00000 n 
+0000001208 00000 n 
+0000001386 00000 n 
+0000001476 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000001566 00000 n 
+0000001618 00000 n 
+0000000000 00000 f 
+0000001735 00000 n 
+0000001833 00000 n 
+0000001960 00000 n 
+0000002090 00000 n 
+0000002204 00000 n 
+0000002326 00000 n 
+0000000000 00000 f 
+0000002377 00000 n 
+0000002466 00000 n 
+0000002528 00000 n 
+0000002605 00000 n 
+0000002696 00000 n 
+0000002799 00000 n 
+0000002902 00000 n 
+0000002991 00000 n 
+0000003121 00000 n 
+0000003226 00000 n 
+0000003316 00000 n 
+0000003350 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000003454 00000 n 
+0000003522 00000 n 
+0000003614 00000 n 
+0000003706 00000 n 
+0000003825 00000 n 
+0000003904 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000004000 00000 n 
+0000004048 00000 n 
+0000004097 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000004146 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000004187 00000 n 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000000000 00000 f 
+0000004264 00000 n 
+trailer
+<</Size 91/Root 1 0 R/Info 90 0 R>>
+startxref
+4301
+%%EOF

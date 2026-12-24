@@ -92,6 +92,8 @@ int npdf_document_version_minor(const npdf_document *doc);
 int npdf_document_is_encrypted(const npdf_document *doc);
 /* Trailer /Size as an upper bound on object numbers. */
 size_t npdf_document_size(const npdf_document *doc);
+/* How many bytes the file has. */
+size_t npdf_document_file_size(const npdf_document *doc);
 
 /* The objects the file defines, each as number << 32 | generation, in order.
  * `out` must be zeroed; free its keys. Returns 0 if out of memory. */
@@ -167,6 +169,9 @@ __unsafe void npdf_outline_item_destroy(npdf_outline_item *_Empties item);
 /* 0-based page index for a page object number, or 0xFFFFFFFF if unknown. */
 uint32_t npdf_document_page_index_of_object(npdf_document *doc,
                                             uint32_t object_number);
+
+/* The reverse; 0 if there is no such page, or it has no number. */
+uint32_t npdf_document_object_of_page(npdf_document *doc, uint32_t index);
 
 /* --- named destinations --- */
 
@@ -288,6 +293,10 @@ int npdf_document_decode_stream(npdf_document *doc,
                                 uint32_t obj_num,
                                 uint16_t gen,
                                 npdf_decoded_stream *out);
+/* Whether nothing is in a stream once it is decoded: encryption and compression make even
+ * an empty one take up some bytes. */
+int npdf_document_stream_is_empty(npdf_document *doc, const npdf_value *stream_obj,
+                                  uint32_t obj_num, uint16_t gen);
 /* Decode a page's /Contents. An array of streams is one program that may be
  * split between any two tokens (ISO 32000-1 7.8.2), so the parts are joined,
  * with a line break between them. `failed`, if given, counts unreadable

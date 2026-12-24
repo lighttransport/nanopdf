@@ -107,7 +107,7 @@ void npdf_value_set_real(npdf_value *v, double d);
 void npdf_value_set_number(npdf_value *v, double d, int is_integer);
 int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by(size) data, size_t size);
 int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated str);
-int npdf_value_set_name(npdf_value *v, const char *__null_terminated name);
+int npdf_value_set_name(npdf_value *v, const char *__null_terminated _Noescape name);
 /* Transfer an already-allocated NUL-terminated name into `v`. On failure the
  * caller retains ownership. */
 int npdf_value_set_name_owned(npdf_value *v, char *_Nullable _Owned __null_terminated name);

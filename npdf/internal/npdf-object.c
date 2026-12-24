@@ -384,7 +384,7 @@ __unsafe int npdf_value_set_string_literal(npdf_value *v, const char *__null_ter
   return npdf_value_set_string(v, p, n);
 }
 
-__unsafe int npdf_value_set_name(npdf_value *v, const char *__null_terminated name) {
+__unsafe int npdf_value_set_name(npdf_value *v, const char *__null_terminated _Noescape name) {
   npdf_value_destroy_payload(v);
   size_t nlen = strlen(name);
   v->name = (char *)malloc(nlen + 1);
