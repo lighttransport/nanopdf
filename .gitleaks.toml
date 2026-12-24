@@ -18,6 +18,8 @@ paths = [
   '''ncrypto/tests/test_rsa\.c''',
   '''ncrypto/tests/test_cms\.c''',
   '''ncrypto/tests/test_x509\.c''',
+  # Host-compiled CMS test helper using the same throwaway key as test_cms.c
+  '''tests/c/sign_cms_helper\.c''',
   # C++ security unit tests
   '''tests/unit/security/test_rsa_pk\.cc''',
   '''tests/unit/security/test_asn1_cms\.cc''',
