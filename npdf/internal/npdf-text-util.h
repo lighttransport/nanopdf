@@ -18,6 +18,9 @@ __attribute__((format(printf, 2, 3)))
 #endif
 __unsafe int npdf_buffer_printf(npdf_buffer* b, const char *__null_terminated fmt, ...);
 int npdf_buffer_json(npdf_buffer* b, const char *__null_terminated _Noescape _Nullable s);
+/* Append UTF-8 text without the characters XML does not allow; `escape` makes it fit for
+ * elements and quoted attributes. */
+void npdf_buffer_xml(npdf_buffer *b, const char *__null_terminated _Noescape text, int escape);
 char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* b);
 /* The PDFDocEncoding byte for a character, -1 if it has none. */
 int npdf_pdfdoc_byte(uint32_t cp);

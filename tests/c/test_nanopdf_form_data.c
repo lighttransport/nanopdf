@@ -154,6 +154,92 @@ static void check_fdf(void) {
   free(_Take(pdf.data));
 }
 
+static const char kXfdf[] =
+    "\xEF\xBB\xBF<?xml version='1.0'?><xfdf xmlns='http://ns.adobe.com/xfdf/' xml:space='preserve'>"
+    "<annots/><fields><field name='name'><value>a &lt;b&gt;\n c</value></field>"
+    "<field name='agree'><value>Off</value></field>"
+    "<field name='list'><value>two</value><value>three</value></field>"
+    "<field name='note'><value>\xe6\x97\xa5\xe6\x9c\xac</value></field>"
+    "<field name='no'><field name='body'><value>x</value></field></field>"
+    "<field name='push'><value>x</value></field></fields></xfdf>";
+
+static void check_xfdf(void) {
+  npdf_font_blob pdf = {0};
+  if (!read_file("tests/fixtures/forms/fields.pdf", &pdf) || !pdf.data) {
+    CHECK(!"fixture");
+    free(_Take(pdf.data));
+    return;
+  }
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t size = 0;
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  if (w) {
+    uint32_t filled = 9, skipped = 9;
+    CHECK(npdf_writer_load_existing(w, pdf.data, pdf.size));
+    static const char other[] = "<fdf><fields><field name='name'><value>x</value></field></fields></fdf>";
+    CHECK(!npdf_writer_import_fdf(w, (const uint8_t *)other, sizeof(other) - 1, &filled, &skipped));
+    CHECK(filled == 0 && skipped == 0);
+    CHECK(npdf_writer_import_fdf(w, (const uint8_t *)kXfdf, sizeof(kXfdf) - 1, &filled, &skipped));
+    CHECK(filled == 4 && skipped == 2);
+    CHECK(npdf_writer_write_incremental(w, &out, &size));
+    npdf_writer_destroy(w);
+  }
+  char *_Owned _Nullable __null_terminated xfdf = NULL;
+  if (out) {
+    npdf_document_out opened = {0};
+    CHECK(npdf_document_open(npdf_bytes_view(out, size), size, &opened));
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    if (doc) {
+      CHECK(value_is(doc, "name", "a <b>\n c"));
+      CHECK(value_is(doc, "note", "\xe6\x97\xa5\xe6\x9c\xac"));
+      CHECK(value_is(doc, "agree", "Off"));
+      xfdf = npdf_document_export_xfdf(doc, "a \"b\" & c.pdf");
+      npdf_document_close(doc);
+    }
+  }
+  free(out);
+  CHECK(has(xfdf, "<f href=\"a &quot;b&quot; &amp; c.pdf\"/>"));
+  CHECK(has(xfdf, "<field name=\"name\"><value>a &lt;b&gt;\n c</value></field>"));
+  CHECK(has(xfdf, "<value>two</value><value>three</value></field>"));
+  CHECK(xfdf && !strstr(xfdf, "secret"));
+  npdf_writer *_Owned _Nullable back = npdf_writer_create();
+  if (back && xfdf) {
+    uint32_t filled = 0, skipped = 9;
+    size_t n = strlen(xfdf);
+    CHECK(npdf_writer_load_existing(back, pdf.data, pdf.size));
+    CHECK(npdf_writer_import_fdf(back, npdf_bytes_view(__null_terminated_to_indexable(xfdf), n), n,
+                                 &filled, &skipped));
+    CHECK(filled == 4 && skipped == 0);
+  }
+  if (back) npdf_writer_destroy(back);
+  free(xfdf);
+  free(_Take(pdf.data));
+}
+
+/* Fields inside other fields are nested in XFDF. */
+static void check_xfdf_nesting(void) {
+  static const char form[] =
+      "%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[3 0 R 6 0 R 7 0 R]>>>> endobj\n"
+      "2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\n"
+      "3 0 obj <</T(a)/FT/Tx/Kids[4 0 R 5 0 R]>> endobj\n"
+      "4 0 obj <</T(b)/Parent 3 0 R/V(one)>> endobj\n"
+      "5 0 obj <</T(c)/Parent 3 0 R/V(two)>> endobj\n"
+      "6 0 obj <</T(ab)/FT/Tx/V(three)>> endobj\n"
+      "7 0 obj <</T(d)/FT/Btn/V/On>> endobj\n"
+      "trailer <</Root 1 0 R/Size 8>>\n%%EOF\n";
+  npdf_document_out opened = {0};
+  CHECK(npdf_document_open((const uint8_t *)form, sizeof(form) - 1, &opened));
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  if (!doc) return;
+  char *_Owned _Nullable __null_terminated xfdf = npdf_document_export_xfdf(doc, NULL);
+  CHECK(has(xfdf, "<fields>\n<field name=\"a\"><field name=\"b\"><value>one</value></field>\n"
+                  "<field name=\"c\"><value>two</value></field></field>\n"
+                  "<field name=\"ab\"><value>three</value></field>\n"
+                  "<field name=\"d\"><value>On</value></field>\n</fields>\n</xfdf>\n"));
+  free(xfdf);
+  npdf_document_close(doc);
+}
+
 /* Pixels that are not white in a rectangle of the first page, given in points
  * from the bottom left of the 300 x 300 page. */
 static size_t ink(npdf_document *doc, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
@@ -407,6 +493,8 @@ static void check_page_geometry(const char *_Nullable dir) {
 
 int main(int argc, char **argv) {
   check_fdf();
+  check_xfdf();
+  check_xfdf_nesting();
   check_page_geometry(argc > 1 ? argv[1] : NULL);
   check_sign(argc > 1 ? argv[1] : NULL);
   if (failures) fprintf(stderr, "%d failure(s)\n", failures);

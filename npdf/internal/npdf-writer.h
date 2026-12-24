@@ -68,7 +68,8 @@ void npdf_writer_set_title(npdf_writer *w, const char *__null_terminated _Nullab
 void npdf_writer_set_author(npdf_writer *w, const char *__null_terminated _Nullable author);
 
 /* Make a new file a PDF/A: part 2 or 3 (ISO 19005), conformance 'B', or 'U'
- * when all text comes from npdf_writer_font_text or is WinAnsi. Adds the XMP
+ * when all text comes from npdf_writer_font_text or is WinAnsi; or part 4 (PDF 2.0) and
+ * conformance 0. Adds the XMP
  * metadata, an sRGB output intent and a file ID. What the pages contain is up
  * to the caller: all text in added fonts, and no DeviceCMYK colors. Check the
  * result with npdf_pdfa_check. Returns 0 for other levels and for a writer

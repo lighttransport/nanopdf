@@ -298,3 +298,28 @@ uint32_t npdf_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos)
   }
   return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
 }
+
+void npdf_buffer_xml(npdf_buffer *b, const char *__null_terminated _Noescape text, int escape) {
+  size_t n = strlen(text), pos = 0;
+  if (!n) return; /* no byte to look at */
+  const uint8_t *__bidi_indexable p = npdf_bytes_view(__null_terminated_to_indexable(text), n);
+  while (pos < n) {
+    uint32_t c = npdf_utf8_next(p, n, &pos);
+    if (escape && c == '&') {
+      npdf_buffer_puts(b, "&amp;");
+    } else if (escape && c == '<') {
+      npdf_buffer_puts(b, "&lt;");
+    } else if (escape && c == '>') {
+      npdf_buffer_puts(b, "&gt;");
+    } else if (escape && c == '"') {
+      npdf_buffer_puts(b, "&quot;");
+    } else if (escape && c == '\r') {
+      npdf_buffer_puts(b, "&#xD;");
+    } else if (c == '\t' || c == '\n' || (c >= 32 && c != 0xFFFE && c != 0xFFFF)) {
+      char utf8[5] = {0};
+      size_t len = npdf_utf8_encode(c, utf8);
+      utf8[len < 4 ? len : 4] = 0;
+      npdf_buffer_puts(b, utf8);
+    }
+  }
+}
