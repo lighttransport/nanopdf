@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-changes.h"
 #include "npdf-safec.h"
 #include "npdf-writer.h"
 
@@ -50,12 +51,16 @@ typedef struct {
   /* Further room for a timestamp in the signature, e.g. 16384; it can be added after
    * signing, see npdf_signature_timestamp_request. */
   size_t timestamp_capacity;
+  /* Certify the document: which changes stay allowed. Only the first signature of a
+   * document can do this. */
+  npdf_certification certify;
   int timestamp; /* room for a timestamp instead, see npdf_writer_prepare_timestamp */
 } npdf_signature_options;
 
 /* Prepare a signature. On success, *out holds the PDF (caller frees) and
  * byte_range the four /ByteRange numbers. Fails if the field exists and is
- * signed already or not a signature field. Returns 1 on success. */
+ * signed already or not a signature field, if the document was certified with
+ * NPDF_CERTIFY_NO_CHANGES, or if it is to be certified and has a signature. Returns 1 on success. */
 int npdf_writer_prepare_signature_ex(npdf_writer *w, const npdf_signature_options *options,
                                      uint8_t *_Owned _Nullable *out, size_t *out_size,
                                      size_t byte_range[4]);

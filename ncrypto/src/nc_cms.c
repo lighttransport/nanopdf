@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * CMS / PKCS#7 SignedData (detached, signed attributes, optional RFC 3161
- * timestamp): sign with RSA + SHA-256, verify what is common. */
+ * timestamp): sign with RSA or ECDSA, verify what is common. */
 #include "ncrypto/nc_cms.h"
 
 #include <stdio.h>
@@ -15,7 +15,10 @@
 #define OID_SIGNED_DATA "1.2.840.113549.1.7.2"
 #define OID_DATA "1.2.840.113549.1.7.1"
 #define OID_SHA256 "2.16.840.1.101.3.4.2.1"
+#define OID_SHA384 "2.16.840.1.101.3.4.2.2"
 #define OID_RSA_ENCRYPTION "1.2.840.113549.1.1.1"
+#define OID_ECDSA_SHA256 "1.2.840.10045.4.3.2"
+#define OID_ECDSA_SHA384 "1.2.840.10045.4.3.3"
 #define OID_CONTENT_TYPE "1.2.840.113549.1.9.3"
 #define OID_MESSAGE_DIGEST "1.2.840.113549.1.9.4"
 #define OID_SIGNING_TIME "1.2.840.113549.1.9.5"
@@ -38,6 +41,16 @@ static void algorithm_id(nc_buf* out, const char* oid) {
   nc_buf_init(&c);
   nc_der_oid(&c, oid);
   nc_der_null(&c);
+  wrap_seq(out, &c);
+  if (c.err) out->err = 1;
+  nc_buf_free(&c);
+}
+
+/* The same without parameters, as for ECDSA. */
+static void algorithm_id_only(nc_buf* out, const char* oid) {
+  nc_buf c;
+  nc_buf_init(&c);
+  nc_der_oid(&c, oid);
   wrap_seq(out, &c);
   if (c.err) out->err = 1;
   nc_buf_free(&c);
@@ -109,35 +122,43 @@ static cert_info parse_cert_info(const uint8_t* der, size_t len) {
 }
 
 /* ---- build ---------------------------------------------------------------- */
-int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
+/* Exactly one of @key and @ec is given. */
+static int build_signed_data(nc_buf* out, const uint8_t* content,
                              size_t content_len, const uint8_t* signer_cert,
                              size_t signer_cert_len,
                              const uint8_t* const* chain,
                              const size_t* chain_lens, int chain_n,
-                             const nc_rsa_privkey* key,
+                             const nc_rsa_privkey* key, const nc_ec_privkey* ec,
                              const char* signing_time_utc, nc_tsa_cb tsa,
                              void* tsa_user) {
   cert_info ci;
-  uint8_t md[NC_SHA256_LEN];
+  /* SHA-384 is what fits P-384. */
+  const int sha384 = ec && ec->valid && ec->curve->field_bytes == 48;
+  const size_t md_len = sha384 ? NC_SHA384_LEN : NC_SHA256_LEN;
+  const char* digest_oid = sha384 ? OID_SHA384 : OID_SHA256;
+  uint8_t md[NC_SHA384_LEN];
   nc_buf a_ct, a_st, a_md;        /* the three signed attributes */
-  uint8_t md_octet[2 + NC_SHA256_LEN];
+  uint8_t md_octet[2 + NC_SHA384_LEN];
   const uint8_t* attr_ptr[3];
   size_t attr_len[3];
   int order[3] = {0, 1, 2};
   nc_buf signed_attrs_set;        /* 0x31 ... sorted (to be signed) */
-  uint8_t sa_hash[NC_SHA256_LEN];
+  uint8_t sa_hash[NC_SHA384_LEN];
   uint8_t signature[1024];
   int sig_len;
   nc_buf signer_info, signer_items, sid, signed_attrs_ctx;
   nc_buf certificates, encap, signed_data, digest_algs;
   int i, j, rc = 0;
 
-  if (!out || !key || !key->valid) return 1;
+  if (!out || (ec ? !ec->valid : !key || !key->valid)) return 1;
   ci = parse_cert_info(signer_cert, signer_cert_len);
   if (!ci.valid) return 1;
 
-  /* messageDigest = SHA-256(content) */
-  nc_sha256(content, content_len, md);
+  /* messageDigest */
+  if (sha384)
+    nc_sha384(content, content_len, md);
+  else
+    nc_sha256(content, content_len, md);
 
   /* contentType: value is the id-data OID TLV */
   nc_buf_init(&a_ct);
@@ -164,9 +185,9 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
   /* messageDigest: value is an OCTET STRING TLV of md */
   nc_buf_init(&a_md);
   md_octet[0] = NC_ASN1_OCTET_STRING;
-  md_octet[1] = NC_SHA256_LEN;
-  memcpy(md_octet + 2, md, NC_SHA256_LEN);
-  attribute(&a_md, OID_MESSAGE_DIGEST, md_octet, sizeof(md_octet));
+  md_octet[1] = (uint8_t)md_len;
+  memcpy(md_octet + 2, md, md_len);
+  attribute(&a_md, OID_MESSAGE_DIGEST, md_octet, 2 + md_len);
 
   attr_ptr[0] = a_ct.data;
   attr_len[0] = a_ct.len;
@@ -198,9 +219,31 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
     nc_buf_free(&body);
   }
 
-  /* Sign SHA-256(signed_attrs_set). */
-  nc_sha256(signed_attrs_set.data, signed_attrs_set.len, sa_hash);
-  sig_len = nc_rsa_sign_sha256(key, sa_hash, signature);
+  /* Sign the digest of signed_attrs_set. */
+  if (sha384)
+    nc_sha384(signed_attrs_set.data, signed_attrs_set.len, sa_hash);
+  else
+    nc_sha256(signed_attrs_set.data, signed_attrs_set.len, sa_hash);
+  if (ec) {
+    uint8_t r[48], s[48];
+    sig_len = 0;
+    if (nc_ecdsa_sign(ec, sa_hash, md_len, r, s)) {
+      nc_buf body, seq; /* ECDSA-Sig-Value ::= SEQUENCE { r, s } */
+      nc_buf_init(&body);
+      nc_buf_init(&seq);
+      nc_der_integer(&body, r, ec->curve->field_bytes);
+      nc_der_integer(&body, s, ec->curve->field_bytes);
+      wrap_seq(&seq, &body);
+      if (!body.err && !seq.err && seq.len <= sizeof(signature)) {
+        memcpy(signature, seq.data, seq.len);
+        sig_len = (int)seq.len;
+      }
+      nc_buf_free(&body);
+      nc_buf_free(&seq);
+    }
+  } else {
+    sig_len = nc_rsa_sign_sha256(key, sa_hash, signature);
+  }
   if (sig_len <= 0) {
     rc = 1;
     goto cleanup;
@@ -227,10 +270,13 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
   nc_buf_init(&signer_items);
   nc_der_uint(&signer_items, 1);                         /* version */
   nc_buf_put(&signer_items, sid.data, sid.len);          /* sid */
-  algorithm_id(&signer_items, OID_SHA256);               /* digestAlgorithm */
+  algorithm_id(&signer_items, digest_oid);               /* digestAlgorithm */
   nc_buf_put(&signer_items, signed_attrs_ctx.data,
              signed_attrs_ctx.len);                      /* [0] signedAttrs */
-  algorithm_id(&signer_items, OID_RSA_ENCRYPTION);       /* signatureAlgorithm */
+  if (ec)                                                /* signatureAlgorithm */
+    algorithm_id_only(&signer_items, sha384 ? OID_ECDSA_SHA384 : OID_ECDSA_SHA256);
+  else
+    algorithm_id(&signer_items, OID_RSA_ENCRYPTION);
   nc_der_octet_string(&signer_items, signature, (size_t)sig_len); /* signature */
 
   if (tsa) {
@@ -293,7 +339,7 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
   {
     nc_buf body;
     nc_buf_init(&body);
-    algorithm_id(&body, OID_SHA256);
+    algorithm_id(&body, digest_oid);
     nc_der_tlv(&digest_algs, NC_ASN1_SET, body.data, body.len);
     if (body.err) digest_algs.err = 1;
     nc_buf_free(&body);
@@ -352,6 +398,26 @@ cleanup:
   nc_buf_free(&a_md);
   nc_buf_free(&signed_attrs_set);
   return rc;
+}
+
+int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content, size_t content_len,
+                             const uint8_t* signer_cert, size_t signer_cert_len,
+                             const uint8_t* const* chain, const size_t* chain_lens,
+                             int chain_n, const nc_rsa_privkey* key,
+                             const char* signing_time_utc, nc_tsa_cb tsa, void* tsa_user) {
+  return build_signed_data(out, content, content_len, signer_cert, signer_cert_len, chain,
+                           chain_lens, chain_n, key, NULL, signing_time_utc, tsa, tsa_user);
+}
+
+int nc_cms_build_signed_data_ec(nc_buf* out, const uint8_t* content, size_t content_len,
+                                const uint8_t* signer_cert, size_t signer_cert_len,
+                                const uint8_t* const* chain, const size_t* chain_lens,
+                                int chain_n, const nc_ec_privkey* key,
+                                const char* signing_time_utc, nc_tsa_cb tsa,
+                                void* tsa_user) {
+  if (!key) return 1;
+  return build_signed_data(out, content, content_len, signer_cert, signer_cert_len, chain,
+                           chain_lens, chain_n, NULL, key, signing_time_utc, tsa, tsa_user);
 }
 
 /* ---- verify --------------------------------------------------------------- */

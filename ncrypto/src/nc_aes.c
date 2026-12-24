@@ -92,6 +92,9 @@ int nc_aes_init(nc_aes_ctx* c, const uint8_t* key, size_t keylen) {
   if (keylen == 16) {
     nk = 4;
     c->rounds = 10;
+  } else if (keylen == 24) {
+    nk = 6;
+    c->rounds = 12;
   } else if (keylen == 32) {
     nk = 8;
     c->rounds = 14;

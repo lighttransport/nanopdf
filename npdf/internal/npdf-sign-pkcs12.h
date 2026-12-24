@@ -14,15 +14,15 @@ extern "C" {
 
 typedef enum {
   NPDF_SIGN_OK = 0,
-  /* Wrong password, no RSA key with its certificate, or encryption other than
-   * AES (files from old programs use RC2 or 3DES). */
+  /* Wrong password, no RSA, P-256 or P-384 key with its certificate, or an
+   * unusual encryption: AES, 3DES and RC2 can be read. */
   NPDF_SIGN_BAD_CERTIFICATE_FILE,
   /* The options do not fit the document, see npdf_writer_prepare_signature_ex,
    * or signing_time is not in UTC. */
   NPDF_SIGN_BAD_OPTIONS,
 } npdf_sign_status;
 
-/* Sign the writer's loaded document (RSA, SHA-256). Options left empty get
+/* Sign the writer's loaded document (RSA or ECDSA). Options left empty get
  * defaults: the signer's name from the certificate, the current time, and
  * enough room for the signature. Neither the certificate's validity period nor
  * its issuer is checked. To add a trusted timestamp to the signature, set

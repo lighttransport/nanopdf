@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * PKCS#12 (PFX) parser: extract the private key + certificates from a .p12,
- * decrypting PBES2/AES SafeBags. Ported from the C++ nanopdf::pkcs12 reader.
- * Only PBES2 (PBKDF2 + AES-CBC) is supported; the MAC is not verified. */
+ * decrypting its SafeBags. Ported from the C++ nanopdf::pkcs12 reader. The MAC is
+ * not verified. */
 
 #include "ncrypto/nc_pkcs12.h"
 
@@ -11,7 +11,9 @@
 
 #include "ncrypto/nc_asn1.h"
 #include "ncrypto/nc_bigint.h"
+#include "ncrypto/nc_pbe.h"
 #include "ncrypto/nc_rsa.h"
+#include "ncrypto/nc_x509.h"
 
 /* Context-specific constructed [0] EXPLICIT and [0] IMPLICIT primitive tags. */
 #define TAG_CTX0_C 0xA0
@@ -28,6 +30,12 @@ static const uint8_t OID_SHROUDED[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
 static const uint8_t OID_CERTBAG[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
                                       0x01, 0x0C, 0x0A, 0x01, 0x03};
 
+/* memset that is not optimized away. */
+static void wipe(void* p, size_t n) {
+  volatile uint8_t* b = (volatile uint8_t*)p;
+  while (n--) *b++ = 0;
+}
+
 static int oid_is(const uint8_t* b, const uint8_t* e, const uint8_t* want,
                   size_t n) {
   return (size_t)(e - b) == n && memcmp(b, want, n) == 0;
@@ -39,62 +47,29 @@ static void reader_sub(nc_der_reader* r, const uint8_t* b, const uint8_t* e) {
   r->ok = 1;
 }
 
-/* Extract the RSA modulus from an X.509 certificate DER into @mod.
- * Returns 1 on success, 0 otherwise. */
-static int cert_modulus(const uint8_t* cert, size_t len, nc_bigint* mod) {
-  nc_der_reader top, tbs, spki, bs, rsa;
-  const uint8_t *vb, *ve;
-
-  nc_der_reader_init(&top, cert, len);
-  if (nc_der_read(&top, &vb, &ve) != NC_ASN1_SEQUENCE) return 0; /* Certificate */
-  reader_sub(&top, vb, ve);
-  if (nc_der_read(&top, &vb, &ve) != NC_ASN1_SEQUENCE) return 0; /* tbsCertificate */
-  reader_sub(&tbs, vb, ve);
-
-  /* tbs fields: [0] version OPTIONAL, serialNumber, signature, issuer,
-   * validity, subject, subjectPublicKeyInfo. */
-  if (nc_der_read(&tbs, &vb, &ve) == 0) return 0;
-  if (!tbs.ok) return 0;
-  /* If the first field was the explicit version tag, read serialNumber next. */
-  /* We re-read by peeking: simplest is to track and skip remaining fields. */
-  /* The TLV just read is either [0] version or serialNumber. */
-  /* Skip until we reach the 5th SEQUENCE which is SPKI. */
-  {
-    /* We've consumed one field above. Determine how many SEQUENCEs we still
-     * need: signature(1) issuer(2) validity(3) subject(4) SPKI(5). The field
-     * we read was version([0]) or serialNumber(INTEGER); neither is one of
-     * those SEQUENCEs, so we need to read forward and count SEQUENCEs. */
-    int seq_count = 0;
-    spki.ok = 0;
-    for (;;) {
-      uint8_t tag = nc_der_read(&tbs, &vb, &ve);
-      if (tag == 0 || !tbs.ok) break;
-      if (tag == NC_ASN1_SEQUENCE) {
-        seq_count++;
-        if (seq_count == 5) {
-          reader_sub(&spki, vb, ve);
-          break;
-        }
-      }
-    }
-    if (!spki.ok) return 0;
-  }
-
-  /* SubjectPublicKeyInfo: algorithm SEQUENCE, subjectPublicKey BIT STRING. */
-  if (nc_der_read(&spki, &vb, &ve) != NC_ASN1_SEQUENCE) return 0; /* algorithm */
-  if (nc_der_read(&spki, &vb, &ve) != NC_ASN1_BIT_STRING) return 0;
-  if (ve <= vb) return 0;
-  /* First byte = unused bits (expect 0); the rest is RSAPublicKey. */
-  reader_sub(&bs, vb + 1, ve);
-  if (nc_der_read(&bs, &vb, &ve) != NC_ASN1_SEQUENCE) return 0; /* RSAPublicKey */
-  reader_sub(&rsa, vb, ve);
-  if (nc_der_read(&rsa, &vb, &ve) != NC_ASN1_INTEGER) return 0; /* modulus */
-  /* Strip a possible leading 0x00 sign byte. */
-  while (ve > vb && *vb == 0x00) vb++;
-  if (ve <= vb) return 0;
-  nc_bi_from_bytes(mod, vb, (size_t)(ve - vb));
-  return 1;
+/* Whether the certificate is for the private key. */
+static int is_cert_of_key(const nc_pkcs12_bundle* bundle, const uint8_t* der, size_t len) {
+  nc_x509_cert cert;
+  uint8_t point[97];
+  size_t n;
+  if (nc_x509_parse(&cert, der, len) != 0) return 0;
+  if (bundle->key.valid)
+    return cert.key_type == NC_KEY_RSA && nc_bi_cmp(&cert.rsa_pub.n, &bundle->key.n) == 0;
+  n = nc_ec_public_point(&bundle->ec, point);
+  return cert.key_type == NC_KEY_EC && n && cert.ec_point_len == n &&
+         memcmp(cert.ec_point, point, n) == 0;
 }
+
+/* Keep the first key that can be read from a PrivateKeyInfo. */
+static void add_key(nc_pkcs12_bundle* out, const uint8_t* der, size_t len) {
+  if (nc_rsa_parse_privkey_der(&out->key, der, len) != 0) {
+    memset(&out->key, 0, sizeof(out->key));
+    if (nc_ec_parse_privkey_der(&out->ec, der, len) != 0)
+      memset(&out->ec, 0, sizeof(out->ec));
+  }
+}
+
+static int has_key(const nc_pkcs12_bundle* b) { return b->key.valid || b->ec.valid; }
 
 static int add_cert(nc_pkcs12_bundle* out, const uint8_t* b, const uint8_t* e) {
   size_t n;
@@ -143,25 +118,16 @@ static void parse_safe_contents(const uint8_t* b, const uint8_t* e,
       add_cert(out, xb, xe);
     } else if (oid_is(ob, oe, OID_KEYBAG, sizeof(OID_KEYBAG))) {
       /* bagValue = PrivateKeyInfo (PKCS#8, plaintext) */
-      if (!out->key.valid) {
-        nc_rsa_privkey k;
-        memset(&k, 0, sizeof(k));
-        if (nc_rsa_parse_privkey_der(&k, cb, (size_t)(ce - cb)) == 0 && k.valid)
-          out->key = k;
-      }
+      if (!has_key(out)) add_key(out, cb, (size_t)(ce - cb));
     } else if (oid_is(ob, oe, OID_SHROUDED, sizeof(OID_SHROUDED))) {
-      /* bagValue = EncryptedPrivateKeyInfo (PBES2) */
-      if (!out->key.valid && out->decryptions++ < NC_PKCS12_MAX_DECRYPTIONS) {
+      /* bagValue = EncryptedPrivateKeyInfo */
+      if (!has_key(out) && out->decryptions++ < NC_PKCS12_MAX_DECRYPTIONS) {
         size_t enclen = (size_t)(ce - cb);
         uint8_t* p8 = (uint8_t*)malloc(enclen ? enclen : 1);
         if (p8) {
-          int n = nc_pbes2_decrypt_pkcs8(cb, enclen, pw, p8, enclen);
-          if (n > 0) {
-            nc_rsa_privkey k;
-            memset(&k, 0, sizeof(k));
-            if (nc_rsa_parse_privkey_der(&k, p8, (size_t)n) == 0 && k.valid)
-              out->key = k;
-          }
+          const int n = nc_pbe_decrypt_pkcs8(cb, enclen, pw, p8, enclen);
+          if (n > 0) add_key(out, p8, (size_t)n);
+          wipe(p8, enclen);
           free(p8);
         }
       }
@@ -206,7 +172,7 @@ static void parse_content_info(const uint8_t* b, const uint8_t* e,
       if (out->decryptions++ >= NC_PKCS12_MAX_DECRYPTIONS) return;
       plain = (uint8_t*)malloc(enclen ? enclen : 1);
       if (!plain) return;
-      n = nc_pbes2_decrypt(ab, (size_t)(ae - ab), xb, enclen, pw, plain, enclen);
+      n = nc_pbe_decrypt(ab, (size_t)(ae - ab), xb, enclen, pw, plain, enclen);
       if (n > 0)
         parse_safe_contents(plain, plain + n, pw, out);
       free(plain);
@@ -269,7 +235,7 @@ int nc_pkcs12_parse(nc_pkcs12_bundle* bundle, const uint8_t* data, size_t len,
     parse_content_info(start, cis.p, password, bundle);
   }
 
-  if (!bundle->key.valid) {
+  if (!has_key(bundle)) {
     snprintf(bundle->error, sizeof(bundle->error),
              "no decryptable private key (wrong password or unsupported PBE)");
     nc_pkcs12_bundle_free(bundle);
@@ -278,9 +244,7 @@ int nc_pkcs12_parse(nc_pkcs12_bundle* bundle, const uint8_t* data, size_t len,
 
   /* Put the cert whose public key matches the private key first. */
   for (i = 0; i < bundle->cert_count; ++i) {
-    nc_bigint mod;
-    if (cert_modulus(bundle->certs[i], bundle->cert_lens[i], &mod) &&
-        nc_bi_cmp(&mod, &bundle->key.n) == 0) {
+    if (is_cert_of_key(bundle, bundle->certs[i], bundle->cert_lens[i])) {
       if (i != 0) {
         uint8_t* tc = bundle->certs[0];
         size_t tl = bundle->cert_lens[0];

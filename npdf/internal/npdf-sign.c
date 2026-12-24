@@ -53,6 +53,7 @@ static int sign_set_int(npdf_value *dict, const char *__null_terminated key, int
 /* The /Sig dictionary body, written by hand so /ByteRange and /Contents have
  * fixed widths. Returns the new object number or 0. */
 __unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity, int timestamp,
+                                           npdf_certification certify,
                                            const char *_Nullable __null_terminated reason,
                                            const char *_Nullable __null_terminated location,
                                            const char *_Nullable __null_terminated signer_name,
@@ -80,6 +81,14 @@ __unsafe static uint32_t sign_add_sig_dict(npdf_writer *w, size_t capacity, int 
     npdf_buffer_puts(&b, " /Contents <");
     for (size_t i = 0; i < capacity * 2; i++) npdf_buffer_append(&b, "0", 1);
     npdf_buffer_puts(&b, "> ");
+    if (certify != NPDF_CERTIFY_NOT) {
+      npdf_buffer_puts(&b, "/Reference [<</Type /SigRef /TransformMethod /DocMDP /TransformParams "
+                           "<</Type /TransformParams /V /1.2 /P ");
+      npdf_buffer_puts(&b, certify == NPDF_CERTIFY_NO_CHANGES ? "1"
+                           : certify == NPDF_CERTIFY_FORMS    ? "2"
+                                                              : "3");
+      npdf_buffer_puts(&b, ">>>>] ");
+    }
     const char *__bidi_indexable exv = NPDF_VIEW(const char *, ex.data, ex.size);
     npdf_buffer_append(&b, &exv[2], ex.size - 4); /* entries without << >> */
     npdf_buffer_puts(&b, ">>");
@@ -325,8 +334,10 @@ static int sign_draw(npdf_writer *w, npdf_document *doc, npdf_value *widget,
 }
 
 /* Add `field_num`, unless 0, to /AcroForm /Fields and set /SigFlags 3, creating
- * the AcroForm when the catalog has none. */
-static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t field_num) {
+ * the AcroForm when the catalog has none. `certifying`, unless 0, is the signature that
+ * certifies the document. */
+static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t field_num,
+                               uint32_t certifying) {
   uint32_t root_num = npdf_document_root_object(doc);
   npdf_resolved_object root;
   npdf_document_load_object(doc, root_num, 0, &root);
@@ -336,6 +347,19 @@ static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t fiel
   npdf_value_init(&fields);
   npdf_value_init(&ref);
   uint32_t acro_num = 0;
+  if (ok && certifying) {
+    npdf_value perms;
+    npdf_value_init(&perms);
+    const npdf_value *p = npdf_value_dict_get_const(&root.value, "Perms");
+    if (!p || !npdf_resolve_copy(doc, p, &perms) || perms.kind != NPDF_VALUE_DICT) {
+      npdf_value_destroy(&perms);
+      npdf_value_init(&perms);
+      npdf_value_set_dict(&perms);
+    }
+    ok = sign_set_ref(&perms, "DocMDP", certifying, 0) &&
+         npdf_value_dict_set(&root.value, "Perms", &perms);
+    npdf_value_destroy(&perms);
+  }
   if (ok) {
     const npdf_value *af = npdf_value_dict_get_const(&root.value, "AcroForm");
     if (af && af->kind == NPDF_VALUE_REFERENCE) acro_num = af->ref.object_number;
@@ -358,7 +382,8 @@ static int sign_register_field(npdf_writer *w, npdf_document *doc, uint32_t fiel
   }
   if (ok) {
     if (acro_num) {
-      ok = npdf_writer_replace_value(w, acro_num, &acro);
+      ok = npdf_writer_replace_value(w, acro_num, &acro) &&
+           (!certifying || npdf_writer_replace_value(w, root_num, &root.value));
     } else {
       uint32_t created = npdf_writer_add_value(w, &acro);
       ok = created && sign_set_ref(&root.value, "AcroForm", created, 0) &&
@@ -397,7 +422,7 @@ static int sign_existing_field(npdf_writer *w, npdf_document *doc, uint32_t fiel
   }
   ok = ok && npdf_writer_replace_value(w, field_num, &field.value);
   npdf_resolved_object_destroy(&field);
-  return ok && sign_register_field(w, doc, 0);
+  return ok && sign_register_field(w, doc, 0, o->certify ? sig_num : 0);
 }
 
 /* Whether an existing field can be signed: it has no value yet. */
@@ -444,7 +469,19 @@ static int sign_new_field(npdf_writer *w, npdf_document *doc, uint32_t sig_num,
   uint32_t field_num = ok ? npdf_writer_add_value(w, &field) : 0;
   npdf_value_destroy(&field);
   return field_num && npdf_writer_append_page_annot(w, doc, o->page_index, field_num) &&
-         sign_register_field(w, doc, field_num);
+         sign_register_field(w, doc, field_num, o->certify ? sig_num : 0);
+}
+
+/* Whether the document has a signature, or a timestamp. */
+static int sign_is_signed(npdf_document *doc) {
+  const uint32_t n = npdf_document_form_field_count(doc);
+  int is = 0;
+  for (uint32_t i = 0; !is && i < n; i++) {
+    npdf_form_field_info f;
+    if (npdf_document_get_form_field(doc, i, &f) && strcmp(f.type, "Sig") == 0)
+      is = !f.object_number || !sign_field_is_empty(doc, f.object_number);
+  }
+  return is;
 }
 
 static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
@@ -457,7 +494,7 @@ static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
       snprintf(name, sizeof(name), "Timestamp%u", (unsigned)i);
       if (sign_find_field(doc, name, &is_sig)) continue;
       if (o->page_index >= npdf_document_page_count(doc)) return 0;
-      const uint32_t num = sign_add_sig_dict(w, o->contents_capacity, 1, NULL, NULL, NULL, NULL);
+      const uint32_t num = sign_add_sig_dict(w, o->contents_capacity, 1, NPDF_CERTIFY_NOT, NULL, NULL, NULL, NULL);
       return num && sign_new_field(w, doc, num, name, o);
     }
     return 0;
@@ -465,6 +502,9 @@ static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
   const char *_Nullable __null_terminated name = NULL;
   __unsafe { name = o->field_name; }
   if (!name || !name[0]) return 0;
+  if (npdf_document_certification(doc) == NPDF_CERTIFY_NO_CHANGES ||
+      (o->certify != NPDF_CERTIFY_NOT && sign_is_signed(doc)))
+    return 0;
   uint32_t field_num = sign_find_field(doc, name, &is_sig);
   /* Check first: a failure must not leave objects behind in the writer. */
   if (field_num) {
@@ -474,8 +514,8 @@ static int sign_prepare_doc(npdf_writer *w, npdf_document *doc,
   }
   uint32_t sig_num = 0;
   __unsafe {
-    sig_num = sign_add_sig_dict(w, o->contents_capacity + o->timestamp_capacity, 0, o->reason, o->location,
-                                o->signer_name, o->signing_time);
+    sig_num = sign_add_sig_dict(w, o->contents_capacity + o->timestamp_capacity, 0, o->certify,
+                                o->reason, o->location, o->signer_name, o->signing_time);
   }
   if (!sig_num) return 0;
   return field_num ? sign_existing_field(w, doc, field_num, sig_num, o)

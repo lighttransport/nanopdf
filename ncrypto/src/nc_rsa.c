@@ -10,6 +10,7 @@
 #include "ncrypto/nc_aes.h"
 #include "ncrypto/nc_hash.h"
 #include "ncrypto/nc_kdf.h"
+#include "ncrypto/nc_pbe.h"
 
 /* ---- minimal DER reader (for RSA key parsing) --------------------------- */
 
@@ -216,7 +217,7 @@ int nc_pbes2_decrypt(const uint8_t* algid, size_t algidlen, const uint8_t* enc,
   if (der_read_tl(&pk, &itc, &itclen) != 0x02) return -1; /* iterationCount */
   uint32_t iters = 0;
   for (size_t i = 0; i < itclen; ++i) iters = (iters << 8) | itc[i];
-  if (iters == 0 || iters > 2000000u) return -1; /* bound CPU (DoS guard) */
+  if (iters == 0 || iters > NC_PBE_MAX_ITERATIONS) return -1; /* bound CPU (DoS guard) */
   nc_prf prf = NC_PRF_SHA1; /* PBKDF2 default PRF */
   while (pk.p < pk.end && pk.ok) {
     /* optional keyLength (INTEGER) and prf (AlgorithmIdentifier SEQUENCE) */
@@ -231,6 +232,8 @@ int nc_pbes2_decrypt(const uint8_t* algid, size_t algidlen, const uint8_t* enc,
         uint8_t last = po[pol - 1];
         if (last == 0x09)
           prf = NC_PRF_SHA256;
+        else if (last == 0x0a)
+          prf = NC_PRF_SHA384;
         else if (last == 0x0b)
           prf = NC_PRF_SHA512;
         else
@@ -239,7 +242,7 @@ int nc_pbes2_decrypt(const uint8_t* algid, size_t algidlen, const uint8_t* enc,
     }
   }
 
-  /* encryptionScheme: SEQUENCE { OID aesNNN-cbc, IV OCTET STRING } */
+  /* encryptionScheme: SEQUENCE { OID aesNNN-cbc or des-ede3-cbc, IV OCTET STRING } */
   const uint8_t* es;
   size_t eslen;
   if (der_read_tl(&params, &es, &eslen) != 0x30) return -1;
@@ -247,28 +250,35 @@ int nc_pbes2_decrypt(const uint8_t* algid, size_t algidlen, const uint8_t* enc,
   const uint8_t* eo;
   size_t eol;
   if (der_read_tl(&ed, &eo, &eol) != 0x06) return -1;
+  static const uint8_t DES3[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x03, 0x07};
+  const int des3 = eol == sizeof(DES3) && memcmp(eo, DES3, eol) == 0;
+  const size_t block = des3 ? 8 : 16;
   size_t keylen = 0;
-  if (eol >= 1) {
+  if (des3) {
+    keylen = 24;
+  } else if (eol >= 1) {
     uint8_t last = eo[eol - 1];
     if (last == 0x2A)
       keylen = 32; /* aes-256-cbc */
     else if (last == 0x16)
-      keylen = 24; /* aes-192-cbc (unsupported below) */
+      keylen = 24; /* aes-192-cbc */
     else if (last == 0x02)
       keylen = 16; /* aes-128-cbc */
   }
-  if (keylen != 16 && keylen != 32) return -1; /* unsupported cipher */
+  if (keylen == 0) return -1; /* unsupported cipher */
   const uint8_t* iv;
   size_t ivlen;
-  if (der_read_tl(&ed, &iv, &ivlen) != 0x04 || ivlen != 16) return -1;
+  if (der_read_tl(&ed, &iv, &ivlen) != 0x04 || ivlen != block) return -1;
 
   uint8_t key[32];
   if (nc_pbkdf2(prf, (const uint8_t*)password, strlen(password), salt, saltlen,
                 iters, key, keylen) != 0)
     return -1;
 
-  if (enclen == 0 || enclen % 16 != 0 || enclen > outcap) return -1;
-  if (nc_aes_cbc_decrypt(key, keylen, iv, enc, enclen, out) != 0) return -1;
+  if (enclen == 0 || enclen % block != 0 || enclen > outcap) return -1;
+  if (des3 ? nc_des3_cbc_decrypt(key, iv, enc, enclen, out) != 0
+           : nc_aes_cbc_decrypt(key, keylen, iv, enc, enclen, out) != 0)
+    return -1;
 
   size_t unpadded = unpad_pkcs7(out, enclen);
   if (unpadded == 0 || unpadded > enclen) return -1;

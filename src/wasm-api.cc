@@ -4495,9 +4495,10 @@ struct SignSession {
 static SignSession g_sign_session;
 static std::string g_signer_name;
 static size_t g_sign_missing_glyphs = 0;
+static void load_signature_fields();
 
 static const char kBadCertificateFile[] =
-    "Wrong certificate password, or a file without an RSA key or from an old program";
+    "Wrong certificate password, or a file without an RSA, P-256 or P-384 key";
 
 static const char* timestamp_error(npdf_timestamp_status status) {
   switch (status) {
@@ -4585,13 +4586,14 @@ int nanopdf_sign_missing_glyphs() { return static_cast<int>(g_sign_missing_glyph
 // `pdf_password` opens. The signature shows on `page` at (x, y) in points from the lower
 // left; it is invisible if width or height is 0. `font`, if given, is a TrueType or OpenType
 // font for its text, of which the characters shown are embedded; without it, only Latin-1
-// characters can be shown. Returns 1 on success.
+// characters can be shown. `certify` (npdf_certification) limits what may be changed later.
+// Returns 1 on success.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_password,
                      const char* pdf_password, const char* reason, const char* location,
                      int page, double x, double y, double width, double height, int timestamp,
                      uint32_t nonce_lo, uint32_t nonce_hi, const uint8_t* font,
-                     size_t font_size) {
+                     size_t font_size, int certify) {
   g_sign_missing_glyphs = 0;
   g_sign_output.clear();
   g_sign_tsreq.clear();
@@ -4613,8 +4615,20 @@ int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_passwo
     g_last_error = "This PDF cannot be signed; it may be damaged";
     return 0;
   }
+  if (npdf_document_certification(g_c11_pdf) == NPDF_CERTIFY_NO_CHANGES) {
+    g_last_error = "This PDF was certified and allows no more signatures";
+    return 0;
+  }
+  load_signature_fields();
+  if (certify && g_pdf && std::any_of(g_pdf->catalog.signature_fields.begin(),
+                                      g_pdf->catalog.signature_fields.end(),
+                                      [](const auto& f) { return f.signature_present; })) {
+    g_last_error = "Only the first signature of a PDF can certify it";
+    return 0;
+  }
   const std::string name = free_signature_name();
   npdf_signature_options options = {};
+  options.certify = static_cast<npdf_certification>(std::clamp(certify, 0, 3));
   options.field_name = name.c_str();
   options.page_index = static_cast<uint32_t>(page);
   if (width > 0 && height > 0) {
@@ -5314,6 +5328,36 @@ const char* nanopdf_validate_signature(int sig_index) {
   json += "}";
 
   g_text_buffer = json;
+  return g_text_buffer.c_str();
+}
+
+// What was changed after signature `sig_index`, as JSON; `password` opens the original of an
+// unlocked document. "changes" lists validation, metadata, fields, signatures, comments,
+// locked and content.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_signature_changes(int sig_index, const char* password) {
+  g_text_buffer = "{\"checked\":false}";
+  if (!g_pdf || !g_pdf_data) return g_text_buffer.c_str();
+  load_signature_fields();
+  const auto& fields = g_pdf->catalog.signature_fields;
+  if (sig_index < 0 || sig_index >= static_cast<int>(fields.size()) ||
+      !fields[sig_index].signature_present || fields[sig_index].byte_range.size() != 4)
+    return g_text_buffer.c_str();
+  npdf_signature_changes r = {};
+  if (!npdf_signature_check_changes(g_signed_data ? g_signed_data : g_pdf_data,
+                                    g_signed_data ? g_signed_size : g_pdf_size,
+                                    password ? password : "",
+                                    signed_range(fields[sig_index]).byte_range, &r))
+    return g_text_buffer.c_str();
+  static const char* const kNames[] = {"validation", "metadata", "fields", "signatures",
+                                       "comments", "locked", "content"};
+  std::string list;
+  for (int i = 0; i < 7; ++i)
+    if (r.changes & (1u << i)) list += (list.empty() ? "\"" : ",\"") + std::string(kNames[i]) + "\"";
+  g_text_buffer = "{\"checked\":true,\"changes\":[" + list + "],\"certification\":" +
+                  std::to_string(static_cast<int>(r.certification)) + ",\"certifies\":" +
+                  (r.certifies ? "true" : "false") + ",\"allowed\":" +
+                  (r.allowed ? "true" : "false") + "}";
   return g_text_buffer.c_str();
 }
 

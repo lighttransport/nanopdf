@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * ECDSA signature verification over NIST P-256 / P-384. Built on nc_bigint
- * (Jacobian point math, Fermat inversion). Verification only. */
+ * ECDSA over NIST P-256 / P-384. Built on nc_bigint (Jacobian point math, Fermat
+ * inversion). Signing takes no branches on the key and masks it where numbers are
+ * divided, but is not proven to take constant time. */
 #ifndef NCRYPTO_NC_ECC_H_
 #define NCRYPTO_NC_ECC_H_
 
@@ -30,6 +31,25 @@ const nc_ec_curve* nc_curve_p384(void);
 int nc_ecdsa_verify(const nc_ec_curve* curve, const uint8_t* pub, size_t pub_len,
                     const uint8_t* hash, size_t hash_len, const uint8_t* r,
                     size_t r_len, const uint8_t* s, size_t s_len);
+
+typedef struct {
+  const nc_ec_curve* curve;
+  uint8_t d[48]; /* big-endian, curve->field_bytes long */
+  int valid;
+} nc_ec_privkey;
+
+/* Read an ECPrivateKey (SEC 1) that names its curve, or a PKCS#8 PrivateKeyInfo with
+ * one. Returns 0 on success. */
+int nc_ec_parse_privkey_der(nc_ec_privkey* key, const uint8_t* der, size_t len);
+
+/* The public point 0x04||X||Y. Returns its length, 0 on error. */
+size_t nc_ec_public_point(const nc_ec_privkey* key, uint8_t out[97]);
+
+/* Sign a SHA-256, SHA-384 or SHA-512 digest (RFC 6979: the same input always gives the
+ * same signature, so no random numbers are needed). @r and @s receive
+ * curve->field_bytes bytes each. Returns 1 on success. */
+int nc_ecdsa_sign(const nc_ec_privkey* key, const uint8_t* hash, size_t hash_len,
+                  uint8_t r[48], uint8_t s[48]);
 
 #ifdef __cplusplus
 }

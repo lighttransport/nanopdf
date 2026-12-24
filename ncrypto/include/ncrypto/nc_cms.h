@@ -9,6 +9,7 @@
 
 #include "ncrypto/nc_asn1.h"
 #include "ncrypto/nc_cms_verify.h"
+#include "ncrypto/nc_ecc.h"
 #include "ncrypto/nc_rsa.h"
 
 #ifdef __cplusplus
@@ -34,6 +35,16 @@ int nc_cms_build_signed_data(nc_buf* out, const uint8_t* content,
                              const nc_rsa_privkey* key,
                              const char* signing_time_utc, nc_tsa_cb tsa,
                              void* tsa_user);
+
+/* The same with an elliptic-curve key: ECDSA with SHA-256, or SHA-384 for P-384. */
+int nc_cms_build_signed_data_ec(nc_buf* out, const uint8_t* content,
+                                size_t content_len, const uint8_t* signer_cert,
+                                size_t signer_cert_len,
+                                const uint8_t* const* chain,
+                                const size_t* chain_lens, int chain_n,
+                                const nc_ec_privkey* key,
+                                const char* signing_time_utc, nc_tsa_cb tsa,
+                                void* tsa_user);
 
 /* nc_cms_verify over content in one piece. */
 int nc_cms_verify_signed_data(nc_cms_verify_info* info, const uint8_t* cms_der,

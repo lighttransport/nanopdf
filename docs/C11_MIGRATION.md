@@ -504,6 +504,16 @@ The web viewer uses it for Create PDF, Organize, Extract and every other save of
 for each field that has none, including every state of check boxes and radio buttons, so that
 programs which do not draw fields themselves show them.
 
+**Signing with more kinds of keys, and certifying (done):** certificate files may have P-256 and
+P-384 keys (`nc_ecc`, deterministic as in RFC 6979) and be encrypted with 3DES or RC2 as by old
+programs (`nc_pbe`; RC4 is not supported, and reading does not check the file's MAC).
+`npdf_signature_options.certify` makes the first signature limit later changes (DocMDP);
+documents certified against any change are not signed again. `npdf-changes.{h,c}` compares the
+state that a signature covers to the file as it is, and tells which kinds of changes were made and
+whether DocMDP and FieldMDP allow them. It does not judge how a permitted change looks: a comment
+can still cover text. Signatures that lock fields are checked but not made. Tests
+`nanopdf_c11_certify` and `ncrypto/tests/test_ecc.c`, fuzzers `fuzz_changes` and `fuzz_pkcs12`.
+
 **Chinese, Japanese and Korean encodings (done):** `npdf-cmap.{h,c}` has all 61 predefined
 encodings of PDF 32000-1 (Shift-JIS, EUC, GBK, Big5, KS X 1001, Unicode and their variants) and
 the characters of the glyphs of Adobe-Japan1, GB1, CNS1, Korea1 and KR, in 283 KB of packed

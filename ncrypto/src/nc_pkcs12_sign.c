@@ -13,6 +13,18 @@ static void wipe(void* p, size_t n) {
   while (n--) *b++ = 0;
 }
 
+static int build(nc_buf* cms, const uint8_t* content, size_t content_len,
+                 const nc_pkcs12_bundle* b, const char* time_utc) {
+  const uint8_t* const* chain = (const uint8_t* const*)(b->certs + 1);
+  if (b->ec.valid)
+    return nc_cms_build_signed_data_ec(cms, content, content_len, b->certs[0],
+                                       b->cert_lens[0], chain, b->cert_lens + 1,
+                                       b->cert_count - 1, &b->ec, time_utc, NULL, NULL);
+  return nc_cms_build_signed_data(cms, content, content_len, b->certs[0], b->cert_lens[0],
+                                  chain, b->cert_lens + 1, b->cert_count - 1, &b->key,
+                                  time_utc, NULL, NULL);
+}
+
 size_t nc_pkcs12_sign(const uint8_t* p12, size_t p12_len, const char* password,
                       const uint8_t* content, size_t content_len,
                       const char* time_utc, uint8_t* out, size_t out_cap,
@@ -28,10 +40,7 @@ size_t nc_pkcs12_sign(const uint8_t* p12, size_t p12_len, const char* password,
   nc_buf_init(&cms);
   if (nc_pkcs12_parse(bundle, p12, p12_len, password ? password : "") == 0 &&
       bundle->cert_count > 0 &&
-      nc_cms_build_signed_data(
-          &cms, content, content_len, bundle->certs[0], bundle->cert_lens[0],
-          (const uint8_t* const*)(bundle->certs + 1), bundle->cert_lens + 1,
-          bundle->cert_count - 1, &bundle->key, time_utc, NULL, NULL) == 0 &&
+      build(&cms, content, content_len, bundle, time_utc) == 0 &&
       !cms.err && cms.len <= out_cap &&
       nc_cms_verify_signed_data(&info, cms.data, cms.len, content,
                                 content_len) == 0 &&

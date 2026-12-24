@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import { addSignatureTimestamp, signatureNeedsFont, signPdf } from '../src/signing.js';
-import { mentionsEncryption, readWasmString, unlockPdf, withWasmBytes } from '../src/viewer-utils.js';
+import { addMarks, describeChanges, mentionsEncryption, readWasmString, signatureChanges, unlockPdf, withWasmBytes } from '../src/viewer-utils.js';
 import { stamp } from './timestamp-service.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
@@ -131,4 +131,31 @@ test('the visible signature shows Japanese with a font', async () => {
   view(Module, pdf);
   assert.deepEqual(signatures(Module).map((s) => [s.status, s.coversWholeFile, s.reason]),
     [['valid', true, '承認']]);
+});
+
+test('certifying signatures tell which later changes are allowed', async () => {
+  const Module = await start();
+  const square = { type: 'rect', page: 0, x: 20, y: 20, w: 40, h: 40, color: { r: 1, g: 0, b: 0 } };
+  for (const [name, password] of [['plain', ''], ['locked-r6', 'usr']]) {
+    for (const [certify, allowed] of [[0, true], [1, false], [2, false], [3, true]]) {
+      view(Module, fixture(`encryption/${name}.pdf`), password);
+      const key = fixture(certify % 2 ? 'forms/signer-p256.p12' : 'forms/signer-rc2.p12');
+      const options = { p12: key, password: 'test', pdfPassword: password };
+      const { pdf } = signPdf(Module, { ...options, certify });
+      view(Module, pdf, password);
+      assert.equal(signatures(Module)[0].status, 'valid');
+      assert.deepEqual(signatureChanges(Module, 0, password),
+        { checked: true, changes: [], certification: certify, certifies: certify > 0, allowed: true });
+      assert.throws(() => signPdf(Module, { ...options, certify: 2 }),
+        certify === 1 ? /allows no more signatures/ : /Only the first/);
+
+      view(Module, addMarks(Module, pdf, [square], { password }).bytes, password);
+      const found = signatureChanges(Module, 0, password);
+      assert.deepEqual([found.changes, found.allowed], [['comments'], allowed], `${name} ${certify}`);
+      const { lines, bad } = describeChanges(found);
+      assert.equal(bad, !allowed);
+      assert.equal(/NOT ALLOWED/.test(lines.join()), !allowed);
+    }
+  }
+  assert.equal(signatureChanges(Module, 5, '').checked, false);
 });

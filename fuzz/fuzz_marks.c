@@ -12,7 +12,7 @@
 #include "npdf-render.h"
 #include "npdf-text-util.h"
 
-__unsafe static size_t annotations(npdf_document *doc) {
+static size_t annotations(npdf_document *doc) {
   npdf_value page, list;
   npdf_value_init(&page);
   npdf_value_init(&list);
