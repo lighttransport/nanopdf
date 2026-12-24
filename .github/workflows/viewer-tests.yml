@@ -1,7 +1,8 @@
 name: Viewer tests
 
-# Runs the WASM viewer's Node-based test suite under `examples/wasm`. Cheap
-# (no native build, no WASM) and gates PRs on the viewer-utils test cases.
+# Runs the WASM viewer's Node tests and real-browser tests under `examples/wasm`.
+# Cheap (no native build, no WASM) and gates PRs on the viewer-utils test cases and
+# the browser tests (installed Chrome, nothing downloaded).
 
 on:
   push:
@@ -9,16 +10,18 @@ on:
       - main
     paths:
       - 'examples/wasm/**'
+      - 'tests/fixtures/**'
       - '.github/workflows/viewer-tests.yml'
   pull_request:
     paths:
       - 'examples/wasm/**'
+      - 'tests/fixtures/**'
       - '.github/workflows/viewer-tests.yml'
   workflow_dispatch:
 
 jobs:
   viewer-tests:
-    name: viewer-utils tests
+    name: viewer tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -37,5 +40,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run viewer-utils tests
+      - name: Run Node tests
         run: npm test
+
+      - name: Run browser tests
+        run: npm run test:browser
+        env:
+          NANOPDF_NEED_CHROME: '1'

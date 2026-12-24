@@ -18,8 +18,8 @@ the open document or create a PDF from uploaded files alone. Image pages have a
 longest-side resize limit and JPEG quality control. **Diet** offers structural
 rewriting or smaller, rendered JPEG pages, with DPI, quality, and an optional
 target file size. A target is best effort; the viewer reports when it cannot be
-met. Imported pages retain page content, but interactive forms and annotations
-are not carried over. Rendered reduction also removes searchable text and links.
+met. Imported pages keep their content, annotations, links, form fields, bookmarks, page labels
+and layers; signatures are cleared. Rendered reduction also removes searchable text and links.
 
 ## Features
 

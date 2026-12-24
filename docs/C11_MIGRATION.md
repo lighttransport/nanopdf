@@ -707,3 +707,34 @@ module on all fixtures and 16 other files, the answers are the same or better, e
 
 The viewer's Save, Protect and size reduction no longer turn pages into pictures, apart from
 "Render pages as JPEG" and pages with redaction boxes over content that cannot be cut.
+
+## Background drawing worker (done)
+
+Large files draw below the page in `examples/wasm/src/page-drawer.js`
+(`createPageDrawer`, `PRIORITY = { main: 0, next: 1, prev: 2, organize: 3, thumb: 3 }`,
+`MANY = {'organize', 'thumb'}`, `PATIENCE_MS = 700`, `MOST_FAILURES = 3`),
+`page-server.js` (`createPageServer`), `page-worker.js` and `vite.config.js`, which
+emits ES workers. `draw(kind, { page, width, height, dpi })` supersedes earlier
+jobs of a non-`MANY` kind and resolves to `null` for dropped jobs; `watch()`
+replaces the worker when a more urgent job waits 700 ms. After 3 consecutive
+failures (or when `createWorker` is absent or throws) the `drawHere` callback
+renders in the page's thread. `viewer-utils.js` `paintPixels(canvas, {
+pixels, w, h })` replaces `renderPageIntoCanvas` and the old time budgets;
+`fallback-fonts.js` `createFontSupply(Module, basePath, fetchFile, onFont)` feeds
+loaded faces to `setFont` in the worker. Main page, neighbours, thumbnails and
+Organize pictures use the drawer; printing, saved pictures, the signature
+preview and revision comparison still draw on the main thread. Measured on the
+four largest local PDFs while turning 12 pages: longest freeze 687/1639/50/139 ms
+→ 47/116/29/33 ms; first picture 771/1565 ms → 900/1116 ms.
+
+## Browser tests (done)
+
+`examples/wasm/test/browser/chrome.js` drives the installed Chrome headless over
+the DevTools protocol with nothing downloaded. `viewer.test.js` contains 6 tests:
+worker drawing after turning, zooming and thumbnails; fallback without workers;
+layer switch; locked PDF password and save; form values through save, organize
+and sign; text under a redaction box in the saved file. Run in `examples/wasm`
+with `npm run test:browser`; env `CHROME`, `NANOPDF_TEST_TMP`,
+`NANOPDF_NEED_CHROME=1` (fail instead of skip). CI runs it with
+`NANOPDF_NEED_CHROME=1` in `.github/workflows/viewer-tests.yml` and watches
+`examples/wasm/**` plus `tests/fixtures/**`.
