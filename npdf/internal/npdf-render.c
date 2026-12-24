@@ -7411,6 +7411,14 @@ static void npdf_render_annotations(npdf_renderer* r, npdf_document* doc,
     npdf_resolved_object stream = {0};
     int found = stale ? 0
                       : npdf_render_find_appearance(doc, &annot, &stream_ref, &stream);
+    if (found > 0 && widget && npdf_value_stream_size(&stream.value) == 0 &&
+        npdf_annot_field_type(doc, &annot, field) && npdf_memcmp_bytes(field, "Btn", 4) == 0) {
+      /* A box that is on must not look as if it was off. */
+      const npdf_value* as = npdf_value_dict_get_const(&annot, "AS");
+      const char* _Nullable __null_terminated state =
+          as && as->kind == NPDF_VALUE_NAME ? npdf_value_name(as) : NULL;
+      if (state && strcmp(state, "Off") != 0) found = 0;
+    }
     if (found > 0) {
       npdf_render_appearance(r, doc, &annot, &stream_ref, &stream.value);
     } else if (found == 0) {

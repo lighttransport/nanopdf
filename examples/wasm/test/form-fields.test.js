@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import createModule from '../src/nanopdf.js';
-import { withWasmBytes } from '../src/viewer-utils.js';
+import { withWasmBytes, unlockPdf, lockLikeOriginal } from '../src/viewer-utils.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
   new URL(`../../../tests/fixtures/${name}`, import.meta.url)));
@@ -89,4 +89,79 @@ test('forms of PDFs that are not encrypted can be filled', async () => {
   });
   const after = values((await open(filled)).json);
   assert.deepEqual([after['addr.city'], after.agree, after.name], ['東京', 'Yes', 'old']);
+});
+
+const draw = (Module, doc, width = 306) => {
+  assert.equal(Module._nanopdf_doc_render_page(doc, 0, width, width, 72), 1);
+  const at = Module._nanopdf_get_render_buffer();
+  return Buffer.from(Module.HEAPU8.slice(at, at + Module._nanopdf_get_render_buffer_size()));
+};
+
+test('filled values replace the old ones when a page is drawn', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const text = (s) => Module.stringToNewUTF8(s);
+  const fill = (bytes, value) => {
+    assert.equal(withWasmBytes(Module, bytes, (p, n) => Module._nanopdf_form_load(p, n, 0)), 1);
+    assert.equal(Module._nanopdf_form_set_text(text('name'), text(value)), 1);
+    assert.equal(Module._nanopdf_form_save(), 1);
+    const at = Module._nanopdf_form_get_buffer();
+    return Module.HEAPU8.slice(at, at + Module._nanopdf_form_get_size());
+  };
+  const load = (bytes) => withWasmBytes(Module, bytes, (p, n) => Module._nanopdf_doc_load(p, n));
+  const source = fixture('forms/form.pdf');
+  const [empty, other, back, twice] = [fill(source, ''), fill(source, 'other'),
+    fill(fill(source, 'other'), ''), fill(fill(source, 'mmmm'), 'other')].map(load).map((d) => draw(Module, d));
+  assert.ok(!empty.equals(other));
+  assert.ok(empty.equals(back)); // nothing of the value before is left
+  assert.ok(other.equals(twice));
+});
+
+test('a box that is on shows a mark even if the form has an empty picture for it', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const pictures = [0, 1].map((on) => {
+    assert.equal(withWasmBytes(Module, fixture('forms/form.pdf'),
+      (p, n) => Module._nanopdf_form_load(p, n, 0)), 1);
+    assert.equal(Module._nanopdf_form_set_checkbox(Module.stringToNewUTF8('agree'), on), 1);
+    assert.equal(Module._nanopdf_form_save(), 1);
+    return draw(Module, Module._nanopdf_doc_load(
+      Module._nanopdf_form_get_buffer(), Module._nanopdf_form_get_size()));
+  });
+  assert.ok(!pictures[0].equals(pictures[1]));
+});
+
+test('a locked form is filled and saved with its password', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const locked = fixture('encryption/form-aes-256-r6.pdf');
+  const text = (s) => Module.stringToNewUTF8(s);
+  const load = (password) => withWasmBytes(Module, locked,
+    (p, n) => Module._nanopdf_form_load(p, n, text(password)));
+  assert.equal(load('wrong'), 0);
+  assert.equal(load('usr'), 1);
+  assert.equal(Module._nanopdf_form_set_text(text('name'), text('山田')), 1);
+  assert.equal(Module._nanopdf_form_save(), 1);
+  const at = Module._nanopdf_form_get_buffer();
+  const filled = Module.HEAPU8.slice(at, at + Module._nanopdf_form_get_size());
+  assert.equal(unlockPdf(Module, filled, '').status, -1);
+  const plain = unlockPdf(Module, filled, 'usr');
+  assert.equal(plain.status, 1);
+  assert.equal(values((await open(plain.bytes)).json).name, '山田');
+});
+
+test('a PDF gets the passwords of another', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const plain = fixture('forms/form.pdf');
+  for (const name of ['locked-r6', 'locked-aes-128-r4', 'locked-rc4-40-r2']) {
+    const original = fixture(`encryption/${name}.pdf`);
+    const out = lockLikeOriginal(Module, plain, original, 'usr');
+    assert.deepEqual(['', 'usr', 'own'].map((p) => unlockPdf(Module, out, p).status), [-1, 1, 1]);
+    const { json } = await open(unlockPdf(Module, out, 'usr').bytes);
+    assert.equal(values(json).name, 'old');
+    assert.equal(lockLikeOriginal(Module, out, original, 'usr'), out); // has one already
+    assert.throws(() => lockLikeOriginal(Module, plain, original, 'wrong'), /Not saved/);
+    if (process.env.LOCKED_OUT) fs.writeFileSync(`${process.env.LOCKED_OUT}/${name}.pdf`, out);
+  }
 });

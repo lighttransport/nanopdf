@@ -372,11 +372,11 @@ static void adopt_rotation(nanopdf::Pdf* pdf, npdf_document* c11) {
   }
 }
 
-// Open with the C reader, which leaves files that it cannot open, or not without a
+// Open with the C reader, which leaves files that it cannot open, or not with this
 // password, to the C++ one: then null. The bytes must outlive the document.
-static npdf_document* open_c11(const uint8_t* data, size_t size) {
+static npdf_document* open_c11(const uint8_t* data, size_t size, const char* password = "") {
   npdf_document_out opened = {};
-  const int ok = npdf_document_open(data, size, &opened);
+  const int ok = npdf_document_open_password(data, size, password, &opened);
   if (opened.doc && (!ok || npdf_document_is_encrypted(opened.doc))) {
     npdf_document_close(opened.doc);
     opened.doc = nullptr;
@@ -960,24 +960,24 @@ static bool supply_builtin_fonts(npdf_document* doc) {
   return left != missing;
 }
 
-static bool render_page_with_c11(int page_index, int width, float dpi) {
+static bool render_page_with_c11(npdf_document* doc, int page_index, int width, float dpi) {
   release_render_buffer_storage();
   g_last_render_interrupted = false;
-  if (!g_c11_pdf || page_index < 0 || width <= 0) {
+  if (!doc || page_index < 0 || width <= 0) {
     g_last_error = "Invalid C11 page render request";
     return false;
   }
 
   npdf_value page;
   npdf_value_init(&page);
-  if (!npdf_document_get_page(g_c11_pdf, static_cast<uint32_t>(page_index),
+  if (!npdf_document_get_page(doc, static_cast<uint32_t>(page_index),
                               &page)) {
     npdf_value_destroy(&page);
     g_last_error = "C11 page lookup failed";
     return false;
   }
   npdf_page_view view = {};
-  npdf_document_page_view(g_c11_pdf, static_cast<uint32_t>(page_index), &view);
+  npdf_document_page_view(doc, static_cast<uint32_t>(page_index), &view);
   const double page_width = view.width;
   const double page_height = view.height;
   double scale = width > 0 && page_width > 0.0
@@ -1007,10 +1007,10 @@ static bool render_page_with_c11(int page_index, int width, float dpi) {
   bool ok = false;
   do {
     ok = npdf_page_render_into_ex(
-             g_c11_pdf, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
+             doc, &page, scale, NPDF_PIXEL_FORMAT_RGBA,
              g_render_buffer.data(), g_render_buffer.size(), &pixels,
              &output_width, &output_height, &output_size) != 0;
-  } while (ok && supply_builtin_fonts(g_c11_pdf));
+  } while (ok && supply_builtin_fonts(doc));
   npdf_value_destroy(&page);
   if (!ok || pixels != g_render_buffer.data() ||
       output_size != static_cast<size_t>(output_width) * output_height * 4u) {
@@ -1272,7 +1272,7 @@ int nanopdf_render_page(int page_index, int width, int height, float dpi) {
   }
 
   if (g_render_backend_c11) {
-    return render_page_with_c11(page_index, width, dpi) ? 1 : 0;
+    return render_page_with_c11(g_c11_pdf, page_index, width, dpi) ? 1 : 0;
   }
 
   const auto& page = g_pdf->catalog.pages[page_index];
@@ -1297,7 +1297,7 @@ int nanopdf_render_page_budget(int page_index, int width, int height, float dpi,
     return 0;
   }
   if (g_render_backend_c11) {
-    return render_page_with_c11(page_index, width, dpi) ? 1 : 0;
+    return render_page_with_c11(g_c11_pdf, page_index, width, dpi) ? 1 : 0;
   }
   const auto& page = g_pdf->catalog.pages[page_index];
   if (render_page_with_selected_backend(*g_pdf, page, page_index, width, height,
@@ -1934,7 +1934,8 @@ void nanopdf_doc_close(int doc_id) {
   }
 }
 
-// Render a page from loaded document
+// Render a page from loaded document. With nanopdf-c if that can open it, as only it draws
+// filled fields, and with the layers that the viewed document shows.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_doc_render_page(int doc_id, int page_index, int width, int height, float dpi) {
   auto it = g_documents.find(doc_id);
@@ -1954,6 +1955,23 @@ int nanopdf_doc_render_page(int doc_id, int page_index, int width, int height, f
     return 0;
   }
 
+  if (npdf_document* doc = it->second.c11) {
+    set_fallback_fonts(doc);
+    const uint32_t layers = g_c11_pdf ? npdf_document_layer_count(g_c11_pdf) : 0;
+    if (layers == npdf_document_layer_count(doc)) {
+      for (int visible = 0; visible < 2; ++visible)  // showing one can hide others
+        for (uint32_t i = 0; i < layers; ++i) {
+          npdf_layer_info layer = {};
+          if (npdf_document_layer_info(g_c11_pdf, i, &layer) && !layer.heading &&
+              layer.visible == visible)
+            npdf_document_set_layer_visible(doc, i, visible);
+        }
+    }
+    const bool ok = render_page_with_c11(doc, page_index, width, dpi);
+    if (g_c11_pdf)  // for nanopdf_take_missing_fonts
+      npdf_fallback_font_note_missing(g_c11_pdf, npdf_fallback_font_take_missing(doc));
+    return ok ? 1 : 0;
+  }
   const auto& page = it->second.pdf->catalog.pages[page_index];
   return render_page_with_selected_backend(*it->second.pdf, page, page_index, width, height, dpi) ? 1 : 0;
 }
@@ -2487,7 +2505,8 @@ static std::string render_source_page_to_image(
   img.channels = 3;
   img.format = nanopdf::ImageFormat::Unknown;
 
-  if (doc.c11 && g_render_backend_c11) {
+  // The C++ renderers do not draw the values of filled fields.
+  if (doc.c11 && (g_render_backend_c11 || npdf_document_form_field_count(doc.c11) > 0)) {
     uint8_t* pixels = nullptr;
     uint32_t width = 0, height = 0;
     size_t size = 0;
@@ -2805,6 +2824,44 @@ int nanopdf_unlock_pdf(const uint8_t* data, size_t size, const char* password) {
   free(plain);
   g_last_error.clear();
   return 1;
+}
+
+// Encrypt a PDF as `like` is, which `password` opens (UTF-8): with the same passwords and
+// permissions. Returns 1 with the result in the export buffer, 2 if the PDF is encrypted
+// already, and 0 on failure.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_lock_like(const uint8_t* data, size_t size, const uint8_t* like, size_t like_size,
+                      const char* password) {
+  g_output_buffer.clear();
+  if (!data || !size || !like || !like_size || !password) {
+    g_last_error = "Invalid input data";
+    return 0;
+  }
+  npdf_document_out opened = {};
+  npdf_document_open(data, size, &opened);
+  const bool encrypted = opened.doc && npdf_document_has_encryption(opened.doc);
+  if (opened.doc) npdf_document_close(opened.doc);
+  if (encrypted) return 2;
+  npdf_document* model = open_c11(like, like_size, password);
+  if (!model || !npdf_document_has_encryption(model)) {
+    if (model) npdf_document_close(model);
+    g_last_error = "Cannot read how the original is encrypted";
+    return 0;
+  }
+  npdf_shrink_options options = {};
+  options.keep_streams = 1;
+  options.keep_fonts = 1;
+  options.allow_signed = 1;  // the caller knows
+  options.encrypt_like = model;
+  npdf_shrink_report report = {};
+  uint8_t* locked = nullptr;
+  size_t locked_size = 0;
+  const int ok = npdf_shrink(data, size, &options, &locked, &locked_size, &report) && locked;
+  npdf_document_close(model);
+  if (ok) g_output_buffer.assign(locked, locked + locked_size);
+  else g_last_error = report.error ? report.error : "out of memory";
+  free(locked);
+  return ok ? 1 : 0;
 }
 
 // Diet the currently loaded document while preserving reachable structure.
@@ -4074,6 +4131,7 @@ struct FormFill {
     std::string on = "Yes";  // the state of a checked box
   };
   std::vector<uint8_t> pdf;
+  std::string password;
   std::map<std::string, Field> fields;
   std::map<std::string, std::string> values;
 
@@ -4117,17 +4175,19 @@ int nanopdf_form_set_choice(const char* field_name, const char* value) {
   return g_form_fill->set(field_name, stored, "Ch");
 }
 
-// Start filling the form of a PDF, which must open without a password.
+// Start filling the form of a PDF. `password` (UTF-8) may be null.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_form_load(const uint8_t* data, size_t size) {
+int nanopdf_form_load(const uint8_t* data, size_t size, const char* password) {
   g_form_fill.reset();
-  npdf_document* doc = data && size ? open_c11(data, size) : nullptr;
+  if (!password) password = "";
+  npdf_document* doc = data && size ? open_c11(data, size, password) : nullptr;
   if (!doc) {
     g_last_error = "Failed to load PDF for editing";
     return 0;
   }
   g_form_fill = std::make_unique<FormFill>();
   g_form_fill->pdf.assign(data, data + size);
+  g_form_fill->password = password;
   walk_form(doc, [](const FormNode& field) {
     FormFill::Field& to = g_form_fill->fields[field.name];
     to.type = field.type;
@@ -4163,7 +4223,7 @@ int nanopdf_form_save() {
   std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
                                                              npdf_writer_destroy);
   if (!writer || !npdf_writer_load_existing_password(writer.get(), form.pdf.data(),
-                                                     form.pdf.size(), "")) {
+                                                     form.pdf.size(), form.password.c_str())) {
     g_last_error = "Form save failed: the PDF cannot be added to";
     return 0;
   }
