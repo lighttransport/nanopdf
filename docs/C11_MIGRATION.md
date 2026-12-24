@@ -504,6 +504,13 @@ The web viewer uses it for Create PDF, Organize, Extract and every other save of
 for each field that has none, including every state of check boxes and radio buttons, so that
 programs which do not draw fields themselves show them.
 
+**Marks as comments (done):** `npdf_writer_add_marks` (`npdf-annot-write.{h,c}`) adds
+rectangles, ovals, lines, arrows, drawings, text markup, text, notes, images and links as
+annotations that programs can still move, change and delete. Each has its picture stored, with
+an embedded font if its text needs one; text and images are upright on turned pages. The web
+viewer saves what is drawn this way in every save except "Save", which draws it into the pages.
+Test `nanopdf_c11_marks`, fuzzer `fuzz_marks`.
+
 **Redaction (done):** `npdf_redact` (`npdf-redact.{h,c}`) removes what is in areas of pages:
 characters (also invisible ones), pixels of images and their masks, the parts of lines and
 shapes, annotations, field values, and replacement texts for screen readers. The rest of a page

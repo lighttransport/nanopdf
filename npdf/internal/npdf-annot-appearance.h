@@ -60,6 +60,11 @@ int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_v
                                 const npdf_value *acroform, npdf_buffer *content,
                                 npdf_value *resources, size_t *missing);
 
+/* The same for an annotation that is not a form field. */
+int npdf_annot_stored_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                                 const npdf_value *acroform, npdf_buffer *content,
+                                 npdf_value *resources, size_t *missing);
+
 #ifdef __cplusplus
 }
 #endif

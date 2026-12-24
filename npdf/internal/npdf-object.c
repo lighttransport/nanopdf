@@ -378,7 +378,7 @@ __unsafe int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by(si
   return 1;
 }
 
-__unsafe int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated str) {
+__unsafe int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated _Noescape str) {
   size_t n = strlen(str);
   const uint8_t *p = NPDF_VIEW(const uint8_t *, (const uint8_t *)str, n);
   return npdf_value_set_string(v, p, n);

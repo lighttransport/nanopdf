@@ -1181,10 +1181,9 @@ static void add_state(npdf_document *doc, const npdf_value *annot, int multiply,
   npdf_value_destroy(&state);
 }
 
-int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
-                          const npdf_value *acroform,
-                          npdf_measure_code_fn *measure, void *renderer,
-                          npdf_buffer *content, npdf_value *resources) {
+static int draw(npdf_document *doc, const npdf_value *annot, const npdf_value *acroform,
+                npdf_measure_code_fn *measure, void *renderer, code_widths *cw,
+                npdf_buffer *content, npdf_value *resources) {
   char type[20];
   double v[4];
   npdf_value_init(resources);
@@ -1194,13 +1193,11 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
   npdf_value_set_dict(resources);
   box r = {fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
   border bd = read_border(doc, annot);
-  code_widths cw = {0};
-  for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
   int highlight = IS(type, "Highlight");
   if (!IS(type, "Widget")) add_state(doc, annot, highlight, resources, content);
 
-  if (IS(type, "Widget")) 
-    return draw_field(doc, content, measure, renderer, &cw, annot, acroform, r, resources);
+  if (IS(type, "Widget"))
+    return draw_field(doc, content, measure, renderer, cw, annot, acroform, r, resources);
   if (highlight) return draw_text_markup(doc, annot, r, 'H', content);
   if (IS(type, "Underline")) return draw_text_markup(doc, annot, r, 'U', content);
   if (IS(type, "StrikeOut")) return draw_text_markup(doc, annot, r, 'S', content);
@@ -1210,7 +1207,7 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
   if (IS(type, "Polygon")) return draw_lines(doc, annot, 'G', bd, content);
   if (IS(type, "PolyLine")) return draw_lines(doc, annot, 'P', bd, content);
   if (IS(type, "FreeText"))
-    return draw_free_text(doc, content, measure, renderer, &cw, annot, acroform,
+    return draw_free_text(doc, content, measure, renderer, cw, annot, acroform,
                           r, bd, resources);
   if (IS(type, "Text")) {
     /* Replies that only set a review state are not shown. */
@@ -1245,6 +1242,15 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
     emit_ellipse(content, edge);
   npdf_buffer_puts(content, bd.width <= 0 ? "f\n" : filled ? "B\n" : "S\n");
   return 1;
+}
+
+int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
+                          const npdf_value *acroform,
+                          npdf_measure_code_fn *measure, void *renderer,
+                          npdf_buffer *content, npdf_value *resources) {
+  code_widths cw = {0};
+  for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
+  return draw(doc, annot, acroform, measure, renderer, &cw, content, resources);
 }
 
 /* Stored appearances measure with stored_fonts. */
@@ -1288,14 +1294,13 @@ static int stored_resources(npdf_document *doc, npdf_writer *w, const stored_fon
   return ok;
 }
 
-int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
-                                const npdf_value *acroform, npdf_buffer *content,
-                                npdf_value *resources, size_t *missing) {
+static int stored_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                             const npdf_value *acroform, int is_field, npdf_buffer *content,
+                             npdf_value *resources, size_t *missing) {
   double v[4];
   *missing = 0;
   npdf_value_init(resources);
   if (npdf_annot_numbers(doc, annot, "Rect", v, 4) != 4) return 0;
-  npdf_value_set_dict(resources);
   box r = {fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
   stored_fonts fonts = {0};
   int unused = 0;
@@ -1305,8 +1310,26 @@ int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_v
   fonts.doc = doc;
   cw.stored = &fonts;
   fonts.font = npdf_writer_form_font(w);
-  int ok = draw_field(doc, content, no_measure, &unused, &cw, annot, acroform, r, resources) &&
-           stored_resources(doc, w, &fonts, resources);
+  int ok = 0;
+  if (is_field) {
+    npdf_value_set_dict(resources);
+    ok = draw_field(doc, content, no_measure, &unused, &cw, annot, acroform, r, resources);
+  } else {
+    ok = draw(doc, annot, acroform, no_measure, &unused, &cw, content, resources);
+  }
+  ok = ok && stored_resources(doc, w, &fonts, resources);
   *missing = fonts.missing;
   return ok;
+}
+
+int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                                const npdf_value *acroform, npdf_buffer *content,
+                                npdf_value *resources, size_t *missing) {
+  return stored_appearance(doc, w, annot, acroform, 1, content, resources, missing);
+}
+
+int npdf_annot_stored_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                                 const npdf_value *acroform, npdf_buffer *content,
+                                 npdf_value *resources, size_t *missing) {
+  return stored_appearance(doc, w, annot, acroform, 0, content, resources, missing);
 }

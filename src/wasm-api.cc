@@ -32,6 +32,8 @@
 #include "internal/npdf-pages.h"
 #include "internal/npdf-redact.h"
 #include "internal/npdf-annot-appearance.h"
+#include "internal/npdf-annot-write.h"
+#include "internal/npdf-render.h"
 #include "internal/npdf-forms.h"
 #include "internal/npdf-sign-pkcs12.h"
 #include "internal/npdf-sign-verify.h"
@@ -4340,96 +4342,137 @@ size_t nanopdf_form_get_size() {
 }
 
 // ============================================================
-// Incremental annotation editing (real, re-editable annotations)
+// Marks as annotations
 // ============================================================
 //
-// Unlike the flatten/export path, these add genuine PDF annotation objects to an
-// existing document via an incremental update, so they re-open as editable
-// annotations. Supports text markup (highlight/underline/squiggly/strikeout)
-// and sticky-note text annotations.
+// What the user drew, added to a PDF as annotations that programs can move, change and
+// delete, each with its picture. Marks are collected first and then written in one go.
 
-static nanopdf::PdfWriter* g_edit_writer = nullptr;
-static std::vector<uint8_t> g_edit_output;
+struct PendingMark {
+  npdf_mark mark = {};
+  std::vector<double> points;  // shown points, from the lower left corner of the page
+  std::string text;
+  std::vector<uint8_t> image;
+};
+static std::vector<PendingMark> g_marks;
 
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_edit_load(const uint8_t* data, size_t size) {
-  if (!data || size == 0) {
-    g_last_error = "Invalid input data";
+void nanopdf_marks_clear() {
+  g_marks.clear();
+}
+
+// kind: see npdf_mark_kind. `points`: x, y of two opposite corners, of the ends of a line, of
+// a drawing, or of the corners of pieces of text (top left, top right, bottom left, bottom
+// right). `style`: red, green, blue, opacity, line width, dash on, dash off, filled, font size.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_marks_add(int kind, int page, const double* points, size_t point_count,
+                      const double* style, const char* text, const uint8_t* rgba, int image_width,
+                      int image_height, int target) {
+  if (kind < 0 || kind > NPDF_MARK_LINK || page < 0 || target < 0 || !points || !style ||
+      point_count < 2 || point_count > 1000000 || image_width < 0 || image_height < 0 ||
+      image_width > 30000 || image_height > 30000) {
+    g_last_error = "Invalid mark";
     return 0;
   }
-  if (g_edit_writer) { delete g_edit_writer; g_edit_writer = nullptr; }
-  g_edit_writer = new nanopdf::PdfWriter();
-  std::vector<uint8_t> pdf_data(data, data + size);
-  std::string error;
-  if (!g_edit_writer->load_existing(pdf_data, &error)) {
-    g_last_error = "Failed to load PDF for editing: " + error;
-    delete g_edit_writer;
-    g_edit_writer = nullptr;
-    return 0;
+  PendingMark m;
+  m.mark.kind = static_cast<npdf_mark_kind>(kind);
+  m.mark.page = static_cast<uint32_t>(page);
+  m.mark.target = static_cast<uint32_t>(target);
+  m.points.assign(points, points + 2 * point_count);
+  std::copy(style, style + 3, m.mark.color);
+  m.mark.opacity = style[3];
+  m.mark.width = style[4];
+  m.mark.dash[0] = style[5];
+  m.mark.dash[1] = style[6];
+  m.mark.filled = style[7] != 0;
+  m.mark.font_size = style[8];
+  if (text) m.text = text;
+  if (rgba) {
+    const size_t size = static_cast<size_t>(image_width) * image_height * 4;
+    m.image.assign(rgba, rgba + size);
+    m.mark.image_width = static_cast<uint32_t>(image_width);
+    m.mark.image_height = static_cast<uint32_t>(image_height);
+    m.mark.image_size = size;
   }
+  g_marks.push_back(std::move(m));
   return 1;
 }
 
-// Add a text-markup annotation over a rectangle of a page of the viewed document.
-// markup_type: 0=highlight, 1=underline, 2=squiggly, 3=strikeout.
+// Add the collected marks to a PDF as an update, encrypted as it was. `font` (may be null) is
+// a font file for text beyond Latin letters. The result is in nanopdf_export_get_buffer().
+// Returns 0 on failure, or 1 + the number of characters that no font has.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_edit_add_markup(int page_index, int markup_type,
-                            float x, float y, float w, float h,
-                            float r, float g, float b, float a) {
-  if (!g_edit_writer) { g_last_error = "Edit writer not initialized"; return 0; }
-  nanopdf::TextMarkupConfig cfg;
-  cfg.page = page_index;
-  switch (markup_type) {
-    case 1: cfg.type = nanopdf::MarkupType::Underline; break;
-    case 2: cfg.type = nanopdf::MarkupType::Squiggly; break;
-    case 3: cfg.type = nanopdf::MarkupType::StrikeOut; break;
-    default: cfg.type = nanopdf::MarkupType::Highlight; break;
-  }
-  nanopdf::QuadPoints quad = nanopdf::quad_from_rect(x, y, w, h);
-  if (g_pdf && page_index >= 0 && page_index < static_cast<int>(g_pdf->catalog.pages.size())) {
-    const ShownPage shown = viewed_page(page_index);
-    shown.to_page(&quad.x1, &quad.y1);
-    shown.to_page(&quad.x2, &quad.y2);
-    shown.to_page(&quad.x3, &quad.y3);
-    shown.to_page(&quad.x4, &quad.y4);
-  }
-  cfg.quads.push_back(quad);
-  cfg.r = r; cfg.g = g; cfg.b = b; cfg.alpha = a;
-  return g_edit_writer->add_text_markup_to_existing_page(page_index, cfg) ? 1 : 0;
-}
-
-// Add a sticky-note text annotation.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_edit_add_note(int page_index, float x, float y, float w, float h,
-                          const char* contents) {
-  if (!g_edit_writer) { g_last_error = "Edit writer not initialized"; return 0; }
-  double left = x, bottom = y, width = w, height = h;
-  if (g_pdf && page_index >= 0 && page_index < static_cast<int>(g_pdf->catalog.pages.size()))
-    viewed_page(page_index).rect(false, &left, &bottom, &width, &height);
-  return g_edit_writer->add_text_annotation_to_existing_page(
-             page_index, left, bottom, width, height, contents ? contents : "") ? 1 : 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_edit_save() {
-  if (!g_edit_writer) { g_last_error = "Edit writer not initialized"; return 0; }
-  g_edit_output.clear();
-  auto result = g_edit_writer->write_incremental(g_edit_output);
-  if (!result.success) {
-    g_last_error = "Annotation save failed: " + result.error;
+int nanopdf_marks_write(const uint8_t* data, size_t size, const char* password,
+                        const uint8_t* font, size_t font_size) {
+  nanopdf_export_clear_buffer();
+  const std::string pass = password ? password : "";
+  std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
+                                                             npdf_writer_destroy);
+  if (!data || !size || !writer ||
+      !npdf_writer_load_existing_password(writer.get(), data, size, pass.c_str())) {
+    g_last_error = "The PDF cannot be added to";
     return 0;
   }
-  return 1;
-}
-
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_edit_get_buffer() {
-  return g_edit_output.empty() ? nullptr : g_edit_output.data();
-}
-
-EMSCRIPTEN_KEEPALIVE
-size_t nanopdf_edit_get_size() {
-  return g_edit_output.size();
+  // The pages as they are in the writer, which may have repaired the file.
+  uint8_t* bytes = nullptr;
+  size_t current = 0;
+  npdf_document_out opened = {};
+  if (!npdf_writer_current_bytes(writer.get(), &bytes, &current) || !bytes ||
+      !npdf_writer_open_revision(writer.get(), bytes, current, &opened) || !opened.doc) {
+    if (opened.doc) npdf_document_close(opened.doc);
+    free(bytes);
+    g_last_error = "The PDF cannot be added to";
+    return 0;
+  }
+  std::vector<npdf_mark> marks;
+  std::vector<std::vector<double>> placed;
+  bool ok = true;
+  for (const PendingMark& m : g_marks) {
+    npdf_page_view view = {};
+    if (!npdf_document_page_view(opened.doc, m.mark.page, &view)) {
+      ok = false;
+      break;
+    }
+    const double* t = view.to_page;
+    const double unit = std::hypot(t[0], t[1]);  // a page can have larger units
+    std::vector<double> at(m.points.size());
+    for (size_t i = 0; i + 1 < at.size(); i += 2) {
+      const double x = m.points[i], y = view.height - m.points[i + 1];
+      at[i] = t[0] * x + t[2] * y + t[4];
+      at[i + 1] = t[1] * x + t[3] * y + t[5];
+    }
+    npdf_mark mark = m.mark;
+    std::copy(at.begin(), at.begin() + 4, mark.rect);
+    mark.width *= unit;
+    mark.dash[0] *= unit;
+    mark.dash[1] *= unit;
+    mark.font_size *= unit;
+    mark.text = m.text.empty() ? nullptr : m.text.c_str();
+    mark.image = m.image.empty() ? nullptr : m.image.data();
+    placed.push_back(std::move(at));
+    const bool lines = mark.kind >= NPDF_MARK_LINE && mark.kind <= NPDF_MARK_STRIKEOUT;
+    mark.points = lines ? placed.back().data() : nullptr;
+    mark.point_count = lines ? placed.back().size() / 2 : 0;
+    marks.push_back(mark);
+  }
+  npdf_document_close(opened.doc);
+  free(bytes);
+  if (ok && font && font_size)
+    ok = npdf_writer_set_form_font(writer.get(), npdf_writer_add_unicode_font(
+                                                     writer.get(), "MarkFont", font, font_size));
+  size_t missing = 0;
+  ok = ok && (marks.empty() ||
+              npdf_writer_add_marks(writer.get(), marks.data(), marks.size(), &missing));
+  uint8_t* out = nullptr;
+  size_t out_size = 0;
+  ok = ok && npdf_writer_write_incremental(writer.get(), &out, &out_size) && out;
+  if (ok) g_output_buffer.assign(out, out + out_size);
+  free(out);
+  if (!ok) {
+    g_last_error = "A mark could not be added";
+    return 0;
+  }
+  return 1 + static_cast<int>(std::min<size_t>(missing, 1000000));
 }
 
 // ============================================================

@@ -15,6 +15,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_pdfa.c` | the PDF/A checker for parts 1 to 3, with the document seeds |
 | `fuzz_pages.c` | copying pages: the result must open undamaged, have the pages asked for and be good for copying again |
 | `fuzz_redact.c` | removing what is in two areas of page 0: the result must open undamaged with as many pages, and have no character or comment left there |
+| `fuzz_marks.c` | adding every kind of mark to page 0, at places and with texts from the last 64 bytes: the update must open, and the page must have all of them |
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
 | `fuzz_export.c` | page 0 as SVG or as a canvas script (by input size), limited to 16 MB of output |
 | `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
