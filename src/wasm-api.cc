@@ -30,6 +30,7 @@
 #include "internal/npdf-security.h"
 #include "internal/npdf-shrink.h"
 #include "internal/npdf-pages.h"
+#include "internal/npdf-redact.h"
 #include "internal/npdf-annot-appearance.h"
 #include "internal/npdf-forms.h"
 #include "internal/npdf-sign-pkcs12.h"
@@ -4785,6 +4786,65 @@ static int add_merge_source(std::vector<uint8_t> bytes) {
   }
   g_merge_sources.push_back(std::move(source));
   return static_cast<int>(g_merge_sources.size()) - 1;
+}
+
+// Remove what is in `count` areas of a PDF that is not encrypted, for good, and cover them with
+// black. Each area is five numbers: page (0-based), x, y, width and height in points of the page
+// as it is shown, from its lower left corner. The new file is in nanopdf_export_get_buffer.
+// Returns null on failure, or JSON: how much was removed, and `refused`, the pages that were
+// left as they are, because it is not certain what is in the areas.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_redact(const uint8_t* data, size_t size, const double* numbers, int count) {
+  if (!data || !size || !numbers || count <= 0) {
+    g_last_error = "No areas to remove";
+    return nullptr;
+  }
+  npdf_document* doc = open_c11(data, size);
+  std::vector<npdf_redact_area> areas(static_cast<size_t>(count));
+  bool ok = doc != nullptr;
+  for (int i = 0; ok && i < count; ++i) {
+    const double* n = numbers + 5 * i;
+    npdf_page_view view = {};
+    ok = n[0] >= 0 && n[0] < npdf_document_page_count(doc) &&
+        npdf_document_page_view(doc, static_cast<uint32_t>(n[0]), &view);
+    if (!ok) break;
+    npdf_redact_area& a = areas[i];
+    a = {};
+    a.page = static_cast<uint32_t>(n[0]);
+    const double* m = view.to_page;
+    for (int k = 0; k < 2; ++k) {
+      const double x = n[1] + k * n[3], y = view.height - (n[2] + k * n[4]);
+      a.rect[2 * k] = m[0] * x + m[2] * y + m[4];
+      a.rect[2 * k + 1] = m[1] * x + m[3] * y + m[5];
+    }
+  }
+  npdf_document_close(doc);
+  if (!ok) {
+    g_last_error = "The area is not on a page of this PDF";
+    return nullptr;
+  }
+  uint8_t* out = nullptr;
+  size_t out_size = 0;
+  npdf_redact_report r = {};
+  if (!npdf_redact(data, size, "", areas.data(), areas.size(), 1, &out, &out_size, &r) || !out) {
+    free(out);
+    g_last_error = std::string("Could not remove the content: ") + (r.error ? r.error : "out of memory");
+    return nullptr;
+  }
+  g_output_buffer.assign(out, out + out_size);
+  free(out);
+  std::set<uint32_t> refused;
+  for (const npdf_redact_area& a : areas)
+    if (a.refused) refused.insert(a.page);
+  std::string json = "{\"glyphs\":" + std::to_string(r.glyphs) +
+      ",\"images\":" + std::to_string(r.images) + ",\"shapes\":" + std::to_string(r.shapes) +
+      ",\"annotations\":" + std::to_string(r.annotations) + ",\"refused\":[";
+  for (uint32_t page : refused) {
+    if (json.back() != '[') json += ',';
+    json += std::to_string(page);
+  }
+  g_text_buffer = json + "]}";
+  return g_text_buffer.c_str();
 }
 
 // Make a PDF known to the merge without adding pages of it yet. Returns its index, or -1.

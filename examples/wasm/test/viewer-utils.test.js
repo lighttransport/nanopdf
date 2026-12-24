@@ -202,10 +202,10 @@ test('getMdpPermissionLabel normalizes permission labels', () => {
   assert.equal(getMdpPermissionLabel('<script>'), 'Not specified');
 });
 
-test('chooseSelectedExportRoute prioritizes secure redaction burn-in', () => {
+test('chooseSelectedExportRoute prioritizes redaction', () => {
   assert.equal(
     chooseSelectedExportRoute({ hasRedaction: true, protect: true, hasBakeable: true, canSplit: true }),
-    'burn-redaction',
+    'redact',
   );
   assert.equal(
     chooseSelectedExportRoute({ hasRedaction: false, protect: true, hasBakeable: false, canSplit: true }),
@@ -225,7 +225,7 @@ test('chooseSelectedExportRoute redaction wins over protect and bakeable', () =>
   // Even with no protect and nothing to bake, a redaction must burn pixels.
   assert.equal(
     chooseSelectedExportRoute({ hasRedaction: true, protect: false, hasBakeable: false, canSplit: true }),
-    'burn-redaction',
+    'redact',
   );
 });
 
