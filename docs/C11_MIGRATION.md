@@ -498,6 +498,24 @@ ones. Objects are copied as they are reached from the chosen pages and reference
 pages become null, so nothing else gets in; shared resource lists are cut to what each page
 uses. Signatures are emptied; the tag structure, attached files, document scripts and XFA stay
 behind and are reported (`npdf_pages_loss`). Test `nanopdf_c11_pages`, fuzzer `fuzz_pages`.
+The web viewer uses it for Create PDF, Organize, Extract and every other save of whole pages.
+
+**Pictures for form fields (done):** `npdf_writer_draw_fields` (`npdf-forms.{h,c}`) stores a look
+for each field that has none, including every state of check boxes and radio buttons, so that
+programs which do not draw fields themselves show them.
+
+**Redaction (done):** `npdf_redact` (`npdf-redact.{h,c}`) removes what is in areas of pages:
+characters (also invisible ones), pixels of images and their masks, the parts of lines and
+shapes, annotations, field values, and replacement texts for screen readers. The rest of a page
+stays as it is and can be searched. Forms and images are copied if they change, and the originals
+are taken out of resource lists that other pages share, unless one of them shows the original.
+The file is always rewritten, so nothing of an earlier revision is left. A page is refused if it
+is not certain what is in an area: damaged content, fonts without widths, images that cannot be
+decoded, tiling patterns with text or pictures, meshes. Backgrounds that run on under an area
+stay. Not removed: the same words in bookmarks, metadata or attached files; the list of
+characters of an embedded font. Dashes begin anew where a line was cut. Checked with Poppler on
+about 300 pages of 52 PDFs: areas without a box are blank, and the rest is as before. Test
+`nanopdf_c11_redact`, fuzzer `fuzz_redact`.
 
 **Smaller files (done):** `npdf_shrink` (`npdf-shrink.{h,c}`) replaces the structural
 mode of `src/pdf-diet.cc`. It keeps what the catalog and `/Info` reach, merges equal

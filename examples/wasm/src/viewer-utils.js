@@ -52,9 +52,28 @@ export function computeRenderSize(pageWidth, pageHeight, scale, maxDim = 4096) {
 }
 
 export function chooseSelectedExportRoute({ hasRedaction, protect, hasBakeable, canSplit }) {
-  if (hasRedaction) return 'burn-redaction';
+  if (hasRedaction) return 'redact';
   if (protect || hasBakeable) return 'wasm-flatten';
   return canSplit ? 'vector-split' : 'unavailable';
+}
+
+// Remove what is in areas of a PDF, [page, x, y, width, height] in points of the shown page
+// from its lower left corner. Returns { bytes, refused, glyphs, images, shapes, annotations };
+// the pages in `refused` are as they were.
+export function redactPdf(module, bytes, areas) {
+  const numbers = new Float64Array(areas.flat());
+  const report = withWasmBytes(module, new Uint8Array(numbers.buffer),
+    (at) => withWasmBytes(module, bytes,
+      (ptr, size) => module._nanopdf_redact(ptr, size, at, areas.length), { label: 'PDF data' }),
+    { label: 'areas' });
+  if (!report) {
+    throw new Error(module.UTF8ToString(module._nanopdf_get_last_error()) || 'Could not redact');
+  }
+  const result = JSON.parse(module.UTF8ToString(report));
+  const ptr = module._nanopdf_export_get_buffer();
+  const out = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
+  module._nanopdf_export_clear_buffer();
+  return { ...result, bytes: out };
 }
 
 export function resolvePdfDeepLink(search, hash) {

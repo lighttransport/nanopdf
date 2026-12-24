@@ -40,6 +40,7 @@ import {
   describeUnreadablePages,
   describeTrust,
   describeLeftOut,
+  redactPdf,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
 import { boxToRect, createBoxPlacer, pagePreview } from './signature-box.js';
@@ -498,9 +499,10 @@ function exportWorkPages() {
   return ok;
 }
 
-function confirmLostText() {
+function confirmLostText(pages = null) {
   return window.confirm(
-    'Some text cannot be shown, because its font is not in the PDF and none could be loaded. ' +
+    `Some text${pages ? ` on ${pageNumbers(pages)}` : ''} cannot be shown, because its font is ` +
+    'not in the PDF and none could be loaded. ' +
     'The pages are saved as pictures, so that text would be lost from the saved file. ' +
     'Save anyway?');
 }
@@ -2123,7 +2125,10 @@ function renderOrganizeGrid() {
   if (saveBtn) saveBtn.disabled = organizeModel.length === 0;
 }
 
-const hasMarks = (page) => (annotations[page] || []).some((a) => a.type !== 'link');
+const hasRedaction = (page) => (annotations[page] || []).some((a) => a.type === 'redact');
+// Marks that can only be saved as part of a picture of the page.
+const hasMarks = (page) =>
+  (annotations[page] || []).some((a) => a.type !== 'link' && a.type !== 'redact');
 
 function addMergeSource(bytes, name) {
   const source = withWasmBytes(Module, bytes,
@@ -2138,26 +2143,41 @@ function addMergePage(source, page, turn = 0) {
   }
 }
 
+// Remove what is under the redaction boxes of these pages. Returns the new file and the pages
+// where that cannot be done.
+function redactedPdf(bytes, pages) {
+  const areas = pages.flatMap((page) => annotations[page].filter((a) => a.type === 'redact')
+    .map((a) => [page, a.x, a.y, a.w, a.h]));
+  const { bytes: out, refused } = redactPdf(Module, bytes, areas);
+  return { bytes: out, refused: new Set(refused) };
+}
+
 // Add pages of the document, { src, rot }, to the merge that was started. They keep their
 // links, comments and form fields with what was typed in. Pages for which asPicture() holds
-// become pictures; those with marks must, as what is under a redaction box must not be in
-// the file. Returns the pages of which a picture lacks text for want of a font.
+// become pictures, and so do pages with redaction boxes if it is not certain what is under
+// them. Returns `lacking`, the pages of which a picture lacks text for want of a font, and
+// `pictures`, how many are pictures.
 async function addDocumentPages(model, asPicture = hasMarks, progress = null) {
-  const lackingPages = [];
-  const drawn = model.some((e) => asPicture(e.src));
-  const copied = model.some((e) => !asPicture(e.src));
+  const lacking = [];
+  let bytes = filledPdfBytes();
+  let refused = new Set();
+  const redacted = [...new Set(model.map((e) => e.src))]
+    .filter((page) => hasRedaction(page) && !asPicture(page));
+  if (redacted.length) ({ bytes, refused } = redactedPdf(bytes, redacted));
+  const isPicture = (page) => asPicture(page) || refused.has(page);
+  const pictures = model.filter((e) => isPicture(e.src)).length;
   let filledId = -1;
   try {
-    if (drawn) filledId = openFilledDocument();
-    const images = drawn ? await preloadStampImages() : null;
-    const source = copied ? addMergeSource(filledPdfBytes(), fileName || 'document') : -1;
+    if (pictures) filledId = openFilledDocument();
+    const images = pictures ? await preloadStampImages() : null;
+    const source = pictures < model.length ? addMergeSource(bytes, fileName || 'document') : -1;
     for (const [index, e] of model.entries()) {
       progress?.(index);
-      if (asPicture(e.src)) {
-        const { result, lacking } = await drawWithFonts(
+      if (isPicture(e.src)) {
+        const { result, lacking: some } = await drawWithFonts(
           () => flattenOnePageToImagePdf(e.src, images, filledId, e.rot));
         if (!result) throw new Error(`Could not render page ${e.src + 1}`);
-        if (lacking) lackingPages.push(e.src);
+        if (some) lacking.push(e.src);
         addMergePage(addMergeSource(result, `page ${e.src + 1}`), 0);
       } else {
         addMergePage(source, e.src, e.rot);
@@ -2167,7 +2187,7 @@ async function addDocumentPages(model, asPicture = hasMarks, progress = null) {
   } finally {
     if (filledId >= 0) Module._nanopdf_doc_close(filledId);
   }
-  return lackingPages;
+  return { lacking, pictures };
 }
 
 // Returns { bytes, report } of the merge that was started, and ends it.
@@ -2180,15 +2200,15 @@ function finishMerge() {
   return { bytes, report };
 }
 
-// A PDF with these pages, { src, rot }, in this order: { bytes, report }, or null if the
-// user does not want to go on.
-async function organizedPdf(model, asPicture = hasMarks) {
+// A PDF with these pages, { src, rot }, in this order: { bytes, report, pictures }, or null if
+// the user does not want to go on.
+async function organizedPdf(model, asPicture = hasMarks, progress = null) {
   if (!await prepareFormFont()) return null;
   try {
     Module._nanopdf_merge_start();
-    const lacking = await addDocumentPages(model, asPicture);
-    if (lacking.length && !confirmLostText()) return null;
-    return finishMerge();
+    const { lacking, pictures } = await addDocumentPages(model, asPicture, progress);
+    if (lacking.length && !confirmLostText(lacking)) return null;
+    return { ...finishMerge(), pictures };
   } finally {
     Module._nanopdf_merge_clear();
   }
@@ -4869,7 +4889,7 @@ function extractText() {
 
 // Text is taken from the PDF, also what is under a redaction box.
 function confirmRedactedText() {
-  return !(annotations[currentPage] || []).some((a) => a.type === 'redact') ||
+  return !hasRedaction(currentPage) ||
     window.confirm('This text includes what is under your redaction boxes. Go on?');
 }
 
@@ -6414,8 +6434,8 @@ async function createComposedPdf() {
       await new Promise((resolve) => setTimeout(resolve, 0));
       if (item.current) {
         const pages = selections[index] || Array.from({ length: totalPages }, (_, i) => i);
-        const lacking = await addDocumentPages(pages.map((src) => ({ src, rot: 0 })));
-        if (lacking.length && !confirmLostText()) { setOperationStatus('Not saved', true); return; }
+        const { lacking } = await addDocumentPages(pages.map((src) => ({ src, rot: 0 })));
+        if (lacking.length && !confirmLostText(lacking)) { setOperationStatus('Not saved', true); return; }
         continue;
       }
       let ok;
@@ -6567,16 +6587,10 @@ async function saveAnnotatedPdf() {
   if (!Module || totalPages <= 0 || !hasRendering) return;
   const pages = [];
   for (let i = 0; i < totalPages; i++) pages.push(i);
-  // Redaction must burn pixels client-side to truly remove text. Password
-  // protection isn't applied on that path, so prefer security when both are set.
+  // Password protection isn't applied on that path, so prefer security when both are set.
   if (docHasRedaction()) {
-    await saveFlattenedPdf(
-      pages,
-      'redacted',
-      protectExport.checked && !lockedPdfBytes
-        ? `Saved redacted PDF without password protection (${pages.length} page(s))`
-        : null,
-    );
+    await saveRedactedPdf(pages, 'redacted', protectExport.checked && !lockedPdfBytes
+      ? 'Saved redacted PDF without password protection' : 'Saved redacted PDF');
     return;
   }
   await exportViaWasm(pages, { protect: protectExport.checked, suffix: 'annotated' });
@@ -6694,41 +6708,24 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
     pageWidth: across ? ph : pw, pageHeight: across ? pw : ph }]);
 }
 
-// Save with annotations baked in, rasterizing ONLY the pages that actually have
-// annotations / redaction; untouched pages are kept as vector. The result is
-// assembled by merging vector runs with single rasterized pages in order.
-async function saveFlattenedPdf(pages, suffix, successMessage = null) {
+// Save pages without what is under their redaction boxes. The rest of a page stays as it is
+// and can be searched; pages with other marks become pictures.
+async function saveRedactedPdf(pages, suffix, what) {
   if (!Module || !hasRendering) return;
   showLoading(`Saving ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const flattened = pages.filter(pageHasBakeableContent).length;
-    Module._nanopdf_merge_start();
-    const lackingPages = await addDocumentPages(pages.map((src) => ({ src, rot: 0 })),
-      pageHasBakeableContent,
+    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })), hasMarks,
       (i) => { loadingText.textContent = `Processing page ${i + 1} / ${pages.length}...`; });
-    if (lackingPages.length && !window.confirm(
-      `Some text on ${pageNumbers(lackingPages)} cannot be shown, because its font is not in ` +
-      'the PDF and none could be loaded. These pages are saved as pictures, so that text ' +
-      'would be lost from the saved file. Save anyway?')) {
-      setOperationStatus('Not saved: a font is missing', true);
-      return false;
-    }
-
-    loadingText.textContent = 'Assembling PDF...';
-    await new Promise((r) => setTimeout(r, 30));
-    const { bytes: out } = finishMerge();
-    downloadPdfBytes(out, suffix || 'flattened', pages);
-    setOperationStatus(
-      successMessage ||
-        `Saved ${pages.length} page(s) — ${flattened} rasterized, ${pages.length - flattened} kept vector`,
-      'success',
-    );
-    return true;
+    if (!out) { setOperationStatus('Not saved', true); return; }
+    const left = describeLeftOut(out.report);
+    downloadPdfBytes(out.bytes, suffix, pages, left);
+    setOperationStatus(`${what} (${pages.length} page(s)` +
+      (out.pictures ? `, ${out.pictures} as pictures` : '') + `)${left}`, 'success',
+      left ? 8000 : undefined);
   } catch (err) {
     setOperationStatus('Save error: ' + err.message, true);
     console.error(err);
-    return false;
   } finally {
     Module._nanopdf_merge_clear?.();
     hideLoading();
@@ -6748,36 +6745,24 @@ function confirmLeftOutMarks(what) {
       '"Save", and go on with the saved file. Go on without them?');
 }
 
-function docHasRedaction() {
-  for (const k in annotations) {
-    if ((annotations[k] || []).some((a) => a.type === 'redact')) return true;
-  }
-  return false;
-}
+const docHasRedaction = () => Object.keys(annotations).some(hasRedaction);
 
 async function exportSelectedPages() {
   if (selectedPages.size === 0 || !hasRendering || !Module) return;
 
   const pages = [...selectedPages].sort((a, b) => a - b);
 
-  const hasRedaction = pages.some((p) => (annotations[p] || []).some((a) => a.type === 'redact'));
   const hasBakeable = pages.some(pageHasBakeableContent);
   const route = chooseSelectedExportRoute({
-    hasRedaction,
+    hasRedaction: pages.some(hasRedaction),
     protect: protectExport.checked && !keepsOriginalPassword(),
     hasBakeable,
     canSplit: !!Module._nanopdf_merge_add_page,
   });
 
-  // Redaction on any selected page requires the secure client-side burn.
-  if (route === 'burn-redaction') {
-    await saveFlattenedPdf(
-      pages,
-      'redacted',
-      protectExport.checked && !lockedPdfBytes
-        ? `Exported redacted PDF without password protection (${pages.length} page(s))`
-        : null,
-    );
+  if (route === 'redact') {
+    await saveRedactedPdf(pages, 'redacted', protectExport.checked && !lockedPdfBytes
+      ? 'Exported redacted PDF without password protection' : 'Exported redacted PDF');
     return;
   }
 
@@ -7256,7 +7241,7 @@ if (dietBtn) {
       // they are drawn with them before.
       const pages = Array.from({ length: totalPages }, (_, i) => i);
       if (!await prepareFormFont()) return;
-      const source = pages.some(hasMarks) || (mode === 1 && formPages.size)
+      const source = docHasRedaction() || pages.some(hasMarks) || (mode === 1 && formPages.size)
         ? (await organizedPdf(pages.map((src) => ({ src, rot: 0 })),
           mode === 1 ? pageHasBakeableContent : hasMarks))?.bytes
         : filledPdfBytes();

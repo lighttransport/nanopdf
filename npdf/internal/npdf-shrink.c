@@ -1816,7 +1816,7 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
     s.error = "the file cannot be opened";
   }
   const int changed = s.doc && (s.encrypted ? s.like != s.doc : npdf_document_has_encryption(s.doc));
-  if (ok && b.size >= size && !changed && !npdf_document_is_repaired(s.doc)) {
+  if (ok && b.size >= size && !changed && !opt.always_rewrite && !npdf_document_is_repaired(s.doc)) {
     /* already as small as it gets */
     b.size = 0;
     ok = npdf_buffer_append(&b, data, size);

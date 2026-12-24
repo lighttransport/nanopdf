@@ -29,6 +29,7 @@
 #include "internal/npdf-pdfa.h"
 #include "internal/npdf-shrink.h"
 #include "internal/npdf-pages.h"
+#include "internal/npdf-redact.h"
 #include "internal/npdf-export.h"
 #include "npdf-rag.h"
 

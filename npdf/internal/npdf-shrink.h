@@ -27,6 +27,8 @@ typedef struct {
   int remove_encryption; /* the output opens without a password */
   int allow_signed; /* take signed files too: the signatures stay in the output, but are
                      * only good for the input */
+  int always_rewrite; /* never give the input back, which may have earlier revisions, for want
+                       * of a gain */
   /* Encrypt the output as this file is, which must be open: the same passwords open
    * both, with the same permissions. Has no effect if that is not encrypted. */
   npdf_document *_Nullable _Unchecked encrypt_like;
