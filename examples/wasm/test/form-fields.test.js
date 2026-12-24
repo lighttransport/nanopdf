@@ -237,3 +237,33 @@ test('a filled form that is not the loaded PDF can be made smaller', async () =>
   const out = Module.HEAPU8.slice(at, at + Module._nanopdf_export_get_size());
   assert.deepEqual(values((await open(out)).json), values((await open(source)).json));
 });
+
+// Fill one text field, with or without a font for what the form's font does not have.
+async function fillText(bytes, name, value, font = null) {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const text = (s) => Module.stringToNewUTF8(s);
+  assert.equal(withWasmBytes(Module, bytes, (p, n) => Module._nanopdf_form_load(p, n, 0)), 1);
+  assert.equal(Module._nanopdf_form_set_text(text(name), text(value)), 1);
+  const save = (p, n) => Module._nanopdf_form_save(p, n);
+  assert.equal(font ? withWasmBytes(Module, font, save) : save(0, 0), 1);
+  const at = Module._nanopdf_form_get_buffer();
+  return Module.HEAPU8.slice(at, at + Module._nanopdf_form_get_size());
+}
+
+test('filled text is stored with a picture that every program can show', async () => {
+  const source = fixture('forms/form.pdf');
+  const has = (bytes, s) => Buffer.from(bytes).toString('latin1').includes(s);
+  const latin = await fillText(source, 'name', 'Tokyo');
+  assert.ok(has(latin, '<546F6B796F> Tj') && !has(latin, 'NeedAppearances'));
+  // Without a font, other programs have to find one.
+  const lacking = await fillText(source, 'name', '東京');
+  assert.ok(has(lacking, '/NeedAppearances true') && !has(lacking, '/FontFile3'));
+  const font = new Uint8Array(fs.readFileSync(
+    new URL('../../../fonts/noto-sans-jp/NotoSansJP-Regular.otf', import.meta.url)));
+  const embedded = await fillText(source, 'name', '東京', font);
+  assert.ok(!has(embedded, 'NeedAppearances') && has(embedded, '/FontFile3'));
+  assert.ok(embedded.length < source.length + 20000); // only the two characters
+  assert.equal(values((await open(embedded)).json).name, '東京');
+  if (process.env.FILLED_TEXT) fs.writeFileSync(process.env.FILLED_TEXT, embedded);
+});

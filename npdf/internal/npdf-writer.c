@@ -72,6 +72,7 @@ struct npdf_writer {
   npdf_writer_font *_Nullable _Owned _Unchecked fonts;
   size_t font_count;
   size_t font_cap;
+  int form_font; /* 0 = none */
   char *_Nullable _Owned __null_terminated title;
   char *_Nullable _Owned __null_terminated author;
   int pdfa_part; /* 0 = no PDF/A */
@@ -464,6 +465,15 @@ double npdf_writer_font_text_width(npdf_writer *w, int font,
   }
   return width / f->metrics.units_per_em;
 }
+
+int npdf_writer_set_form_font(npdf_writer *w, int font) {
+  if (!w || font < 0 || (size_t)font > w->font_count) return 0;
+  if (font && !npdf_w_fonts(w)[font - 1].unicode) return 0;
+  w->form_font = font;
+  return 1;
+}
+
+int npdf_writer_form_font(const npdf_writer *w) { return w ? w->form_font : 0; }
 
 __unsafe void npdf_writer_set_title(npdf_writer *w, const char *title) {
   if (!w) return;

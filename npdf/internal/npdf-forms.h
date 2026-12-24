@@ -2,11 +2,12 @@
  * npdf-forms.h — AcroForm fields: read them, and fill them through an
  * incremental update (C11 port of the core of src/form-manipulation.cc).
  *
- * Filling sets the terminal field's /V and the form's /NeedAppearances true,
- * so viewers regenerate the widget appearances (npdf-render does, see
- * npdf-annot-appearance.h); it does not write /AP streams. Text (/Tx) and choice (/Ch) fields take a text value; button
- * (/Btn) fields take a state name ("Off" or an on-state) applied to /V and to
- * each widget's /AS.
+ * Filling sets the terminal field's /V. Text (/Tx) and choice (/Ch) fields take a
+ * text value, and each widget gets an /AP that shows it (see
+ * npdf-annot-appearance.h, and npdf_writer_set_form_font for text beyond
+ * Latin). Button (/Btn) fields take a state name ("Off" or an on-state) applied
+ * to /V and to each widget's /AS. Where that does not give a complete picture,
+ * the form's /NeedAppearances is set to true, so that viewers draw their own.
  */
 #ifndef NPDF_INTERNAL_FORMS_H_
 #define NPDF_INTERNAL_FORMS_H_

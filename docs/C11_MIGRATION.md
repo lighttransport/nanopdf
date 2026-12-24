@@ -293,8 +293,10 @@ and replaces arbitrary objects in an update (`npdf_writer_add_object` /
 (fully qualified name, inherited `/FT` and `/Ff`, `/V` as UTF-8) and
 `npdf_writer_set_field_value`, which sets `/V` (text as PDFDocEncoding ASCII or
 UTF-16BE with surrogates; buttons as a state name also applied to each widget's `/AS`
-when it has that appearance) and `/NeedAppearances true` on the AcroForm (its own
-object, or the catalog when the AcroForm is direct). No `/AP` streams are synthesized.
+when it has that appearance). Text and choice widgets get an `/AP` stream that shows the
+value, drawn by `npdf-annot-appearance`; characters the field's font lacks use Helvetica or
+the subset font given with `npdf_writer_set_form_font`. `/NeedAppearances true` is set only
+where a picture is incomplete: characters without a font, or buttons without pictures.
 `npdf_document_export_fdf` writes all values as FDF (not signatures, push buttons or
 NoExport fields) and `npdf_writer_import_fdf` fills a form from an FDF file, with
 nested or full field names, and counts what had no field to go to. Not ported: XFDF,

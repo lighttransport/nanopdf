@@ -31,7 +31,7 @@ typedef struct {
 } npdf_font;
 int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* __null_terminated name, npdf_font* font);
-void npdf_font_destroy(npdf_font* font);
+void npdf_font_destroy(npdf_font *_Empties font);
 /* Returns consumed source bytes; text is borrowed or placed in scratch. */
 size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s, size_t n,
                         uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[8],
