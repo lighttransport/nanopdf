@@ -4254,9 +4254,10 @@ int nanopdf_form_load(const uint8_t* data, size_t size, const char* password) {
   return 1;
 }
 
-// Write the PDF with the new values added to it, encrypted as it was.
+// Write the PDF with the new values added to it, encrypted as it was. `font` (may be null) is
+// a font file for characters that the fields' own fonts do not have; the used part is embedded.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_form_save() {
+int nanopdf_form_save(const uint8_t* font, size_t font_size) {
   g_form_output.clear();
   if (!g_form_fill) {
     g_last_error = "No form loaded";
@@ -4272,6 +4273,12 @@ int nanopdf_form_save() {
   if (!writer || !npdf_writer_load_existing_password(writer.get(), form.pdf.data(),
                                                      form.pdf.size(), form.password.c_str())) {
     g_last_error = "Form save failed: the PDF cannot be added to";
+    return 0;
+  }
+  if (font && font_size &&
+      !npdf_writer_set_form_font(writer.get(), npdf_writer_add_unicode_font(
+                                                   writer.get(), "FormFont", font, font_size))) {
+    g_last_error = "Form save failed: the font cannot be used";
     return 0;
   }
   // In one go as FDF, which is much faster than one by one.

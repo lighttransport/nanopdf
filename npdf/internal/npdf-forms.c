@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-annot-appearance.h"
 #include "npdf-imap.h"
 #include "npdf-object.h"
 #include "npdf-parser.h"
@@ -239,6 +240,12 @@ static int form_values_set(form_values *f, const char *__null_terminated _Noesca
                              npdf_value_array_length(&f->list) - 1, 0);
 }
 
+/* How filled fields look. */
+typedef struct {
+  npdf_value acroform;
+  int redraw; /* viewers have to draw some of them */
+} form_look;
+
 typedef struct {
   /* query: index (UINT32_MAX = count only) or name (NULL = by index) */
   uint32_t target;
@@ -252,6 +259,7 @@ typedef struct {
   npdf_buffer fdf;
   npdf_writer *_Nullable _Unchecked writer;
   const form_values *_Nullable _Unchecked entries;
+  form_look *_Nullable _Unchecked look;
   uint32_t filled;
 } form_walk;
 
@@ -261,7 +269,7 @@ static void form_export(npdf_document *doc, const npdf_value *node,
                         npdf_buffer *out);
 static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
                             const char *__null_terminated _Noescape type, uint32_t flags,
-                            const npdf_value *value);
+                            const npdf_value *value, form_look *look);
 
 /* Visit field dictionary `node` (object `num`, 0 when direct). */
 static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
@@ -319,9 +327,9 @@ static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
     return;
   }
   __unsafe {
-    if (w->entries && w->writer) {
+    if (w->entries && w->writer && w->look) {
       const npdf_value *value = form_values_get(w->entries, name);
-      if (value && num && form_fill_object(w->writer, doc, num, my_ft, my_ff, value))
+      if (value && num && form_fill_object(w->writer, doc, num, my_ft, my_ff, value, w->look))
         w->filled++;
       return;
     }
@@ -412,6 +420,7 @@ static void form_walk_init(form_walk *w, uint32_t target) {
   w->exporting = 0;
   w->writer = NULL;
   w->entries = NULL;
+  w->look = NULL;
   w->filled = 0;
 }
 
@@ -521,8 +530,9 @@ static int form_set_name(npdf_value *dict, const char *__null_terminated key,
 /* /AS for a widget: `state` if its /AP /N has that appearance, else /Off. Without any
  * appearances a check box is on in every state but Off; a radio button cannot tell. */
 static int form_widget_state(npdf_document *doc, npdf_value *widget,
-                             const char *__null_terminated _Noescape state, int radio) {
-  int has_state = !radio;
+                             const char *__null_terminated _Noescape state, int radio,
+                             form_look *look) {
+  int has_state = !radio, pictured = 0;
   const npdf_value *ap = npdf_value_dict_get_const(widget, "AP");
   npdf_value apv, nv;
   npdf_value_init(&apv);
@@ -531,7 +541,19 @@ static int form_widget_state(npdf_document *doc, npdf_value *widget,
     const npdf_value *n = npdf_value_dict_get_const(&apv, "N");
     if (n && npdf_resolve_copy(doc, n, &nv) && nv.kind == NPDF_VALUE_DICT)
       has_state = npdf_value_dict_get_const(&nv, state) != NULL;
+    const npdf_value *picture = nv.kind == NPDF_VALUE_DICT && has_state
+                                    ? npdf_value_dict_get_const(&nv, state)
+                                    : NULL;
+    if (picture && picture->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object stream;
+      npdf_document_load_object(doc, picture->ref.object_number, picture->ref.generation,
+                                &stream);
+      pictured = stream.success && stream.value.kind == NPDF_VALUE_STREAM &&
+                 npdf_value_stream_size(&stream.value) > 0;
+      npdf_resolved_object_destroy(&stream);
+    }
   }
+  if (has_state && !pictured && strcmp(state, "Off") != 0) look->redraw = 1;
   npdf_value_destroy(&nv);
   npdf_value_destroy(&apv);
   return form_set_name(widget, "AS", has_state ? state : "Off");
@@ -580,11 +602,91 @@ static int form_drop(npdf_value *dict, const char *__null_terminated key) {
   return ok;
 }
 
+__unsafe static uint32_t form_add_body(npdf_writer *wr, const npdf_buffer *b) {
+  if (b->failed || !b->data) return 0;
+  return npdf_writer_add_object(wr, NPDF_VIEW(const uint8_t *, b->data, b->size), b->size);
+}
+__unsafe static void form_free(npdf_buffer *b) { free(b->data); }
+__unsafe static void form_append(npdf_buffer *to, const npdf_buffer *from) {
+  if (from->failed) to->failed = 1;
+  if (from->data && from->size)
+    npdf_buffer_append(to, NPDF_VIEW(const uint8_t *, from->data, from->size), from->size);
+}
+
+/* Give a text or choice field's widget the picture of `value`, or of its own /V. It is
+ * drawn where the widget is on the page, which /BBox then maps onto itself. */
+static int form_draw(npdf_writer *wr, npdf_document *doc, npdf_value *widget,
+                     const npdf_value *_Nullable value, form_look *look) {
+  double r[4];
+  if (npdf_annot_numbers(doc, widget, "Rect", r, 4) != 4 || r[0] == r[2] || r[1] == r[3])
+    return 1; /* it cannot be seen */
+  npdf_value shown, v, resources, ap, ref;
+  npdf_value_init(&shown);
+  npdf_value_init(&v);
+  npdf_value_init(&ap);
+  npdf_value_init(&ref);
+  npdf_buffer content = {0}, body = {0};
+  size_t missing = 0;
+  int ok = npdf_value_copy(&shown, widget) &&
+           (!value || (npdf_value_copy(&v, value) && npdf_value_dict_set(&shown, "V", &v)));
+  int drawn = npdf_annot_field_appearance(doc, wr, &shown, &look->acroform, &content,
+                                          &resources, &missing);
+  if (!drawn || missing) look->redraw = 1;
+  if (ok && drawn) {
+    char part[256];
+    snprintf(part, sizeof(part), "<</Type /XObject /Subtype /Form /BBox [%.3f %.3f %.3f %.3f] ",
+             r[0], r[1], r[2], r[3]);
+    npdf_buffer_puts(&body, part);
+    npdf_buffer_puts(&body, "/Resources ");
+    ok = npdf_value_serialize(&resources, &body);
+    snprintf(part, sizeof(part), " /Length %zu>>\nstream\n", content.size);
+    npdf_buffer_puts(&body, part);
+    form_append(&body, &content);
+    npdf_buffer_puts(&body, "\nendstream");
+    uint32_t number = ok ? form_add_body(wr, &body) : 0;
+    npdf_value_set_reference(&ref, number, 0);
+    npdf_value_set_dict(&ap);
+    ok = number && npdf_value_dict_set(&ap, "N", &ref) && npdf_value_dict_set(widget, "AP", &ap);
+  }
+  form_free(&content);
+  form_free(&body);
+  npdf_value_destroy(&resources);
+  npdf_value_destroy(&ref);
+  npdf_value_destroy(&ap);
+  npdf_value_destroy(&v);
+  npdf_value_destroy(&shown);
+  return ok;
+}
+
+/* Draw the widgets that are separate from their field, for its new value. */
+static int form_draw_kids(npdf_writer *wr, npdf_document *doc, const npdf_value *field,
+                          form_look *look) {
+  const npdf_value *entry = npdf_value_dict_get_const(field, "Kids");
+  npdf_value kids;
+  npdf_value_init(&kids);
+  int ok = 1;
+  if (entry && npdf_resolve_copy(doc, entry, &kids) && kids.kind == NPDF_VALUE_ARRAY) {
+    size_t n = npdf_value_array_length(&kids);
+    for (size_t i = 0; i < n && ok; i++) {
+      const npdf_value *kid = npdf_value_array_get_const(&kids, i);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+      npdf_resolved_object ko;
+      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ko);
+      if (ko.success && ko.value.kind == NPDF_VALUE_DICT)
+        ok = form_draw(wr, doc, &ko.value, npdf_value_dict_get_const(field, "V"), look) &&
+             npdf_writer_replace_value(wr, kid->ref.object_number, &ko.value);
+      npdf_resolved_object_destroy(&ko);
+    }
+  }
+  npdf_value_destroy(&kids);
+  return ok;
+}
+
 /* Set the value of terminal field `num`: text as a string, a choice as a string
  * or an array of them, a button as the name of a state. */
 static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
                             const char *__null_terminated _Noescape type, uint32_t flags,
-                            const npdf_value *value) {
+                            const npdf_value *value, form_look *look) {
   int is_btn = strcmp(type, "Btn") == 0;
   if (strcmp(type, "Sig") == 0 || (is_btn && flags & FORM_PUSH_BUTTON)) return 0;
   npdf_resolved_object ro;
@@ -598,7 +700,7 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
     int radio = (flags & FORM_RADIO) != 0;
     if (ok && (npdf_value_dict_get_const(&ro.value, "AP") ||
                npdf_value_dict_get_const(&ro.value, "AS")))
-      ok = form_widget_state(doc, &ro.value, state, radio);
+      ok = form_widget_state(doc, &ro.value, state, radio, look);
     const npdf_value *kids = npdf_value_dict_get_const(&ro.value, "Kids");
     if (ok && kids && kids->kind == NPDF_VALUE_ARRAY) {
       size_t n = npdf_value_array_length(kids);
@@ -608,7 +710,7 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
         npdf_resolved_object ko;
         npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ko);
         if (ko.success && ko.value.kind == NPDF_VALUE_DICT) {
-          ok = form_widget_state(doc, &ko.value, state, radio);
+          ok = form_widget_state(doc, &ko.value, state, radio, look);
           if (ok) ok = npdf_writer_replace_value(wr, kid->ref.object_number, &ko.value);
         }
         npdf_resolved_object_destroy(&ko);
@@ -629,6 +731,8 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
     npdf_value_destroy(&v);
     /* The rich text and the selected indices describe the old value. */
     if (ok) ok = form_drop(&ro.value, "RV") && form_drop(&ro.value, "I");
+    if (ok) ok = form_draw(wr, doc, &ro.value, NULL, look) &&
+                 form_draw_kids(wr, doc, &ro.value, look);
   }
   if (ok) ok = npdf_writer_replace_value(wr, num, &ro.value);
   npdf_resolved_object_destroy(&ro);
@@ -636,7 +740,7 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
 }
 
 static int form_fill(npdf_writer *wr, npdf_document *doc, const char *__null_terminated name,
-                     const char *__null_terminated value) {
+                     const char *__null_terminated value, form_look *look) {
   form_walk w = {0};
   form_walk_init(&w, UINT32_MAX - 1);
   w.want_name = name;
@@ -649,9 +753,9 @@ static int form_fill(npdf_writer *wr, npdf_document *doc, const char *__null_ter
   const npdf_value *v = npdf_value_dict_get_const(&holder, "V");
   char type[8];
   __unsafe { snprintf(type, sizeof(type), "%s", w.info.type); }
-  ok = ok && v && form_fill_object(wr, doc, w.info.object_number, type, w.info.flags, v);
+  ok = ok && v && form_fill_object(wr, doc, w.info.object_number, type, w.info.flags, v, look);
   npdf_value_destroy(&holder);
-  return ok && form_need_appearances(wr, doc);
+  return ok;
 }
 
 /* Run an edit on the current state (loaded bytes + pending update), so a second
@@ -671,17 +775,22 @@ static int form_edit(npdf_writer *w, const char *_Nullable __null_terminated _No
   int ok = npdf_writer_open_revision(w, npdf_bytes_view(bytes, size), size, &opened);
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   if (doc) {
+    form_look look = {0};
+    npdf_annot_acroform(doc, &look.acroform);
     if (ok && entries) {
       form_walk walk = {0};
       form_walk_init(&walk, UINT32_MAX);
       walk.writer = w;
       walk.entries = entries;
+      walk.look = &look;
       form_run(doc, &walk);
       *filled = walk.filled;
-      ok = walk.filled > 0 && form_need_appearances(w, doc);
+      ok = walk.filled > 0;
     } else if (ok) {
-      ok = name && value && form_fill(w, doc, name, value);
+      ok = name && value && form_fill(w, doc, name, value, &look);
     }
+    if (ok && look.redraw) ok = form_need_appearances(w, doc);
+    npdf_value_destroy(&look.acroform);
     npdf_document_close(doc);
   } else {
     ok = 0;

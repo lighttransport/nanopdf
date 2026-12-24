@@ -293,7 +293,7 @@ static void builtin_type1_encoding(npdf_document* doc,
   npdf_decoded_stream_destroy(&d);
   npdf_value_destroy(&program);
 }
-__unsafe void npdf_font_destroy(npdf_font* f) {
+__unsafe void npdf_font_destroy(npdf_font *_Empties f) {
   {
     npdf_unicode_entry *_Nullable __bidi_indexable mp = npdf_font_map(f);
     if (mp)

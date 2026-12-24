@@ -38,6 +38,9 @@ const withCertificate = (Module, p12, strings, callback) =>
     }
   }, { label: 'certificate file' });
 
+/** Whether text has characters that the standard PDF fonts do not show. */
+export const textNeedsFont = (text) => /[^\x20-\x7e\xa0-\xff]/.test(text || '');
+
 /**
  * Whether the visible signature needs a font: without one it can only show Latin-1 characters.
  * Throws if the certificate file cannot be used.
@@ -47,7 +50,7 @@ export function signatureNeedsFont(Module, { p12, password, reason, location }) 
     Module._nanopdf_sign_signer_name(ptr, size, pass));
   if (!name) throw new Error(lastError(Module));
   return [readWasmString(Module, name), reason, location]
-    .some((text) => /[^\x20-\x7e\xa0-\xff]/.test(text || ''));
+    .some(textNeedsFont);
 }
 
 /**

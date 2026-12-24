@@ -19,6 +19,7 @@
 #include "npdf-document.h"
 #include "npdf-safec.h"
 #include "npdf-text-util.h"
+#include "npdf-writer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +51,14 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
                           const npdf_value *acroform,
                           npdf_measure_code_fn *measure, void *renderer,
                           npdf_buffer *content, npdf_value *resources);
+
+/* The same for a form field's widget, to be stored as its /AP by `w`, in which `doc` is
+ * open. Characters that the field's font does not have are shown in Helvetica or in the
+ * writer's form font, see npdf_writer_set_form_font. `missing` receives how many neither
+ * has; without a form font they get a Japanese font that is not embedded. */
+int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                                const npdf_value *acroform, npdf_buffer *content,
+                                npdf_value *resources, size_t *missing);
 
 #ifdef __cplusplus
 }

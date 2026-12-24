@@ -42,7 +42,7 @@ import {
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
 import { boxToRect, createBoxPlacer, pagePreview } from './signature-box.js';
-import { addSignatureTimestamp, signPdf, signatureNeedsFont } from './signing.js';
+import { addSignatureTimestamp, signPdf, signatureNeedsFont, textNeedsFont } from './signing.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
@@ -888,13 +888,18 @@ function renderSignaturesTab() {
   });
 }
 
-function openLongTerm() {
+async function openLongTerm() {
   const signed = hasSignatures();
   try {
+    if (!confirmLeftOutMarks('this copy')) return;
     if (signed && formChanged() && !window.confirm('What you entered in the form will not be ' +
         'in this copy, because the signatures are for the form as it was. Go on without it?')) return;
     // What is saved comes from the locked file; it has been passed on if there are signatures.
-    if (!signed) passOnOriginal(filledOriginal());
+    if (!signed) {
+      const documentVersion = renderDocumentVersion;
+      if (!await prepareFormFont() || !isCurrentDocumentVersion(documentVersion)) return;
+      passOnOriginal(filledOriginal());
+    }
     openLongTermDialog({
       Module,
       name: `${fileName.replace(/\.pdf$/i, '')}_${signed ? 'long_term' : 'timestamped'}.pdf`,
@@ -1567,6 +1572,7 @@ async function printDocument() {
   let filledId = -1;
   try {
     filledId = openFilledDocument();
+    const images = await preloadStampImages();
     for (const p of pageList) {
       const pw = Module._nanopdf_get_page_width(p) || 612;
       // ~150 DPI for crisp print output, bounded so huge pages stay reasonable.
@@ -1577,6 +1583,8 @@ async function printDocument() {
         continue;
       }
       if (lacking) lackingPages.push(p);
+      flattenAnnotationsToCanvas(tmp.getContext('2d'), p, tmp.width / pw,
+        Module._nanopdf_get_page_height(p) || 792, images);
       const img = document.createElement('img');
       img.src = tmp.toDataURL('image/png');
       img.className = 'print-page';
@@ -1859,7 +1867,6 @@ function clearSignSensitiveFields() {
   if (pass) pass.value = '';
 }
 
-let signatureFont = null;
 async function doSign() {
   const button = document.getElementById('sign-go');
   if (button.disabled) return;
@@ -1890,13 +1897,16 @@ async function signAndDownload() {
   const baseName = fileName.replace(/\.pdf$/i, '');
 
   try {
+    if (!confirmLeftOutMarks('the signed PDF')) { setSignStatus('Signing canceled.', '#c80'); return; }
     const service = wantTsa ? webAddress(tsaUrl) : '';
     const p12 = signP12Bytes, documentVersion = renderDocumentVersion;
+    if (!await prepareFormFont()) { setSignStatus('Signing canceled.', '#c80'); return; }
+    if (signP12Bytes !== p12 || !isCurrentDocumentVersion(documentVersion)) return;
     let font = null;
     if (visible && signatureNeedsFont(Module, { p12, password: pass, reason, location })) {
       setSignStatus('Loading a font for the visible signature…');
       try {
-        font = signatureFont ??= await fetchJapaneseFont(FONTS_BASE);
+        font = await loadJapaneseFont();
       } catch (err) {
         console.warn('No font for the visible signature:', err);
         if (!window.confirm('The font for the visible signature could not be loaded, so it will ' +
@@ -2104,9 +2114,9 @@ function renderOrganizeGrid() {
   });
   const info = document.getElementById('organize-info');
   if (info) {
-    const drawn = organizeModel.filter(isDrawnPage).length;
+    const drawn = organizeModel.filter((e) => pageRoute(e) !== 'copied').length;
     info.textContent = `${organizeModel.length} page(s)` +
-      (drawn ? ` — ${drawn} saved as pictures, because they are rotated or have form fields`
+      (drawn ? ` — ${drawn} saved as pictures, because they are rotated or have form fields or marks`
         : ' — vector preserved');
   }
   const saveBtn = document.getElementById('organize-save');
@@ -2137,19 +2147,41 @@ async function exportOrganizedViaWork(model) {
   }
 }
 
-const isDrawnPage = (e) => e.rot % 360 !== 0 || formPages.has(e.src);
+const hasMarks = (page) => (annotations[page] || []).some((a) => a.type !== 'link');
+// How a page gets into another PDF: 'marked' and 'drawn' pages become pictures.
+const pageRoute = (e) => hasMarks(e.src) ? 'marked'
+  : e.rot % 360 !== 0 || formPages.has(e.src) ? 'drawn' : 'copied';
 
 // A PDF with these pages, { src, rot }, in this order. Pages are copied; those that are turned
-// or show form fields, which copies do not have, become pictures.
+// or show form fields, which copies do not have, become pictures. So do those with marks, as
+// what is under a redaction box must not be in the file.
 async function organizedPdf(model) {
   const parts = [];
-  for (let from = 0, to; from < model.length; from = to) {
-    const drawn = isDrawnPage(model[from]);
-    for (to = from + 1; to < model.length && isDrawnPage(model[to]) === drawn;) to++;
-    const run = model.slice(from, to);
-    const part = drawn ? await exportOrganizedViaWork(run) : extractVectorRun(run.map((e) => e.src));
-    if (!part) throw new Error(wasmLastError() || 'Could not copy pages');
-    parts.push(part);
+  let filledId = -1;
+  try {
+    const marked = model.some((e) => hasMarks(e.src));
+    if (marked) filledId = openFilledDocument();
+    const images = marked ? await preloadStampImages() : null;
+    for (let from = 0, to; from < model.length; from = to) {
+      const route = pageRoute(model[from]);
+      to = from + 1;
+      while (route !== 'marked' && to < model.length && pageRoute(model[to]) === route) to++;
+      const run = model.slice(from, to);
+      let part;
+      if (route === 'marked') {
+        const { result, lacking } = await drawWithFonts(
+          () => flattenOnePageToImagePdf(run[0].src, images, filledId, run[0].rot));
+        if (lacking && !confirmLostText()) throw new Error('not saved, a font is missing');
+        part = result;
+      } else {
+        part = route === 'drawn' ? await exportOrganizedViaWork(run)
+          : extractVectorRun(run.map((e) => e.src));
+      }
+      if (!part) throw new Error(wasmLastError() || 'Could not copy pages');
+      parts.push(part);
+    }
+  } finally {
+    if (filledId >= 0) Module._nanopdf_doc_close(filledId);
   }
   return mergePdfs(parts);
 }
@@ -4501,6 +4533,26 @@ function formChanged() {
   return Object.values(formFieldsByPage).some((fields) => fields.some(formFieldChanged));
 }
 
+let japaneseFont = null;
+async function loadJapaneseFont() {
+  return japaneseFont ??= await fetchJapaneseFont(FONTS_BASE);
+}
+
+// Before the filled form is saved: get the font for what was typed, so that every program can
+// show it. Returns whether to go on.
+async function prepareFormFont() {
+  if (japaneseFont || !Object.values(formFieldsByPage).flat().some((f) =>
+    !isButtonField(f) && formFieldChanged(f) && textNeedsFont(f.value))) return true;
+  try {
+    await loadJapaneseFont();
+    return true;
+  } catch (err) {
+    console.warn('No font for the form:', err);
+    return window.confirm('The font for some of the text in the form could not be loaded, so ' +
+      'other programs may not show that text. Its value is saved in any case. Go on?');
+  }
+}
+
 // `source`, which is the document, with the changed values stored in its form.
 function fillForm(source, password = '') {
   const alloced = [];
@@ -4535,7 +4587,9 @@ function fillForm(source, password = '') {
       if (!set) missing.push(f.name);
     }
     if (missing.length) throw new Error(`Cannot fill: ${missing.join(', ')}`);
-    if (Module._nanopdf_form_save() !== 1) {
+    const save = (ptr, size) => Module._nanopdf_form_save(ptr, size);
+    if ((japaneseFont ? withWasmBytes(Module, japaneseFont, save, { label: 'font' })
+      : save(0, 0)) !== 1) {
       throw new Error(wasmLastError() || 'Form save failed');
     }
     const bytes = copyWasmBuffer(Module._nanopdf_form_get_buffer, Module._nanopdf_form_get_size);
@@ -4559,6 +4613,8 @@ async function saveEditableForm() {
   showLoading('Saving filled form...');
   await new Promise((r) => setTimeout(r, 30));
   try {
+    if (!confirmLeftOutMarks('the filled form')) return;
+    if (!await prepareFormFont()) return;
     // Adding to the locked file keeps its password.
     const { bytes, count } = lockedPdfBytes && protectExport.checked
       ? fillForm(lockedPdfBytes, lockedPassword)
@@ -4805,7 +4861,14 @@ function extractText() {
   renderTextPanel();
 }
 
+// Text is taken from the PDF, also what is under a redaction box.
+function confirmRedactedText() {
+  return !(annotations[currentPage] || []).some((a) => a.type === 'redact') ||
+    window.confirm('This text includes what is under your redaction boxes. Go on?');
+}
+
 function downloadTextPanel() {
+  if (!confirmRedactedText()) return;
   const ext = { text: 'txt', md: 'md', tables: 'csv' }[textPanelFormat] || 'txt';
   const mime = { text: 'text/plain', md: 'text/markdown', tables: 'text/csv' }[textPanelFormat] || 'text/plain';
   const baseName = fileName.replace(/\.pdf$/i, '');
@@ -6128,7 +6191,7 @@ function formFieldBaked(f) {
 
 function pageHasBakeableContent(pageIndex) {
   // Links are viewer-only; they don't get baked into a flattened export.
-  if (annotations[pageIndex] && annotations[pageIndex].some((a) => a.type !== 'link')) return true;
+  if (hasMarks(pageIndex)) return true;
   // Pages that are copied lose their form fields.
   return formPages.has(pageIndex);
 }
@@ -6339,7 +6402,7 @@ async function createComposedPdf() {
     for (const [index, item] of composeItems.entries()) {
       if (!item.current) continue;
       const pages = selections[index] || Array.from({ length: totalPages }, (_, i) => i);
-      if (!pages.some((p) => formPages.has(p))) continue;
+      if (!pages.some(pageHasBakeableContent)) continue;
       own.set(index, await organizedPdf(pages.map((src) => ({ src, rot: 0 }))));
     }
     Module._nanopdf_merge_start();
@@ -6402,6 +6465,10 @@ async function extractSelectedPages() {
     return;
   }
   const pages = [...selectedPages].sort((a, b) => a - b);
+  if (pages.some(pageHasBakeableContent)) { // the button is off for them, but may lag behind
+    setStatus('Extract would lose marks or form fields: use Export', true);
+    return;
+  }
   showLoading(`Extracting ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
@@ -6458,6 +6525,8 @@ async function saveEditableAnnotations() {
   showLoading('Saving editable annotations...');
   await new Promise((r) => setTimeout(r, 30));
   try {
+    if (docHasRedaction()) confirmLeftOutMarks('this copy');
+    if (!await prepareFormFont()) return;
     const ok = withWasmBytes(Module, filledPdfBytes(),
       (ptr, size) => Module._nanopdf_edit_load(ptr, size),
       { label: 'editable PDF source' });
@@ -6599,7 +6668,7 @@ function flattenAnnotationsToCanvas(ctx, pageIdx, sc, phPts, imgCache) {
 
 // Render one page (with its annotations + redaction burned in) to a 1-page
 // image PDF (Uint8Array), or null on failure.
-function flattenOnePageToImagePdf(pageIdx, imgCache, filledId) {
+function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
   const pw = Module._nanopdf_get_page_width(pageIdx);
   const ph = Module._nanopdf_get_page_height(pageIdx);
   const scale = 150 / 72;
@@ -6614,7 +6683,19 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId) {
   const ctx = cvs.getContext('2d');
   ctx.putImageData(result.imageData, 0, 0);
   flattenAnnotationsToCanvas(ctx, pageIdx, rw / pw, ph, imgCache);  // burns redaction
-  return buildPdf([{ jpegBytes: canvasToJpegBytes(cvs), imgWidth: rw, imgHeight: rh, pageWidth: pw, pageHeight: ph }]);
+  const quarters = (((turn / 90) % 4) + 4) % 4; // clockwise
+  if (!quarters) {
+    return buildPdf([{ jpegBytes: canvasToJpegBytes(cvs), imgWidth: rw, imgHeight: rh, pageWidth: pw, pageHeight: ph }]);
+  }
+  const across = quarters % 2 === 1;
+  const turned = document.createElement('canvas');
+  turned.width = across ? rh : rw; turned.height = across ? rw : rh;
+  const to = turned.getContext('2d');
+  to.translate(turned.width / 2, turned.height / 2);
+  to.rotate(quarters * Math.PI / 2);
+  to.drawImage(cvs, -rw / 2, -rh / 2);
+  return buildPdf([{ jpegBytes: canvasToJpegBytes(turned), imgWidth: turned.width, imgHeight: turned.height,
+    pageWidth: across ? ph : pw, pageHeight: across ? pw : ph }]);
 }
 
 // Extract original pages as a vector PDF (Uint8Array), preserving requested order.
@@ -6714,6 +6795,18 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     hideLoading();
     renderCurrentPage();
   }
+}
+
+// Before a save that adds to the document as it is. Returns whether to go on; redaction boxes
+// would only hide the text, or not even that, so they have to be applied first.
+function confirmLeftOutMarks(what) {
+  if (docHasRedaction()) {
+    throw new Error(`The text under your redaction boxes would still be in ${what}. ` +
+      'Click "Save" to remove it, and go on with the saved file');
+  }
+  return !Object.values(annotations).flat().some((a) => a.type !== 'link') ||
+    window.confirm(`The marks you added will not be in ${what}. To include them, cancel, click ` +
+      '"Save", and go on with the saved file. Go on without them?');
 }
 
 function docHasRedaction() {
@@ -7218,8 +7311,10 @@ if (dietBtn) {
       }
       showLoading('Reducing PDF size...');
       await new Promise(r => setTimeout(r, 30));
-      // As pictures, pages would lose their form fields: draw those first.
-      const source = mode === 1 && formPages.size
+      // Marks have to be drawn, and as pictures, pages would lose their form fields.
+      const pages = Array.from({ length: totalPages }, (_, i) => i);
+      if (!await prepareFormFont()) return;
+      const source = pages.some(hasMarks) || (mode === 1 && formPages.size)
         ? await organizedPdf(Array.from({ length: totalPages }, (_, src) => ({ src, rot: 0 })))
         : filledPdfBytes();
       const ok = withWasmBytes(Module, source,
@@ -7262,6 +7357,7 @@ document.getElementById('text-fmt-md').addEventListener('click', () => { textPan
 document.getElementById('text-fmt-tables').addEventListener('click', () => { textPanelFormat = 'tables'; renderTextPanel(); });
 document.getElementById('text-download').addEventListener('click', downloadTextPanel);
 document.getElementById('text-copy').addEventListener('click', async () => {
+  if (!confirmRedactedText()) return;
   try {
     await navigator.clipboard.writeText(textContent.textContent);
     const b = document.getElementById('text-copy');

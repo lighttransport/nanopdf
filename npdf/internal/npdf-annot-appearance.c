@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-font.h"
 #include "npdf-object.h"
 
 #define MAX_PARENTS 32
@@ -267,8 +268,22 @@ static void emit_dash(npdf_document *doc, const npdf_value *annot, border bd,
 
 /* ---- text ---- */
 
+/* For appearances that are written to a file. */
+typedef struct {
+  npdf_writer *_Unchecked writer;
+  int font; /* of the writer, for /J; 0 = none */
+  npdf_document *_Unchecked doc;
+  int loaded;
+  uint32_t encoding[256];                /* of the field's font, /F */
+  double widths[256], plain_widths[256]; /* of /F and /H, in ems */
+  int uses_plain, uses_cjk;
+  size_t missing;
+} stored_fonts;
+
 typedef struct {
   double advance[256]; /* ems; negative = not measured yet */
+  uint8_t plain[256];  /* to be shown in Helvetica, /H: the field's font lacks it */
+  stored_fonts *_Nullable _Unchecked stored;
 } code_widths;
 
 /* The character's code in WinAnsiEncoding, 0 if it has none. */
@@ -305,12 +320,42 @@ __unsafe static const npdf_value *_Nullable entry_named(
       dict, __unsafe_forge_null_terminated(const char *, name));
 }
 
-static double advance_of(const code_widths *w, uint32_t cp) {
-  uint8_t code = win_ansi(cp);
-  return code ? fmax(0, w->advance[code]) : 1; /* CJK font: full width */
+static stored_fonts *_Nullable stored_of(code_widths *w) {
+  __unsafe { return w->stored; }
+}
+static npdf_writer *writer_of(stored_fonts *f) {
+  __unsafe { return f->writer; }
+}
+static npdf_document *document_of(stored_fonts *f) {
+  __unsafe { return f->doc; }
 }
 
-static double width_of(const code_widths *w, const uint32_t *__counted_by(n) s, size_t n) {
+/* Characters as UTF-8. Caller frees. */
+static char *_Nullable _Owned __null_terminated utf8_of(const uint32_t *__counted_by(n) s,
+                                                        size_t n) {
+  npdf_buffer b = {0};
+  for (size_t i = 0; i < n; ++i) {
+    char bytes[4];
+    size_t len = npdf_utf8_encode(s[i], bytes);
+    npdf_buffer_append(&b, bytes, len);
+  }
+  return npdf_buffer_take(&b);
+}
+
+static double advance_of(code_widths *w, uint32_t cp) {
+  uint8_t code = win_ansi(cp);
+  if (code) return fmax(0, w->advance[code]);
+  stored_fonts *_Nullable stored = stored_of(w);
+  if (!stored || !stored->font) return 1; /* CJK font: full width */
+  double ems = 1;
+  const uint32_t one[1] = {cp};
+  char *_Owned _Nullable __null_terminated text = utf8_of(one, 1);
+  if (text) ems = npdf_writer_font_text_width(writer_of(stored), stored->font, text);
+  free(text);
+  return isfinite(ems) && ems >= 0 && ems < 10 ? ems : 1;
+}
+
+static double width_of(code_widths *w, const uint32_t *__counted_by(n) s, size_t n) {
   double sum = 0;
   for (size_t i = 0; i < n; ++i) sum += advance_of(w, s[i]);
   return sum;
@@ -318,17 +363,44 @@ static double width_of(const code_widths *w, const uint32_t *__counted_by(n) s, 
 
 /* Show text at the current position, switching to the CJK font where the
  * field's font has no code. */
-static void show(npdf_buffer *b, const uint32_t *__counted_by(n) s, size_t n,
-                 double size) {
+static char font_of(const code_widths *w, uint32_t cp) {
+  uint8_t code = win_ansi(cp);
+  return !code ? 'J' : w->plain[code] ? 'H' : 'F';
+}
+
+static void show(npdf_buffer *b, code_widths *w, const uint32_t *__counted_by(n) s,
+                 size_t n, double size) {
+  stored_fonts *_Nullable stored = stored_of(w);
   for (size_t i = 0; i < n;) {
-    int latin = win_ansi(s[i]) != 0;
-    npdf_buffer_puts(b, latin ? "/F " : "/J ");
-    EMIT(b, "%.3f Tf <", num(size));
-    for (; i < n && (win_ansi(s[i]) != 0) == latin; ++i) {
-      if (latin)
-        EMIT(b, "%02X", (unsigned)win_ansi(s[i]));
+    char font = font_of(w, s[i]);
+    size_t start = i;
+    while (i < n && font_of(w, s[i]) == font) ++i;
+    npdf_buffer_puts(b, font == 'F' ? "/F " : font == 'H' ? "/H " : "/J ");
+    EMIT(b, "%.3f Tf ", num(size));
+    if (stored && font == 'H') stored->uses_plain = 1;
+    if (stored && font == 'J') {
+      stored->uses_cjk = 1;
+      if (stored->font) {
+        size_t missing = 0;
+        char *_Owned _Nullable __null_terminated text = utf8_of(s + start, i - start);
+        char *_Owned _Nullable __null_terminated shown = NULL;
+        if (text)
+          shown = npdf_writer_font_text(writer_of(stored), stored->font, text, &missing);
+        npdf_buffer_puts(b, shown ? shown : "<>");
+        npdf_buffer_puts(b, " Tj\n");
+        stored->missing += shown ? missing : i - start;
+        free(shown);
+        free(text);
+        continue;
+      }
+      stored->missing += i - start;
+    }
+    npdf_buffer_puts(b, "<");
+    for (size_t k = start; k < i; ++k) {
+      if (font != 'J')
+        EMIT(b, "%02X", (unsigned)win_ansi(s[k]));
       else
-        EMIT(b, "%04X", s[i] < 0x10000 ? (unsigned)s[i] : 0x3013u);
+        EMIT(b, "%04X", s[k] < 0x10000 ? (unsigned)s[k] : 0x3013u);
     }
     npdf_buffer_puts(b, "> Tj\n");
   }
@@ -375,14 +447,39 @@ static void read_text(const npdf_value *v, code_points *out) {
   free(utf8);
 }
 
+static void load_stored(const npdf_value *resources, stored_fonts *out) {
+  npdf_font font = {0};
+  npdf_font_load(document_of(out), resources, "F", &font);
+  for (uint32_t i = 0; i < 256; ++i) {
+    out->encoding[i] = font.encoding[i];
+    out->widths[i] = npdf_font_width(&font, i) / 1000;
+  }
+  npdf_font_destroy(&font);
+  npdf_font_load(document_of(out), resources, "H", &font);
+  for (uint32_t i = 0; i < 256; ++i) out->plain_widths[i] = npdf_font_width(&font, i) / 1000;
+  npdf_font_destroy(&font);
+  out->loaded = 1;
+}
+
 static void measure_text(const code_points *text, npdf_measure_code_fn *measure,
                          void *renderer, const npdf_value *resources,
                          code_widths *w) {
   const uint32_t *_Nullable __bidi_indexable s = text->at;
+  stored_fonts *_Nullable stored = stored_of(w);
+  if (stored && !stored->loaded) load_stored(resources, stored);
   for (size_t i = 0; s && i < text->count; ++i) {
     uint8_t code = win_ansi(s[i]);
     if (!code || w->advance[code] >= 0) continue;
-    double ems = measure(renderer, resources, "F", code);
+    double ems = 0;
+    if (stored) {
+      /* An embedded font may have only the characters that the form came with. */
+      uint32_t want = s[i] == '\t' ? ' ' : s[i];
+      ems = stored->widths[code];
+      w->plain[code] = stored->encoding[code] != want || !(ems > 0);
+      if (w->plain[code]) ems = stored->plain_widths[code];
+    } else {
+      ems = measure(renderer, resources, "F", code);
+    }
     w->advance[code] = isfinite(ems) && ems > 0 && ems < 10 ? ems : 0;
   }
 }
@@ -480,11 +577,19 @@ static int form_font(npdf_document *doc, const npdf_value *acroform,
   return ok;
 }
 
-/* /F is the field's font or Helvetica, /J a Japanese font for the rest. */
+static int set_helvetica(npdf_value *font) {
+  npdf_value_set_dict(font);
+  return dict_set_name(font, "Type", "Font") && dict_set_name(font, "Subtype", "Type1") &&
+         dict_set_name(font, "BaseFont", "Helvetica") &&
+         dict_set_name(font, "Encoding", "WinAnsiEncoding");
+}
+
+/* /F is the field's font or Helvetica, /H Helvetica, /J a Japanese font for the rest. */
 static int add_fonts(npdf_document *doc, const npdf_value *acroform,
                      const text_style *style, npdf_value *resources) {
-  npdf_value fonts, f, j, descendant, list, info;
+  npdf_value fonts, f, h, j, descendant, list, info;
   npdf_value_init(&fonts);
+  npdf_value_init(&h);
   npdf_value_init(&f);
   npdf_value_init(&j);
   npdf_value_init(&descendant);
@@ -499,11 +604,7 @@ static int add_fonts(npdf_document *doc, const npdf_value *acroform,
   if (!found) {
     npdf_value_destroy(&f);
     npdf_value_init(&f);
-    npdf_value_set_dict(&f);
-    ok = dict_set_name(&f, "Type", "Font") &&
-         dict_set_name(&f, "Subtype", "Type1") &&
-         dict_set_name(&f, "BaseFont", "Helvetica") &&
-         dict_set_name(&f, "Encoding", "WinAnsiEncoding");
+    ok = set_helvetica(&f);
   }
   npdf_value_set_dict(&info);
   npdf_value_set_dict(&descendant);
@@ -520,11 +621,13 @@ static int add_fonts(npdf_document *doc, const npdf_value *acroform,
        dict_set_name(&j, "BaseFont", "HeiseiKakuGo-W5") &&
        dict_set_name(&j, "Encoding", "UniJIS-UCS2-H") &&
        npdf_value_dict_set(&j, "DescendantFonts", &list) &&
-       npdf_value_dict_set(&fonts, "F", &f) &&
+       set_helvetica(&h) && npdf_value_dict_set(&fonts, "F", &f) &&
+       npdf_value_dict_set(&fonts, "H", &h) &&
        npdf_value_dict_set(&fonts, "J", &j) &&
        npdf_value_dict_set(resources, "Font", &fonts);
   npdf_value_destroy(&fonts);
   npdf_value_destroy(&f);
+  npdf_value_destroy(&h);
   npdf_value_destroy(&j);
   npdf_value_destroy(&descendant);
   npdf_value_destroy(&list);
@@ -534,7 +637,7 @@ static int add_fonts(npdf_document *doc, const npdf_value *acroform,
 
 /* Lay the text out in lines from the top of `r`; returns the line count. With
  * `draw`, lines that start below the box are left out. */
-static size_t lay_out(npdf_buffer *b, const code_widths *cw, const uint32_t *__counted_by(n) s, size_t n,
+static size_t lay_out(npdf_buffer *b, code_widths *cw, const uint32_t *__counted_by(n) s, size_t n,
                       box r, double size, int align, int draw) {
   double room = (r.x1 - r.x0) / size, leading = size * 1.15;
   double y = r.y1 - size * 0.9;
@@ -562,13 +665,13 @@ static size_t lay_out(npdf_buffer *b, const code_widths *cw, const uint32_t *__c
     if (align == 1) x += left / 2;
     if (align == 2) x += left;
     EMIT(b, "1 0 0 1 %.3f %.3f Tm\n", num(x), num(y));
-    show(b, s + start, end - start, size);
+    show(b, cw, s + start, end - start, size);
   }
   return lines;
 }
 
 /* Text in a box: auto-sized if the style has no size. */
-static void emit_text(npdf_buffer *b, const code_widths *cw, const code_points *text, box r,
+static void emit_text(npdf_buffer *b, code_widths *cw, const code_points *text, box r,
                       const text_style *style, int align, int multiline,
                       int comb) {
   size_t n = text->count;
@@ -601,14 +704,14 @@ static void emit_text(npdf_buffer *b, const code_widths *cw, const code_points *
       for (size_t i = 0; i < n && i < (size_t)comb; ++i) {
         double at = r.x0 + cell * ((double)i + 0.5) - advance_of(cw, s[i]) * size / 2;
         EMIT(b, "1 0 0 1 %.3f %.3f Tm\n", num(at), num(y));
-        show(b, s + i, 1, size);
+        show(b, cw, s + i, 1, size);
       }
     } else {
       double left = w - width_of(cw, s, n) * size;
       if (align == 1) x += left / 2;
       if (align == 2) x += left;
       EMIT(b, "1 0 0 1 %.3f %.3f Tm\n", num(x), num(y));
-      show(b, s, n, size);
+      show(b, cw, s, n, size);
     }
   }
   npdf_buffer_puts(b, "ET\n");
@@ -1091,7 +1194,7 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
   npdf_value_set_dict(resources);
   box r = {fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
   border bd = read_border(doc, annot);
-  code_widths cw;
+  code_widths cw = {0};
   for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
   int highlight = IS(type, "Highlight");
   if (!IS(type, "Widget")) add_state(doc, annot, highlight, resources, content);
@@ -1142,4 +1245,68 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
     emit_ellipse(content, edge);
   npdf_buffer_puts(content, bd.width <= 0 ? "f\n" : filled ? "B\n" : "S\n");
   return 1;
+}
+
+/* Stored appearances measure with stored_fonts. */
+static double no_measure(void *renderer, const npdf_value *resources,
+                         const char *__null_terminated font, uint8_t code) {
+  (void)renderer;
+  (void)resources;
+  (void)font;
+  (void)code;
+  return 0;
+}
+
+/* Keep only the fonts that are used, with the writer's as /J. */
+static int stored_resources(npdf_document *doc, npdf_writer *w, const stored_fonts *f,
+                            npdf_value *resources) {
+  npdf_value all, used;
+  npdf_value_init(&used);
+  int ok = 1;
+  if (get(doc, resources, "Font", &all)) {
+    npdf_value_set_dict(&used);
+    static const char *const __null_terminated names[3] = {"F", "H", "J"};
+    for (int i = 0; ok && i < 3; ++i) {
+      if ((i == 1 && !f->uses_plain) || (i == 2 && !f->uses_cjk)) continue;
+      npdf_value font;
+      npdf_value_init(&font);
+      if (i == 2 && f->font) {
+        uint32_t number = npdf_writer_font_object(w, f->font);
+        npdf_value_set_reference(&font, number, 0);
+        ok = number != 0;
+      } else {
+        const npdf_value *found = npdf_value_dict_get_const(&all, names[i]);
+        ok = found && npdf_value_copy(&font, found);
+      }
+      ok = ok && npdf_value_dict_set(&used, names[i], &font);
+      npdf_value_destroy(&font);
+    }
+    ok = ok && npdf_value_dict_set(resources, "Font", &used);
+  }
+  npdf_value_destroy(&all);
+  npdf_value_destroy(&used);
+  return ok;
+}
+
+int npdf_annot_field_appearance(npdf_document *doc, npdf_writer *w, const npdf_value *annot,
+                                const npdf_value *acroform, npdf_buffer *content,
+                                npdf_value *resources, size_t *missing) {
+  double v[4];
+  *missing = 0;
+  npdf_value_init(resources);
+  if (npdf_annot_numbers(doc, annot, "Rect", v, 4) != 4) return 0;
+  npdf_value_set_dict(resources);
+  box r = {fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
+  stored_fonts fonts = {0};
+  int unused = 0;
+  code_widths cw = {0};
+  for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
+  fonts.writer = w;
+  fonts.doc = doc;
+  cw.stored = &fonts;
+  fonts.font = npdf_writer_form_font(w);
+  int ok = draw_field(doc, content, no_measure, &unused, &cw, annot, acroform, r, resources) &&
+           stored_resources(doc, w, &fonts, resources);
+  *missing = fonts.missing;
+  return ok;
 }

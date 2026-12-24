@@ -146,6 +146,67 @@ static void check_doc(const uint8_t *__counted_by(size) data, size_t size, int f
   npdf_document_close(doc);
 }
 
+/* Whether the content of the widget's picture has `text`. */
+static int picture_has(npdf_document *doc, uint32_t num, const char *__null_terminated text) {
+  npdf_resolved_object ro, stream;
+  npdf_document_load_object(doc, num, 0, &ro);
+  const npdf_value *ap = ro.success ? npdf_value_dict_get_const(&ro.value, "AP") : NULL;
+  const npdf_value *n = ap && ap->kind == NPDF_VALUE_DICT ? npdf_value_dict_get_const(ap, "N") : NULL;
+  int ok = 0;
+  if (n && n->kind == NPDF_VALUE_REFERENCE) {
+    npdf_document_load_object(doc, n->ref.object_number, 0, &stream);
+    npdf_decoded_stream d = {0};
+    if (stream.success && npdf_document_decode_stream(doc, &stream.value, n->ref.object_number, 0, &d)) {
+      npdf_buffer b = {0};
+      npdf_buffer_append(&b, npdf_bytes_view(d.data, d.size), d.size);
+      char *_Nullable _Owned __null_terminated all = npdf_buffer_take(&b);
+      ok = all && strstr(all, text) != NULL;
+      free(all);
+    }
+    npdf_decoded_stream_destroy(&d);
+    npdf_resolved_object_destroy(&stream);
+  }
+  npdf_resolved_object_destroy(&ro);
+  return ok;
+}
+
+/* Filled text fields get a picture; viewers have to draw their own only if a font is missing. */
+static void test_pictures(const uint8_t *__counted_by(size) data, size_t size,
+                          const char *__null_terminated value, int with_font, int redraw,
+                          const char *__null_terminated shown) {
+  uint8_t *__single _Owned _Nullable font = NULL, *__single _Owned _Nullable out = NULL;
+  size_t font_size = 0, out_size = 0;
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  if (!w) return;
+  CHECK(npdf_writer_load_existing(w, data, size));
+  CHECK(!npdf_writer_set_form_font(w, 1));
+  if (with_font) {
+    CHECK(read_file("fonts/noto-sans-jp/NotoSansJP-Regular.otf", &font, &font_size));
+    if (font)
+      CHECK(npdf_writer_set_form_font(
+          w, npdf_writer_add_unicode_font(w, "Form", npdf_bytes_view(font, font_size), font_size)));
+  }
+  CHECK(npdf_writer_set_field_value(w, "name", value));
+  /* a second change starts from the first */
+  CHECK(npdf_writer_set_field_value(w, "addr.city", value));
+  CHECK(npdf_writer_write_incremental(w, &out, &out_size));
+  npdf_writer_destroy(w);
+  if (out) {
+    npdf_document_out opened = {0};
+    CHECK(npdf_document_open(npdf_bytes_view(out, out_size), out_size, &opened));
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    if (doc) {
+      CHECK(field_is(doc, 0, "name", "Tx", value));
+      CHECK(need_appearances(doc) == redraw);
+      CHECK(picture_has(doc, 4, shown));
+      CHECK(picture_has(doc, 6, shown));
+      npdf_document_close(doc);
+    }
+  }
+  if (out) free(_Take(out));
+  if (font) free(_Take(font));
+}
+
 int main(void) {
   test_serialize();
   uint8_t *__single _Owned _Nullable data = NULL;
@@ -158,6 +219,11 @@ int main(void) {
   CHECK(ok_read);
   const uint8_t *__bidi_indexable data_v = npdf_bytes_view(data, size);
   check_doc(data_v, size, 0);
+  test_pictures(data_v, size, "Tokyo", 0, 0, "<546F6B796F> Tj");
+  test_pictures(data_v, size, "", 0, 0, "W n");
+  test_pictures(data_v, size, "a\xe6\x9d\xb1", 0, 1, "<6771> Tj");
+  test_pictures(data_v, size, "a\xe6\x9d\xb1\xe4\xba\xac", 1, 0, "<00010002> Tj");
+  test_pictures(data_v, size, "\xf0\x9f\x99\x82", 1, 1, "Tj");
 
   npdf_writer *_Owned _Nullable w = npdf_writer_create();
   if (w) {

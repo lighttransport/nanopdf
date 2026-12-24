@@ -57,6 +57,12 @@ char *_Nullable _Owned __null_terminated npdf_writer_font_text(
 double npdf_writer_font_text_width(npdf_writer *w, int font,
                                    const char *__null_terminated utf8);
 
+/* The font from npdf_writer_add_unicode_font that filled form fields show characters in
+ * which their own font does not have. 0, the default, is none. Returns 0 if there is no
+ * such font. */
+int npdf_writer_set_form_font(npdf_writer *w, int font);
+int npdf_writer_form_font(const npdf_writer *w);
+
 /* Set the document title (Info /Title). */
 void npdf_writer_set_title(npdf_writer *w, const char *__null_terminated _Nullable title);
 void npdf_writer_set_author(npdf_writer *w, const char *__null_terminated _Nullable author);
