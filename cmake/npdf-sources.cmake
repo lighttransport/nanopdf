@@ -10,7 +10,7 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-parser.c npdf/internal/npdf-content.c
   npdf/internal/npdf-filter.c npdf/internal/npdf-flate.c
   npdf/internal/npdf-security.c npdf/internal/npdf-document.c
-  npdf/internal/npdf-text-util.c npdf/internal/npdf-font.c
+  npdf/internal/npdf-text-util.c npdf/internal/npdf-cmap.c npdf/internal/npdf-font.c
   npdf/internal/npdf-text.c npdf/internal/npdf-layout.c
   npdf/internal/npdf-rag.c npdf/internal/npdf-attachments.c
   npdf/internal/npdf-structure.c npdf/internal/npdf-lost-font.c

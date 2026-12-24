@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef NPDF_FONT_H
 #define NPDF_FONT_H
+#include "npdf-cmap.h"
 #include "npdf-safec.h"
 #include "npdf-text-util.h"
 typedef struct {
@@ -8,10 +9,6 @@ typedef struct {
   unsigned len;
   char *_Nullable _Owned __null_terminated text;
 } npdf_unicode_entry;
-typedef struct {
-  uint32_t lo, hi;
-  unsigned len;
-} npdf_codespace;
 typedef struct {
   npdf_value dictionary, widths, vertical_widths;
   size_t map_count, map_cap;
@@ -25,16 +22,19 @@ typedef struct {
   int composite, vertical, has_widths;
   int no_metrics; /* composite, and the CIDFont with the widths is missing */
   int code_is_unicode; /* composite with a Uni*-UCS2/UTF16 CMap */
-  int code_is_japan1;  /* composite, and codes are CIDs of Adobe-Japan1 */
+  int has_cmap;        /* composite, and codes are not just CIDs of two bytes: use `cmap` */
+  npdf_cmap cmap;
+  npdf_collection_text characters; /* of the CIDs, if they are of a known collection */
   uint32_t object_number;
   uint16_t generation;
 } npdf_font;
 int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* __null_terminated name, npdf_font* font);
 void npdf_font_destroy(npdf_font *_Empties font);
-/* Returns consumed source bytes; text is borrowed or placed in scratch. */
+/* Returns consumed source bytes; text is borrowed or placed in scratch. `code` is what the
+ * font numbers its widths and glyphs with: the CID of a composite font. */
 size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s, size_t n,
-                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[8],
+                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
                         int* unmapped, size_t *_Nullable text_len);
 double npdf_font_width(const npdf_font* font, uint32_t code);
 /* For vertical text, in thousandths: from the point where a glyph is placed at the top

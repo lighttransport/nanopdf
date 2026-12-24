@@ -191,7 +191,7 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
   if (!c->gs.font) return 1;
   for (size_t i = 0; i < n;) {
     uint32_t code = 0;
-    char scratch[8];
+    char scratch[64];
     const char* _Nullable _Unchecked text = NULL;
     int unmapped = 0;
     size_t text_len = 0;
@@ -199,9 +199,10 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
                                        scratch, &unmapped, &text_len);
     if (!consumed) return 0;
     i += consumed;
+    const int space = consumed == 1 && s[i - 1] == 32;
     double width = npdf_font_width(c->gs.font, code) / 1000 * c->gs.size;
     double advance = (width + c->gs.spacing +
-                      (code == 32 && consumed == 1 ? c->gs.word : 0)) *
+                      (space ? c->gs.word : 0)) *
                      c->gs.hscale;
     double down_x = 0, down_y = 0; /* from the pen to the origin of a glyph in a column */
     if (c->gs.font->vertical) {
@@ -210,7 +211,7 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
       down_x = -vx / 1000 * c->gs.size * c->gs.hscale;
       down_y = -vy / 1000 * c->gs.size;
       advance = w1 / 1000 * c->gs.size + c->gs.spacing +
-                (code == 32 && consumed == 1 ? c->gs.word : 0);
+                (space ? c->gs.word : 0);
     }
     if (c->hidden_from) {
       shift_text(c, advance);

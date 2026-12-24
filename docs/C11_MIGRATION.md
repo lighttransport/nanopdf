@@ -504,6 +504,13 @@ The web viewer uses it for Create PDF, Organize, Extract and every other save of
 for each field that has none, including every state of check boxes and radio buttons, so that
 programs which do not draw fields themselves show them.
 
+**Chinese, Japanese and Korean encodings (done):** `npdf-cmap.{h,c}` has all 61 predefined
+encodings of PDF 32000-1 (Shift-JIS, EUC, GBK, Big5, KS X 1001, Unicode and their variants) and
+the characters of the glyphs of Adobe-Japan1, GB1, CNS1, Korea1 and KR, in 283 KB of packed
+tables (`npdf-cmap-data.h`, written by `scripts/gen-cmap-tables.py`). Encodings that are embedded
+in a file are read too, with what they are based on. Codes now lead to the right glyphs and
+widths of embedded fonts, not only to text. Test `nanopdf_c11_cmap`.
+
 **Marks as comments (done):** `npdf_writer_add_marks` (`npdf-annot-write.{h,c}`) adds
 rectangles, ovals, lines, arrows, drawings, text markup, text, notes, images and links as
 annotations that programs can still move, change and delete. Each has its picture stored, with
