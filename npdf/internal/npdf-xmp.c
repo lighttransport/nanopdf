@@ -98,29 +98,6 @@ void npdf_xmp_destroy(npdf_xmp *_Empties x) {
   x->modify_date = x->metadata_date = x->document_id = x->instance_id = NULL;
 }
 
-/* Append text without what XML cannot hold: invalid UTF-8 becomes U+FFFD and
- * control characters are left out. */
-static void xmp_append(npdf_buffer *b, const char *__null_terminated _Noescape text, int escape) {
-  size_t n = strlen(text), pos = 0;
-  if (!n) return; /* no byte to look at */
-  const uint8_t *__bidi_indexable p = npdf_bytes_view(__null_terminated_to_indexable(text), n);
-  while (pos < n) {
-    uint32_t c = npdf_utf8_next(p, n, &pos);
-    if (escape && c == '&') {
-      npdf_buffer_puts(b, "&amp;");
-    } else if (escape && c == '<') {
-      npdf_buffer_puts(b, "&lt;");
-    } else if (escape && c == '>') {
-      npdf_buffer_puts(b, "&gt;");
-    } else if (c == '\t' || c == '\n' || (c >= 32 && c != 0xFFFE && c != 0xFFFF)) {
-      char utf8[5] = {0};
-      size_t len = npdf_utf8_encode(c, utf8);
-      utf8[len < 4 ? len : 4] = 0;
-      npdf_buffer_puts(b, utf8);
-    }
-  }
-}
-
 /* One property. `list` is "", or the kind of rdf container it needs. */
 /* A property's text: its own, or that of its list items; of alternatives (one
  * per language), the default or else the first. NULL if it has none. */
@@ -131,7 +108,7 @@ static char *_Nullable _Owned __null_terminated xmp_text(const npdf_xml *xml, ui
   while (list != NPDF_XML_NONE && npdf_xml_at(xml, list).attribute)
     list = npdf_xml_at(xml, list).next;
   if (list == NPDF_XML_NONE) {
-    xmp_append(&b, npdf_xml_text(xml, n.text), 0);
+    npdf_buffer_xml(&b, npdf_xml_text(xml, n.text), 0);
     return npdf_buffer_take(&b);
   }
   int alternatives = npdf_xml_is(xml, list, NS_RDF, "Alt");
@@ -148,10 +125,10 @@ static char *_Nullable _Owned __null_terminated xmp_text(const npdf_xml *xml, ui
       continue;
     }
     if (b.size) npdf_buffer_puts(&b, "; ");
-    xmp_append(&b, npdf_xml_text(xml, npdf_xml_at(xml, i).text), 0);
+    npdf_buffer_xml(&b, npdf_xml_text(xml, npdf_xml_at(xml, i).text), 0);
   }
   if (chosen != NPDF_XML_NONE)
-    xmp_append(&b, npdf_xml_text(xml, npdf_xml_at(xml, chosen).text), 0);
+    npdf_buffer_xml(&b, npdf_xml_text(xml, npdf_xml_at(xml, chosen).text), 0);
   return npdf_buffer_take(&b);
 }
 
@@ -202,6 +179,10 @@ int npdf_xmp_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_xmp
       const char *__null_terminated s = npdf_xml_text(&xml, npdf_xml_at(&xml, part).text);
       out->pdfa_part = *s >= '1' && *s <= '9' && strlen(s) == 1 ? *s - '0' : 0;
     }
+    uint32_t rev = xmp_find(&xml, rdf, NS_PDFA, "rev");
+    if (rev != NPDF_XML_NONE)
+      snprintf(out->pdfa_rev, sizeof(out->pdfa_rev), "%s",
+               npdf_xml_text(&xml, npdf_xml_at(&xml, rev).text));
     uint32_t level = xmp_find(&xml, rdf, NS_PDFA, "conformance");
     if (level != NPDF_XML_NONE)
       snprintf(out->pdfa_conformance, sizeof(out->pdfa_conformance), "%s",
@@ -252,7 +233,7 @@ static void xmp_write(npdf_buffer *b, const char *__null_terminated _Noescape na
     npdf_buffer_puts(b, strcmp(list, "Alt") == 0 ? "><rdf:li xml:lang=\"x-default\">"
                                                  : "><rdf:li>");
   }
-  xmp_append(b, value, 1);
+  npdf_buffer_xml(b, value, 1);
   if (list[0]) {
     snprintf(tag, sizeof(tag), "</rdf:li></rdf:%s>", list);
     npdf_buffer_puts(b, tag);
@@ -288,6 +269,7 @@ char *_Nullable _Owned __null_terminated npdf_xmp_build(const npdf_xmp *x) {
   if (x->pdfa_part > 0 && x->pdfa_part < 10) {
     char digit[2] = {(char)('0' + x->pdfa_part), 0};
     xmp_write(&b, "pdfaid:part", "", digit);
+    if (x->pdfa_part == 4) xmp_write(&b, "pdfaid:rev", "", "2020");
     char level[2] = {x->pdfa_conformance[0], 0};
     xmp_write(&b, "pdfaid:conformance", "", level);
   }

@@ -11,6 +11,7 @@
 #include "npdf-imap.h"
 #include "npdf-object.h"
 #include "npdf-parser.h"
+#include "npdf-xml.h"
 
 #define NPDF_FORM_MAX_DEPTH 64
 #define NPDF_SERIALIZE_MAX_DEPTH 64
@@ -256,8 +257,9 @@ typedef struct {
   npdf_form_field_info info;
   /* or do something with every field: write it to `fdf`, or fill it from the
    * `entries` */
-  int exporting;
+  int exporting; /* 1 FDF, 2 XFDF */
   npdf_buffer fdf;
+  char open[512]; /* the field whose element is not closed yet, for XFDF */
   npdf_writer *_Nullable _Unchecked writer;
   const form_values *_Nullable _Unchecked entries;
   form_look *_Nullable _Unchecked look;
@@ -267,7 +269,7 @@ typedef struct {
 static void form_export(npdf_document *doc, const npdf_value *node,
                         const char *__null_terminated _Noescape name,
                         const char *__null_terminated _Noescape type, uint32_t flags,
-                        npdf_buffer *out);
+                        form_walk *w);
 static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
                             const char *__null_terminated _Noescape type, uint32_t flags,
                             const npdf_value *value, form_look *look);
@@ -324,7 +326,7 @@ static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
   }
   if (has_field_kids || w->found || !name[0]) return;
   if (w->exporting) {
-    form_export(doc, node, name, my_ft, my_ff, &w->fdf);
+    form_export(doc, node, name, my_ft, my_ff, w);
     return;
   }
   __unsafe {
@@ -419,6 +421,7 @@ static void form_walk_init(form_walk *w, uint32_t target) {
   w->info.object_number = 0;
   w->info.flags = 0;
   w->exporting = 0;
+  w->open[0] = '\0';
   w->writer = NULL;
   w->entries = NULL;
   w->look = NULL;
@@ -1109,10 +1112,62 @@ static int form_plain_value(npdf_document *doc, const npdf_value *v, npdf_value 
   return ok;
 }
 
+/* Close and open <field> elements to get from field w->open to `name`; "" closes all. */
+static void xfdf_open(form_walk *w, const char *__null_terminated _Noescape name) {
+  const char *__bidi_indexable from = w->open;
+  size_t nf = 0;
+  while (nf < sizeof(w->open) - 1 && from[nf]) ++nf;
+  size_t nt = strlen(name);
+  const char *__bidi_indexable to = __null_terminated_to_indexable(name);
+  /* `same`: where the first part of the name that differs starts. The last part always gets
+   * an element of its own. */
+  size_t same = 0;
+  for (size_t i = 0; i < nf && i < nt && from[i] == to[i]; ++i) {
+    if (to[i] == '.') same = i + 1;
+    if (i + 1 == nf && i + 1 < nt && to[i + 1] == '.') same = i + 2;
+  }
+  if (nf && same <= nf) {
+    npdf_buffer_puts(&w->fdf, "</field>");
+    for (size_t i = same; i < nf; ++i)
+      if (from[i] == '.') npdf_buffer_puts(&w->fdf, "</field>");
+    npdf_buffer_puts(&w->fdf, "\n");
+  }
+  for (size_t i = same; nt && i <= nt; ++i) {
+    char part[512];
+    size_t k = 0;
+    for (; i < nt && to[i] != '.' && k + 1 < sizeof(part); ++i) part[k++] = to[i];
+    part[k] = '\0';
+    npdf_buffer_puts(&w->fdf, "<field name=\"");
+    npdf_buffer_xml(&w->fdf, part, 1);
+    npdf_buffer_puts(&w->fdf, "\">");
+  }
+  snprintf(w->open, sizeof(w->open), "%s", name);
+}
+
+static void xfdf_value(npdf_buffer *out, const npdf_value *v) {
+  npdf_buffer_puts(out, "<value>");
+  if (v->kind == NPDF_VALUE_NAME) {
+    const char *_Nullable __null_terminated name = npdf_value_name(v);
+    if (name) npdf_buffer_xml(out, name, 1);
+  } else if (v->kind == NPDF_VALUE_STRING) {
+    size_t n = npdf_value_string_size(v);
+    const uint8_t *s = npdf_value_string_data(v);
+    char *_Nullable _Owned __null_terminated text = NULL;
+    if (s && n) text = npdf_pdf_string(npdf_bytes_view(s, n), n);
+    if (text) npdf_buffer_xml(out, text, 1);
+    free(text);
+  } else if (v->kind == NPDF_VALUE_NUMBER) {
+    char number[32];
+    snprintf(number, sizeof(number), "%.10g", npdf_value_as_real(v));
+    npdf_buffer_puts(out, number);
+  }
+  npdf_buffer_puts(out, "</value>");
+}
+
 static void form_export(npdf_document *doc, const npdf_value *node,
                         const char *__null_terminated _Noescape name,
                         const char *__null_terminated _Noescape type, uint32_t flags,
-                        npdf_buffer *out) {
+                        form_walk *w) {
   if (flags & FORM_NO_EXPORT || strcmp(type, "Sig") == 0 ||
       (strcmp(type, "Btn") == 0 && flags & FORM_PUSH_BUTTON))
     return;
@@ -1122,10 +1177,21 @@ static void form_export(npdf_document *doc, const npdf_value *node,
   npdf_value_init(&plain);
   npdf_value_init(&entry);
   npdf_value_set_dict(&entry);
-  if (form_plain_value(doc, v, &plain) && npdf_dict_set_text(&entry, "T", name) &&
-      npdf_value_dict_set(&entry, "V", &plain)) {
-    ser_value(&entry, out, 0, NULL);
-    npdf_buffer_puts(out, "\n");
+  if (!form_plain_value(doc, v, &plain)) {
+    /* left out */
+  } else if (w->exporting == 2) {
+    xfdf_open(w, name);
+    if (plain.kind == NPDF_VALUE_ARRAY) {
+      for (size_t i = 0; i < npdf_value_array_length(&plain); ++i) {
+        const npdf_value *item = npdf_value_array_get_const(&plain, i);
+        if (item) xfdf_value(&w->fdf, item);
+      }
+    } else {
+      xfdf_value(&w->fdf, &plain);
+    }
+  } else if (npdf_dict_set_text(&entry, "T", name) && npdf_value_dict_set(&entry, "V", &plain)) {
+    ser_value(&entry, &w->fdf, 0, NULL);
+    npdf_buffer_puts(&w->fdf, "\n");
   }
   npdf_value_destroy(&entry);
   npdf_value_destroy(&plain);
@@ -1152,6 +1218,28 @@ char *_Nullable _Owned __null_terminated npdf_document_export_fdf(
   npdf_buffer_puts(&w.fdf, " /Fields [\n");
   form_run(doc, &w);
   npdf_buffer_puts(&w.fdf, "]>>>>\nendobj\ntrailer\n<</Root 1 0 R>>\n%%EOF\n");
+  return npdf_buffer_take(&w.fdf);
+}
+
+#define XFDF_NS "http://ns.adobe.com/xfdf/"
+
+char *_Nullable _Owned __null_terminated npdf_document_export_xfdf(
+    npdf_document *doc, const char *_Nullable __null_terminated _Noescape pdf_name) {
+  if (!doc) return NULL;
+  form_walk w = {0};
+  form_walk_init(&w, UINT32_MAX);
+  w.exporting = 2;
+  npdf_buffer_puts(&w.fdf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"" XFDF_NS
+                           "\" xml:space=\"preserve\">\n");
+  if (pdf_name) {
+    npdf_buffer_puts(&w.fdf, "<f href=\"");
+    npdf_buffer_xml(&w.fdf, pdf_name, 1);
+    npdf_buffer_puts(&w.fdf, "\"/>\n");
+  }
+  npdf_buffer_puts(&w.fdf, "<fields>\n");
+  form_run(doc, &w);
+  xfdf_open(&w, "");
+  npdf_buffer_puts(&w.fdf, "</fields>\n</xfdf>\n");
   return npdf_buffer_take(&w.fdf);
 }
 
@@ -1322,6 +1410,67 @@ static int fdf_read(const uint8_t *__counted_by(size) d, size_t size, form_value
   return ok;
 }
 
+/* Collect the values of the <field> elements in `parent` under their full names. */
+static int xfdf_collect(const npdf_xml *xml, uint32_t parent,
+                        const char *__null_terminated _Noescape above, int depth,
+                        form_values *entries) {
+  if (depth > NPDF_FORM_MAX_DEPTH) return 1;
+  int ok = 1;
+  npdf_value holder, list;
+  npdf_value_init(&holder);
+  npdf_value_init(&list);
+  npdf_value_set_dict(&holder);
+  npdf_value_set_array(&list);
+  for (uint32_t i = npdf_xml_at(xml, parent).child; ok && i != NPDF_XML_NONE;
+       i = npdf_xml_at(xml, i).next) {
+    if (npdf_xml_is(xml, i, XFDF_NS, "value") && above[0]) {
+      const char *__null_terminated text = npdf_xml_text(xml, npdf_xml_at(xml, i).text);
+      const npdf_value *v = NULL;
+      ok = npdf_dict_set_text(&holder, "V", text);
+      if (ok) v = npdf_value_dict_get_const(&holder, "V");
+      npdf_value copy;
+      npdf_value_init(&copy);
+      ok = v && npdf_value_copy(&copy, v) && npdf_value_array_push(&list, &copy);
+      npdf_value_destroy(&copy);
+    } else if (npdf_xml_is(xml, i, XFDF_NS, "field")) {
+      uint32_t a = npdf_xml_find(xml, i, "", "name");
+      const char *__null_terminated part =
+          npdf_xml_text(xml, a == NPDF_XML_NONE ? 0 : npdf_xml_at(xml, a).text);
+      char name[512];
+      if (above[0] && part[0])
+        snprintf(name, sizeof(name), "%s.%s", above, part);
+      else if (part[0])
+        snprintf(name, sizeof(name), "%s", part);
+      else
+        snprintf(name, sizeof(name), "%s", above);
+      ok = xfdf_collect(xml, i, name, depth + 1, entries);
+    }
+  }
+  /* Several values are those of a list box. */
+  size_t n = npdf_value_array_length(&list);
+  if (ok && n == 1) {
+    npdf_value one;
+    npdf_value_init(&one);
+    const npdf_value *v = npdf_value_array_get_const(&list, 0);
+    ok = v && npdf_value_copy(&one, v) && form_values_set(entries, above, &one);
+    npdf_value_destroy(&one);
+  } else if (ok && n) {
+    ok = form_values_set(entries, above, &list);
+  }
+  npdf_value_destroy(&list);
+  npdf_value_destroy(&holder);
+  return ok;
+}
+
+static int xfdf_read(const uint8_t *__counted_by(size) d, size_t size, form_values *entries) {
+  npdf_xml xml = {0};
+  int ok = npdf_xml_parse(d, size, &xml) && npdf_xml_is(&xml, 0, XFDF_NS, "xfdf");
+  uint32_t fields = ok ? npdf_xml_find(&xml, 0, XFDF_NS, "fields") : NPDF_XML_NONE;
+  if (fields != NPDF_XML_NONE) ok = xfdf_collect(&xml, fields, "", 0, entries);
+  npdf_xml_destroy(&xml);
+  return ok;
+}
+
 int npdf_writer_import_fdf(npdf_writer *w, const uint8_t *__counted_by(size) fdf,
                            size_t size, uint32_t *_Nullable filled,
                            uint32_t *_Nullable skipped) {
@@ -1333,7 +1482,11 @@ int npdf_writer_import_fdf(npdf_writer *w, const uint8_t *__counted_by(size) fdf
   npdf_value_set_array(&entries.list);
   npdf_imap_init(&entries.index);
   uint32_t done = 0;
-  int ok = fdf_read(fdf, size, &entries);
+  /* FDF starts with "%FDF"; XFDF is XML. */
+  size_t at = 0;
+  while (at < size && at < 64 && fdf[at] != '<' && fdf[at] != '%') ++at;
+  int ok = at < size && fdf[at] == '<' ? xfdf_read(fdf, size, &entries)
+                                       : fdf_read(fdf, size, &entries);
   uint32_t names = ok ? (uint32_t)npdf_imap_count(&entries.index) : 0;
   if (ok && names) ok = form_edit(w, NULL, NULL, &entries, &done);
   npdf_value_destroy(&entries.list);

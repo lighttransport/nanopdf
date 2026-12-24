@@ -779,8 +779,9 @@ __unsafe int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
       if (d[start - 1] == '\r' && start < p->size && d[start] == '\n') start++;
     }
     size_t next = p->size;
-    size_t end = npdf_inline_data_end(d, p->size, start,
-                                      npdf_inline_raw_size(&dict), &next);
+    size_t raw = npdf_inline_raw_size(&dict);
+    if (!raw) npdf_inline_dimension(&dict, "Length", &raw); /* since PDF 2.0 */
+    size_t end = npdf_inline_data_end(d, p->size, start, raw, &next);
     p->pos = next;
     ok = npdf_inline_make_stream(d + start, end - start, &dict, out);
   }

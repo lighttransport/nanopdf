@@ -190,6 +190,18 @@ static void check_pdfa(const char *_Nullable __null_terminated dir) {
   write_page(dir, "a3b", &font, 3, 'B', "", &r);
   CHECK(r.passed && r.part == 3);
 
+  /* PDF/A-4 is PDF 2.0 without an information dictionary */
+  write_page(dir, "a4", &font, 4, 0, "", &r);
+  CHECK(r.passed && r.part == 4 && r.conformance == 0 && r.claimed_part == 4);
+  write_page(dir, "a4-image", &font, 4, 0, "BI /W 2 /H 1 /BPC 8 /CS /G /L 2 ID ab EI", &r);
+  CHECK(r.passed);
+  write_page(dir, "a4-no-length", &font, 4, 0, "BI /W 2 /H 1 /BPC 8 /CS /G ID ab EI", &r);
+  CHECK(r.total == 1 && has_rule(&r, NPDF_PDFA_IMAGE));
+  write_page(dir, "a4-integer", &font, 4, 0, "99999999999 w", &r);
+  CHECK(r.passed);
+  write_page(dir, "a2-integer", &font, 2, 'B', "99999999999 w", &r);
+  CHECK(r.total == 1 && has_rule(&r, NPDF_PDFA_LIMIT));
+
   write_page(dir, "cmyk", &font, 2, 'B', "0 1 0 0 k 0 0 9 9 re f", &r);
   CHECK(!r.passed && r.total == 1 && has_rule(&r, NPDF_PDFA_DEVICE_COLOR));
   write_page(dir, "operator", &font, 2, 'B', "1 2 zz", &r);
@@ -207,6 +219,7 @@ static void check_pdfa(const char *_Nullable __null_terminated dir) {
   if (w) {
     CHECK(!npdf_writer_set_pdfa(w, 1, 'B'));
     CHECK(!npdf_writer_set_pdfa(w, 2, 'A'));
+    CHECK(!npdf_writer_set_pdfa(w, 4, 'B') && !npdf_writer_set_pdfa(w, 5, 0));
     npdf_writer_destroy(w);
   }
   /* objects are each looked at once, whatever their numbers */
@@ -241,8 +254,71 @@ static void check_pdfa(const char *_Nullable __null_terminated dir) {
     free(_Take(list.keys));
     npdf_document_close(doc);
   }
-  CHECK(!npdf_pdfa_check((const uint8_t *)"%PDF", 4, 4, 0, &r));
+  CHECK(!npdf_pdfa_check((const uint8_t *)"%PDF", 4, 5, 0, &r));
   npdf_pdfa_report_destroy(&r);
+}
+
+/* What PDF/A-4 allows and asks for in the catalog and in annotations. */
+static uint64_t rules_of(const char *__null_terminated catalog,
+                         const char *__null_terminated annotation, int part, char level) {
+  char pdf[4096];
+  int has_info = strstr(catalog, "PieceInfo") != NULL;
+  const char *__null_terminated info = "";
+  if (has_info) info = "/Info 6 0 R";
+  int n = snprintf(pdf, sizeof(pdf),
+           "%%PDF-2.0\n%%\xE2\xE3\xCF\xD3\n"
+           "1 0 obj <</Type/Catalog/Pages 2 0 R %s>> endobj\n"
+           "2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n"
+           "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Annots[<<%s>>]>> endobj\n"
+           "4 0 obj <</Type/OCG/Name(a)>> endobj 5 0 obj <</Type/OCG/Name(b)>> endobj\n"
+           "6 0 obj <</ModDate(D:2026)>> endobj\n"
+           "trailer <</Root 1 0 R/Size 7/ID[<00><00>]%s>>\n%%%%EOF\n",
+           catalog, annotation, info);
+  npdf_pdfa_report r = {0};
+  CHECK(n > 0 && n < (int)sizeof(pdf) &&
+        npdf_pdfa_check((const uint8_t *)pdf, (size_t)n, part, level, &r));
+  uint64_t rules = 0;
+  for (size_t i = 0; r.issues && i < r.issue_count; ++i)
+    rules |= (uint64_t)1 << (int)r.issues[i].rule;
+  npdf_pdfa_report_destroy(&r);
+  return rules;
+}
+#define HAS(rules, rule) ((rules) >> (int)(rule) & 1)
+
+static void check_part_4(void) {
+  static const char link[] = "/Subtype/Link/Rect[0 0 5 5]/F 4";
+  uint64_t r = rules_of("", link, 4, 0);
+  CHECK(!HAS(r, NPDF_PDFA_FILE_HEADER) && !HAS(r, NPDF_PDFA_ANNOTATION));
+  CHECK(HAS(r, NPDF_PDFA_METADATA) && !HAS(r, NPDF_PDFA_ACTION));
+  CHECK(HAS(rules_of("", link, 2, 'B'), NPDF_PDFA_FILE_HEADER));
+  CHECK(HAS(rules_of("/Version/1.7", link, 4, 0), NPDF_PDFA_FILE_HEADER));
+  CHECK(!HAS(rules_of("/Version/2.0", link, 4, 0), NPDF_PDFA_FILE_HEADER));
+  CHECK(!HAS(rules_of("/PieceInfo<<>>", link, 4, 0), NPDF_PDFA_INFO_MISMATCH));
+  CHECK(HAS(rules_of("/Requirements[]", link, 4, 0), NPDF_PDFA_ACTION));
+
+  static const char script[] = "/Subtype/Link/Rect[0 0 5 5]/F 4/A<</S/JavaScript/JS(x)>>";
+  CHECK(!HAS(rules_of("", script, 4, 0), NPDF_PDFA_ACTION));
+  CHECK(HAS(rules_of("", script, 3, 'B'), NPDF_PDFA_ACTION));
+  static const char view[] = "/Subtype/Link/Rect[0 0 5 5]/F 4/A<</S/GoTo3DView>>";
+  CHECK(HAS(rules_of("", view, 4, 0), NPDF_PDFA_ACTION));
+  CHECK(!HAS(rules_of("", view, 4, 'E'), NPDF_PDFA_ACTION));
+  static const char mouse[] = "/Subtype/Link/Rect[0 0 5 5]/F 4/AA<</E<</S/URI/URI(x)>>>>";
+  CHECK(!HAS(rules_of("", mouse, 4, 0), NPDF_PDFA_ACTION));
+  CHECK(HAS(rules_of("", mouse, 2, 'B'), NPDF_PDFA_ACTION));
+  static const char other[] = "/Subtype/Link/Rect[0 0 5 5]/F 4/AA<</PO<</S/URI/URI(x)>>>>";
+  CHECK(HAS(rules_of("", other, 4, 0), NPDF_PDFA_ACTION));
+
+  static const char file[] = "/Subtype/FileAttachment/Rect[0 0 5 5]/F 4";
+  CHECK(HAS(rules_of("", file, 4, 0), NPDF_PDFA_ANNOTATION));
+  CHECK(!HAS(rules_of("", file, 4, 'F'), NPDF_PDFA_ANNOTATION));
+  CHECK(HAS(rules_of("", link, 4, 'F'), NPDF_PDFA_EMBEDDED_FILE));
+  CHECK(!HAS(rules_of("", "/Subtype/Link/Rect[1 1 1 1]", 4, 0), NPDF_PDFA_ANNOTATION));
+  CHECK(HAS(rules_of("", "/Subtype/Link/Rect[1 1 1 1]", 2, 'B'), NPDF_PDFA_ANNOTATION));
+
+#define LAYERS "/OCProperties<</OCGs[4 0 R 5 0 R]/D<</Name(x)/Order[4 0 R[(group)"
+  CHECK(!HAS(rules_of(LAYERS " 5 0 R]]>>/Configs[<</Name(y)>>]>>", link, 4, 0), NPDF_PDFA_LAYERS));
+  CHECK(HAS(rules_of(LAYERS "]]>>/Configs[<</Name(y)>>]>>", link, 4, 0), NPDF_PDFA_LAYERS));
+  CHECK(HAS(rules_of(LAYERS " 5 0 R]]>>/Configs[<</Name(x)>>]>>", link, 2, 'B'), NPDF_PDFA_LAYERS));
 }
 
 /* Fonts that are not embedded, in a file made by another program. */
@@ -343,6 +419,7 @@ int main(int argc, char **argv) {
   check_encodings();
   check_pdfa(dir);
   check_existing();
+  check_part_4();
   check_update(dir);
   if (failures) fprintf(stderr, "%d failures\n", failures);
   return failures != 0;

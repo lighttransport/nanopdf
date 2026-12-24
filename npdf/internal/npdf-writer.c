@@ -715,8 +715,8 @@ static int w_font_objects(npdf_writer *w, const npdf_writer_font *f, size_t firs
 }
 
 int npdf_writer_set_pdfa(npdf_writer *w, int part, char conformance) {
-  if (!w || w->has_existing || (part != 2 && part != 3) ||
-      (conformance != 'B' && conformance != 'U'))
+  if (!w || w->has_existing || part < 2 || part > 4 ||
+      (part == 4 ? conformance != 0 : conformance != 'B' && conformance != 'U'))
     return 0;
   w->pdfa_part = part;
   w->pdfa_level = conformance;
@@ -774,7 +774,10 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
       return 0;
     }
   }
-  size_t total_objs = info_obj + (w->pdfa_part ? 2 : 0);
+  /* PDF/A-4 has no information dictionary: the metadata takes its place. */
+  const int has_info = w->pdfa_part != 4;
+  const size_t metadata_obj = info_obj + (has_info ? 1 : 0);
+  size_t total_objs = w->pdfa_part ? metadata_obj + 1 : info_obj;
   /* offsets for xref (objects 1..info_obj) */
   size_t obytes;
   if (!npdf_size_mul(total_objs, sizeof(size_t), &obytes)) {
@@ -784,7 +787,7 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   if (!offsets) return 0;
 
   w->size = 0;
-  w_bytes(w, "%PDF-1.7\n", 9);
+  w_bytes(w, has_info ? "%PDF-1.7\n" : "%PDF-2.0\n", 9);
   if (w->pdfa_part) w_bytes(w, "%\xE2\xE3\xCF\xD3\n", 6);
 
   /* 1: catalog */
@@ -794,7 +797,7 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
     w_printf(w,
              " /Metadata %zu 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 "
              "/OutputConditionIdentifier (sRGB) /Info (sRGB) /DestOutputProfile %zu 0 R >>]",
-             info_obj + 1, info_obj + 2);
+             metadata_obj, metadata_obj + 1);
   w_printf(w, " >>\nendobj\n");
 
   /* 2: pages */
@@ -847,22 +850,26 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   }
 
   /* info (last object) */
-  offsets[info_obj - 1] = w->size;
-  w_printf(w, "%zu 0 obj\n<<", info_obj);
-  w_bytes(w, " /Producer (npdf)", 17);
-  if (w->title) {
-    w_bytes(w, " /Title ", 8);
-    w_pdf_string(w, w->title);
+  char info[40] = {0};
+  if (has_info) {
+    offsets[info_obj - 1] = w->size;
+    w_printf(w, "%zu 0 obj\n<<", info_obj);
+    w_bytes(w, " /Producer (npdf)", 17);
+    if (w->title) {
+      w_bytes(w, " /Title ", 8);
+      w_pdf_string(w, w->title);
+    }
+    if (w->author) {
+      w_bytes(w, " /Author ", 9);
+      w_pdf_string(w, w->author);
+    }
+    w_bytes(w, " >>\nendobj\n", 11);
+    snprintf(info, sizeof(info), " /Info %zu 0 R", info_obj);
   }
-  if (w->author) {
-    w_bytes(w, " /Author ", 9);
-    w_pdf_string(w, w->author);
-  }
-  w_bytes(w, " >>\nendobj\n", 11);
 
   char id[80] = {0};
   if (w->pdfa_part) {
-    if (!w_pdfa_objects(w, info_obj + 1, &offsets[info_obj], &offsets[info_obj + 1])) {
+    if (!w_pdfa_objects(w, metadata_obj, &offsets[metadata_obj - 1], &offsets[metadata_obj])) {
       free(offsets);
       return 0;
     }
@@ -879,8 +886,8 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   for (size_t i = 0; i < total_objs; ++i) {
     w_printf(w, "%010zu 00000 n \n", offsets[i]);
   }
-  w_printf(w, "trailer\n<< /Size %zu /Root 1 0 R /Info %zu 0 R%s >>\n",
-           total_objs + 1, info_obj, id);
+  w_printf(w, "trailer\n<< /Size %zu /Root 1 0 R%s%s >>\n",
+           total_objs + 1, info, id);
   w_printf(w, "startxref\n%zu\n%%%%EOF\n", first_xref);
 
   free(offsets);

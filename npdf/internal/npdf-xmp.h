@@ -27,7 +27,8 @@ typedef struct {
   char *_Nullable _Owned __null_terminated document_id;   /* xmpMM:DocumentID */
   char *_Nullable _Owned __null_terminated instance_id;   /* xmpMM:InstanceID */
   int pdfa_part;            /* pdfaid:part, 0 = does not claim PDF/A */
-  char pdfa_conformance[4]; /* pdfaid:conformance, "" for PDF/A-4 */
+  char pdfa_conformance[4]; /* pdfaid:conformance, "" for plain PDF/A-4 */
+  char pdfa_rev[8];         /* pdfaid:rev, "2020" for PDF/A-4; written by itself */
 } npdf_xmp;
 
 /* Read XMP; `out` must be zeroed. Returns 0 if it is not well-formed XMP. */

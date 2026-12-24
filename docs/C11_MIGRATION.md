@@ -299,7 +299,8 @@ the subset font given with `npdf_writer_set_form_font`. `/NeedAppearances true` 
 where a picture is incomplete: characters without a font, or buttons without pictures.
 `npdf_document_export_fdf` writes all values as FDF (not signatures, push buttons or
 NoExport fields) and `npdf_writer_import_fdf` fills a form from an FDF file, with
-nested or full field names, and counts what had no field to go to. Not ported: XFDF,
+nested or full field names, and counts what had no field to go to. XFDF is read by the same import and written by
+`npdf_document_export_xfdf` (field values only, no comments). Not ported:
 and FDF annotations. Tests `nanopdf_c11_form_data` and `fuzz_fdf`, and `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
@@ -426,7 +427,7 @@ images in the appearance. Test `nanopdf_c11_form_data`.
 (`npdf-xml.{h,c}`: namespaces, UTF-8/16/32, no DTDs), reads XMP into `npdf_xmp`
 (`npdf_document_get_xmp`), builds packets, and replaces a file's metadata together
 with the matching information entries (`npdf_writer_set_metadata`).
-`npdf_pdfa_check` (`npdf-pdfa.{h,c}`) checks a file against PDF/A-1, -2 or -3 at
+`npdf_pdfa_check` (`npdf-pdfa.{h,c}`) checks a file against PDF/A-1, -2, -3 or -4 at
 level A, B or U and lists each issue with rule, object and page. It goes well beyond
 the C++ `validate_pdfa`: it checks all objects and follows page content, so fonts and
 colors count where they are used. Against the public veraPDF corpus it raises no
@@ -436,7 +437,9 @@ ones, and 169 of the 205 Isartor files. Not checked: glyph widths, missing glyph
 structure-tree rules and the value types of some XMP properties. A pass is therefore
 no certificate. `npdf_writer_set_pdfa` makes new files PDF/A-2 or -3 (B or U), with
 a generated sRGB profile (`npdf-icc.{h,c}`); content must use added fonts and no
-CMYK. Not ported: PDF/A-4, output intents other than sRGB. Test
+CMYK. `npdf_writer_set_pdfa(w, 4, 0)` writes PDF/A-4
+(PDF 2.0, no information dictionary). The rules for part 4 follow veraPDF's published profile;
+veraPDF itself was not run. Not ported: output intents other than sRGB. Test
 `nanopdf_c11_pdfa`, fuzzers `fuzz_pdfa` and `fuzz_xmp`.
 `npdf_pdfa_check_password` looks into files that need a password. They cannot pass, as
 PDF/A forbids encryption; without the password that is all the report says (`locked`).

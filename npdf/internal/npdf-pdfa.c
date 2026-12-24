@@ -25,7 +25,7 @@ typedef struct {
   npdf_document *_Unchecked doc;
   npdf_pdfa_report *_Unchecked report;
   int part;
-  char level;
+  char level; /* 'A', 'B', 'U'; of part 4: 0, 'E', 'F' */
   uint32_t page;    /* being checked */
   npdf_imap seen;   /* objects reached from content, already checked */
   int has_intent;   /* a PDF/A output intent */
@@ -37,7 +37,7 @@ typedef struct {
 
 static const char *const kRuleText[] = {
     "",
-    "The file must start with a %PDF-1.x header and a comment of binary bytes.",
+    "The file must start with a %PDF-1.x header (%PDF-2.x for PDF/A-4) and a comment of binary bytes.",
     "The trailer must have an ID, and nothing may follow the end of the file.",
     "PDF/A-1 does not allow cross-reference streams and object streams.",
     "The file must not be encrypted.",
@@ -46,7 +46,7 @@ static const char *const kRuleText[] = {
     "A value is beyond the limits for PDF/A.",
     "The document must have well-formed, uncompressed XMP metadata.",
     "The XMP metadata must state the PDF/A part and conformance level.",
-    "The information dictionary must agree with the XMP metadata.",
+    "The information dictionary must agree with the XMP metadata (PDF/A-4: be left out).",
     "XMP properties must be predefined or described by an extension schema.",
     "The PDF/A output intent must have a valid ICC profile.",
     "ICC profiles must be valid and have the right number of components.",
@@ -85,7 +85,7 @@ void npdf_pdfa_report_destroy(npdf_pdfa_report *_Empties report) {
 __unsafe static void pa_issue(pa_check *c, npdf_pdfa_rule rule, uint32_t object,
                      const char *__null_terminated _Noescape detail) {
   npdf_pdfa_report *r = c->report;
-  if (!r->issues) return;
+  if (!r->issues || (c->part == 4 && rule == NPDF_PDFA_LIMIT)) return; /* PDF 2.0 has none */
   for (size_t i = 0; i < r->issue_count; ++i)
     if (r->issues[i].rule == rule && r->issues[i].object == object &&
         strcmp(r->issues[i].detail, detail) == 0)
@@ -468,7 +468,7 @@ static void pa_composite_font(pa_check *c, const npdf_value *font, const npdf_va
   if (pa_entry_is(c, cid, "Subtype", "CIDFontType2") && !pa_has_stream(c, cid, "CIDToGIDMap") &&
       !pa_entry_is(c, cid, "CIDToGIDMap", "Identity"))
     pa_issue(c, NPDF_PDFA_FONT_DICTIONARY, object, "CIDToGIDMap missing");
-  if (c->level != 'B' && !mapped && !pa_listed(" GB1 CNS1 Japan1 Korea1 ", ordering))
+  if ((c->level == 'A' || c->level == 'U') && !mapped && !pa_listed(" GB1 CNS1 Japan1 Korea1 ", ordering))
     pa_issue(c, NPDF_PDFA_NO_UNICODE, object, "font without ToUnicode");
 }
 
@@ -543,7 +543,7 @@ static void pa_font(pa_check *c, const npdf_value *_Nullable ref, int depth) {
             pa_issue(c, NPDF_PDFA_FONT_DICTIONARY, object, "encoding of a symbolic TrueType font");
         }
         /* Standard encodings and glyph names say which characters are meant. */
-        if (c->level != 'B' && !mapped &&
+        if ((c->level == 'A' || c->level == 'U') && !mapped &&
             encoding.kind == NPDF_VALUE_UNDEFINED && symbolic && strcmp(subtype, "TrueType") == 0)
           pa_issue(c, NPDF_PDFA_NO_UNICODE, object, "font without ToUnicode");
       }
@@ -596,7 +596,8 @@ static void pa_graphics_state(pa_check *c, const npdf_value *_Nullable ref,
   if (pa_get(&gs, "TR")) pa_issue(c, NPDF_PDFA_GRAPHICS_STATE, object, "transfer function");
   if (pa_get(&gs, "TR2") && !pa_entry_is(c, &gs, "TR2", "Default"))
     pa_issue(c, NPDF_PDFA_GRAPHICS_STATE, object, "transfer function");
-  if (pa_get(&gs, "HTP")) pa_issue(c, NPDF_PDFA_GRAPHICS_STATE, object, "halftone phase");
+  if (pa_get(&gs, c->part == 4 ? "HTO" : "HTP"))
+    pa_issue(c, NPDF_PDFA_GRAPHICS_STATE, object, "halftone phase");
   pa_entry(c, &gs, "RI", &v);
   const char *_Nullable __null_terminated intent = npdf_value_name(&v);
   if (v.kind == NPDF_VALUE_NAME && intent && !pa_listed(kIntents, intent))
@@ -653,7 +654,13 @@ static void pa_image(pa_check *c, const npdf_value *image, uint32_t object,
   npdf_value_destroy(&v);
   if (!is_mask && !pa_entry_true(c, image, "ImageMask"))
     pa_color_space(c, resources, pa_get(image, "ColorSpace"), depth + 1);
-  if (is_inline) return;
+  if (is_inline) {
+    /* /L, which the reader expands */
+    if (c->part == 4 &&
+        pa_entry_number(c, image, "Length", -1) != (double)npdf_value_stream_size(image))
+      pa_issue(c, NPDF_PDFA_IMAGE, object, "inline image without its length");
+    return;
+  }
   pa_entry(c, image, "SMask", &v);
   if (v.kind != NPDF_VALUE_UNDEFINED && !pa_is_name(&v, "None")) {
     pa_transparent(c, object, "image with a soft mask");
@@ -881,22 +888,27 @@ static void pa_content(pa_check *c, const npdf_value *stream, uint32_t object,
 
 /* ---- annotations and pages ---- */
 
+static int pa_empty_rect(pa_check *c, const npdf_value *annot) {
+  npdf_value rect;
+  pa_entry(c, annot, "Rect", &rect);
+  double r[4] = {0, 0, 0, 0};
+  for (size_t i = 0; i < 4 && rect.kind == NPDF_VALUE_ARRAY; ++i) {
+    const npdf_value *v = npdf_value_array_get_const(&rect, i);
+    if (v && v->kind == NPDF_VALUE_NUMBER) r[i] = npdf_value_as_real(v);
+  }
+  npdf_value_destroy(&rect);
+  return r[0] == r[2] && r[1] == r[3];
+}
+
 static void pa_appearance(pa_check *c, const npdf_value *annot, uint32_t object,
                           const char *__null_terminated _Noescape subtype, int depth) {
   npdf_value ap, normal;
   pa_entry(c, annot, "AP", &ap);
   if (ap.kind != NPDF_VALUE_DICT) {
-    npdf_value rect;
-    pa_entry(c, annot, "Rect", &rect);
-    double r[4] = {0, 0, 0, 0};
-    for (size_t i = 0; i < 4 && rect.kind == NPDF_VALUE_ARRAY; ++i) {
-      const npdf_value *v = npdf_value_array_get_const(&rect, i);
-      if (v && v->kind == NPDF_VALUE_NUMBER) r[i] = npdf_value_as_real(v);
-    }
-    npdf_value_destroy(&rect);
-    int empty = r[0] == r[2] && r[1] == r[3];
+    int empty = pa_empty_rect(c, annot);
     if (c->part == 1 ? strcmp(subtype, "Widget") == 0
-                     : !empty && !pa_listed(" Popup Link ", subtype))
+                     : !empty && !pa_listed(c->part == 4 ? " Popup Link Projection " : " Popup Link ",
+                                             subtype))
       pa_issue(c, NPDF_PDFA_APPEARANCE, object, "no appearance");
     npdf_value_destroy(&ap);
     return;
@@ -945,20 +957,24 @@ static void pa_annotation(pa_check *c, const npdf_value *annot, uint32_t object)
       "Popup Widget PrinterMark TrapNet ",
       subtype);
   if (c->part > 1)
-    allowed = allowed ||
-              pa_listed(" Polygon PolyLine Caret FileAttachment Watermark Redact ", subtype);
+    allowed = allowed || pa_listed(" Polygon PolyLine Caret Watermark Redact ", subtype);
+  if ((c->part > 1 && c->part < 4) || c->level == 'F')
+    allowed = allowed || strcmp(subtype, "FileAttachment") == 0;
+  if (c->part == 4) allowed = allowed || strcmp(subtype, "Projection") == 0;
+  if (c->level == 'E') allowed = allowed || pa_listed(" 3D RichMedia ", subtype);
   if (!allowed) pa_issue_name(c, NPDF_PDFA_ANNOTATION, object, "type ", subtype);
   double f = pa_entry_number(c, annot, "F", -1);
   uint32_t flags = f >= 0 && f < 4294967296.0 ? (uint32_t)f : 0;
   if (f < 0) {
-    if (c->part > 1 && strcmp(subtype, "Popup") != 0)
+    if (c->part > 1 && strcmp(subtype, "Popup") != 0 &&
+        !(c->part == 4 && pa_empty_rect(c, annot)))
       pa_issue(c, NPDF_PDFA_ANNOTATION, object, "flags missing");
   } else {
     /* Invisible, Hidden and NoView must be off, Print on; later ToggleNoView off. */
     uint32_t off = 1u | 2u | 32u | (c->part > 1 ? 256u : 0u);
     if (flags & off || !(flags & 4u))
       pa_issue(c, NPDF_PDFA_ANNOTATION, object, "hidden or not printed");
-    if (c->part > 1 && strcmp(subtype, "Text") == 0 && (flags & 24u) != 24u)
+    if (c->part > 1 && c->part < 4 && strcmp(subtype, "Text") == 0 && (flags & 24u) != 24u)
       pa_issue(c, NPDF_PDFA_ANNOTATION, object, "note without NoZoom and NoRotate");
   }
   double opacity = pa_entry_number(c, annot, "CA", 1);
@@ -992,6 +1008,8 @@ static void pa_page_box(pa_check *c, const npdf_value *page, const char *__null_
   npdf_value_destroy(&box);
 }
 
+static void pa_output_intents(pa_check *c, const npdf_value *root);
+
 static void pa_page(pa_check *c, uint32_t index) {
   npdf_value page, resources, annots;
   npdf_value_init(&page);
@@ -999,7 +1017,12 @@ static void pa_page(pa_check *c, uint32_t index) {
   __unsafe { ok = npdf_document_get_page(c->doc, index, &page); }
   c->page = index;
   c->transparency = 0;
+  const int document_intent = c->has_intent, document_parts = c->intent_parts;
   if (ok && page.kind == NPDF_VALUE_DICT) {
+    /* A page may have an intent of its own since PDF 2.0. */
+    if (c->part == 4 && pa_get(&page, "OutputIntents")) pa_output_intents(c, &page);
+    if (c->part > 1 && pa_get(&page, "PresSteps"))
+      pa_issue(c, NPDF_PDFA_ACTION, page.object_number, "sub-page navigation");
     pa_resources(c, &page, &resources);
     npdf_decoded_stream d = {0};
     __unsafe { ok = npdf_page_decode_contents(c->doc, &page, &d, NULL); }
@@ -1032,6 +1055,8 @@ static void pa_page(pa_check *c, uint32_t index) {
     npdf_value_destroy(&resources);
   }
   npdf_value_destroy(&page);
+  c->has_intent = document_intent;
+  c->intent_parts = document_parts;
   c->page = PA_NO_PAGE;
 }
 
@@ -1045,7 +1070,9 @@ static void pa_action(pa_check *c, const npdf_value *_Nullable given, uint32_t o
     pa_entry_name(c, &action, "S", type);
     pa_entry_name(c, &action, "N", name);
     int allowed = pa_listed(" GoTo GoToR Thread URI Named SubmitForm ", type) ||
-                  (c->part > 1 && strcmp(type, "GoToE") == 0);
+                  (c->part > 1 && strcmp(type, "GoToE") == 0) ||
+                  (c->part == 4 && pa_listed(" JavaScript RichMediaExecute GoToDp ", type)) ||
+                  (c->level == 'E' && pa_listed(" SetOCGState GoTo3DView ", type));
     /* Structure elements have attributes under the same key. */
     if (!allowed && type[0])
       pa_issue_name(c, NPDF_PDFA_ACTION, action.object_number ? action.object_number : object,
@@ -1057,6 +1084,29 @@ static void pa_action(pa_check *c, const npdf_value *_Nullable given, uint32_t o
   npdf_value_destroy(&action);
 }
 
+/* Additional actions: PDF/A-4 allows what a mouse or the focus does to an annotation, and all of
+ * form fields. */
+static void pa_additional_actions(pa_check *c, const npdf_value *v, uint32_t object) {
+  if (c->part < 4) {
+    pa_issue(c, NPDF_PDFA_ACTION, object, "additional actions");
+    return;
+  }
+  int field = pa_entry_is(c, v, "Subtype", "Widget") || pa_get(v, "FT") ||
+              (pa_get(v, "T") && pa_get(v, "Kids"));
+  npdf_value actions;
+  pa_entry(c, v, "AA", &actions);
+  const npdf_dict_entry *__bidi_indexable e =
+      actions.kind == NPDF_VALUE_DICT ? npdf_value_dict_entries(&actions) : NULL;
+  for (size_t i = 0; e && i < npdf_value_dict_length(&actions); ++i) {
+    const char *_Nullable __null_terminated key = NULL;
+    __unsafe { key = e[i].key; }
+    if (key && !field && !pa_listed(" E X D U Fo Bl ", key))
+      pa_issue_name(c, NPDF_PDFA_ACTION, object, "additional action ", key);
+    pa_action(c, &e[i].value, object);
+  }
+  npdf_value_destroy(&actions);
+}
+
 static void pa_embedded_file(pa_check *c, const npdf_value *spec, uint32_t object) {
   if (c->part == 1) {
     pa_issue(c, NPDF_PDFA_EMBEDDED_FILE, object, "embedded file");
@@ -1064,15 +1114,15 @@ static void pa_embedded_file(pa_check *c, const npdf_value *spec, uint32_t objec
   }
   if (!pa_get(spec, "F") || !pa_get(spec, "UF"))
     pa_issue(c, NPDF_PDFA_EMBEDDED_FILE, object, "F or UF missing");
-  if (c->part == 3 && !pa_get(spec, "AFRelationship"))
+  if (c->part > 2 && !pa_get(spec, "AFRelationship"))
     pa_issue(c, NPDF_PDFA_EMBEDDED_FILE, object, "AFRelationship missing");
   c->attached = 1;
   npdf_value files, file;
   pa_entry(c, spec, "EF", &files);
   pa_entry(c, &files, "F", &file);
-  if (c->part == 3 && file.kind == NPDF_VALUE_STREAM && !pa_get(&file, "Subtype"))
+  if (c->part > 2 && file.kind == NPDF_VALUE_STREAM && !pa_get(&file, "Subtype"))
     pa_issue(c, NPDF_PDFA_EMBEDDED_FILE, object, "MIME type missing");
-  if (c->part == 2 && file.kind == NPDF_VALUE_STREAM) {
+  if ((c->part == 2 || (c->part == 4 && !c->level)) && file.kind == NPDF_VALUE_STREAM) {
     /* Must be PDF/A itself; look at its claim. */
     npdf_decoded_stream d = {0};
     npdf_document_out opened = {0};
@@ -1084,7 +1134,8 @@ static void pa_embedded_file(pa_check *c, const npdf_value *spec, uint32_t objec
     npdf_document *_Owned _Nullable inner = _Take(opened.doc);
     if (inner) {
       npdf_xmp xmp = {0};
-      claimed = npdf_document_get_xmp(inner, &xmp) && (xmp.pdfa_part == 1 || xmp.pdfa_part == 2);
+      claimed = npdf_document_get_xmp(inner, &xmp) && (xmp.pdfa_part == 1 || xmp.pdfa_part == 2 ||
+                                                      (c->part == 4 && xmp.pdfa_part == 4));
       npdf_xmp_destroy(&xmp);
       npdf_document_close(inner);
     }
@@ -1186,8 +1237,7 @@ static void pa_walk(pa_check *c, const npdf_value *v, uint32_t object, int depth
     if (npdf_value_dict_get_const(v, "Next") && npdf_value_dict_get_const(v, "S"))
       pa_action(c, npdf_value_dict_get_const(v, "Next"), object);
     pa_action(c, npdf_value_dict_get_const(v, "OpenAction"), object);
-    if (npdf_value_dict_get_const(v, "AA"))
-      pa_issue(c, NPDF_PDFA_ACTION, object, "additional actions");
+    if (npdf_value_dict_get_const(v, "AA")) pa_additional_actions(c, v, object);
     if (npdf_value_dict_get_const(v, "AF")) c->associated = 1;
     if (npdf_value_dict_get_const(v, "EF")) pa_embedded_file(c, v, object);
     const npdf_value *lang = npdf_value_dict_get_const(v, "Lang");
@@ -1211,9 +1261,16 @@ static void pa_file(pa_check *c, const uint8_t *__counted_by(size) d, size_t siz
   /* PDF/A-1 leaves the version number open. */
   if (c->part == 1)
     ok = ok && d[5] >= '0' && d[5] <= '9' && d[7] >= '0' && d[7] <= '9';
+  else if (c->part == 4)
+    ok = ok && d[5] == '2' && d[7] >= '0' && d[7] <= '9';
   else
     ok = ok && d[5] == '1' && d[7] >= '0' && d[7] <= '7';
-  if (!ok) pa_issue(c, NPDF_PDFA_FILE_HEADER, 0, "no %PDF-1.x header at the start");
+  if (!ok) {
+    if (c->part == 4)
+      pa_issue(c, NPDF_PDFA_FILE_HEADER, 0, "no %PDF-2.x header at the start");
+    else
+      pa_issue(c, NPDF_PDFA_FILE_HEADER, 0, "no %PDF-1.x header at the start");
+  }
   if (ok) {
     size_t i = 9;
     if (d[8] == '\r' && i < size && d[i] == '\n') ++i;
@@ -1245,6 +1302,7 @@ static void pa_output_intents(pa_check *c, const npdf_value *root) {
   npdf_value intents;
   pa_entry(c, root, "OutputIntents", &intents);
   uint32_t first_profile = 0;
+  int own = 0; /* PDF/A intents here */
   for (size_t i = 0; intents.kind == NPDF_VALUE_ARRAY && i < npdf_value_array_length(&intents);
        ++i) {
     npdf_value intent, profile;
@@ -1258,6 +1316,8 @@ static void pa_output_intents(pa_check *c, const npdf_value *root) {
       first_profile = profile.object_number;
     }
     if (pa_entry_is(c, &intent, "S", "GTS_PDFA1")) {
+      if (++own > 1 && c->part == 4)
+        pa_issue(c, NPDF_PDFA_OUTPUT_INTENT, intent.object_number, "more than one PDF/A intent");
       char device_class[5] = {0};
       int major = 0;
       if (profile.kind == NPDF_VALUE_STREAM) {
@@ -1557,8 +1617,9 @@ static void pa_properties(pa_check *c, const npdf_value *stream) {
       if (npdf_memcmp_bytes(p + i, " bytes=", 7) == 0 ||
           npdf_memcmp_bytes(p + i, " encoding=", 10) == 0)
         pa_issue(c, NPDF_PDFA_METADATA, stream->object_number, "bytes or encoding in the header");
-    pa_extension(c, &xml, stream->object_number);
-    for (uint32_t i = 0; i < xml.count; ++i) {
+    /* PDF/A-4 leaves other properties to those who write them. */
+    if (c->part < 4) pa_extension(c, &xml, stream->object_number);
+    for (uint32_t i = 0; c->part < 4 && i < xml.count; ++i) {
       npdf_xml_node n = npdf_xml_at(&xml, i);
       if (n.parent == NPDF_XML_NONE ||
           !npdf_xml_is(&xml, n.parent, PA_NS_RDF,
@@ -1591,8 +1652,17 @@ static void pa_metadata(pa_check *c, const npdf_value *root, int readable, const
       pa_issue(c, NPDF_PDFA_IDENTIFICATION, stream.object_number, "claims another part");
     char level[4];
     __unsafe { snprintf(level, sizeof(level), "%s", xmp->pdfa_conformance); }
-    if (!pa_listed(c->part == 1 ? " A B " : " A B U ", level))
+    int valid = 0;
+    if (c->part == 4)
+      valid = level[0] == c->level && (!level[0] || !level[1]);
+    else
+      valid = pa_listed(c->part == 1 ? " A B " : " A B U ", level);
+    if (!valid)
       pa_issue(c, NPDF_PDFA_IDENTIFICATION, stream.object_number, "no valid conformance level");
+    int revised = 0;
+    revised = strcmp(xmp->pdfa_rev, "2020") == 0;
+    if (c->part == 4 && !revised)
+      pa_issue(c, NPDF_PDFA_IDENTIFICATION, stream.object_number, "revision is not 2020");
     if (c->part == 1) {
       npdf_value info;
       npdf_value_init(&info);
@@ -1614,6 +1684,65 @@ static void pa_metadata(pa_check *c, const npdf_value *root, int readable, const
   npdf_value_destroy(&stream);
 }
 
+/* The layers an /Order array has, also in nested arrays. */
+static void pa_layer_order(pa_check *c, const npdf_value *_Nullable given, npdf_imap *found,
+                           int depth) {
+  npdf_value list;
+  pa_copy(c, given, &list);
+  for (size_t i = 0; list.kind == NPDF_VALUE_ARRAY && depth < PA_MAX_DEPTH &&
+                     i < npdf_value_array_length(&list);
+       ++i) {
+    const npdf_value *item = npdf_value_array_get_const(&list, i);
+    if (!item) continue;
+    if (item->kind == NPDF_VALUE_REFERENCE &&
+        !npdf_imap_contains(found, item->ref.object_number)) {
+      npdf_imap_set(found, item->ref.object_number, 1, 0);
+      npdf_value target;
+      pa_copy(c, item, &target);
+      if (target.kind == NPDF_VALUE_ARRAY) pa_layer_order(c, &target, found, depth + 1);
+      npdf_value_destroy(&target);
+    } else if (item->kind == NPDF_VALUE_ARRAY) {
+      pa_layer_order(c, item, found, depth + 1);
+    }
+  }
+  npdf_value_destroy(&list);
+}
+
+/* A configuration's name must differ from the others; its order must have all layers. */
+static void pa_layer_config(pa_check *c, const npdf_value *props, const npdf_value *config,
+                            npdf_imap *names) {
+  npdf_value name, layers;
+  pa_entry(c, config, "Name", &name);
+  if (name.kind == NPDF_VALUE_STRING) {
+    uint64_t hash = 14695981039346656037u;
+    size_t n = npdf_value_string_size(&name);
+    const uint8_t *s = npdf_value_string_data(&name);
+    if (s && n) {
+      const uint8_t *__bidi_indexable p = npdf_bytes_view(s, n);
+      for (size_t i = 0; i < n; ++i) hash = (hash ^ p[i]) * 1099511628211u;
+    }
+    if (npdf_imap_contains(names, hash))
+      pa_issue(c, NPDF_PDFA_LAYERS, props->object_number, "two configurations of one name");
+    npdf_imap_set(names, hash, 1, 0);
+  }
+  npdf_value_destroy(&name);
+  if (!pa_get(config, "Order")) return;
+  npdf_imap found;
+  npdf_imap_init(&found);
+  pa_layer_order(c, pa_get(config, "Order"), &found, 0);
+  pa_entry(c, props, "OCGs", &layers);
+  int missing = 0;
+  for (size_t i = 0; layers.kind == NPDF_VALUE_ARRAY && i < npdf_value_array_length(&layers); ++i) {
+    const npdf_value *layer = npdf_value_array_get_const(&layers, i);
+    if (layer && layer->kind == NPDF_VALUE_REFERENCE &&
+        !npdf_imap_contains(&found, layer->ref.object_number))
+      missing = 1;
+  }
+  if (missing) pa_issue(c, NPDF_PDFA_LAYERS, props->object_number, "layer missing in the order");
+  npdf_value_destroy(&layers);
+  npdf_imap_destroy(&found);
+}
+
 static void pa_layers(pa_check *c, const npdf_value *root) {
   npdf_value props;
   pa_entry(c, root, "OCProperties", &props);
@@ -1622,6 +1751,8 @@ static void pa_layers(pa_check *c, const npdf_value *root) {
       pa_issue(c, NPDF_PDFA_LAYERS, props.object_number, "layers");
     } else {
       npdf_value configs;
+      npdf_imap names;
+      npdf_imap_init(&names);
       pa_entry(c, &props, "Configs", &configs);
       size_t n = configs.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&configs) : 0;
       for (size_t i = 0; i <= n; ++i) {
@@ -1632,18 +1763,58 @@ static void pa_layers(pa_check *c, const npdf_value *root) {
           pa_copy(c, npdf_value_array_get_const(&configs, i), &config);
         if (config.kind == NPDF_VALUE_DICT && !pa_get(&config, "Name"))
           pa_issue(c, NPDF_PDFA_LAYERS, props.object_number, "configuration without a name");
-        if (pa_get(&config, "AS"))
+        if (config.kind == NPDF_VALUE_DICT) pa_layer_config(c, &props, &config, &names);
+        if (c->part < 4 && pa_get(&config, "AS"))
           pa_issue(c, NPDF_PDFA_LAYERS, props.object_number, "automatic states");
         npdf_value_destroy(&config);
       }
+      npdf_imap_destroy(&names);
       npdf_value_destroy(&configs);
     }
   }
   npdf_value_destroy(&props);
 }
 
+/* What only PDF 2.0 and PDF/A-4 have in the catalog and trailer. */
+static void pa_catalog_4(pa_check *c, const npdf_value *root) {
+  npdf_value v;
+  char version[64];
+  pa_entry_name(c, root, "Version", version);
+  if (pa_get(root, "Version") &&
+      !(version[0] == '2' && version[1] == '.' && version[2] >= '0' && version[2] <= '9' &&
+        !version[3]))
+    pa_issue_name(c, NPDF_PDFA_FILE_HEADER, root->object_number, "version ", version);
+  npdf_value_init(&v);
+  int has_info = 0;
+  __unsafe {
+    const npdf_value *trailer = npdf_document_trailer(c->doc);
+    has_info = trailer && pa_get(trailer, "Info") != NULL;
+    if (has_info) npdf_document_get_info(c->doc, &v);
+  }
+  if (has_info && !pa_get(root, "PieceInfo"))
+    pa_issue(c, NPDF_PDFA_INFO_MISMATCH, v.object_number, "information dictionary");
+  else if (has_info && (npdf_value_dict_length(&v) != 1 || !pa_get(&v, "ModDate")))
+    pa_issue(c, NPDF_PDFA_INFO_MISMATCH, v.object_number, "entries other than ModDate");
+  npdf_value_destroy(&v);
+  if (c->level == 'F') {
+    pa_entry(c, root, "Names", &v);
+    if (!pa_get(&v, "EmbeddedFiles"))
+      pa_issue(c, NPDF_PDFA_EMBEDDED_FILE, root->object_number, "PDF/A-4f without embedded files");
+    npdf_value_destroy(&v);
+  }
+}
+
 static void pa_catalog(pa_check *c, const npdf_value *root) {
   npdf_value v;
+  if (c->part == 4) pa_catalog_4(c, root);
+  if (c->part > 1) {
+    pa_entry(c, root, "Names", &v);
+    if (pa_get(&v, "AlternatePresentations"))
+      pa_issue(c, NPDF_PDFA_ACTION, root->object_number, "alternate presentations");
+    npdf_value_destroy(&v);
+    if (pa_get(root, "Requirements"))
+      pa_issue(c, NPDF_PDFA_ACTION, root->object_number, "requirements for the viewer");
+  }
   pa_entry(c, root, "AcroForm", &v);
   if (pa_entry_true(c, &v, "NeedAppearances"))
     pa_issue(c, NPDF_PDFA_FORM, v.object_number, "NeedAppearances is true");
@@ -1658,7 +1829,7 @@ static void pa_catalog(pa_check *c, const npdf_value *root) {
   for (size_t i = 0; c->part > 1 && e && i < npdf_value_dict_length(&v); ++i) {
     const char *_Nullable __null_terminated key = NULL;
     __unsafe { key = e[i].key; }
-    if (key && !pa_listed(" UR3 DocMDP ", key))
+    if (key && !pa_listed(c->part == 4 ? " DocMDP " : " UR3 DocMDP ", key))
       pa_issue_name(c, NPDF_PDFA_PERMISSIONS, root->object_number, "permission ", key);
   }
   npdf_value_destroy(&v);
@@ -1680,8 +1851,10 @@ int npdf_pdfa_check(const uint8_t *__counted_by(size) data, size_t size, int par
 int npdf_pdfa_check_password(const uint8_t *__counted_by(size) data, size_t size,
                              const char *__null_terminated password, int part,
                              char conformance, npdf_pdfa_report *out) {
-  if (part < 0 || part > 3 || (part && !strchr("ABU", conformance)) || (part && !conformance) ||
-      (part == 1 && conformance == 'U'))
+  if (part < 0 || part > 4) return 0;
+  if (part == 4 && conformance && conformance != 'E' && conformance != 'F') return 0;
+  if (part && part < 4 &&
+      (!conformance || !strchr("ABU", conformance) || (part == 1 && conformance == 'U')))
     return 0;
   npdf_document_out opened = {0};
   npdf_document_open_password(data, size, password, &opened);
@@ -1704,9 +1877,12 @@ int npdf_pdfa_check_password(const uint8_t *__counted_by(size) data, size_t size
   out->claimed_part = xmp.pdfa_part;
   out->claimed_conformance = xmp.pdfa_conformance[0];
   if (!part) {
-    part = xmp.pdfa_part >= 1 && xmp.pdfa_part <= 3 ? xmp.pdfa_part : 2;
-    conformance = 'B';
-    if (out->claimed_conformance == 'A' || (out->claimed_conformance == 'U' && part > 1))
+    part = xmp.pdfa_part >= 1 && xmp.pdfa_part <= 4 ? xmp.pdfa_part : 2;
+    conformance = part == 4 ? 0 : 'B';
+    if (part == 4) {
+      if (out->claimed_conformance == 'E' || out->claimed_conformance == 'F')
+        conformance = out->claimed_conformance;
+    } else if (out->claimed_conformance == 'A' || (out->claimed_conformance == 'U' && part > 1))
       conformance = out->claimed_conformance;
   }
   out->part = part;

@@ -79,7 +79,12 @@ int npdf_writer_draw_fields(npdf_writer *w, uint32_t *_Nullable drawn);
 char *_Nullable _Owned __null_terminated npdf_document_export_fdf(
     npdf_document *doc, const char *_Nullable __null_terminated _Noescape pdf_name);
 
-/* Fill the fields of the writer's loaded document from an FDF file, whose names
+/* The same as XFDF (ISO 19444-1), the form of FDF in XML, with nested fields. Only the values of
+ * fields are supported in it, no comments. */
+char *_Nullable _Owned __null_terminated npdf_document_export_xfdf(
+    npdf_document *doc, const char *_Nullable __null_terminated _Noescape pdf_name);
+
+/* Fill the fields of the writer's loaded document from an FDF or XFDF file, whose names
  * may be nested (/Kids) or full. `filled` and `skipped`, if given, receive how
  * many fields of the form were set and how many names in the file had no field
  * to go to or an unsuitable value. Returns 0 if the file cannot be read or

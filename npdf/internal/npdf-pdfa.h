@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * npdf-pdfa.h — check files against PDF/A-1, -2 and -3 (ISO 19005)
+ * npdf-pdfa.h — check files against PDF/A-1, -2, -3 and -4 (ISO 19005)
  */
 #ifndef NPDF_PDFA_H_
 #define NPDF_PDFA_H_
@@ -54,7 +54,7 @@ typedef struct {
 typedef struct {
   /* The level checked against, and the one the file claims (0, "" if none). */
   int part;
-  char conformance; /* 'A', 'B' or 'U' */
+  char conformance; /* 'A', 'B' or 'U'; of part 4: 0, 'E' or 'F' */
   int claimed_part;
   char claimed_conformance;
   /* No issue was found. This is not a certificate: see npdf_pdfa_check. */
@@ -67,8 +67,8 @@ typedef struct {
   size_t total; /* also counts issues beyond the first 1000 */
 } npdf_pdfa_report;
 
-/* Check a PDF against a level: part 1 to 3 and conformance 'A', 'B' or 'U', or
- * 0 and 0 for the level the file claims (PDF/A-2b if it claims none). Returns 0
+/* Check a PDF against a level: part 1 to 3 and conformance 'A', 'B' or 'U', part 4 and
+ * conformance 0, 'E' (engineering) or 'F' (with any embedded files), or 0 and 0 for the level the file claims (PDF/A-2b if it claims none). Returns 0
  * if the file cannot be opened or the level does not exist. `out` must be
  * zeroed; destroy it afterwards.
  *
