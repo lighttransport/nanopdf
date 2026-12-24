@@ -2864,6 +2864,23 @@ int nanopdf_lock_like(const uint8_t* data, size_t size, const uint8_t* like, siz
   return ok ? 1 : 0;
 }
 
+static int diet_pdf(const nanopdf::Pdf& pdf, int mode, int max_image_dpi, int jpeg_quality) {
+  nanopdf::PdfDietOptions options;
+  options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
+                           : nanopdf::PdfDietMode::Structural;
+  options.max_image_dpi = max_image_dpi > 0 ? static_cast<uint32_t>(max_image_dpi) : 150;
+  options.jpeg_quality = jpeg_quality > 0 ? jpeg_quality : 75;
+  g_output_buffer.clear();
+  nanopdf::WriteResult result =
+      nanopdf::diet_pdf(pdf, options, g_output_buffer, nullptr);
+  if (!result.success) {
+    g_last_error = result.error;
+    g_output_buffer.clear();
+    return 0;
+  }
+  return 1;
+}
+
 // Diet the currently loaded document while preserving reachable structure.
 // Visual flattening remains available through nanopdf_export_pdf(), which is
 // the existing renderer-backed export path used by the viewer.
@@ -2873,20 +2890,7 @@ int nanopdf_diet_pdf(int mode, int max_image_dpi, int jpeg_quality) {
     g_last_error = "No PDF loaded";
     return 0;
   }
-  nanopdf::PdfDietOptions options;
-  options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
-                           : nanopdf::PdfDietMode::Structural;
-  options.max_image_dpi = max_image_dpi > 0 ? static_cast<uint32_t>(max_image_dpi) : 150;
-  options.jpeg_quality = jpeg_quality > 0 ? jpeg_quality : 75;
-  g_output_buffer.clear();
-  nanopdf::WriteResult result =
-      nanopdf::diet_pdf(*g_pdf, options, g_output_buffer, nullptr);
-  if (!result.success) {
-    g_last_error = result.error;
-    g_output_buffer.clear();
-    return 0;
-  }
-  return 1;
+  return diet_pdf(*g_pdf, mode, max_image_dpi, jpeg_quality);
 }
 
 // Try progressively smaller image settings until the requested byte limit is
@@ -2936,6 +2940,7 @@ int nanopdf_diet_pdf_target(int mode, int max_image_dpi, int jpeg_quality,
                         max_image_dpi, jpeg_quality, target_bytes);
 }
 
+// The same for a PDF that is not loaded; `target_bytes` may be 0 for no target.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_diet_bytes_target(const uint8_t* data, size_t size, int mode,
                               int max_image_dpi, int jpeg_quality,
@@ -2949,6 +2954,8 @@ int nanopdf_diet_bytes_target(const uint8_t* data, size_t size, int mode,
     g_last_error = "Could not parse PDF input";
     return 0;
   }
+  adopt_rotation(&pdf, data, size);
+  if (!target_bytes) return diet_pdf(pdf, mode, max_image_dpi, jpeg_quality);
   return diet_to_target(pdf, data, size, mode, max_image_dpi,
                         jpeg_quality, target_bytes);
 }
@@ -3579,7 +3586,29 @@ class WidgetPages {
   std::map<uint32_t, int> pages_;
 };
 
-static std::string widget_json(const DocValue& widget, uint32_t object, WidgetPages& pages) {
+// The states of the widgets of a check box or radio buttons when they are on; empty for radio
+// buttons that do not say.
+static std::vector<std::string> button_states(const FormNode& field) {
+  std::vector<std::string> states(field.widgets());
+  std::string known = "Yes";
+  for (size_t i = states.size(); i-- > 0;) {
+    const DocValue pictures =
+        field.kids->size() ? (*field.kids)[i]["AP"]["N"] : (*field.dict)["AP"]["N"];
+    for (const std::string& state : pictures.keys())
+      if (state != "Off") {
+        known = states[i] = state;
+        break;
+      }
+  }
+  if (!field.is(nanopdf::FormFieldFlags::Radio))
+    for (std::string& state : states)
+      if (state.empty()) state = known;
+  return states;
+}
+
+// `details` starts with a comma or is empty.
+static std::string widget_json(const DocValue& widget, uint32_t object, WidgetPages& pages,
+                               const std::string& details) {
   const DocValue rect = widget["Rect"];
   if (rect.size() < 4) return {};
   const int page = pages.find(widget, object);
@@ -3591,7 +3620,7 @@ static std::string widget_json(const DocValue& widget, uint32_t object, WidgetPa
   if (page >= 0) viewed_page(page).rect(true, &x, &y, &w, &h);
   return "{\"page\":" + std::to_string(page) + ",\"rect\":{\"x\":" + std::to_string(x) +
          ",\"y\":" + std::to_string(y) + ",\"width\":" + std::to_string(w) +
-         ",\"height\":" + std::to_string(h) + "}}";
+         ",\"height\":" + std::to_string(h) + "}" + details + "}";
 }
 
 static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
@@ -3599,6 +3628,7 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
   const auto quoted = [](const std::string& text) { return "\"" + json_escape(text) + "\""; };
   const auto truth = [](bool yes) { return std::string(yes ? "true" : "false"); };
   std::string value, details;
+  std::vector<std::string> states;
   if (field.value) value = field.value->is_string() ? field.value->text() : field.value->name();
   if (field.type == "Tx") {
     details = ",\"type\":\"text\",\"maxLength\":" + std::to_string(field.max_length) +
@@ -3608,7 +3638,9 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
     if (!field.value) value = (*field.dict)["AS"].name();
     details = std::string(",\"type\":\"button\",\"buttonType\":\"") +
               (field.is(Flags::Pushbutton) ? "push" : field.is(Flags::Radio) ? "radio" : "checkbox") +
-              "\"";
+              "\",\"canClear\":" +
+              truth(!field.is(Flags::Radio) || !field.is(Flags::NoToggleToOff));
+    if (!field.is(Flags::Pushbutton)) states = button_states(field);
   } else if (field.type == "Ch") {
     details = ",\"type\":\"choice\",\"options\":[";
     bool first = true, found = false;
@@ -3631,9 +3663,20 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
                      ",\"required\":" + truth(field.is(Flags::Required)) + ",\"widgets\":[";
   bool first = true;
   for (size_t i = 0; i < field.widgets(); ++i) {
+    const auto entry = [&](const DocValue& widget, uint32_t object) {
+      std::string button;
+      if (!states.empty()) {
+        // "state": the first widget that is on together with this one, or -1.
+        const auto same = std::find(states.begin(), states.end(), states[i]);
+        const std::string shown = widget.has("AS") ? widget["AS"].name() : value;
+        button = ",\"state\":" +
+                 std::to_string(states[i].empty() ? -1 : static_cast<int>(same - states.begin())) +
+                 ",\"on\":" + truth(!states[i].empty() && shown == states[i]);
+      }
+      return widget_json(widget, object, pages, button);
+    };
     const std::string widget = field.kids->size()
-        ? widget_json((*field.kids)[i], field.kids->ref(i).first, pages)
-        : widget_json(*field.dict, field.object, pages);
+        ? entry((*field.kids)[i], field.kids->ref(i).first) : entry(*field.dict, field.object);
     if (widget.empty()) continue;
     json += (first ? "" : ",") + widget;
     first = false;
@@ -3642,7 +3685,8 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
 }
 
 // All form fields as JSON, also those inside other fields. For choices, "value" and
-// "options" are the texts that are shown.
+// "options" are the texts that are shown. The widgets of check boxes and radio buttons have
+// "on", and "state" for nanopdf_form_set_button.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_form_fields() {
   if (!g_pdf) {
@@ -4128,12 +4172,12 @@ struct FormFill {
   struct Field {
     std::string type;
     std::vector<std::pair<std::string, std::string>> options;
-    std::string on = "Yes";  // the state of a checked box
+    std::vector<std::string> on;  // see button_states
   };
   std::vector<uint8_t> pdf;
   std::string password;
   std::map<std::string, Field> fields;
-  std::map<std::string, std::string> values;
+  std::map<std::string, std::string> values;  // of buttons, the name of a state
 
   int set(const char* name, const std::string& value, const char* type) {
     const auto it = fields.find(name ? name : "");
@@ -4152,12 +4196,24 @@ int nanopdf_form_set_text(const char* field_name, const char* value) {
   return g_form_fill && value ? g_form_fill->set(field_name, value, "Tx") : 0;
 }
 
+// Turn on the widget with this number, and with it those that have the same state; the others
+// go off. -1 turns off all.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_form_set_checkbox(const char* field_name, int checked) {
+int nanopdf_form_set_button(const char* field_name, int widget) {
   if (!g_form_fill || !field_name) return 0;
   const auto it = g_form_fill->fields.find(field_name);
   if (it == g_form_fill->fields.end()) return 0;
-  return g_form_fill->set(field_name, checked ? it->second.on : "Off", "Btn");
+  const std::vector<std::string>& on = it->second.on;
+  if (widget >= static_cast<int>(on.size()) || (widget >= 0 && on[widget].empty())) {
+    g_last_error = "The form has no such button";
+    return 0;
+  }
+  return g_form_fill->set(field_name, widget < 0 ? "Off" : on[widget], "Btn");
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_form_set_checkbox(const char* field_name, int checked) {
+  return nanopdf_form_set_button(field_name, checked ? 0 : -1);
 }
 
 // `value` is the text of an option as it is shown.
@@ -4192,16 +4248,7 @@ int nanopdf_form_load(const uint8_t* data, size_t size, const char* password) {
     FormFill::Field& to = g_form_fill->fields[field.name];
     to.type = field.type;
     if (field.type == "Ch") to.options = form_options(field);
-    if (field.type != "Btn") return;
-    for (size_t i = 0; i < field.widgets(); ++i) {
-      const DocValue states = field.kids->size() ? (*field.kids)[i]["AP"]["N"]
-                                                 : (*field.dict)["AP"]["N"];
-      for (const std::string& state : states.keys())
-        if (state != "Off") {
-          to.on = state;
-          return;
-        }
-    }
+    if (field.type == "Btn") to.on = button_states(field);
   });
   npdf_document_close(doc);
   return 1;
@@ -4240,8 +4287,17 @@ int nanopdf_form_save() {
     npdf_value_init(&entry);
     npdf_value_set_dict(&entry);
     npdf_buffer text = {};
-    ok = ok && npdf_dict_set_text(&entry, "T", name.c_str()) &&
-         npdf_dict_set_text(&entry, "V", value.c_str()) && npdf_value_serialize(&entry, &text);
+    ok = ok && npdf_dict_set_text(&entry, "T", name.c_str());
+    if (form.fields.at(name).type == "Btn") {  // its bytes may be in any encoding
+      npdf_value state = {};
+      npdf_value_init(&state);
+      ok = ok && npdf_value_set_name(&state, value.c_str()) &&
+           npdf_value_dict_set(&entry, "V", &state);
+      npdf_value_destroy(&state);
+    } else {
+      ok = ok && npdf_dict_set_text(&entry, "V", value.c_str());
+    }
+    ok = ok && npdf_value_serialize(&entry, &text);
     if (ok) fdf.append(reinterpret_cast<const char*>(text.data), text.size);
     fdf += "\n";
     free(text.data);
@@ -4970,7 +5026,8 @@ const char* nanopdf_get_signatures() {
 }
 
 // After loading a decrypted copy: the encrypted file it was made from, which is what
-// its signatures are checked against. Takes over `data` from malloc.
+// its signatures are checked against, and what is signed. Takes over `data` from malloc.
+// Without data, the loaded PDF is used again.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_set_signed_original(uint8_t* data, size_t size) {
   free(g_signed_data);

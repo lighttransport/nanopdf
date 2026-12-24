@@ -518,19 +518,19 @@ static int form_set_name(npdf_value *dict, const char *__null_terminated key,
   return ok;
 }
 
-/* /AS for a widget: `state` if its /AP /N has that appearance, else /Off. */
+/* /AS for a widget: `state` if its /AP /N has that appearance, else /Off. Without any
+ * appearances a check box is on in every state but Off; a radio button cannot tell. */
 static int form_widget_state(npdf_document *doc, npdf_value *widget,
-                             const char *__null_terminated _Noescape state) {
-  int has_state = 0;
+                             const char *__null_terminated _Noescape state, int radio) {
+  int has_state = !radio;
   const npdf_value *ap = npdf_value_dict_get_const(widget, "AP");
   npdf_value apv, nv;
   npdf_value_init(&apv);
   npdf_value_init(&nv);
   if (ap && npdf_resolve_copy(doc, ap, &apv) && apv.kind == NPDF_VALUE_DICT) {
     const npdf_value *n = npdf_value_dict_get_const(&apv, "N");
-    if (n && npdf_resolve_copy(doc, n, &nv) && nv.kind == NPDF_VALUE_DICT &&
-        npdf_value_dict_get_const(&nv, state))
-      has_state = 1;
+    if (n && npdf_resolve_copy(doc, n, &nv) && nv.kind == NPDF_VALUE_DICT)
+      has_state = npdf_value_dict_get_const(&nv, state) != NULL;
   }
   npdf_value_destroy(&nv);
   npdf_value_destroy(&apv);
@@ -565,6 +565,7 @@ static int form_need_appearances(npdf_writer *wr, npdf_document *doc) {
   return ok;
 }
 
+#define FORM_RADIO (1u << 15)
 #define FORM_PUSH_BUTTON (1u << 16)
 #define FORM_NO_EXPORT 4u
 
@@ -594,8 +595,10 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
     form_text(value, state, sizeof(state));
     ok = state[0] != '\0' && form_set_name(&ro.value, "V", state);
     /* Merged field/widget, or separate widget kids. */
-    if (ok && npdf_value_dict_get_const(&ro.value, "AP"))
-      ok = form_widget_state(doc, &ro.value, state);
+    int radio = (flags & FORM_RADIO) != 0;
+    if (ok && (npdf_value_dict_get_const(&ro.value, "AP") ||
+               npdf_value_dict_get_const(&ro.value, "AS")))
+      ok = form_widget_state(doc, &ro.value, state, radio);
     const npdf_value *kids = npdf_value_dict_get_const(&ro.value, "Kids");
     if (ok && kids && kids->kind == NPDF_VALUE_ARRAY) {
       size_t n = npdf_value_array_length(kids);
@@ -605,7 +608,7 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
         npdf_resolved_object ko;
         npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ko);
         if (ko.success && ko.value.kind == NPDF_VALUE_DICT) {
-          ok = form_widget_state(doc, &ko.value, state);
+          ok = form_widget_state(doc, &ko.value, state, radio);
           if (ok) ok = npdf_writer_replace_value(wr, kid->ref.object_number, &ko.value);
         }
         npdf_resolved_object_destroy(&ko);
