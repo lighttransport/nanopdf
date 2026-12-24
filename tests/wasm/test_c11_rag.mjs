@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 import {NanoPDF} from '../../npdf/wasm/nanopdf.mjs';
 const directory = path.resolve(process.argv[2] || 'build-c11-wasm');
-for (const [profile, budget] of [['extract', 256 * 1024], ['c', 512 * 1024]]) {
+for (const [profile, budget] of [['extract', 512 * 1024], ['c', 1024 * 1024]]) {
   const stem = path.join(directory, `nanopdf-${profile}`);
   const wasm = await fs.readFile(`${stem}.wasm`);
   assert(wasm.length < budget, `${profile} exceeds WASM budget`);

@@ -63,7 +63,8 @@ typedef struct {
   size_t scan_budget; /* bytes of content left to read */
   int scan_failed;
   int encrypted; /* the result is, as `like` is */
-  npdf_document *_Nullable _Unchecked like; /* the input, or another file */
+  npdf_document *_Nullable _Unchecked like; /* the input, or another file; NULL: `fresh` */
+  npdf_security fresh; /* with new passwords */
   int allow_signed;
   uint32_t encrypt_number; /* of the /Encrypt dictionary in the result */
   const char *_Nullable _Unchecked __null_terminated error;
@@ -92,10 +93,18 @@ __unsafe static void set_data(npdf_value *v, void *_Nullable _Unchecked data, si
   v->stream.size = size;
 }
 
+/* How the result is encrypted. */
+static const npdf_security *target_security(const shrink *s) {
+  __unsafe {
+    if (s->like) return npdf_document_security(s->like);
+  }
+  return &s->fresh;
+}
+
 /* Stream data, decrypted or encrypted as object `number`. */
 __unsafe static int crypt_data(const shrink *s, npdf_value *v, uint32_t number,
                                uint16_t generation, int encrypting) {
-  const npdf_security *sec = npdf_document_security(encrypting ? s->like : s->doc);
+  const npdf_security *sec = encrypting ? target_security(s) : npdf_document_security(s->doc);
   char filter[32];
   if (!npdf_security_stream_filter(sec, npdf_value_stream_dict_const(v), filter)) return 1;
   uint8_t *__single _Owned _Nullable out = NULL;
@@ -1379,6 +1388,12 @@ static int put_body(npdf_buffer *b, const npdf_value *v, const npdf_imap *number
 
 /* The dictionary that says how the file is encrypted, unchanged. */
 __unsafe static int put_encryption(const shrink *s, npdf_buffer *b, const npdf_imap *numbers) {
+  if (!s->like) {
+    put_number(b, "", s->encrypt_number, " 0 obj\n");
+    const int done = npdf_security_put_dict(&s->fresh, b);
+    npdf_buffer_puts(b, "\nendobj\n");
+    return done;
+  }
   npdf_resolved_object r = {0};
   uint32_t number = npdf_document_encrypt_object(s->like);
   const npdf_value *d = NULL;
@@ -1416,7 +1431,7 @@ __unsafe static int put_object_stream(shrink *s, npdf_buffer *b,
   if (ok && s->encrypted) {
     uint8_t *__single _Owned _Nullable secret = NULL;
     size_t n = 0;
-    ok = npdf_security_encrypt(npdf_document_security(s->like), npdf_bytes_view(packed.data, packed.size),
+    ok = npdf_security_encrypt(target_security(s), npdf_bytes_view(packed.data, packed.size),
                                packed.size, number, 0, "", 0, &secret, &n) && secret;
     if (ok) {
       free(packed.data);
@@ -1458,8 +1473,7 @@ static int put_trailer(const shrink *s, npdf_buffer *b, uint32_t size,
     /* Up to revision 4 the first part takes part in the encryption. */
     uint8_t old[NPDF_SECURITY_MAX_ID];
     size_t n = 0;
-    const npdf_security *sec = NULL;
-    __unsafe { sec = npdf_document_security(s->like); }
+    const npdf_security *sec = target_security(s);
     n = sec->file_id_len;
     npdf_memcpy_bytes(old, sec->file_id, sizeof(old));
     if (n) {
@@ -1497,9 +1511,10 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
   int major = npdf_document_version_major(s->doc), minor = npdf_document_version_minor(s->doc);
   if (major != 1 && major != 2) major = 1;
   if (minor < 0 || minor > 9) minor = 7;
-  if (s->encrypted && major == 1 && npdf_document_version_major(s->like) == 1 &&
+  if (s->encrypted && s->like && major == 1 && npdf_document_version_major(s->like) == 1 &&
       npdf_document_version_minor(s->like) > minor && npdf_document_version_minor(s->like) < 9)
     minor = npdf_document_version_minor(s->like);
+  if (s->encrypted && !s->like && major == 1) minor = 7;
   if (!classic && major == 1 && minor < 5) minor = 5;
   put_number(b, "%PDF-", (uint64_t)major, ".");
   put_number(b, "", (uint64_t)minor, "\n%\xE2\xE3\xCF\xD3\n");
@@ -1531,7 +1546,7 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
         x->packed.data = NULL;
         x->packed.size = 0;
       }
-      ok = npdf_security_encrypt_strings(npdf_document_security(s->like), &x->value, x->number, 0) &&
+      ok = npdf_security_encrypt_strings(target_security(s), &x->value, x->number, 0) &&
            (!stream || crypt_data(s, &x->value, x->number, 0, 1));
       if (!ok) break;
     }
@@ -1700,7 +1715,15 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
       return 0;
     }
   }
-  if (s->encrypted && !can_keep_encryption(s->like)) {
+  if (opt->new_passwords) {
+    s->encrypted = 1;
+    s->like = NULL;
+    if (!npdf_security_create(&s->fresh, opt->new_passwords)) {
+      s->error = "the new passwords cannot be used";
+      return 0;
+    }
+  }
+  if (s->encrypted && s->like && !can_keep_encryption(s->like)) {
     s->error = "the encryption cannot be kept";
     return 0;
   }

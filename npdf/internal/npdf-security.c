@@ -633,6 +633,113 @@ static int authenticate_v5(npdf_security *sec, const char *password, int owner) 
   return 1;
 }
 
+/* Algorithms 8 and 9: an /O or /U entry, and the file key wrapped with the password. */
+static int make_entry(npdf_security *sec, const char *__null_terminated password, int owner,
+                      const uint8_t salts[16]) {
+  npdf_encrypt_dict *d = &sec->dict;
+  uint8_t *__bidi_indexable entry = owner ? d->o : d->u;
+  uint8_t *__bidi_indexable wrapped = owner ? d->oe : d->ue;
+  const uint8_t *u = owner ? d->u : NULL;
+  const size_t u_len = owner ? 48 : 0;
+  uint8_t hash[32], key[32];
+  const uint8_t zero_iv[16] = {0};
+  if (!compute_hash_v5(6, password, salts, 8, u, u_len, hash) ||
+      !compute_hash_v5(6, password, salts + 8, 8, u, u_len, key))
+    return 0;
+  npdf_memcpy_bytes(entry, hash, 32);
+  npdf_memcpy_bytes(entry + 32, salts, 16);
+  return npdf_aes_cbc_encrypt(key, 32, zero_iv, sec->file_key, 32, wrapped) == 0;
+}
+
+/* Bytes that nobody can guess who does not know the random ones. */
+static void derive(const uint8_t random[32], uint8_t what, uint8_t out[32]) {
+  uint8_t seed[33];
+  npdf_memcpy_bytes(seed, random, 32);
+  seed[32] = what;
+  npdf_sha256(seed, sizeof(seed), out);
+}
+
+int npdf_security_create(npdf_security *sec, const npdf_new_passwords *p) {
+  npdf_memset_bytes(sec, 0, sizeof(*sec));
+  const char *__null_terminated user = "";
+  const char *__null_terminated owner = "";
+  __unsafe {
+    if (p->user_password) user = p->user_password;
+    if (p->owner_password) owner = p->owner_password;
+  }
+  if (!owner[0]) owner = user;
+  uint8_t any = 0;
+  for (int i = 0; i < 32; ++i) any |= p->random[i];
+  if (!owner[0] || !any) return 0;
+  npdf_encrypt_dict *d = &sec->dict;
+  d->version = 5;
+  d->revision = 6;
+  d->key_bits = 256;
+  d->permissions = p->permissions | 0xFFFFF0C0u; /* reserved bits, which are 1 */
+  d->permissions &= ~3u;
+  d->encrypt_metadata = 1;
+  d->o_len = d->u_len = 48;
+  d->oe_len = d->ue_len = 32;
+  d->perms_len = 16;
+  snprintf(d->stm_f, sizeof(d->stm_f), "StdCF");
+  snprintf(d->str_f, sizeof(d->str_f), "StdCF");
+  snprintf(d->cf[0].name, sizeof(d->cf[0].name), "StdCF");
+  snprintf(d->cf[0].cfm, sizeof(d->cf[0].cfm), "AESV3");
+  d->cf[0].length = 32;
+  d->cf_count = 1;
+  sec->algorithm = NPDF_ENC_AES_256;
+  sec->authenticated = sec->owner = 1;
+  derive(p->random, 0, sec->file_key);
+  sec->file_key_len = 32;
+  uint8_t salts[32], rest[32], id[32];
+  derive(p->random, 3, id);
+  npdf_memcpy_bytes(sec->file_id, id, 16);
+  sec->file_id_len = 16;
+  derive(p->random, 1, salts);
+  derive(p->random, 2, rest);
+  if (!make_entry(sec, user, 0, salts) || !make_entry(sec, owner, 1, salts + 16)) return 0;
+  /* Algorithm 10: the permissions, so that a change of /P can be noticed. One block in CBC
+   * mode without a vector is the same as in ECB mode. */
+  uint8_t block[16] = {0};
+  const uint8_t zero_iv[16] = {0};
+  for (int i = 0; i < 4; ++i) block[i] = (uint8_t)(d->permissions >> (8 * i));
+  for (int i = 4; i < 8; ++i) block[i] = 0xFF;
+  block[8] = 'T';
+  block[9] = 'a';
+  block[10] = 'd';
+  block[11] = 'b';
+  npdf_memcpy_bytes(block + 12, rest, 4);
+  return npdf_aes_cbc_encrypt(sec->file_key, 32, zero_iv, block, 16, d->perms) == 0;
+}
+
+static void put_hex(npdf_buffer *b, const char *__null_terminated _Noescape key,
+                    const uint8_t *__counted_by(n) data, size_t n) {
+  npdf_buffer_puts(b, key);
+  npdf_buffer_puts(b, "<");
+  for (size_t i = 0; i < n; ++i) {
+    char hex[3];
+    snprintf(hex, sizeof(hex), "%02X", data[i]);
+    npdf_buffer_puts(b, hex);
+  }
+  npdf_buffer_puts(b, ">");
+}
+
+int npdf_security_put_dict(const npdf_security *sec, npdf_buffer *b) {
+  const npdf_encrypt_dict *d = &sec->dict;
+  char p[16];
+  snprintf(p, sizeof(p), "%d", (int)(int32_t)d->permissions);
+  npdf_buffer_puts(b, "<</Filter/Standard/V 5/R 6/Length 256/P ");
+  npdf_buffer_puts(b, p);
+  put_hex(b, "/O", d->o, 48);
+  put_hex(b, "/U", d->u, 48);
+  put_hex(b, "/OE", d->oe, 32);
+  put_hex(b, "/UE", d->ue, 32);
+  put_hex(b, "/Perms", d->perms, 16);
+  npdf_buffer_puts(b, "/CF<</StdCF<</Type/CryptFilter/CFM/AESV3/AuthEvent/DocOpen/Length 32>>>>"
+                      "/StmF/StdCF/StrF/StdCF>>");
+  return !b->failed;
+}
+
 /* ---------------------------------------------------------------- */
 /* /Encrypt dictionary parsing                                        */
 /* ---------------------------------------------------------------- */

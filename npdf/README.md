@@ -117,8 +117,9 @@ node tests/wasm/test_c11_rag.mjs build-c11-wasm
 
 This produces `nanopdf-extract.js/.wasm` and `nanopdf-c.js/.wasm`, with LTO,
 filesystem support disabled, and no C++ runtime. Extraction uses size optimization;
-rasterizer loops use `-O2`. The local WASM test enforces 256 KiB extraction and
-512 KiB combined budgets. Builds do not overwrite demo artifacts unless
+rasterizer loops use `-O2`. The local WASM test enforces 512 KiB extraction and
+1 MiB combined budgets; the character tables for Chinese, Japanese and Korean take about 200 KiB
+of each. Builds do not overwrite demo artifacts unless
 `-DNANOPDF_SYNC_WASM_DEMO=ON` is explicitly selected.
 
 ```js

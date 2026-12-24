@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
 import {
-  mentionsEncryption, describeSignature, describeTrust, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
+  lockWithPassword, mentionsEncryption, describeSignature, describeTrust, readLayers, readWasmString, renderPageIntoImageData, unlockPdf, withWasmBytes,
 } from '../src/viewer-utils.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
@@ -25,7 +25,6 @@ globalThis.ImageData ??= class {
 };
 
 function draw(Module) {
-  assert.equal(Module._nanopdf_set_render_backend(2), 1);
   const result = renderPageIntoImageData(Module, 0, 200, 200, 72);
   assert.equal(result.ok, true);
   return createHash('sha256').update(result.imageData.data).digest('hex');
@@ -45,7 +44,6 @@ test('locked PDFs open with the user or owner password only', async () => {
       assert.equal(status, 1, `${name} ${password}`);
       assert.equal(mentionsEncryption(plain), false);
       assert.equal(load(Module, plain), 1);
-      assert.equal(Module._nanopdf_c11_reader_active(), 1);
       pages.add(draw(Module));
     }
   }
@@ -196,4 +194,28 @@ test('layers are listed, and switching one changes the page', async () => {
   assert.deepEqual([visible('English'), visible('German')], [true, false]);
   set('German', 1);
   assert.deepEqual([visible('English'), visible('German')], [false, true]);
+});
+
+test('new passwords open the file as the user or the owner', async () => {
+  const Module = await start();
+  const plain = fixture('encryption/plain.pdf');
+  assert.equal(load(Module, plain), 1);
+  const looks = draw(Module);
+  for (const [name, owner] of [['plain', 'boss'], ['plain', ''], ['locked-aes-128-r4', 'boss']]) {
+    let bytes = fixture(`encryption/${name}.pdf`);
+    if (name !== 'plain') bytes = unlockPdf(Module, bytes, 'usr').bytes;
+    const locked = lockWithPassword(Module, bytes, 'café', owner);
+    assert.equal(mentionsEncryption(locked), true);
+    assert.equal(unlockPdf(Module, locked, 'usr').status, -1);
+    assert.equal(load(Module, locked), 0);
+    for (const password of ['café', owner || 'café']) {
+      const { status, bytes: open } = unlockPdf(Module, locked, password);
+      assert.equal(status, 1, password);
+      assert.equal(load(Module, open), 1);
+      assert.equal(draw(Module), looks);
+    }
+    // Each file has its own key.
+    assert.notDeepEqual(lockWithPassword(Module, bytes, 'café', owner), locked);
+  }
+  assert.throws(() => lockWithPassword(Module, plain, ''), /password/);
 });

@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Marks that can still be edited (npdf_writer_add_marks): each kind must be stored as an
- * annotation with a picture, and look the same on cropped and turned pages. The pages of
+ * annotation with a picture, or be drawn into the page, and look the same on cropped and turned pages. The pages of
  * the fixture (scripts/gen-page-geometry-fixture.py) all show an area of 300 x 200 points.
  */
+#define _GNU_SOURCE /* memmem */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 
 #include "npdf-annot-write.h"
 #include "npdf-document.h"
+#include "npdf-jpeg-write.h"
 #include "npdf-object.h"
 #include "npdf-render.h"
 #include "npdf-text-util.h"
@@ -49,7 +51,7 @@ static void place(const npdf_page_view *v, const double *__counted_by(2 * n) fro
 }
 
 /* Add one mark of each kind to every page. */
-__unsafe static int add_all(npdf_writer *w, npdf_document *doc, uint32_t pages) {
+__unsafe static int add_all(npdf_writer *w, npdf_document *doc, uint32_t pages, int flat) {
   static const uint8_t picture[16] = {255, 0,   0,   255, 0,   255, 0,   255,
                                       0,   0,   255, 255, 255, 255, 255, 0};
   static const struct {
@@ -119,8 +121,10 @@ __unsafe static int add_all(npdf_writer *w, npdf_document *doc, uint32_t pages) 
     }
   }
   size_t missing = 99;
-  int ok = npdf_writer_add_marks(w, NPDF_VIEW(const npdf_mark *, m, pages * MARKS),
-                                 (size_t)pages * MARKS, &missing);
+  const npdf_mark *__bidi_indexable all = NPDF_VIEW(const npdf_mark *, m, pages * MARKS);
+  const size_t n = (size_t)pages * MARKS;
+  int ok = flat ? npdf_writer_draw_marks(w, all, n, &missing)
+                : npdf_writer_add_marks(w, all, n, &missing);
   CHECK(missing == 0);
   /* What cannot be added must not change anything. */
   npdf_mark bad = m[0];
@@ -161,7 +165,7 @@ static int is(const picture *p, int x, int y, int r, int g, int b) {
   return ok;
 }
 
-__unsafe static void check_page(npdf_document *doc, uint32_t index) {
+__unsafe static void check_page(npdf_document *doc, uint32_t index, int flat) {
   static const char *const kinds[MARKS] = {"Square",    "Circle",    "Line",     "Line", "Ink",
                                            "Highlight", "Underline", "Squiggly", "StrikeOut",
                                            "FreeText",  "Text",      "Stamp",    "Link"};
@@ -171,8 +175,9 @@ __unsafe static void check_page(npdf_document *doc, uint32_t index) {
   CHECK(npdf_document_get_page(doc, index, &page));
   const npdf_value *list = npdf_value_dict_get_const(&page, "Annots");
   CHECK(list && npdf_resolve_copy(doc, list, &annots));
-  CHECK(npdf_value_array_length(&annots) == MARKS);
-  for (size_t i = 0; i < npdf_value_array_length(&annots) && i < MARKS; ++i) {
+  /* A note and a link cannot be part of the page. */
+  CHECK(npdf_value_array_length(&annots) == (flat ? 2 : MARKS));
+  for (size_t i = 0; !flat && i < npdf_value_array_length(&annots) && i < MARKS; ++i) {
     npdf_value a;
     npdf_value_init(&a);
     CHECK(npdf_resolve_copy(doc, npdf_value_array_get_const(&annots, i), &a));
@@ -229,7 +234,7 @@ __unsafe static void check_page(npdf_document *doc, uint32_t index) {
   npdf_value_destroy(&page);
 }
 
-__unsafe static void run(void) {
+__unsafe static void run(int flat) {
   size_t size = 0, out_size = 0;
   uint8_t *data = read_file("tests/fixtures/forms/page-geometry.pdf", &size);
   CHECK(data && size);
@@ -243,7 +248,7 @@ __unsafe static void run(void) {
   if (w && d.doc) {
     CHECK(npdf_writer_load_existing(w, npdf_bytes_view(data, size), size));
     CHECK(npdf_writer_add_marks(w, NULL, 0, NULL) == 0);
-    CHECK(add_all(w, d.doc, pages));
+    CHECK(add_all(w, d.doc, pages, flat));
     CHECK(npdf_writer_write_incremental(w, &out, &out_size));
   }
   if (w) npdf_writer_destroy(w);
@@ -255,15 +260,70 @@ __unsafe static void run(void) {
   if (f && out) fwrite(npdf_bytes_view(out, out_size), 1, out_size, f);
   if (f) fclose(f);
   if (e.doc) {
-    for (uint32_t i = 0; i < pages; ++i) check_page(e.doc, i);
+    for (uint32_t i = 0; i < pages; ++i) check_page(e.doc, i, flat);
     npdf_document_close(e.doc);
   }
   free(out);
   free(data);
 }
 
+/* A page that is one JPEG file, which is stored as it is. */
+__unsafe static void run_jpeg(void) {
+  uint8_t pixels[3 * 40 * 20];
+  for (size_t i = 0; i < sizeof(pixels); ++i) pixels[i] = i % 3 == 0 ? 200 : 30;
+  npdf_flate_out jpeg = {0};
+  CHECK(npdf_jpeg_encode(pixels, sizeof(pixels), 40, 20, 3, 95, 0, &jpeg));
+  npdf_writer *w = npdf_writer_create(), *u = npdf_writer_create();
+  uint8_t *__single _Owned _Nullable empty = NULL;
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t empty_size = 0, size = 0;
+  static const uint8_t none[1] = {' '};
+  CHECK(w && u && npdf_writer_add_page(w, 80, 40, none, 1) &&
+        npdf_writer_write(w, &empty, &empty_size) &&
+        npdf_writer_load_existing(u, npdf_bytes_view(empty, empty_size), empty_size));
+  npdf_mark m = {0};
+  m.kind = NPDF_MARK_IMAGE;
+  m.rect[2] = 80;
+  m.rect[3] = 40;
+  const uint8_t *__bidi_indexable file = npdf_bytes_view(jpeg.data, jpeg.size);
+  m.jpeg_size = 10; /* cut off */
+  m.jpeg = file;
+  if (u) {
+    CHECK(!npdf_writer_draw_marks(u, &m, 1, NULL));
+    npdf_writer_destroy(u);
+  }
+  u = npdf_writer_create();
+  m.jpeg_size = jpeg.size;
+  m.jpeg = file;
+  CHECK(u && npdf_writer_load_existing(u, npdf_bytes_view(empty, empty_size), empty_size) &&
+        npdf_writer_draw_marks(u, &m, 1, NULL) && npdf_writer_write_incremental(u, &out, &size));
+  CHECK(out && memmem(npdf_bytes_view(out, size), size, file, jpeg.size));
+  npdf_document_out d = {0};
+  CHECK(out && npdf_document_open(npdf_bytes_view(out, size), size, &d));
+  npdf_value page;
+  npdf_value_init(&page);
+  if (d.doc && npdf_document_get_page(d.doc, 0, &page)) {
+    uint8_t *__single _Owned _Nullable px = NULL;
+    uint32_t width = 0, height = 0;
+    size_t n = 0;
+    CHECK(npdf_page_render(d.doc, &page, 1, &px, &width, &height, &n) && width == 80 && height == 40);
+    const uint8_t *__bidi_indexable v = npdf_bytes_view(px, n);
+    for (size_t i = 0; px && i < n; i += 3 * 37) CHECK(abs(v[i] - 200) < 6 && abs(v[i + 1] - 30) < 6);
+    free(px);
+  }
+  npdf_value_destroy(&page);
+  if (d.doc) npdf_document_close(d.doc);
+  if (w) npdf_writer_destroy(w);
+  if (u) npdf_writer_destroy(u);
+  free(empty);
+  free(out);
+  free(jpeg.data);
+}
+
 int main(void) {
-  run();
+  run(0);
+  run(1);
+  run_jpeg();
   printf("marks: %s\n", failures ? "FAILED" : "OK");
   return failures ? 1 : 0;
 }

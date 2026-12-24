@@ -44,16 +44,12 @@ test('full WASM viewer close and failed replacement leave an empty reusable read
   }
 });
 
-test('full WASM module renders through its shared C11 document and bounded buffer', async () => {
+test('full WASM module renders into a bounded buffer', async () => {
   const Module = await createModule();
   assert.equal(Module._nanopdf_init(), 1);
   const pdf = loadBytes('../../../tests/fixtures/visual/test_winding.pdf');
   try {
     assert.equal(loadPdf(Module, pdf), 1);
-    assert.equal(Module._nanopdf_c11_reader_active(), 1);
-    assert.equal(Module._nanopdf_render_backend_available(2), 1);
-    assert.equal(Module._nanopdf_set_render_backend(2), 1);
-    assert.equal(Module._nanopdf_get_render_backend(), 2);
     assert.equal(Module._nanopdf_render_page(0, 700, 420, 72), 1);
     const width = Module._nanopdf_get_render_width();
     const height = Module._nanopdf_get_render_height();
@@ -89,9 +85,8 @@ test('full WASM composes selected PDF pages and an image with a target size', as
   assert.equal(Module._nanopdf_init(), 1);
   const first = loadBytes('../../../tests/fixtures/visual/test_winding.pdf');
   const second = loadBytes('../../../tests/fixtures/visual/synthetic_text_search_selection.pdf');
-  const png = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
-    'base64');
+  // Two pixels: opaque red, and nothing.
+  const pixels = new Uint8Array([255, 0, 0, 255, 0, 0, 0, 0]);
   const addPdf = (bytes, pages) => {
     const selection = Module.stringToNewUTF8(JSON.stringify(pages));
     try {
@@ -106,9 +101,12 @@ test('full WASM composes selected PDF pages and an image with a target size', as
     Module._nanopdf_merge_start();
     assert.equal(addPdf(first, [0]), 1);
     assert.equal(addPdf(second, [0]), 1);
-    assert.equal(withWasmBytes(Module, png,
-      (ptr, size) => Module._nanopdf_merge_add_image(ptr, size),
+    assert.equal(withWasmBytes(Module, pixels,
+      (ptr) => Module._nanopdf_merge_add_pixels(ptr, 2, 1),
       { label: 'test compose image' }), 1);
+    // Only JPEGs are taken as files.
+    assert.equal(withWasmBytes(Module, second,
+      (ptr, size) => Module._nanopdf_merge_add_image(ptr, size), { label: 'no image' }), 0);
     assert.equal(Module._nanopdf_merge_finish(), 1,
       Module.UTF8ToString(Module._nanopdf_get_last_error()));
     const ptr = Module._nanopdf_merge_get_buffer();
@@ -118,6 +116,11 @@ test('full WASM composes selected PDF pages and an image with a target size', as
     Module._nanopdf_merge_clear();
     assert.equal(Module._nanopdf_merge_get_size(), 0);
     assert.equal(loadPdf(Module, output), 3);
+    assert.deepEqual([Module._nanopdf_get_page_width(2), Module._nanopdf_get_page_height(2)], [2, 1]);
+    assert.equal(Module._nanopdf_render_page(2, 2, 1, 72), 1);
+    const drawn = Module._nanopdf_get_render_buffer();
+    [255, 0, 0, 255, 255, 255, 255, 255].forEach((want, i) =>
+      assert.ok(Math.abs(Module.HEAPU8[drawn + i] - want) < 4, `value ${i}`));
     Module._nanopdf_merge_start();
     assert.equal(withWasmBytes(Module, output,
       (data, length) => Module._nanopdf_merge_add_pdf(data, length),
@@ -127,7 +130,7 @@ test('full WASM composes selected PDF pages and an image with a target size', as
       { label: 'legacy merge input' }), 2);
     Module._nanopdf_merge_clear();
     assert.equal(withWasmBytes(Module, output,
-      (data, length) => Module._nanopdf_diet_bytes_target(data, length, 0, 150, 75, 1024),
+      (data, length) => Module._nanopdf_diet_bytes_target(data, length, 150, 75, 1024),
       { label: 'test target diet' }), 1);
     const reducedSize = Module._nanopdf_export_get_size();
     assert.ok(reducedSize > 0 && reducedSize <= size);

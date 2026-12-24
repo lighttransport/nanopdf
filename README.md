@@ -144,19 +144,23 @@ cmake --build build
 
 ### Pure C11 WebAssembly
 
-The `nanopdf-c-wasm` target builds a standalone ES module from C sources only.
-It exposes owned/copying memory loads, document-only close/reset, page
-count/size, text extraction, and the software RGBA renderer:
+Both WebAssembly modules stand on the C library alone, without the C++ one:
+
+- `nanopdf` (1.6 MB) is what the web viewer uses: showing, searching, filling, marking,
+  redacting, signing and creating PDFs. `src/wasm-api.cc` is its thin C++ layer.
+- `nanopdf-c` (1 MB) and `nanopdf-extract` (0.5 MB, text only) are for reading: page count and
+  size, text, tables, and in the first one drawing. They are built from C sources only.
 
 ```bash
-emcmake cmake -S . -B build_wasm \
-  -DNANOPDF_BUILD_WASM=ON -DNANOPDF_BUILD_TESTS=OFF
-cmake --build build_wasm --target nanopdf-c-wasm
+emcmake cmake -S . -B build_wasm -DNANOPDF_BUILD_WASM=ON -DNANOPDF_BUILD_TESTS=OFF \
+  -DNANOPDF_NO_EXCEPTIONS=ON -DNANOPDF_NO_RTTI=ON
+cmake --build build_wasm --target nanopdf
+emcmake cmake -S . -B build_wasm_c -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build_wasm_c
 ```
 
-The resulting `nanopdf-c.js` and `nanopdf-c.wasm` are copied to
-`examples/wasm/src/`. The existing `nanopdf` WASM target remains the full
-C++ compatibility module for authoring and signing features.
+The viewer runs the copies in `examples/wasm/src/`; with `-DNANOPDF_SYNC_WASM_DEMO=ON`, a build
+replaces them. Fonts are not part of the modules: see `examples/wasm/FONTS_API.md`.
 
 Both modules expose `nanopdf_load_pdf_owned()` for zero-copy native loading;
 it consumes a buffer allocated by that module on every return path. The C11

@@ -102,6 +102,9 @@ typedef struct {
   uint64_t *_Nullable _Owned __counted_by_or_null(count) keys;
 } npdf_object_list;
 int npdf_document_objects(npdf_document *doc, npdf_object_list *out);
+/* Where the file has an object: its offset, or the number of the object stream it is in
+ * and its place in that. Returns 0 if the file does not define it. */
+int npdf_document_object_place(npdf_document *doc, uint64_t key, uint64_t place[2]);
 /* Number of xref entries (offsets + object-stream entries). */
 size_t npdf_document_xref_count(const npdf_document *doc);
 

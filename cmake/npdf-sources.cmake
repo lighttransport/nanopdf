@@ -10,6 +10,7 @@ set(NPDF_READER_SOURCES_OWNED
   npdf/internal/npdf-parser.c npdf/internal/npdf-content.c
   npdf/internal/npdf-filter.c npdf/internal/npdf-flate.c
   npdf/internal/npdf-security.c npdf/internal/npdf-document.c
+  npdf/internal/npdf-layers.c npdf/internal/npdf-text-page.c
   npdf/internal/npdf-text-util.c npdf/internal/npdf-cmap.c npdf/internal/npdf-font.c
   npdf/internal/npdf-text.c npdf/internal/npdf-layout.c
   npdf/internal/npdf-rag.c npdf/internal/npdf-attachments.c
@@ -40,7 +41,6 @@ set(NPDF_RASTER_SOURCES_OWNED
   npdf/internal/npdf-render.c npdf/internal/npdf-sfnt.c
   npdf/internal/npdf-annot-appearance.c
   npdf/internal/npdf-stroke.c npdf/internal/npdf-vector.c
-  npdf/internal/npdf-layers.c npdf/internal/npdf-text-page.c
   # Instantiates stb_truetype (legacy-pragma header). Builds under safecc as
   # long as stbtt__buf::data stays unannotated: a __counted_by on it crashes
   # Safe C 0.5.25 (issues/safe-c/001, local draft).

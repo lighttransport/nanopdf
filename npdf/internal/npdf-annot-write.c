@@ -322,6 +322,61 @@ __unsafe static uint32_t add_image(npdf_writer *w, const uint8_t *__counted_by(s
   return number;
 }
 
+/* Size and number of components in a JPEG file. `adobe`: whether CMYK values are inverted. */
+static int jpeg_header(const uint8_t *__counted_by(size) d, size_t size, uint32_t *width,
+                       uint32_t *height, int *components, int *adobe) {
+  size_t at = 2;
+  if (size < 4 || d[0] != 0xFF || d[1] != 0xD8) return 0;
+  while (at + 4 <= size) {
+    if (d[at] != 0xFF) return 0;
+    const uint8_t type = d[at + 1];
+    if (type == 0xFF) { /* padding */
+      ++at;
+      continue;
+    }
+    const size_t length = (size_t)d[at + 2] << 8 | d[at + 3];
+    if (length < 2 || length > size - at - 2) return 0;
+    if (type == 0xEE && length >= 14 && d[at + 4] == 'A' && d[at + 5] == 'd' && d[at + 6] == 'o')
+      *adobe = 1;
+    if (type >= 0xC0 && type <= 0xCF && type != 0xC4 && type != 0xC8 && type != 0xCC) {
+      if (length < 8 || type > 0xC2 || d[at + 4] != 8) return 0; /* others are not for PDF */
+      *height = (uint32_t)d[at + 5] << 8 | d[at + 6];
+      *width = (uint32_t)d[at + 7] << 8 | d[at + 8];
+      *components = d[at + 9];
+      return *width && *height && (*components == 1 || *components == 3 || *components == 4);
+    }
+    if (type == 0xDA) return 0;
+    at += 2 + length;
+  }
+  return 0;
+}
+
+int npdf_jpeg_size(const uint8_t *__counted_by(size) data, size_t size, uint32_t *width,
+                   uint32_t *height) {
+  int components = 0, adobe = 0;
+  return jpeg_header(data, size, width, height, &components, &adobe);
+}
+
+static uint32_t add_jpeg(npdf_writer *w, const npdf_mark *m) {
+  const uint8_t *_Nullable __bidi_indexable jpeg = m->jpeg;
+  uint32_t width = 0, height = 0, number = 0;
+  int components = 0, adobe = 0;
+  if (!jpeg || !jpeg_header(jpeg, m->jpeg_size, &width, &height, &components, &adobe)) return 0;
+  npdf_value dict;
+  npdf_value_init(&dict);
+  npdf_value_set_dict(&dict);
+  static const double inverted[8] = {1, 0, 1, 0, 1, 0, 1, 0};
+  if (set_name(&dict, "Type", "XObject") && set_name(&dict, "Subtype", "Image") &&
+      put_number(&dict, "Width", width) && put_number(&dict, "Height", height) &&
+      set_name(&dict, "ColorSpace",
+               components == 1 ? "DeviceGray" : components == 3 ? "DeviceRGB" : "DeviceCMYK") &&
+      put_number(&dict, "BitsPerComponent", 8) && set_name(&dict, "Filter", "DCTDecode") &&
+      (components != 4 || !adobe || set_number_array(&dict, "Decode", inverted, 8)))
+    number = add_stream(w, &dict, jpeg, m->jpeg_size);
+  npdf_value_destroy(&dict);
+  return number;
+}
+
 /* The picture of a stamp. Few colors are a drawing or a signature: these are kept exactly. */
 __unsafe static uint32_t add_rgba(npdf_writer *w, const npdf_mark *m) {
   const size_t n = (size_t)m->image_width * m->image_height;
@@ -521,7 +576,7 @@ __unsafe static int draw_mark(npdf_writer *w, npdf_document *doc, const npdf_mar
     npdf_value_init(&list);
     npdf_value_set_dict(&list);
     npdf_value_set_dict(&resources);
-    const uint32_t image = add_rgba(w, m);
+    const uint32_t image = m->jpeg ? add_jpeg(w, m) : add_rgba(w, m);
     ok = ok && image && put_reference(&list, "I", image) && put(&resources, "XObject", &list);
     npdf_value_destroy(&list);
     npdf_buffer_printf(&content, "%.3f 0 0 %.3f 0 0 cm /I Do", box[2], box[3]);
@@ -548,13 +603,99 @@ __unsafe static int draw_mark(npdf_writer *w, npdf_document *doc, const npdf_mar
   return ok;
 }
 
+/* Append to `content` what draws the picture of an annotation, with `form` as the name of that:
+ * its box, turned by its matrix, fills the rectangle (ISO 32000-1, 12.5.5). */
+static void show_form(npdf_buffer *content, const npdf_mark *m, const double r[4],
+                      int rotation, uint32_t form) {
+  double x = 0, y = 0;
+  if (m->kind == NPDF_MARK_TEXT || m->kind == NPDF_MARK_IMAGE) {
+    /* It lies at the origin, turned: see draw_mark(). */
+    x = rotation == 90 || rotation == 180 ? r[2] : r[0];
+    y = rotation == 180 || rotation == 270 ? r[3] : r[1];
+  }
+  npdf_buffer_printf(content, "q 1 0 0 1 %.4f %.4f cm /NpdfMark%u Do Q\n", x, y, form);
+}
+
+/* Draw `content` over what is on the page already, with `forms` as resources. */
+__unsafe static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *page,
+                              const npdf_buffer *content, const npdf_value *forms) {
+  npdf_value dict, resources, xobjects, contents, list, ref;
+  npdf_value_init(&dict);
+  npdf_value_init(&resources);
+  npdf_value_init(&xobjects);
+  npdf_value_init(&contents);
+  npdf_value_init(&list);
+  npdf_value_init(&ref);
+  const npdf_value *v = npdf_value_dict_get_const(page, "Resources");
+  int ok = !v || npdf_resolve_copy(doc, v, &resources);
+  if (resources.kind != NPDF_VALUE_DICT) npdf_value_set_dict(&resources);
+  v = npdf_value_dict_get_const(&resources, "XObject");
+  ok = ok && (!v || npdf_resolve_copy(doc, v, &xobjects));
+  if (xobjects.kind != NPDF_VALUE_DICT) npdf_value_set_dict(&xobjects);
+  const size_t n = npdf_value_dict_length(forms);
+  const npdf_dict_entry *__bidi_indexable e =
+      NPDF_VIEW(const npdf_dict_entry *, npdf_value_dict_entries(forms), n ? n : 1);
+  for (size_t i = 0; ok && i < n; ++i) {
+    ok = e[i].key && npdf_value_copy(&ref, &e[i].value) &&
+         npdf_value_dict_set(&xobjects, e[i].key, &ref);
+    npdf_value_destroy(&ref);
+    npdf_value_init(&ref);
+  }
+  ok = ok && put(&resources, "XObject", &xobjects) && put(page, "Resources", &resources);
+
+  /* What the page's own content leaves behind must not matter. */
+  static const uint8_t save[] = {'q', '\n'};
+  npdf_value_set_dict(&dict);
+  const uint32_t before = ok ? add_stream(w, &dict, save, sizeof(save)) : 0;
+  npdf_buffer over = {0};
+  npdf_buffer_puts(&over, "\nQ\n");
+  if (content->size) npdf_buffer_append(&over, npdf_bytes_view(content->data, content->size), content->size);
+  const uint32_t after = ok && !over.failed
+      ? add_stream(w, &dict, npdf_bytes_view(over.data, over.size), over.size) : 0;
+  free(over.data);
+  ok = before && after;
+  npdf_value_set_array(&list);
+  npdf_value_set_reference(&ref, before, 0);
+  ok = ok && npdf_value_array_push(&list, &ref);
+  v = npdf_value_dict_get_const(page, "Contents");
+  if (ok && v) {
+    ok = npdf_resolve_copy(doc, v, &contents);
+    if (contents.kind == NPDF_VALUE_ARRAY) {
+      for (size_t i = 0; ok && i < npdf_value_array_length(&contents); ++i) {
+        const npdf_value *part = npdf_value_array_get_const(&contents, i);
+        npdf_value_destroy(&ref);
+        npdf_value_init(&ref);
+        ok = part && npdf_value_copy(&ref, part) && npdf_value_array_push(&list, &ref);
+      }
+    } else if (v->kind == NPDF_VALUE_REFERENCE && contents.kind == NPDF_VALUE_STREAM) {
+      npdf_value_destroy(&ref);
+      npdf_value_init(&ref);
+      ok = npdf_value_copy(&ref, v) && npdf_value_array_push(&list, &ref);
+    }
+  }
+  npdf_value_destroy(&ref);
+  npdf_value_init(&ref);
+  npdf_value_set_reference(&ref, after, 0);
+  ok = ok && npdf_value_array_push(&list, &ref) && put(page, "Contents", &list);
+  npdf_value_destroy(&ref);
+  npdf_value_destroy(&list);
+  npdf_value_destroy(&contents);
+  npdf_value_destroy(&xobjects);
+  npdf_value_destroy(&resources);
+  npdf_value_destroy(&dict);
+  return ok;
+}
+
 /* Add the marks of the page of marks[first] that follow. */
-static int add_page_marks(npdf_writer *w, npdf_document *doc,
-                          const npdf_mark *__counted_by(count) marks, size_t first, size_t count,
-                          size_t *missing) {
-  npdf_value page, annots, annot, ref;
+__unsafe static int add_page_marks(npdf_writer *w, npdf_document *doc,
+                                   const npdf_mark *__counted_by(count) marks, size_t first,
+                                   size_t count, int flat, size_t *missing) {
+  npdf_value page, annots, annot, ref, forms;
   npdf_value_init(&page);
   npdf_value_init(&annots);
+  npdf_value_init(&forms);
+  npdf_value_set_dict(&forms);
+  npdf_buffer content = {0};
   uint32_t annots_num = 0;
   const uint32_t index = marks[first].page;
   npdf_page_view view = {0};
@@ -570,20 +711,35 @@ static int add_page_marks(npdf_writer *w, npdf_document *doc,
          describe(&marks[i], doc, &annot) &&
          (marks[i].kind == NPDF_MARK_LINK ||
           draw_mark(w, doc, &marks[i], &annot, r, rotation, missing));
-    const uint32_t number = ok ? npdf_writer_add_value(w, &annot) : 0;
-    npdf_value_set_reference(&ref, number, 0);
-    ok = number && npdf_value_array_push(&annots, &ref);
+    if (flat && marks[i].kind != NPDF_MARK_LINK && marks[i].kind != NPDF_MARK_NOTE) {
+      const npdf_value *ap = ok ? npdf_value_dict_get_const(&annot, "AP") : NULL;
+      const npdf_value *form = ap ? npdf_value_dict_get_const(ap, "N") : NULL;
+      ok = form && form->kind == NPDF_VALUE_REFERENCE;
+      if (ok) {
+        char name[32];
+        snprintf(name, sizeof(name), "NpdfMark%u", form->ref.object_number);
+        show_form(&content, &marks[i], r, rotation, form->ref.object_number);
+        ok = put_reference(&forms, name, form->ref.object_number);
+      }
+    } else {
+      const uint32_t number = ok ? npdf_writer_add_value(w, &annot) : 0;
+      npdf_value_set_reference(&ref, number, 0);
+      ok = number && npdf_value_array_push(&annots, &ref);
+    }
     npdf_value_destroy(&ref);
     npdf_value_destroy(&annot);
   }
-  ok = ok && annot_store(w, &page, &annots, annots_num);
+  ok = ok && !content.failed && (!content.size || draw_over(w, doc, &page, &content, &forms)) &&
+       annot_store(w, &page, &annots, annots_num);
+  free(content.data);
+  npdf_value_destroy(&forms);
   npdf_value_destroy(&annots);
   npdf_value_destroy(&page);
   return ok;
 }
 
-int npdf_writer_add_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks, size_t count,
-                          size_t *_Nullable missing) {
+static int place_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks, size_t count,
+                       int flat, size_t *_Nullable missing) {
   size_t lost = 0;
   if (missing) *missing = 0;
   if (!w || !marks) return 0;
@@ -600,11 +756,21 @@ int npdf_writer_add_marks(npdf_writer *w, const npdf_mark *__counted_by(count) m
     for (size_t i = 0; ok && i < count; ++i) {
       size_t before = 0;
       while (before < i && marks[before].page != marks[i].page) ++before;
-      if (before == i) ok = add_page_marks(w, doc, marks, i, count, &lost);
+      if (before == i) ok = add_page_marks(w, doc, marks, i, count, flat, &lost);
     }
     npdf_document_close(doc);
   }
   if (bytes) free(_Take(bytes));
   if (missing) *missing = lost;
   return ok;
+}
+
+int npdf_writer_add_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks, size_t count,
+                          size_t *_Nullable missing) {
+  return place_marks(w, marks, count, 0, missing);
+}
+
+int npdf_writer_draw_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks,
+                           size_t count, size_t *_Nullable missing) {
+  return place_marks(w, marks, count, 1, missing);
 }

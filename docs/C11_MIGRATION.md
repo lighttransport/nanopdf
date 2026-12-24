@@ -299,9 +299,9 @@ the subset font given with `npdf_writer_set_form_font`. `/NeedAppearances true` 
 where a picture is incomplete: characters without a font, or buttons without pictures.
 `npdf_document_export_fdf` writes all values as FDF (not signatures, push buttons or
 NoExport fields) and `npdf_writer_import_fdf` fills a form from an FDF file, with
-nested or full field names, and counts what had no field to go to. XFDF is read by the same import and written by
-`npdf_document_export_xfdf` (field values only, no comments). Not ported:
-and FDF annotations. Tests `nanopdf_c11_form_data` and `fuzz_fdf`, and `nanopdf_c11_forms`
+nested or full field names, and counts what had no field to go to. XFDF is
+read by the same import and written by `npdf_document_export_xfdf` (field values only, no
+comments). Not ported: FDF annotations. Tests `nanopdf_c11_form_data` and `fuzz_fdf`, and `nanopdf_c11_forms`
 (`tests/fixtures/forms/form.pdf` from `scripts/gen-forms-fixture.py`); a filled file
 passes `qpdf --check`. The document fuzz harness fills the first field.
 
@@ -693,3 +693,17 @@ both cores:
 This is a multi-person-year effort, far larger than `ncrypto` (which covered crypto only).
 It should be resourced and scheduled deliberately; the phases above are designed to ship
 incrementally so the library stays shippable (C++ core intact) until the final cutover.
+
+**Web module without the C++ library (done):** `src/wasm-api.cc` now uses nothing but
+nanopdf-c, and the `nanopdf` web target links none of the C++ library. The module went from 9.6 MB
+to 1.6 MB, 3 MB of that by fetching fonts when a page needs them. New in the library for this:
+marks drawn into a page (`npdf_writer_draw_marks`), JPEGs stored as they are, new passwords
+(`npdf_new_passwords` in the shrinker's options, AES-256), and the versions in a file with the
+objects that each adds (`npdf_revisions`, `npdf_document_new_objects`). Compared with the old
+module on all fixtures and 16 other files, the answers are the same or better, except that:
+- objects that an update deletes are not listed,
+- tables are detected by the C library's rules, which find fewer false ones,
+- search has no fuzzy matching (the viewer never used it).
+
+The viewer's Save, Protect and size reduction no longer turn pages into pictures, apart from
+"Render pages as JPEG" and pages with redaction boxes over content that cannot be cut.

@@ -105,6 +105,17 @@ if(NANOPDF_BUILD_WASM)
   # Disable sanitizers for WASM builds
   set(SANITIZE_ADDRESS OFF)
 
+  # These are parts of the C++ library, which the web module does not contain.
+  if(NANOPDF_USE_THORVG)
+    message(WARNING "The web module always draws with nanopdf-c; NANOPDF_USE_THORVG has no effect")
+  endif()
+  set(NANOPDF_USE_THORVG OFF)
+  set(NANOPDF_USE_LIGHTVG OFF)
+  set(NANOPDF_USE_LIBTIFF OFF)
+  set(NANOPDF_USE_FPNGE OFF)
+  set(NANOPDF_USE_NANOSTL OFF)
+  set(NANOPDF_EMBED_CJK_FONTS OFF)
+
   # Set Emscripten-specific compilation flags (no -s flags during compilation)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
@@ -238,9 +249,10 @@ if(NANOPDF_USE_THORVG)
   list(APPEND NANOPDF_SOURCES src/thorvg-backend.cc)
 endif()
 
-# Add WASM API for Emscripten builds
+# The web module stands on nanopdf-c alone: src/wasm-api.cc is a thin layer over it, and none
+# of the C++ library is part of it.
 if(NANOPDF_BUILD_WASM)
-  list(APPEND NANOPDF_SOURCES src/wasm-api.cc
+  set(NANOPDF_SOURCES src/wasm-api.cc
     # Checking signatures; hashes and AES are in nanopdf-c.
     npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c ncrypto/src/nc_rfc3161.c
     ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
@@ -248,25 +260,10 @@ if(NANOPDF_BUILD_WASM)
     ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_pbe.c
     # Signing
     npdf/internal/npdf-sign-pkcs12.c ncrypto/src/nc_pkcs12_sign.c ncrypto/src/nc_pkcs12.c)
-  set_source_files_properties(npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c
-    ncrypto/src/nc_rfc3161.c ncrypto/src/nc_cms.c
-    ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
-    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_pbe.c
-    npdf/internal/npdf-sign-pkcs12.c ncrypto/src/nc_pkcs12_sign.c ncrypto/src/nc_pkcs12.c PROPERTIES
-    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include;${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal")
-  # Remove document-structure.cc for WASM builds because nanopdf.cc already
-  # contains the same function definitions (parse_document_outline, etc.)
-  # and duplicate symbols cause linker errors in executable targets.
-  list(REMOVE_ITEM NANOPDF_SOURCES src/document-structure.cc)
 endif()
 
 # Generate embedded fonts header for WASM and rasterize builds
 option(NANOPDF_EMBED_FONTS "Embed PDF Standard 14 alternative fonts as binary data" OFF)
-
-# Auto-enable font embedding for WASM builds (unless external fonts mode)
-if(NANOPDF_BUILD_WASM AND NOT NANOPDF_EXTERNAL_FONTS)
-  set(NANOPDF_EMBED_FONTS ON CACHE BOOL "Embed fonts for WASM build" FORCE)
-endif()
 
 if(NANOPDF_EMBED_FONTS)
   set(FONTS_DIR ${CMAKE_SOURCE_DIR}/fonts)
@@ -404,6 +401,7 @@ endif()
 
 if(NANOPDF_BUILD_WASM)
   add_executable(${BUILD_TARGET} ${NANOPDF_SOURCES})
+  target_include_directories(${BUILD_TARGET} PRIVATE npdf npdf/internal ncrypto/include)
 else()
   add_library(${BUILD_TARGET} ${NANOPDF_SOURCES})
 endif()
@@ -448,9 +446,6 @@ if(NANOPDF_BUILD_WASM)
   # For Emscripten, USE_ZLIB must be specified for both compilation and linking
   target_compile_options(${BUILD_TARGET} PRIVATE "SHELL:-s USE_ZLIB=1")
   target_link_options(${BUILD_TARGET} PRIVATE "SHELL:-s USE_ZLIB=1")
-  # stb_image_write_impl.cc routes PNG compression through the bundled miniz
-  # prefixed mz_* APIs even in WASM builds.
-  target_sources(${BUILD_TARGET} PRIVATE src/third_party/miniz.c)
 else()
   # Always use embedded miniz as zlib replacement (no external dependencies)
   target_sources(${BUILD_TARGET} PRIVATE src/third_party/miniz.c)
@@ -536,7 +531,9 @@ if(NANOPDF_USE_LIBDEFLATE)
     ${LIBDEFLATE_DIR}/lib/utils.c
     ${LIBDEFLATE_DIR}/lib/x86/cpu_features.c
     ${LIBDEFLATE_DIR}/lib/arm/cpu_features.c)
-  target_sources(${BUILD_TARGET} PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
+  if(NOT NANOPDF_BUILD_WASM) # there it is in nanopdf-c
+    target_sources(${BUILD_TARGET} PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
+  endif()
   if(NOT MSVC)
     # nanopdf's warning policy applies to its own sources; keep vendored
     # libdeflate's upstream diagnostics from obscuring those warnings.

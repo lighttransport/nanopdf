@@ -273,6 +273,52 @@ static void check_like(const char *__null_terminated name, const char *__null_te
   free(_Take(plain.data));
 }
 
+/* New passwords, in place of those the file has. */
+static void check_new(const char *__null_terminated name, const char *__null_terminated password,
+                      uint64_t want) {
+  buffer file = {0};
+  CHECK(read_fixture(name, &file), name);
+  if (!file.data) return;
+  for (int round = 0; round < 3; ++round) {
+    npdf_new_passwords new_ones = {0};
+    if (round != 2) new_ones.user_password = "caf\u00e9";
+    if (round) new_ones.owner_password = "boss";
+    new_ones.permissions = 4; /* printing */
+    npdf_shrink_options opt = {0};
+    opt.keep_streams = opt.keep_fonts = round == 0;
+    opt.new_passwords = &new_ones;
+    npdf_shrink_report report = {0};
+    uint8_t *__single _Owned _Nullable out = NULL;
+    size_t size = 0;
+    const uint8_t *__bidi_indexable from = npdf_bytes_view(file.data, file.size);
+    CHECK(!npdf_shrink_password(from, file.size, password, &opt, &out, &size, &report), name);
+    CHECK(!out && report.error, name); /* random bytes are missing */
+    for (int i = 0; i < 32; ++i) new_ones.random[i] = (uint8_t)(i * 7 + round);
+    CHECK(npdf_shrink_password(from, file.size, password, &opt, &out, &size, &report) && out &&
+          !report.unchanged, name);
+    if (out) {
+      const uint8_t *__bidi_indexable v = npdf_bytes_view(out, size);
+      const uint32_t permissions = 0xFFFFF0C4u;
+      check_opens(name, v, size, round == 2 ? "" : "caf\u00e9", want, round ? permissions : 0);
+      if (round) check_opens(name, v, size, "boss", want, 0);
+      if (round < 2) check_opens(name, v, size, "", 0, 0);
+      if (round < 2) check_opens(name, v, size, "usr", 0, 0);
+      const char *_Nullable __null_terminated dir = getenv("NEW_OUT");
+      if (dir) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s-%d.pdf", dir, name, round);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+          fwrite(v, 1, size, f);
+          fclose(f);
+        }
+      }
+    }
+    free(_Take(out));
+  }
+  free(_Take(file.data));
+}
+
 /* A smaller file stays encrypted, and opens with the same passwords only. */
 static void check_shrink(const char *__null_terminated name, const char *__null_terminated user,
                          const char *__null_terminated owner, uint64_t want) {
@@ -382,6 +428,10 @@ int main(void) {
   }
   check_shrink("accents-aes-128-r4", "caf\u00e9\u20ac", "own", plain);
   check_shrink("accents-r6", "caf\u00e9\u20ac", "own", plain);
+  check_new("plain", "", plain);
+  check_new("aes-128-r4-objstm", "", plain);
+  check_new("locked-rc4-40-r2", "usr", plain);
+  check_new("locked-r6", "own", plain);
   if (failures) return 1;
   printf("encryption: OK\n");
   return 0;

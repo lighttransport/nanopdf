@@ -51,12 +51,6 @@ export function computeRenderSize(pageWidth, pageHeight, scale, maxDim = 4096) {
   };
 }
 
-export function chooseSelectedExportRoute({ hasRedaction, protect, canSplit }) {
-  if (hasRedaction) return 'redact';
-  if (protect) return 'wasm-flatten';
-  return canSplit ? 'vector-split' : 'unavailable';
-}
-
 // Remove what is in areas of a PDF, [page, x, y, width, height] in points of the shown page
 // from its lower left corner. Returns { bytes, refused, glyphs, images, shapes, annotations };
 // the pages in `refused` are as they were.
@@ -85,7 +79,7 @@ const MARK_DASHES = { dashed: [6, 3], dotted: [2, 4] };
 // `pixels`, { width, height, data }. `password` opens an encrypted file, which stays
 // encrypted. `font` is a font file for text beyond Latin letters. Returns { bytes, missing },
 // where `missing` is the number of characters that no font has.
-export function addMarks(module, bytes, marks, { password = '', font = null } = {}) {
+export function addMarks(module, bytes, marks, { password = '', font = null, draw = false } = {}) {
   const failed = () => new Error(
     module.UTF8ToString(module._nanopdf_get_last_error()) || 'Could not add the marks');
   const text = (s, use) => {
@@ -128,7 +122,8 @@ export function addMarks(module, bytes, marks, { password = '', font = null } = 
     }
     const result = text(password, (passwordAt) => optional(font, (fontAt, fontSize) =>
       withWasmBytes(module, bytes, (ptr, size) =>
-        module._nanopdf_marks_write(ptr, size, passwordAt, fontAt, fontSize), { label: 'PDF data' })));
+        module._nanopdf_marks_write(ptr, size, passwordAt, fontAt, fontSize, draw ? 1 : 0),
+      { label: 'PDF data' })));
     if (!result) throw failed();
     const ptr = module._nanopdf_export_get_buffer();
     const out = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
@@ -256,19 +251,6 @@ export function createLatestRequestGate() {
     invalidate() { current += 1; return current; },
     current() { return current; },
   };
-}
-
-export function getWasmAccelerationInfo(Module) {
-  const simd = Module?._nanopdf_wasm_simd_enabled
-    ? Module._nanopdf_wasm_simd_enabled() === 1
-    : false;
-  const fastPng = Module?._nanopdf_fpnge_available
-    ? Module._nanopdf_fpnge_available() === 1
-    : false;
-  const fpngeIsa = Module?._nanopdf_fpnge_active_isa
-    ? readWasmString(Module, Module._nanopdf_fpnge_active_isa())
-    : 'none';
-  return { simd, fastPng, fpngeIsa: fpngeIsa || 'none' };
 }
 
 // Read a render page into a fresh ImageData. Centralizes the
@@ -639,6 +621,27 @@ export function lockLikeOriginal(module, bytes, original, password) {
   const ptr = module._nanopdf_export_get_buffer();
   const locked = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
   module._nanopdf_export_clear_buffer?.();
+  return locked;
+}
+
+// `bytes` encrypted with new passwords (AES-256). Whoever opens it with the user's may print, but
+// not copy or change it. Without an owner's password, it is the same.
+export function lockWithPassword(module, bytes, user, owner = '') {
+  const userPtr = module.stringToNewUTF8(user);
+  const ownerPtr = module.stringToNewUTF8(owner);
+  try {
+    if (withWasmBytes(module, bytes,
+      (ptr, size) => module._nanopdf_lock_new(ptr, size, userPtr, ownerPtr), { label: 'PDF data' }) !== 1) {
+      throw new Error(`Not saved, because no password could be set: ${
+        readWasmString(module, module._nanopdf_get_last_error())}`);
+    }
+  } finally {
+    module._free(userPtr);
+    module._free(ownerPtr);
+  }
+  const ptr = module._nanopdf_export_get_buffer();
+  const locked = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
+  module._nanopdf_export_clear_buffer();
   return locked;
 }
 
