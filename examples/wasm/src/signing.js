@@ -57,20 +57,22 @@ export function signatureNeedsFont(Module, { p12, password, reason, location }) 
  * Sign the loaded document. `rect` is { x, y, width, height } on `page` in points, or left out
  * for an invisible signature; `pdfPassword` opens the original of an unlocked document.
  * `font` is a font file for the visible text, see signatureNeedsFont.
+ * `certify` limits later changes: 1 none, 2 forms and signatures, 3 comments as well; only the
+ * first signature can do that.
  * Returns { pdf, request, missing }: the signed PDF, how many characters the font does not
  * have, and with `timestamp` the request for a timestamp
  * service. Pass its answer to addSignatureTimestamp.
  */
 export function signPdf(Module, {
   p12, password, pdfPassword, reason, location, page = 0, rect = null, timestamp = false,
-  font = null,
+  font = null, certify = 0,
 }) {
   const [lo, hi] = globalThis.crypto.getRandomValues(new Uint32Array(2));
   const { x, y, width, height } = rect || { x: 0, y: 0, width: 0, height: 0 };
   const sign = (fontPtr, fontSize) =>
     withCertificate(Module, p12, [password, pdfPassword, reason, location], (...args) =>
       Module._nanopdf_sign_pdf(...args, page, x, y, width, height,
-        timestamp ? 1 : 0, lo || 1, hi, fontPtr, fontSize));
+        timestamp ? 1 : 0, lo || 1, hi, fontPtr, fontSize, certify));
   const ok = font ? withWasmBytes(Module, font, sign, { label: 'font' }) : sign(0, 0);
   if (!ok) throw new Error(lastError(Module));
   return {

@@ -245,13 +245,13 @@ if(NANOPDF_BUILD_WASM)
     npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c ncrypto/src/nc_rfc3161.c
     ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
     ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
-    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c
+    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_pbe.c
     # Signing
     npdf/internal/npdf-sign-pkcs12.c ncrypto/src/nc_pkcs12_sign.c ncrypto/src/nc_pkcs12.c)
   set_source_files_properties(npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c
     ncrypto/src/nc_rfc3161.c ncrypto/src/nc_cms.c
     ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
-    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c
+    ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_pbe.c
     npdf/internal/npdf-sign-pkcs12.c ncrypto/src/nc_pkcs12_sign.c ncrypto/src/nc_pkcs12.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include;${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal")
   # Remove document-structure.cc for WASM builds because nanopdf.cc already

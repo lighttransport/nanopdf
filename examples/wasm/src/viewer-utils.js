@@ -691,6 +691,47 @@ export function describeSignature(result) {
   return parts;
 }
 
+// What was changed after signature `index`, see nanopdf_signature_changes(). `password` opens
+// the original of an unlocked document.
+export function signatureChanges(Module, index, password) {
+  if (!Module._nanopdf_signature_changes) return null;
+  const ptr = Module.stringToNewUTF8(password || '');
+  try {
+    return JSON.parse(readWasmString(Module, Module._nanopdf_signature_changes(index, ptr)));
+  } finally {
+    Module._free(ptr);
+  }
+}
+
+const CHANGE_NAMES = {
+  content: 'pages or other content',
+  locked: 'form fields that this signature locks',
+  comments: 'comments or drawings',
+  signatures: 'signatures',
+  fields: 'form values',
+  metadata: 'document properties',
+  validation: 'data for checking signatures',
+};
+
+// The same as short statements; `bad` if changes were made that are not allowed, or that
+// change what was signed.
+export function describeChanges(changes) {
+  if (!changes) return { lines: [], bad: false };
+  if (!changes.checked) return { lines: ['What was changed after signing could not be checked'], bad: false };
+  const lines = [];
+  const names = Object.keys(CHANGE_NAMES).filter((k) => changes.changes.includes(k))
+    .map((k) => CHANGE_NAMES[k]);
+  if (changes.certification) {
+    lines.push(`${changes.certifies ? 'Certifies the document' : 'The document was certified'}: ${
+      getMdpPermissionLabel(changes.certification).toLowerCase()}`);
+  }
+  if (names.length) {
+    lines.push(`Changed after signing: ${names.join(', ')}${
+      changes.allowed ? '' : ' - NOT ALLOWED'}`);
+  }
+  return { lines, bad: !changes.allowed || changes.changes.includes('content') };
+}
+
 // What nanopdf_verify_trust() found, as short statements.
 export function describeTrust(result) {
   const parts = [];

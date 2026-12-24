@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0
  * PKCS#12 (PFX) parsing: extract the private key + certificates from a .p12,
- * decrypting PBES2/AES SafeBags. (No 3DES/RC2; MAC not verified.) */
+ * decrypting it with what nc_pbe.h knows (not RC4). The MAC is not verified. */
 #ifndef NCRYPTO_NC_PKCS12_H_
 #define NCRYPTO_NC_PKCS12_H_
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ncrypto/nc_ecc.h"
 #include "ncrypto/nc_rsa.h"
 
 #ifdef __cplusplus
@@ -18,7 +19,9 @@ extern "C" {
 
 typedef struct {
   int ok;
-  nc_rsa_privkey key;      /* the private key (key.valid if found) */
+  /* The private key: one of these is valid. */
+  nc_rsa_privkey key;
+  nc_ec_privkey ec;
   uint8_t* certs[NC_PKCS12_MAX_CERTS];  /* owned DER cert copies; signer first */
   size_t cert_lens[NC_PKCS12_MAX_CERTS];
   int cert_count;

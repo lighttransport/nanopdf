@@ -28,6 +28,7 @@ import {
   pageScrollTarget,
   pdfQuadToScreenPoints,
   readLayers,
+  signatureChanges,
   readWasmString,
   renderPageIntoCanvas,
   renderPageIntoImageData,
@@ -36,6 +37,7 @@ import {
   unlockPdf,
   lockLikeOriginal,
   withWasmBytes,
+  describeChanges,
   describeSignature,
   describeUnreadablePages,
   describeTrust,
@@ -1751,6 +1753,15 @@ function ensureSignOverlay() {
           Location (optional)
           <input type="text" id="sign-location" placeholder="e.g. Tokyo, JP" />
         </label>
+        <label id="sign-certify-row" style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:#444;">
+          Later changes
+          <select id="sign-certify" title="Certifies the document: other programs warn if more than this is changed">
+            <option value="0">Not limited</option>
+            <option value="3">Only forms, signatures and comments</option>
+            <option value="2">Only forms and signatures</option>
+            <option value="1">None</option>
+          </select>
+        </label>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#444;">
           <input type="checkbox" id="sign-visible" checked />
           Visible signature
@@ -1840,6 +1851,9 @@ function openSign() {
   el.querySelector('#sign-p12').value = '';
   el.querySelector('#sign-pass').value = '';
   setSignStatus('');
+  // Only the first signature can limit later changes.
+  el.querySelector('#sign-certify').value = '0';
+  el.querySelector('#sign-certify-row').style.display = hasSignatures() ? 'none' : 'flex';
   el.classList.remove('hidden');
   signTrigger = document.activeElement;
   signPlacer.reset();
@@ -1932,6 +1946,7 @@ async function signAndDownload() {
       signature = signPdf(Module, {
         p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
         page, rect, timestamp: wantTsa,
+        certify: Number(document.getElementById('sign-certify').value),
       });
     } finally {
       passOnOriginal(lockedPdfBytes); // which its signatures are checked against
@@ -6013,9 +6028,12 @@ function validateSignature(index) {
       return;
     }
 
-    target.textContent = describeSignature(result).join(' | ');
+    const later = result.status === 'valid' ? signatureChanges(Module, index, lockedPassword) : null;
+    const change = describeChanges(later);
+    target.textContent = [...describeSignature(result), ...change.lines].join(' | ');
     target.className = `signature-validation ${
-      { valid: 'success', invalid: 'error' }[result.status] || 'pending'}`;
+      change.bad ? 'error'
+        : { valid: 'success', invalid: 'error' }[result.status] || 'pending'}`;
   } catch (e) {
     if (target) {
       target.textContent = e.message;

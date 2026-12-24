@@ -15,9 +15,10 @@
 extern "C" {
 #endif
 
-/* Build a detached CMS SignedData (RSA, SHA-256) over @content into @out,
+/* Build a detached CMS SignedData (RSA or ECDSA) over @content into @out,
  * including the certificates of the file. @time_utc is "YYMMDDhhmmssZ".
- * Returns the DER's length; 0 if the password is wrong, the file has no RSA key
+ * Returns the DER's length; 0 if the password is wrong, the file has no RSA,
+ * P-256 or P-384 key
  * with a matching certificate, or @out is too small. The signature is verified
  * before it is returned. If @cn is given, it receives the signer's common name. */
 size_t nc_pkcs12_sign(const uint8_t* p12, size_t p12_len, const char* password,

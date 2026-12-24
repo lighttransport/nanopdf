@@ -154,7 +154,7 @@ endfunction()
 # (npdf-sign-verify.h), apart from nanopdf-c so
 # that the core carries no public-key code.
 npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
-  ncrypto/src/nc_pkcs12.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
+  ncrypto/src/nc_pkcs12.c ncrypto/src/nc_pbe.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
   ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
   ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_rfc3161.c)
 target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
@@ -229,6 +229,12 @@ else()
     add_test(NAME nanopdf_c11_form_data COMMAND nanopdf_c11_form_data)
     set_tests_properties(nanopdf_c11_form_data PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+    add_executable(nanopdf_c11_certify tests/c/test_nanopdf_certify.c)
+    target_link_libraries(nanopdf_c11_certify PRIVATE nanopdf-c-sign nanopdf-c)
+    target_include_directories(nanopdf_c11_certify PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
+    npdf_configure_c(nanopdf_c11_certify)
+    add_test(NAME nanopdf_c11_certify COMMAND nanopdf_c11_certify)
+    set_tests_properties(nanopdf_c11_certify PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     add_executable(nanopdf_c11_encrypted_edit tests/c/test_nanopdf_encrypted_edit.c)
     target_link_libraries(nanopdf_c11_encrypted_edit PRIVATE npdf-sign-test-helper nanopdf-c-sign nanopdf-c)
     target_include_directories(nanopdf_c11_encrypted_edit PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
@@ -303,7 +309,7 @@ else()
     file(GLOB _npdf_fuzz_xmp_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/xmp/*)
     file(GLOB _npdf_fuzz_cms_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/cms/*)
     file(GLOB _npdf_fuzz_revocation_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/revocation/*)
-    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export pages redact marks cms revocation)
+    foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export pages redact marks changes cms revocation)
       if(harness STREQUAL "revocation" AND NPDF_IS_SAFE_C)
         continue() # plain C, which is the same in both builds
       endif()
@@ -380,7 +386,7 @@ if(NANOPDF_BUILD_FUZZERS)
   set_property(SOURCE npdf/internal/npdf-truetype.c APPEND PROPERTY
     COMPILE_OPTIONS -fno-sanitize=shift-base,float-cast-overflow)
   add_custom_target(npdf-fuzzers)
-  foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export pages redact marks)
+  foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export pages redact marks changes)
     add_executable(npdf_fuzz_${harness} fuzz/fuzz_${harness}.c)
     target_include_directories(npdf_fuzz_${harness} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
     target_compile_options(npdf_fuzz_${harness} PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
@@ -392,7 +398,8 @@ if(NANOPDF_BUILD_FUZZERS)
   add_executable(npdf_fuzz_cms fuzz/fuzz_cms.c npdf/internal/npdf-sign-verify.c
     npdf/internal/npdf-timestamp.c ncrypto/src/nc_rfc3161.c
     ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c
-    ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c)
+    ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c
+    ncrypto/src/nc_pbe.c)
   target_include_directories(npdf_fuzz_cms PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
     ${PROJECT_SOURCE_DIR}/ncrypto/include)
   target_compile_options(npdf_fuzz_cms PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
@@ -400,10 +407,18 @@ if(NANOPDF_BUILD_FUZZERS)
   add_executable(npdf_fuzz_revocation fuzz/fuzz_revocation.c
     ncrypto/src/nc_revocation.c ncrypto/src/nc_x509.c ncrypto/src/nc_rsa.c ncrypto/src/nc_asn1.c
     ncrypto/src/nc_bigint.c ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_hash.c
-    ncrypto/src/nc_aes.c)
+    ncrypto/src/nc_aes.c ncrypto/src/nc_pbe.c)
+  # Certificate files (.p12); few rounds of key derivation, for speed.
+  file(GLOB _npdf_ncrypto_sources ${PROJECT_SOURCE_DIR}/ncrypto/src/*.c)
+  list(FILTER _npdf_ncrypto_sources EXCLUDE REGEX "nc_tls")
+  add_executable(npdf_fuzz_pkcs12 fuzz/fuzz_pkcs12.c ${_npdf_ncrypto_sources})
+  target_include_directories(npdf_fuzz_pkcs12 PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include)
+  target_compile_definitions(npdf_fuzz_pkcs12 PRIVATE NC_PBE_MAX_ITERATIONS=4096u)
+  target_compile_options(npdf_fuzz_pkcs12 PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
+  target_link_options(npdf_fuzz_pkcs12 PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_include_directories(npdf_fuzz_revocation PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include)
   target_compile_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_libraries(npdf_fuzz_cms PRIVATE nanopdf-c-fuzz)
-  add_dependencies(npdf-fuzzers npdf_fuzz_cms npdf_fuzz_revocation)
+  add_dependencies(npdf-fuzzers npdf_fuzz_cms npdf_fuzz_revocation npdf_fuzz_pkcs12)
 endif()

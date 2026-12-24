@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0
- * ECDSA signature verification over NIST P-256 / P-384, after the C++
+ * ECDSA over NIST P-256 / P-384, after the C++
  * implementation in src/ecc.cc. Prime-field short-Weierstrass curves with
  * Jacobian projective point arithmetic in Montgomery form and Fermat-based modular
- * inversion.
- * Verification only; not constant-time. */
+ * inversion. Verification does not take constant time. */
 
 #include "ncrypto/nc_ecc.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "ncrypto/nc_asn1.h"
+#include "ncrypto/nc_kdf.h"
 
 #include "ncrypto/nc_bigint.h"
 
@@ -383,6 +385,15 @@ const nc_ec_curve* nc_curve_p384(void) {
   return &g_p384;
 }
 
+/* The leftmost bits of the hash, as many as n has. */
+static void leftmost_bits(nc_bigint* z, const uint8_t* hash, size_t hash_len,
+                          const nc_bigint* n) {
+  const size_t nbits = nc_bi_bitlen(n);
+  /* The bit length of both curves is a multiple of 8. */
+  if (hash_len * 8 > nbits) hash_len = nbits / 8;
+  nc_bi_from_bytes(z, hash, hash_len);
+}
+
 /* ----------------------------------------------------------------------------
  * ECDSA verification
  * ------------------------------------------------------------------------- */
@@ -431,23 +442,7 @@ int nc_ecdsa_verify(const nc_ec_curve* curve, const uint8_t* pub,
   if (nc_bi_is_zero(&r) || nc_bi_is_zero(&s)) return 0;
   if (nc_bi_cmp(&r, &curve->n) >= 0 || nc_bi_cmp(&s, &curve->n) >= 0) return 0;
 
-  /* z = the leftmost Ln bits of the hash (Ln = bit length of n). */
-  nc_bi_from_bytes(&z, hash, hash_len);
-  {
-    size_t nbits = nc_bi_bitlen(&curve->n);
-    if (hash_len * 8 > nbits) {
-      size_t shift = hash_len * 8 - nbits;
-      uint8_t div[64];
-      size_t dlen = shift / 8 + 1, i;
-      nc_bigint divisor, q;
-      for (i = 0; i < dlen; ++i) div[i] = 0;
-      /* 2^shift, big-endian: high byte is div[0]. */
-      div[0] = (uint8_t)(1u << (shift % 8));
-      nc_bi_from_bytes(&divisor, div, dlen);
-      nc_bi_divmod(&z, &divisor, &q, NULL);
-      nc_bi_copy(&z, &q);
-    }
-  }
+  leftmost_bits(&z, hash, hash_len, &curve->n);
 
   minv(&w, &s, &curve->n);
   mod_m(&zn, &z, &curve->n);
@@ -467,4 +462,228 @@ int nc_ecdsa_verify(const nc_ec_curve* curve, const uint8_t* pub,
   if (!jac_affine_x(&R, curve, &f, &x)) return 0;
   mod_m(&v, &x, &curve->n);
   return nc_bi_cmp(&v, &r) == 0 ? 1 : 0;
+}
+
+/* ----------------------------------------------------------------------------
+ * Private keys and signing
+ * ------------------------------------------------------------------------- */
+
+static void wipe(void* p, size_t n) {
+  volatile uint8_t* b = (volatile uint8_t*)p;
+  while (n--) *b++ = 0;
+}
+
+/* k*G for 0 < k < n, with the same steps for every k. */
+static void jac_mul_base(Jac* r, const nc_bigint* k, const nc_ec_curve* curve,
+                         const field* f) {
+  const int nbits = (int)nc_bi_bitlen(&curve->n);
+  nc_bigint sum;
+  Jac G;
+  int i;
+  size_t j;
+  /* Add n once or twice, so that the highest bit is always the same. */
+  nc_bi_add(&sum, k, &curve->n);
+  if ((int)nc_bi_bitlen(&sum) == nbits) nc_bi_add(&sum, &sum, &curve->n);
+  to_fe(&G.X, &curve->gx, f);
+  to_fe(&G.Y, &curve->gy, f);
+  G.Z = f->one;
+  *r = G;
+  for (i = nbits; i-- > 0;) {
+    Jac with;
+    const uint8_t mask = (uint8_t)(0 - bit(&sum, i));
+    uint8_t* to = (uint8_t*)r;
+    const uint8_t* from = (const uint8_t*)&with;
+    jac_double(r, r, f);
+    memset(&with, 0, sizeof(with));
+    jac_add(&with, r, &G, f);
+    for (j = 0; j < sizeof(with); ++j) to[j] = (uint8_t)((to[j] & ~mask) | (from[j] & mask));
+  }
+  wipe(&sum, sizeof(sum));
+}
+
+static int in_range(const nc_bigint* a, const nc_bigint* n) {
+  return !nc_bi_is_zero(a) && nc_bi_cmp(a, n) < 0;
+}
+
+static const uint8_t kOidP256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
+static const uint8_t kOidP384[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
+static const uint8_t kOidEcKey[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
+
+static const nc_ec_curve* curve_of(const uint8_t* b, const uint8_t* e) {
+  const size_t n = (size_t)(e - b);
+  if (n == sizeof(kOidP256) && memcmp(b, kOidP256, n) == 0) return nc_curve_p256();
+  if (n == sizeof(kOidP384) && memcmp(b, kOidP384, n) == 0) return nc_curve_p384();
+  return NULL;
+}
+
+int nc_ec_parse_privkey_der(nc_ec_privkey* key, const uint8_t* der, size_t len) {
+  nc_der_reader r, in;
+  const uint8_t *b, *e, *d = NULL, *d_end = NULL;
+  const nc_ec_curve* curve = NULL;
+  nc_bigint v;
+  uint8_t tag;
+  int ok;
+  memset(key, 0, sizeof(*key));
+  nc_der_reader_init(&r, der, len);
+  if (nc_der_read(&r, &b, &e) != NC_ASN1_SEQUENCE) return -1;
+  nc_der_reader_init(&in, b, (size_t)(e - b));
+  if (nc_der_read(&in, &b, &e) != NC_ASN1_INTEGER) return -1; /* version */
+  tag = nc_der_read(&in, &b, &e);
+  if (tag == NC_ASN1_SEQUENCE) { /* PKCS#8: the algorithm, then the key */
+    nc_der_reader alg;
+    nc_der_reader_init(&alg, b, (size_t)(e - b));
+    if (nc_der_read(&alg, &b, &e) != NC_ASN1_OID || (size_t)(e - b) != sizeof(kOidEcKey) ||
+        memcmp(b, kOidEcKey, sizeof(kOidEcKey)) != 0)
+      return -1;
+    if (nc_der_read(&alg, &b, &e) != NC_ASN1_OID || !(curve = curve_of(b, e))) return -1;
+    if (nc_der_read(&in, &b, &e) != NC_ASN1_OCTET_STRING) return -1;
+    nc_der_reader_init(&r, b, (size_t)(e - b));
+    if (nc_der_read(&r, &b, &e) != NC_ASN1_SEQUENCE) return -1;
+    nc_der_reader_init(&in, b, (size_t)(e - b));
+    if (nc_der_read(&in, &b, &e) != NC_ASN1_INTEGER) return -1;
+    tag = nc_der_read(&in, &b, &e);
+  }
+  if (tag != NC_ASN1_OCTET_STRING) return -1;
+  d = b;
+  d_end = e;
+  if (!curve) { /* [0] parameters */
+    if (nc_der_read(&in, &b, &e) != 0xA0) return -1;
+    nc_der_reader_init(&r, b, (size_t)(e - b));
+    if (nc_der_read(&r, &b, &e) != NC_ASN1_OID || !(curve = curve_of(b, e))) return -1;
+  }
+  while (d < d_end && *d == 0) ++d;
+  if ((size_t)(d_end - d) > curve->field_bytes) return -1;
+  nc_bi_from_bytes(&v, d, (size_t)(d_end - d));
+  ok = in_range(&v, &curve->n) && nc_bi_to_bytes(&v, key->d, curve->field_bytes) > 0;
+  wipe(&v, sizeof(v));
+  if (!ok) {
+    wipe(key, sizeof(*key));
+    return -1;
+  }
+  key->curve = curve;
+  key->valid = 1;
+  return 0;
+}
+
+size_t nc_ec_public_point(const nc_ec_privkey* key, uint8_t out[97]) {
+  nc_bigint d, z, zi, v;
+  field f;
+  fe i, t;
+  Jac P;
+  size_t fb;
+  if (!key || !key->valid) return 0;
+  fb = key->curve->field_bytes;
+  field_init(&f, key->curve);
+  nc_bi_from_bytes(&d, key->d, fb);
+  jac_mul_base(&P, &d, key->curve, &f);
+  wipe(&d, sizeof(d));
+  from_fe(&z, &P.Z, &f);
+  if (nc_bi_is_zero(&z)) return 0;
+  minv(&zi, &z, &key->curve->p);
+  to_fe(&i, &zi, &f);
+  fmul(&t, &i, &i, &f);
+  fmul(&P.X, &P.X, &t, &f);
+  fmul(&t, &t, &i, &f);
+  fmul(&P.Y, &P.Y, &t, &f);
+  out[0] = 0x04;
+  from_fe(&v, &P.X, &f);
+  if (nc_bi_to_bytes(&v, out + 1, fb) < 0) return 0;
+  from_fe(&v, &P.Y, &f);
+  if (nc_bi_to_bytes(&v, out + 1 + fb, fb) < 0) return 0;
+  return 2 * fb + 1;
+}
+
+/* The generator of RFC 6979: numbers from the key and the hash. */
+typedef struct {
+  nc_prf prf;
+  size_t n;
+  uint8_t k[64], v[64];
+} drbg;
+
+static void drbg_mix(drbg* g, uint8_t which, const uint8_t* seed, size_t len) {
+  uint8_t in[64 + 1 + 96];
+  memcpy(in, g->v, g->n);
+  in[g->n] = which;
+  if (len) memcpy(in + g->n + 1, seed, len);
+  nc_hmac(g->prf, g->k, g->n, in, g->n + 1 + len, g->k);
+  nc_hmac(g->prf, g->k, g->n, g->v, g->n, g->v);
+  wipe(in, sizeof(in));
+}
+
+static void drbg_scalar(drbg* g, const nc_ec_curve* curve, nc_bigint* out) {
+  uint8_t t[128];
+  for (;;) {
+    size_t n = 0;
+    while (n < curve->field_bytes) {
+      nc_hmac(g->prf, g->k, g->n, g->v, g->n, g->v);
+      memcpy(t + n, g->v, g->n);
+      n += g->n;
+    }
+    nc_bi_from_bytes(out, t, curve->field_bytes);
+    if (in_range(out, &curve->n)) break;
+    drbg_mix(g, 0, NULL, 0);
+  }
+  wipe(t, sizeof(t));
+}
+
+int nc_ecdsa_sign(const nc_ec_privkey* key, const uint8_t* hash, size_t hash_len,
+                  uint8_t r_out[48], uint8_t s_out[48]) {
+  const nc_ec_curve* c;
+  nc_bigint d, z, k, b, r, s, t;
+  uint8_t seed[96];
+  drbg g;
+  field f;
+  size_t fb;
+  int ok = 0, tries;
+  if (!key || !key->valid) return 0;
+  c = key->curve;
+  fb = c->field_bytes;
+  g.prf = hash_len == 32 ? NC_PRF_SHA256 : hash_len == 48 ? NC_PRF_SHA384 : NC_PRF_SHA512;
+  if (hash_len != 32 && hash_len != 48 && hash_len != 64) return 0;
+  g.n = hash_len;
+  leftmost_bits(&z, hash, hash_len, &c->n);
+  mod_m(&z, &z, &c->n);
+  memcpy(seed, key->d, fb);
+  if (nc_bi_to_bytes(&z, seed + fb, fb) < 0) return 0;
+  memset(g.v, 1, sizeof(g.v));
+  memset(g.k, 0, sizeof(g.k));
+  drbg_mix(&g, 0, seed, 2 * fb);
+  drbg_mix(&g, 1, seed, 2 * fb);
+  field_init(&f, c);
+  nc_bi_from_bytes(&d, key->d, fb);
+  for (tries = 0; tries < 8 && !ok; ++tries) {
+    Jac R;
+    drbg aside;
+    drbg_scalar(&g, c, &k);
+    /* A number to mask k and d with; it does not change the signature. */
+    aside = g;
+    drbg_mix(&aside, 2, seed, 2 * fb);
+    drbg_scalar(&aside, c, &b);
+    wipe(&aside, sizeof(aside));
+
+    jac_mul_base(&R, &k, c, &f);
+    wipe(&s, sizeof(s));
+    if (jac_affine_x(&R, c, &f, &r)) {
+      mod_m(&r, &r, &c->n);
+      /* s = (z + r d) / k = (b z + r (b d)) / (b k) */
+      mmul(&s, &b, &d, &c->n);
+      mmul(&s, &s, &r, &c->n);
+      mmul(&t, &b, &z, &c->n);
+      madd(&s, &s, &t, &c->n);
+      mmul(&t, &b, &k, &c->n);
+      minv(&t, &t, &c->n);
+      mmul(&s, &s, &t, &c->n);
+      ok = !nc_bi_is_zero(&r) && !nc_bi_is_zero(&s) && nc_bi_to_bytes(&r, r_out, fb) > 0 &&
+           nc_bi_to_bytes(&s, s_out, fb) > 0;
+    }
+    wipe(&R, sizeof(R));
+    if (!ok) drbg_mix(&g, 0, NULL, 0);
+  }
+  wipe(seed, sizeof(seed));
+  wipe(&g, sizeof(g));
+  wipe(&d, sizeof(d));
+  wipe(&k, sizeof(k));
+  wipe(&b, sizeof(b));
+  wipe(&t, sizeof(t));
+  return ok;
 }

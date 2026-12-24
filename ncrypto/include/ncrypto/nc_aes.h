@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * AES-128/256 block cipher with GCM (AEAD) and CBC modes. */
+ * AES-128/192/256 block cipher with GCM (AEAD) and CBC modes. */
 #ifndef NCRYPTO_NC_AES_H_
 #define NCRYPTO_NC_AES_H_
 
@@ -12,10 +12,10 @@ extern "C" {
 
 typedef struct {
   uint32_t rk[60];  /* expanded round keys */
-  int rounds;       /* 10 (AES-128) or 14 (AES-256) */
+  int rounds;       /* 10, 12 or 14 */
 } nc_aes_ctx;
 
-/* keylen must be 16 (AES-128) or 32 (AES-256). Returns 0 on success. */
+/* keylen must be 16, 24 or 32. Returns 0 on success. */
 int nc_aes_init(nc_aes_ctx* c, const uint8_t* key, size_t keylen);
 void nc_aes_encrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
                           uint8_t out[16]);
