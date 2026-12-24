@@ -257,11 +257,7 @@ export function createLatestRequestGate() {
 // "render -> copy HEAPU8 -> ImageData" sequence used by viewer render paths.
 // Returns { ok, imageData, w, h, error }. On failure imageData is null and
 // error carries the C-side message (or thrown message).
-// `budgetMs` (optional, >0): bound the render's wall-clock; if it runs longer
-// it is interrupted and the result has { interrupted: true } so the caller can
-// keep its current bitmap and re-render later without a budget. Requires the
-// _nanopdf_render_page_budget export (falls back to a normal render otherwise).
-export function renderPageIntoImageData(Module, pageIdx, width, height, dpi, budgetMs = 0) {
+export function renderPageIntoImageData(Module, pageIdx, width, height, dpi) {
   const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? () => performance.now()
     : () => Date.now();
@@ -271,20 +267,11 @@ export function renderPageIntoImageData(Module, pageIdx, width, height, dpi, bud
   let ok = 0;
   try {
     const renderStart = now();
-    if (budgetMs > 0 && Module._nanopdf_render_page_budget) {
-      ok = Module._nanopdf_render_page_budget(pageIdx, width, height, dpi, budgetMs);
-    } else {
-      ok = Module._nanopdf_render_page(pageIdx, width, height, dpi);
-    }
+    ok = Module._nanopdf_render_page(pageIdx, width, height, dpi);
     renderMs = now() - renderStart;
   } catch (e) {
     if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
-    return { ok: false, imageData: null, w: 0, h: 0, error: e?.message || String(e), renderMs, copyMs, totalMs: now() - totalStart };
-  }
-  if (ok === 2) {
-    // Budget exceeded — not an error; caller keeps its current bitmap.
-    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
-    return { ok: false, interrupted: true, imageData: null, w: 0, h: 0, error: '', renderMs, copyMs, totalMs: now() - totalStart };
+    return { ok: false, crashed: true, imageData: null, w: 0, h: 0, error: e?.message || String(e), renderMs, copyMs, totalMs: now() - totalStart };
   }
   if (ok !== 1) {
     const error = Module._nanopdf_get_last_error
@@ -320,9 +307,6 @@ export function renderPageIntoImageData(Module, pageIdx, width, height, dpi, bud
   }
 }
 
-// Render directly into a canvas without first detaching a full copy of the
-// WASM pixel buffer. The caller must not retain the returned pixel data; it is
-// released immediately after putImageData().
 const canvas2DContexts = new WeakMap();
 
 function fastCanvas2DContext(canvas) {
@@ -352,68 +336,17 @@ function validateRenderBuffer(Module, ptr, size, width, height) {
   return '';
 }
 
-export function renderPageIntoCanvas(Module, pageIdx, width, height, dpi, canvas, budgetMs = 0) {
-  const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? () => performance.now()
-    : () => Date.now();
-  const totalStart = now();
-  let renderMs = 0;
-  let paintMs = 0;
-  let ok = 0;
-  try {
-    const renderStart = now();
-    if (budgetMs > 0 && Module._nanopdf_render_page_budget) {
-      ok = Module._nanopdf_render_page_budget(pageIdx, width, height, dpi, budgetMs);
-    } else {
-      ok = Module._nanopdf_render_page(pageIdx, width, height, dpi);
-    }
-    renderMs = now() - renderStart;
-  } catch (e) {
-    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
-    return { ok: false, w: 0, h: 0, error: e?.message || String(e), renderMs, paintMs, totalMs: now() - totalStart };
-  }
-  if (ok === 2) {
-    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
-    return { ok: false, interrupted: true, w: 0, h: 0, error: '', renderMs, paintMs, totalMs: now() - totalStart };
-  }
-  if (ok !== 1) {
-    const error = Module._nanopdf_get_last_error
-      ? readWasmString(Module, Module._nanopdf_get_last_error())
-      : '';
-    if (Module._nanopdf_release_render_buffer) Module._nanopdf_release_render_buffer();
-    return { ok: false, w: 0, h: 0, error, renderMs, paintMs, totalMs: now() - totalStart };
-  }
-  let w = 0;
-  let h = 0;
-  try {
-    const ptr = Module._nanopdf_get_render_buffer();
-    const size = Module._nanopdf_get_render_buffer_size();
-    w = Module._nanopdf_get_render_width();
-    h = Module._nanopdf_get_render_height();
-    const error = validateRenderBuffer(Module, ptr, size, w, h);
-    if (error) return { ok: false, w, h, error, renderMs, paintMs, totalMs: now() - totalStart };
-    const paintStart = now();
-    // Assigning width/height resets the entire 2D context and backing store.
-    // Keep it intact when a same-size page is repainted.
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
-    const pixels = new Uint8ClampedArray(Module.HEAPU8.buffer, ptr, size);
-    const imageData = typeof ImageData === 'function'
-      ? new ImageData(pixels, w, h)
-      : { data: pixels, width: w, height: h, w, h };
-    const context = fastCanvas2DContext(canvas);
-    if (!context) throw new Error('2D canvas context is unavailable');
-    context.putImageData(imageData, 0, 0);
-    paintMs = now() - paintStart;
-  } catch (e) {
-    return { ok: false, w, h, error: e?.message || String(e), renderMs, paintMs, totalMs: now() - totalStart };
-  } finally {
-    if (Module._nanopdf_release_render_buffer) {
-      Module._nanopdf_release_render_buffer();
-    }
-  }
-
-  return { ok: true, w, h, error: '', renderMs, paintMs, totalMs: now() - totalStart };
+// Put a drawn page, { pixels, w, h }, on a canvas, which takes its size. Returns the ImageData.
+export function paintPixels(canvas, { pixels, w, h }) {
+  // Assigning width/height resets the entire 2D context and backing store.
+  // Keep it intact when a same-size page is repainted.
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  const imageData = new ImageData(new Uint8ClampedArray(pixels), w, h);
+  const context = fastCanvas2DContext(canvas);
+  if (!context) throw new Error('2D canvas context is unavailable');
+  context.putImageData(imageData, 0, 0);
+  return imageData;
 }
 
 // Validate a WASM operation's ok flag and throw with the C-side error

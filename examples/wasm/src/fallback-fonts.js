@@ -27,9 +27,10 @@ export function takeMissingFonts(Module) {
 
 /**
  * Fetches faces for `Module` from the site's fonts directory, and from the CDN only in
- * load(faces, { cdn: true }), which is for when the user asked for it.
+ * load(faces, { cdn: true }), which is for when the user asked for it. `onFont` gets (face, file)
+ * for each that is used.
  */
-export function createFontSupply(Module, basePath, fetchFile = fetchFontFile) {
+export function createFontSupply(Module, basePath, fetchFile = fetchFontFile, onFont = null) {
   const faces = new Map(); // face -> promise of whether it was set
 
   async function fetchFace(face, cdn) {
@@ -37,9 +38,11 @@ export function createFontSupply(Module, basePath, fetchFile = fetchFontFile) {
     if (cdn && JAPANESE_FACES >>> face & 1) urls.push(CDN_JAPANESE_FONT);
     try {
       const data = await fetchFile(urls);
-      return withWasmBytes(Module, data,
+      const used = withWasmBytes(Module, data,
         (ptr, size) => Module._nanopdf_set_fallback_font(face, ptr, size) === 1,
         { label: 'font data' });
+      if (used) onFont?.(face, data);
+      return used;
     } catch (e) {
       console.warn(`No font ${FACE_FILES[face]}:`, e);
       return false;
