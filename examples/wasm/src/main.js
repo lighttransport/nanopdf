@@ -40,6 +40,7 @@ import {
   describeUnreadablePages,
   describeTrust,
   describeLeftOut,
+  addMarks,
   redactPdf,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
@@ -894,14 +895,16 @@ function renderSignaturesTab() {
 async function openLongTerm() {
   const signed = hasSignatures();
   try {
-    if (!confirmLeftOutMarks('this copy')) return;
+    refuseRedaction('this copy');
+    if (signed && marksToSave().length && !window.confirm('The marks you added will not be in ' +
+        'this copy, because the signatures are for the document as it was. Go on without them?')) return;
     if (signed && formChanged() && !window.confirm('What you entered in the form will not be ' +
         'in this copy, because the signatures are for the form as it was. Go on without it?')) return;
     // What is saved comes from the locked file; it has been passed on if there are signatures.
     if (!signed) {
       const documentVersion = renderDocumentVersion;
-      if (!await prepareFormFont() || !isCurrentDocumentVersion(documentVersion)) return;
-      passOnOriginal(filledOriginal());
+      if (!await prepareEdits() || !isCurrentDocumentVersion(documentVersion)) return;
+      passOnOriginal(editedOriginal());
     }
     openLongTermDialog({
       Module,
@@ -1900,10 +1903,10 @@ async function signAndDownload() {
   const baseName = fileName.replace(/\.pdf$/i, '');
 
   try {
-    if (!confirmLeftOutMarks('the signed PDF')) { setSignStatus('Signing canceled.', '#c80'); return; }
+    refuseRedaction('the signed PDF');
     const service = wantTsa ? webAddress(tsaUrl) : '';
     const p12 = signP12Bytes, documentVersion = renderDocumentVersion;
-    if (!await prepareFormFont()) { setSignStatus('Signing canceled.', '#c80'); return; }
+    if (!await prepareEdits()) { setSignStatus('Signing canceled.', '#c80'); return; }
     if (signP12Bytes !== p12 || !isCurrentDocumentVersion(documentVersion)) return;
     let font = null;
     if (visible && signatureNeedsFont(Module, { p12, password: pass, reason, location })) {
@@ -1925,7 +1928,7 @@ async function signAndDownload() {
     // A locked file is signed as it came, so that it stays locked.
     let signature;
     try {
-      passOnOriginal(filledOriginal());
+      passOnOriginal(editedOriginal());
       signature = signPdf(Module, {
         p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
         page, rect, timestamp: wantTsa,
@@ -2117,16 +2120,13 @@ function renderOrganizeGrid() {
   });
   const info = document.getElementById('organize-info');
   if (info) {
-    const drawn = organizeModel.filter((e) => hasMarks(e.src)).length;
-    info.textContent = `${organizeModel.length} page(s)` +
-      (drawn ? ` — ${drawn} saved as pictures, because of the marks you added` : '');
+    info.textContent = `${organizeModel.length} page(s)`;
   }
   const saveBtn = document.getElementById('organize-save');
   if (saveBtn) saveBtn.disabled = organizeModel.length === 0;
 }
 
 const hasRedaction = (page) => (annotations[page] || []).some((a) => a.type === 'redact');
-// Marks that can only be saved as part of a picture of the page.
 const hasMarks = (page) =>
   (annotations[page] || []).some((a) => a.type !== 'link' && a.type !== 'redact');
 
@@ -2153,17 +2153,24 @@ function redactedPdf(bytes, pages) {
 }
 
 // Add pages of the document, { src, rot }, to the merge that was started. They keep their
-// links, comments and form fields with what was typed in. Pages for which asPicture() holds
-// become pictures, and so do pages with redaction boxes if it is not certain what is under
-// them. Returns `lacking`, the pages of which a picture lacks text for want of a font, and
+// links, comments and form fields with what was typed in, and the marks become comments. Pages
+// for which asPicture() holds become pictures, and so do pages with redaction boxes if it is
+// not certain what is under them. Returns `lacking`, the pages of which a picture lacks text for want of a font, and
 // `pictures`, how many are pictures.
-async function addDocumentPages(model, asPicture = hasMarks, progress = null) {
+async function addDocumentPages(model, asPicture = () => false, progress = null) {
   const lacking = [];
   let bytes = filledPdfBytes();
   let refused = new Set();
   const redacted = [...new Set(model.map((e) => e.src))]
     .filter((page) => hasRedaction(page) && !asPicture(page));
+  const kept = new Set(model.map((e) => e.src).filter((page) => !asPicture(page)));
+  const marks = marksToSave().filter((a) => kept.has(a.page));
+  // What a box was drawn over goes with what is under it. Marks on top of a box stay.
+  const lastBox = (page) => (annotations[page] || []).findLastIndex((a) => a.type === 'redact');
+  const under = (a) => annotations[a.page].findIndex((b) => b.id === a.id) < lastBox(a.page);
+  bytes = withMarks(bytes, marks.filter(under));
   if (redacted.length) ({ bytes, refused } = redactedPdf(bytes, redacted));
+  bytes = withMarks(bytes, marks.filter((a) => !under(a)));
   const isPicture = (page) => asPicture(page) || refused.has(page);
   const pictures = model.filter((e) => isPicture(e.src)).length;
   let filledId = -1;
@@ -2202,8 +2209,8 @@ function finishMerge() {
 
 // A PDF with these pages, { src, rot }, in this order: { bytes, report, pictures }, or null if
 // the user does not want to go on.
-async function organizedPdf(model, asPicture = hasMarks, progress = null) {
-  if (!await prepareFormFont()) return null;
+async function organizedPdf(model, asPicture = undefined, progress = null) {
+  if (!await prepareEdits()) return null;
   try {
     Module._nanopdf_merge_start();
     const { lacking, pictures } = await addDocumentPages(model, asPicture, progress);
@@ -2401,11 +2408,10 @@ function updateExportButton() {
   // A new PDF can be created from uploaded files even with no open document.
   if (combineBtn) combineBtn.disabled = !(Module && Module._nanopdf_merge_add_page && Module._nanopdf_merge_add_image);
   if (extractPagesBtn) {
-    const marked = [...selectedPages].some(hasMarks);
     extractPagesBtn.disabled = !(hasSelection && Module && Module._nanopdf_merge_add_page);
     extractPagesBtn.textContent = selectedPages.size > 0 ? `Extract (${selectedPages.size})` : 'Extract';
     extractPagesBtn.title = 'Extract the selected pages into a new PDF, with their form fields, ' +
-      'comments and links' + (marked ? '. Pages with marks you added become pictures' : '');
+      'comments and links';
   }
   if (organizeBtn) organizeBtn.disabled = !docLoaded;
   if (signBtn) signBtn.disabled = !(docLoaded && Module && Module._nanopdf_sign_pdf);
@@ -4078,7 +4084,10 @@ function drawTextBox(a) {
 function autoGrowTextbox(ta, a) {
   ta.style.height = 'auto';
   ta.style.height = ta.scrollHeight + 'px';
+  // The text begins at the top, so that is what stays where it is.
+  const top = a.y + a.h;
   a.h = ta.offsetHeight / getPageScale();
+  a.y = top - a.h;
   a.w = ta.offsetWidth / getPageScale();
 }
 
@@ -4564,18 +4573,21 @@ async function loadJapaneseFont() {
   return japaneseFont ??= await fetchJapaneseFont(FONTS_BASE);
 }
 
-// Before the filled form is saved: get the font for what was typed, so that every program can
-// show it. Returns whether to go on.
-async function prepareFormFont() {
-  if (japaneseFont || !Object.values(formFieldsByPage).flat().some((f) =>
-    !isButtonField(f) && formFieldChanged(f) && textNeedsFont(f.value))) return true;
+// Before what was entered or drawn is saved: read the pictures, and get the font for what was
+// typed, so that every program can show it. Returns whether to go on.
+async function prepareEdits() {
+  await readStampPixels();
+  const typed = Object.values(formFieldsByPage).flat()
+    .filter((f) => !isButtonField(f) && formFieldChanged(f)).map((f) => f.value)
+    .concat(Object.values(annotations).flat().filter((a) => a.type === 'text').map((a) => a.text));
+  if (japaneseFont || !typed.some(textNeedsFont)) return true;
   try {
     await loadJapaneseFont();
     return true;
   } catch (err) {
     console.warn('No font for the form:', err);
-    return window.confirm('The font for some of the text in the form could not be loaded, so ' +
-      'other programs may not show that text. Its value is saved in any case. Go on?');
+    return window.confirm('The font for some of the text you entered could not be loaded, so ' +
+      'other programs may not show it. The text itself is saved in any case. Go on?');
   }
 }
 
@@ -4631,6 +4643,55 @@ function filledPdfBytes() {
   return formChanged() ? fillForm(currentPdfBytes).bytes : currentPdfBytes;
 }
 
+// ---- Marks as comments in the PDF ----
+
+let stampPixels = new Map(); // by image id: { width, height, data }
+
+async function readStampPixels() {
+  const images = await preloadStampImages();
+  for (const [id, img] of Object.entries(images)) {
+    if (stampPixels.has(id)) continue;
+    const scale = Math.min(1, 3000 / Math.max(img.naturalWidth, img.naturalHeight, 1));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const { width, height, data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    stampPixels.set(id, { width, height, data: new Uint8Array(data.buffer) });
+  }
+}
+
+// The marks to be saved. Redaction boxes are none: they are applied, see redactedPdf().
+function marksToSave() {
+  const marks = [];
+  for (const [page, list] of Object.entries(annotations)) {
+    for (const a of list || []) {
+      if (a.type === 'redact' || (a.type === 'text' && !a.text?.trim()) ||
+          (a.type === 'link' && a.destPage == null)) continue;
+      const mark = { ...a, page: Number(page) };
+      if (a.type === 'image') {
+        mark.pixels = stampPixels.get(String(a.imageId));
+        if (!mark.pixels) throw new Error('An image you added could not be read');
+      }
+      marks.push(mark);
+    }
+  }
+  return marks;
+}
+
+const withMarks = (bytes, marks, password = '') => (marks.length
+  ? addMarks(Module, bytes, marks, { password, font: japaneseFont }).bytes : bytes);
+
+// The document with what was typed in its form and drawn on it. The locked file, if it is
+// `locked` and that is wanted, else one that is not encrypted.
+function editedPdf(locked = false) {
+  return locked && lockedPdfBytes
+    ? withMarks(formChanged() ? fillForm(lockedPdfBytes, lockedPassword).bytes : lockedPdfBytes,
+      marksToSave(), lockedPassword)
+    : withMarks(filledPdfBytes(), marksToSave());
+}
+
 async function saveEditableForm() {
   if (!Module || !Module._nanopdf_form_load || !currentPdfBytes || !currentPdfBytes.length) {
     setStatus('Editable form save not available', true);
@@ -4639,12 +4700,12 @@ async function saveEditableForm() {
   showLoading('Saving filled form...');
   await new Promise((r) => setTimeout(r, 30));
   try {
-    if (!confirmLeftOutMarks('the filled form')) return;
-    if (!await prepareFormFont()) return;
+    refuseRedaction('the filled form');
+    if (!await prepareEdits()) return;
     // Adding to the locked file keeps its password.
-    const { bytes, count } = lockedPdfBytes && protectExport.checked
-      ? fillForm(lockedPdfBytes, lockedPassword)
-      : fillForm(currentPdfBytes);
+    const bytes = editedPdf(protectExport.checked);
+    const count = new Set(Object.values(formFieldsByPage).flat().filter(formFieldChanged)
+      .map((f) => f.name)).size;
     downloadNamedPdf(bytes, fileName.replace(/\.pdf$/i, '') + '_filled.pdf');
     setStatus(`Saved editable filled form (${count} changed field(s))`, 'success');
   } catch (err) {
@@ -4674,7 +4735,8 @@ function updateSaveAnnotState() {
   if (saveAnnotBtn) saveAnnotBtn.disabled = !docLoaded;
   if (saveFormBtn) saveFormBtn.disabled = !(docLoaded && hasFillableFields() && Module && Module._nanopdf_form_load);
   if (saveEditableBtn) {
-    const ed = docLoaded && Module && Module._nanopdf_edit_load && editableMarkupCount().supported > 0;
+    const ed = docLoaded && Module && Module._nanopdf_marks_write &&
+      Object.values(annotations).flat().some((a) => a.type !== 'redact');
     saveEditableBtn.disabled = !ed;
   }
   // Marks tab is the canonical list; rebuild it when the doc set changes.
@@ -4682,6 +4744,7 @@ function updateSaveAnnotState() {
 }
 
 function resetAnnotations() {
+  stampPixels = new Map();
   annotations = {};
   formFieldsByPage = {};
   formPages = new Set();
@@ -5219,7 +5282,7 @@ function markupSelection(kind) {
   const color = hexToRgb(annotColorHex);
   const list = (annotations[page] = annotations[page] || []);
   pushUndo();
-  // markupKind + quad tag the annotation so "Save Editable" can write it as a
+  // markupKind + quad tag the annotation so that addMarks() can write it as a
   // real text-markup PDF annotation; the visual shape (line/ink) is unchanged.
   for (const q of quads) {
     const quad = { x: q.x, y: q.y, w: q.width, h: q.height };
@@ -5778,9 +5841,10 @@ function passOnOriginal(bytes) {
   if (!ok) throw new Error('Could not use the locked PDF');
 }
 
-// The file as it came, still locked, with what was typed in its form.
-function filledOriginal() {
-  return formChanged() ? fillForm(lockedPdfBytes || currentPdfBytes, lockedPassword).bytes : lockedPdfBytes;
+// The file as it came, still locked, with what was typed in its form and drawn on it. Null if
+// it is the document as it is loaded.
+function editedOriginal() {
+  return formChanged() || marksToSave().length ? editedPdf(true) : lockedPdfBytes;
 }
 
 function loadSignatureInfo() {
@@ -6217,7 +6281,7 @@ function formFieldBaked(f) {
 }
 
 function pageHasBakeableContent(pageIndex) {
-  // Links are viewer-only; they don't get baked into a flattened export.
+  // Links cannot be seen in a picture.
   if (hasMarks(pageIndex)) return true;
   // A flattened page shows its form as it is filled in.
   return formPages.has(pageIndex);
@@ -6424,7 +6488,7 @@ async function createComposedPdf() {
   showLoading(`Creating PDF from ${composeItems.length} source(s)...`);
   await new Promise((resolve) => setTimeout(resolve, 30));
   try {
-    if (composeItems.some((item) => item.current) && !await prepareFormFont()) {
+    if (composeItems.some((item) => item.current) && !await prepareEdits()) {
       setOperationStatus('Not saved', true);
       return;
     }
@@ -6507,73 +6571,23 @@ async function extractSelectedPages() {
   }
 }
 
-// Which annotation kinds can be written as real (re-editable) PDF annotations.
-function editableMarkupCount() {
-  let supported = 0, unsupported = 0;
-  for (const k in annotations) {
-    for (const a of (annotations[k] || [])) {
-      if (a.markupKind || a.type === 'highlight' ||
-          (a.type === 'text' && a.text && a.text.trim())) supported++;
-      else unsupported++;
-    }
-  }
-  return { supported, unsupported };
-}
-
-// Map a markup annotation to nanopdf_edit_add_markup's type code.
-function markupTypeCode(a) {
-  const k = a.markupKind || (a.type === 'highlight' ? 'highlight' : null);
-  return { highlight: 0, underline: 1, squiggly: 2, strike: 3 }[k];
-}
-
-// Save highlights / text-markup / notes as REAL, re-editable PDF annotation
-// objects via an incremental update (vs the flattened "Save").
+// Save all marks as comments in the PDF, which programs can still move, change and delete (vs
+// "Save", which draws them into the pages).
 async function saveEditableAnnotations() {
-  if (!Module || !Module._nanopdf_edit_load || !currentPdfBytes || !currentPdfBytes.length) {
+  if (!Module || !Module._nanopdf_marks_write || !currentPdfBytes || !currentPdfBytes.length) {
     setStatus('Editable annotation save not available', true);
-    return;
-  }
-  const counts = editableMarkupCount();
-  if (!counts.supported) {
-    setStatus('No highlights/markup/notes to save editably (use Save to flatten shapes)', true);
     return;
   }
   showLoading('Saving editable annotations...');
   await new Promise((r) => setTimeout(r, 30));
   try {
-    if (docHasRedaction()) confirmLeftOutMarks('this copy');
-    if (!await prepareFormFont()) return;
-    const ok = withWasmBytes(Module, filledPdfBytes(),
-      (ptr, size) => Module._nanopdf_edit_load(ptr, size),
-      { label: 'editable PDF source' });
-    if (ok !== 1) {
-      throw new Error(wasmLastError() || 'Failed to load for editing');
-    }
-    let written = 0;
-    for (const k in annotations) {
-      const page = parseInt(k, 10);
-      for (const a of (annotations[k] || [])) {
-        const c = a.color || { r: 1, g: 1, b: 0 };
-        const code = markupTypeCode(a);
-        if (code != null) {
-          const q = a.quad || { x: a.x, y: a.y, w: a.w, h: a.h };
-          const alpha = code === 0 ? (a.alpha != null ? a.alpha : 0.4) : 1;
-          if (Module._nanopdf_edit_add_markup(page, code, q.x, q.y, q.w, q.h, c.r, c.g, c.b, alpha)) written++;
-        } else if (a.type === 'text' && a.text && a.text.trim()) {
-          const tp = Module.stringToNewUTF8(a.text);
-          if (Module._nanopdf_edit_add_note(page, a.x, a.y, a.w, a.h, tp)) written++;
-          Module._free(tp);
-        }
-      }
-    }
-    if (Module._nanopdf_edit_save() !== 1) {
-      throw new Error(wasmLastError() || 'Annotation save failed');
-    }
-    const out = copyWasmBuffer(Module._nanopdf_edit_get_buffer, Module._nanopdf_edit_get_size);
-    if (!out) throw new Error('Empty output');
-    downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_annotated.pdf');
-    setStatus(`Saved ${written} editable annotation(s)` +
-      (counts.unsupported ? ` — ${counts.unsupported} shape/ink/image need flattened "Save"` : ''));
+    refuseRedaction('this copy');
+    if (!await prepareEdits()) return;
+    const marks = marksToSave();
+    if (!marks.length) throw new Error('there are no marks to save');
+    downloadNamedPdf(editedPdf(protectExport.checked),
+      fileName.replace(/\.pdf$/i, '') + '_annotated.pdf');
+    setStatus(`Saved ${marks.length} editable annotation(s)`, 'success');
   } catch (err) {
     setStatus('Editable save error: ' + err.message, true);
     console.error(err);
@@ -6709,13 +6723,13 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
 }
 
 // Save pages without what is under their redaction boxes. The rest of a page stays as it is
-// and can be searched; pages with other marks become pictures.
+// and can be searched.
 async function saveRedactedPdf(pages, suffix, what) {
   if (!Module || !hasRendering) return;
   showLoading(`Saving ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })), hasMarks,
+    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })), undefined,
       (i) => { loadingText.textContent = `Processing page ${i + 1} / ${pages.length}...`; });
     if (!out) { setOperationStatus('Not saved', true); return; }
     const left = describeLeftOut(out.report);
@@ -6733,16 +6747,13 @@ async function saveRedactedPdf(pages, suffix, what) {
   }
 }
 
-// Before a save that adds to the document as it is. Returns whether to go on; redaction boxes
-// would only hide the text, or not even that, so they have to be applied first.
-function confirmLeftOutMarks(what) {
+// Before a save that adds to the document as it is: redaction boxes would only hide the text,
+// or not even that, so they have to be applied first.
+function refuseRedaction(what) {
   if (docHasRedaction()) {
     throw new Error(`The text under your redaction boxes would still be in ${what}. ` +
       'Click "Save" to remove it, and go on with the saved file');
   }
-  return !Object.values(annotations).flat().some((a) => a.type !== 'link') ||
-    window.confirm(`The marks you added will not be in ${what}. To include them, cancel, click ` +
-      '"Save", and go on with the saved file. Go on without them?');
 }
 
 const docHasRedaction = () => Object.keys(annotations).some(hasRedaction);
@@ -6752,11 +6763,9 @@ async function exportSelectedPages() {
 
   const pages = [...selectedPages].sort((a, b) => a - b);
 
-  const hasBakeable = pages.some(pageHasBakeableContent);
   const route = chooseSelectedExportRoute({
     hasRedaction: pages.some(hasRedaction),
     protect: protectExport.checked && !keepsOriginalPassword(),
-    hasBakeable,
     canSplit: !!Module._nanopdf_merge_add_page,
   });
 
@@ -6766,8 +6775,7 @@ async function exportSelectedPages() {
     return;
   }
 
-  // Route through the C++ flatten path when encryption is requested or any
-  // selected page carries annotations / form-field fills, so they get baked in.
+  // New passwords can only be set for pages that become pictures.
   if (route === 'wasm-flatten') {
     await exportViaWasm(pages, {
       protect: protectExport.checked,
@@ -7237,14 +7245,14 @@ if (dietBtn) {
       }
       showLoading('Reducing PDF size...');
       await new Promise(r => setTimeout(r, 30));
-      // Marks have to be drawn. Turning pages into pictures would lose their form fields, so
-      // they are drawn with them before.
+      // Turning pages into pictures would lose their marks and form fields, so they are drawn
+      // with them before.
       const pages = Array.from({ length: totalPages }, (_, i) => i);
-      if (!await prepareFormFont()) return;
-      const source = docHasRedaction() || pages.some(hasMarks) || (mode === 1 && formPages.size)
+      if (!await prepareEdits()) return;
+      const source = docHasRedaction() || (mode === 1 && pages.some(pageHasBakeableContent))
         ? (await organizedPdf(pages.map((src) => ({ src, rot: 0 })),
-          mode === 1 ? pageHasBakeableContent : hasMarks))?.bytes
-        : filledPdfBytes();
+          mode === 1 ? pageHasBakeableContent : undefined))?.bytes
+        : editedPdf();
       if (!source) { setOperationStatus('Not saved', true); return; }
       const ok = withWasmBytes(Module, source,
         (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, mode, dpi, quality, target || 0),

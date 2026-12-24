@@ -5,8 +5,8 @@
  * New annotations carry /Type /Annot, /Subtype, /Rect, /P, /F 4 (print), an
  * optional /C colour and /Contents, plus what their subtype needs:
  * /QuadPoints from the rect for text-markup subtypes, /Name /Note for Text,
- * /DA for FreeText. No /AP streams are written: viewers, npdf-render
- * included, draw these subtypes from their properties.
+ * /DA for FreeText. npdf_writer_add_annotation writes no /AP: viewers, npdf-render
+ * included, draw these subtypes from their properties. npdf_writer_add_marks does.
  */
 #ifndef NPDF_INTERNAL_ANNOT_WRITE_H_
 #define NPDF_INTERNAL_ANNOT_WRITE_H_
@@ -45,6 +45,49 @@ int npdf_writer_append_page_annot(npdf_writer *w, npdf_document *doc, uint32_t p
 /* Remove entry `annot_index` of the page's /Annots (the annotation object
  * itself is left unreferenced). Returns 1 on success. */
 int npdf_writer_remove_annotation(npdf_writer *w, uint32_t page_index, uint32_t annot_index);
+
+typedef enum {
+  NPDF_MARK_SQUARE, /* a rectangle */
+  NPDF_MARK_CIRCLE,
+  NPDF_MARK_LINE, /* points: its two ends */
+  NPDF_MARK_ARROW,
+  NPDF_MARK_INK,       /* points: one stroke of a pen */
+  NPDF_MARK_HIGHLIGHT, /* points: the corners of each piece of text, top left, top right, */
+  NPDF_MARK_UNDERLINE, /* bottom left, bottom right; or the rect */
+  NPDF_MARK_SQUIGGLY,
+  NPDF_MARK_STRIKEOUT,
+  NPDF_MARK_TEXT,  /* text on the page */
+  NPDF_MARK_NOTE,  /* an icon that opens a text */
+  NPDF_MARK_IMAGE, /* a stamp */
+  NPDF_MARK_LINK
+} npdf_mark_kind;
+
+/* A mark to add to a page. All coordinates are in default user space. */
+typedef struct _View {
+  npdf_mark_kind kind;
+  uint32_t page;  /* 0-based */
+  double rect[4]; /* two opposite corners; not used for lines, ink and pieces of text */
+  size_t point_count;
+  const double *_Nullable __counted_by_or_null(2 * point_count) points; /* x, y */
+  double color[3];
+  int filled;    /* squares and circles */
+  double width;  /* of lines; 0 = 1 */
+  double dash[2]; /* on and off; 0, 0 = solid */
+  double opacity; /* 0 = 1 */
+  const char *_Nullable __null_terminated text; /* UTF-8 */
+  double font_size;                             /* 0 = 12 */
+  uint32_t image_width, image_height;           /* RGBA, rows from the top */
+  size_t image_size;                            /* 4 * width * height */
+  const uint8_t *_Nullable __counted_by_or_null(image_size) image;
+  uint32_t target; /* page a link goes to */
+} npdf_mark;
+
+/* Add marks as annotations that programs can move, change and delete. Each has its picture
+ * stored, so that all programs show it alike; text and images are upright on turned pages.
+ * For text beyond Latin letters see npdf_writer_set_form_font; `missing` (nullable) receives
+ * how many characters no font has. Nothing is added if one of the marks cannot be. */
+int npdf_writer_add_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks, size_t count,
+                          size_t *_Nullable missing);
 
 #ifdef __cplusplus
 }

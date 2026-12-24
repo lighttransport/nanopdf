@@ -204,27 +204,26 @@ test('getMdpPermissionLabel normalizes permission labels', () => {
 
 test('chooseSelectedExportRoute prioritizes redaction', () => {
   assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: true, protect: true, hasBakeable: true, canSplit: true }),
+    chooseSelectedExportRoute({ hasRedaction: true, protect: true, canSplit: true }),
     'redact',
   );
   assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: true, hasBakeable: false, canSplit: true }),
+    chooseSelectedExportRoute({ hasRedaction: false, protect: true, canSplit: true }),
     'wasm-flatten',
   );
   assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: false, hasBakeable: false, canSplit: true }),
+    chooseSelectedExportRoute({ hasRedaction: false, protect: false, canSplit: true }),
     'vector-split',
   );
   assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: false, hasBakeable: false, canSplit: false }),
+    chooseSelectedExportRoute({ hasRedaction: false, protect: false, canSplit: false }),
     'unavailable',
   );
 });
 
-test('chooseSelectedExportRoute redaction wins over protect and bakeable', () => {
-  // Even with no protect and nothing to bake, a redaction must burn pixels.
+test('chooseSelectedExportRoute applies redaction without protection too', () => {
   assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: true, protect: false, hasBakeable: false, canSplit: true }),
+    chooseSelectedExportRoute({ hasRedaction: true, protect: false, canSplit: true }),
     'redact',
   );
 });

@@ -51,9 +51,9 @@ export function computeRenderSize(pageWidth, pageHeight, scale, maxDim = 4096) {
   };
 }
 
-export function chooseSelectedExportRoute({ hasRedaction, protect, hasBakeable, canSplit }) {
+export function chooseSelectedExportRoute({ hasRedaction, protect, canSplit }) {
   if (hasRedaction) return 'redact';
-  if (protect || hasBakeable) return 'wasm-flatten';
+  if (protect) return 'wasm-flatten';
   return canSplit ? 'vector-split' : 'unavailable';
 }
 
@@ -74,6 +74,69 @@ export function redactPdf(module, bytes, areas) {
   const out = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
   module._nanopdf_export_clear_buffer();
   return { ...result, bytes: out };
+}
+
+const MARK_KINDS = { rect: 0, oval: 1, line: 2, arrow: 3, ink: 4, highlight: 5, underline: 6,
+  squiggly: 7, strike: 8, text: 9, note: 10, image: 11, link: 12 };
+const MARK_DASHES = { dashed: [6, 3], dotted: [2, 4] };
+
+// Add marks to a PDF as comments that programs can still move, change and delete, each with
+// its picture. `marks` are the viewer's, each with its `page`; an image has its pixels in
+// `pixels`, { width, height, data }. `password` opens an encrypted file, which stays
+// encrypted. `font` is a font file for text beyond Latin letters. Returns { bytes, missing },
+// where `missing` is the number of characters that no font has.
+export function addMarks(module, bytes, marks, { password = '', font = null } = {}) {
+  const failed = () => new Error(
+    module.UTF8ToString(module._nanopdf_get_last_error()) || 'Could not add the marks');
+  const text = (s, use) => {
+    const ptr = module.stringToNewUTF8(s);
+    try { return use(ptr); } finally { module._free(ptr); }
+  };
+  const optional = (data, use) => (data ? withWasmBytes(module, data, use) : use(0, 0));
+  module._nanopdf_marks_clear();
+  try {
+    for (const a of marks) {
+      const kind = MARK_KINDS[a.markupKind || a.type];
+      if (kind === undefined) throw new Error(`Cannot save a mark of type ${a.type}`);
+      let points;
+      if (a.type === 'highlight' || a.markupKind) {
+        const { x, y, w, h } = a.quad || a;
+        points = [x, y + h, x + w, y + h, x, y, x + w, y];
+      } else if (a.type === 'line' || a.type === 'arrow') {
+        points = [a.x1, a.y1, a.x2, a.y2];
+      } else if (a.type === 'ink') {
+        points = a.points.flatMap((p) => [p.x, p.y]);
+        if (points.length === 2) points.push(points[0] + 0.01, points[1]); // a dot
+      } else if (a.type === 'text') {
+        // The text starts 2 points inside of its box, and must not be cut off if it is
+        // broken into lines a little differently.
+        const size = a.fontSize || 14;
+        points = [a.x - 2, a.y - size * 1.2, a.x + a.w + 4, a.y + a.h + 2];
+      } else {
+        points = [a.x, a.y, a.x + a.w, a.y + a.h];
+      }
+      const c = a.color || { r: 1, g: 1, b: 0 };
+      const style = [c.r, c.g, c.b, a.alpha ?? (a.type === 'highlight' ? 0.4 : 1),
+        a.lineWidth || 2, ...(MARK_DASHES[a.dash] || [0, 0]), a.filled ? 1 : 0, a.fontSize || 14];
+      const doubles = (list, use) =>
+        withWasmBytes(module, new Uint8Array(new Float64Array(list).buffer), use);
+      const ok = doubles(points, (at) => doubles(style, (styleAt) => text(a.text || '', (textAt) =>
+        optional(a.pixels?.data, (pixelsAt) => module._nanopdf_marks_add(kind, a.page, at,
+          points.length / 2, styleAt, textAt, pixelsAt, a.pixels?.width || 0,
+          a.pixels?.height || 0, a.destPage || 0)))));
+      if (ok !== 1) throw failed();
+    }
+    const result = text(password, (passwordAt) => optional(font, (fontAt, fontSize) =>
+      withWasmBytes(module, bytes, (ptr, size) =>
+        module._nanopdf_marks_write(ptr, size, passwordAt, fontAt, fontSize), { label: 'PDF data' })));
+    if (!result) throw failed();
+    const ptr = module._nanopdf_export_get_buffer();
+    const out = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
+    module._nanopdf_export_clear_buffer();
+    return { bytes: out, missing: result - 1 };
+  } finally {
+    module._nanopdf_marks_clear();
+  }
 }
 
 export function resolvePdfDeepLink(search, hash) {

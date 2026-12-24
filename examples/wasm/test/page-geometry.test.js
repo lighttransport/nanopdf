@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 
 import createModule from '../src/nanopdf.js';
-import { renderPageIntoImageData, withWasmBytes } from '../src/viewer-utils.js';
+import { addMarks, renderPageIntoImageData, withWasmBytes } from '../src/viewer-utils.js';
 
 // Every page shows the same picture: see scripts/gen-page-geometry-text-fixture.py.
 const pdf = new Uint8Array(fs.readFileSync(
@@ -120,14 +120,13 @@ test('text and form fields are where they are shown', async () => {
 
 test('marks and notes are saved where they were put', async () => {
   const Module = await viewer();
-  assert.equal(withWasmBytes(Module, pdf, (p, n) => Module._nanopdf_edit_load(p, n)), 1);
+  const marks = [];
   for (let page = 0; page < PAGES; ++page) {
-    assert.equal(Module._nanopdf_edit_add_markup(page, 0, 150, 120, 60, 20, 0, 1, 0, 1), 1);
-    assert.equal(Module._nanopdf_edit_add_markup(page, 1, 150, 150, 60, 20, 1, 0, 0, 1), 1);
+    marks.push({ page, type: 'highlight', x: 150, y: 120, w: 60, h: 20, color: { r: 0, g: 1, b: 0 }, alpha: 1 },
+      { page, type: 'line', markupKind: 'underline', quad: { x: 150, y: 150, w: 60, h: 20 },
+        color: { r: 1, g: 0, b: 0 }, alpha: 1 });
   }
-  assert.equal(Module._nanopdf_edit_save(), 1);
-  const saved = await viewer(
-    bytesFrom(Module, Module._nanopdf_edit_get_buffer, Module._nanopdf_edit_get_size));
+  const saved = await viewer(addMarks(Module, pdf, marks).bytes);
   for (let page = 0; page < PAGES; ++page) {
     const { at } = draw(saved, page);
     near(at(180, 130), [0, 255, 0], 4, `highlight on page ${page + 1}`);
