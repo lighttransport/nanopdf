@@ -39,6 +39,7 @@ import {
   describeSignature,
   describeUnreadablePages,
   describeTrust,
+  describeLeftOut,
 } from './viewer-utils.js';
 import { download, openLongTermDialog, webAddress } from './long-term.js';
 import { boxToRect, createBoxPlacer, pagePreview } from './signature-box.js';
@@ -2114,76 +2115,83 @@ function renderOrganizeGrid() {
   });
   const info = document.getElementById('organize-info');
   if (info) {
-    const drawn = organizeModel.filter((e) => pageRoute(e) !== 'copied').length;
+    const drawn = organizeModel.filter((e) => hasMarks(e.src)).length;
     info.textContent = `${organizeModel.length} page(s)` +
-      (drawn ? ` — ${drawn} saved as pictures, because they are rotated or have form fields or marks`
-        : ' — vector preserved');
+      (drawn ? ` — ${drawn} saved as pictures, because of the marks you added` : '');
   }
   const saveBtn = document.getElementById('organize-save');
   if (saveBtn) saveBtn.disabled = organizeModel.length === 0;
 }
 
-async function exportOrganizedViaWork(model) {
-  const docId = withWasmBytes(Module, filledPdfBytes(),
-    (ptr, size) => Module._nanopdf_doc_load(ptr, size),
-    { label: 'organized PDF source' });
-  if (docId < 0) throw new Error(wasmLastError() || 'Failed to load doc');
-  try {
-    Module._nanopdf_work_clear();
-    for (const e of model) {
-      const wi = Module._nanopdf_work_add_page(docId, e.src);
-      if (wi < 0) throw new Error(wasmLastError() || 'Failed to add page');
-      if (e.rot % 360 !== 0) Module._nanopdf_work_rotate_page(wi, ((e.rot % 360) + 360) % 360);
-    }
-    const { result, lacking } = await drawWithFonts(exportWorkPages);
-    if (result !== 1) {
-      throw new Error(wasmLastError() || 'Export failed');
-    }
-    if (lacking && !confirmLostText()) throw new Error('not saved, a font is missing');
-    return copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
-  } finally {
-    Module._nanopdf_doc_close(docId);
-    Module._nanopdf_work_clear();
+const hasMarks = (page) => (annotations[page] || []).some((a) => a.type !== 'link');
+
+function addMergeSource(bytes, name) {
+  const source = withWasmBytes(Module, bytes,
+    (ptr, size) => Module._nanopdf_merge_add_source(ptr, size), { label: `PDF ${name}` });
+  if (source < 0) throw new Error(`${name}: ${wasmLastError() || 'could not add source'}`);
+  return source;
+}
+
+function addMergePage(source, page, turn = 0) {
+  if (Module._nanopdf_merge_add_page(source, page, turn) !== 1) {
+    throw new Error(wasmLastError() || `Could not add page ${page + 1}`);
   }
 }
 
-const hasMarks = (page) => (annotations[page] || []).some((a) => a.type !== 'link');
-// How a page gets into another PDF: 'marked' and 'drawn' pages become pictures.
-const pageRoute = (e) => hasMarks(e.src) ? 'marked'
-  : e.rot % 360 !== 0 || formPages.has(e.src) ? 'drawn' : 'copied';
-
-// A PDF with these pages, { src, rot }, in this order. Pages are copied; those that are turned
-// or show form fields, which copies do not have, become pictures. So do those with marks, as
-// what is under a redaction box must not be in the file.
-async function organizedPdf(model) {
-  const parts = [];
+// Add pages of the document, { src, rot }, to the merge that was started. They keep their
+// links, comments and form fields with what was typed in. Pages for which asPicture() holds
+// become pictures; those with marks must, as what is under a redaction box must not be in
+// the file. Returns the pages of which a picture lacks text for want of a font.
+async function addDocumentPages(model, asPicture = hasMarks, progress = null) {
+  const lackingPages = [];
+  const drawn = model.some((e) => asPicture(e.src));
+  const copied = model.some((e) => !asPicture(e.src));
   let filledId = -1;
   try {
-    const marked = model.some((e) => hasMarks(e.src));
-    if (marked) filledId = openFilledDocument();
-    const images = marked ? await preloadStampImages() : null;
-    for (let from = 0, to; from < model.length; from = to) {
-      const route = pageRoute(model[from]);
-      to = from + 1;
-      while (route !== 'marked' && to < model.length && pageRoute(model[to]) === route) to++;
-      const run = model.slice(from, to);
-      let part;
-      if (route === 'marked') {
+    if (drawn) filledId = openFilledDocument();
+    const images = drawn ? await preloadStampImages() : null;
+    const source = copied ? addMergeSource(filledPdfBytes(), fileName || 'document') : -1;
+    for (const [index, e] of model.entries()) {
+      progress?.(index);
+      if (asPicture(e.src)) {
         const { result, lacking } = await drawWithFonts(
-          () => flattenOnePageToImagePdf(run[0].src, images, filledId, run[0].rot));
-        if (lacking && !confirmLostText()) throw new Error('not saved, a font is missing');
-        part = result;
+          () => flattenOnePageToImagePdf(e.src, images, filledId, e.rot));
+        if (!result) throw new Error(`Could not render page ${e.src + 1}`);
+        if (lacking) lackingPages.push(e.src);
+        addMergePage(addMergeSource(result, `page ${e.src + 1}`), 0);
       } else {
-        part = route === 'drawn' ? await exportOrganizedViaWork(run)
-          : extractVectorRun(run.map((e) => e.src));
+        addMergePage(source, e.src, e.rot);
       }
-      if (!part) throw new Error(wasmLastError() || 'Could not copy pages');
-      parts.push(part);
+      if (index % 8 === 7) await new Promise((r) => setTimeout(r, 0));
     }
   } finally {
     if (filledId >= 0) Module._nanopdf_doc_close(filledId);
   }
-  return mergePdfs(parts);
+  return lackingPages;
+}
+
+// Returns { bytes, report } of the merge that was started, and ends it.
+function finishMerge() {
+  if (Module._nanopdf_merge_finish() !== 1) throw new Error(wasmLastError() || 'Could not finish PDF');
+  const bytes = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
+  if (!bytes) throw new Error('Empty PDF output');
+  const report = JSON.parse(Module.UTF8ToString(Module._nanopdf_merge_get_report()));
+  Module._nanopdf_merge_clear();
+  return { bytes, report };
+}
+
+// A PDF with these pages, { src, rot }, in this order: { bytes, report }, or null if the
+// user does not want to go on.
+async function organizedPdf(model, asPicture = hasMarks) {
+  if (!await prepareFormFont()) return null;
+  try {
+    Module._nanopdf_merge_start();
+    const lacking = await addDocumentPages(model, asPicture);
+    if (lacking.length && !confirmLostText()) return null;
+    return finishMerge();
+  } finally {
+    Module._nanopdf_merge_clear();
+  }
 }
 
 async function saveOrganized() {
@@ -2192,9 +2200,11 @@ async function saveOrganized() {
   await new Promise((r) => setTimeout(r, 30));
   try {
     const out = await organizedPdf(organizeModel);
-    if (!out) throw new Error('Empty output');
-    downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_organized.pdf');
-    setOperationStatus(`Saved reorganized PDF (${organizeModel.length} page(s))`, 'success');
+    if (!out) { setOperationStatus('Not saved', true); return; }
+    const left = describeLeftOut(out.report);
+    downloadNamedPdf(out.bytes, fileName.replace(/\.pdf$/i, '') + '_organized.pdf', { note: left });
+    setOperationStatus(`Saved reorganized PDF (${organizeModel.length} page(s))${left}`, 'success',
+      left ? 8000 : undefined);
     closeOrganize();
   } catch (err) {
     setStatus('Organize error: ' + err.message, true);
@@ -2369,17 +2379,13 @@ function updateExportButton() {
     : 'Export';
 
   // A new PDF can be created from uploaded files even with no open document.
-  if (combineBtn) combineBtn.disabled = !(Module && Module._nanopdf_merge_add_pdf_pages && Module._nanopdf_merge_add_image);
+  if (combineBtn) combineBtn.disabled = !(Module && Module._nanopdf_merge_add_page && Module._nanopdf_merge_add_image);
   if (extractPagesBtn) {
-    // Extract keeps vector content but ignores annotations. If any selected
-    // page has annotations/form-fill to bake, suggest Export instead.
-    const hasBakeableOnSelection = hasSelection &&
-      [...selectedPages].some(pageHasBakeableContent);
-    extractPagesBtn.disabled = !(hasSelection && Module && Module._nanopdf_split_pages) || hasBakeableOnSelection;
+    const marked = [...selectedPages].some(hasMarks);
+    extractPagesBtn.disabled = !(hasSelection && Module && Module._nanopdf_merge_add_page);
     extractPagesBtn.textContent = selectedPages.size > 0 ? `Extract (${selectedPages.size})` : 'Extract';
-    extractPagesBtn.title = hasBakeableOnSelection
-      ? 'Extract keeps vector content but ignores annotations and form fields — use Export to bake them in'
-      : 'Extract selected pages into a new PDF (vector content preserved, annotations not baked in)';
+    extractPagesBtn.title = 'Extract the selected pages into a new PDF, with their form fields, ' +
+      'comments and links' + (marked ? '. Pages with marks you added become pictures' : '');
   }
   if (organizeBtn) organizeBtn.disabled = !docLoaded;
   if (signBtn) signBtn.disabled = !(docLoaded && Module && Module._nanopdf_sign_pdf);
@@ -6071,15 +6077,16 @@ function buildPdf(pageImages) {
   return result;
 }
 
-function downloadPdfBytes(pdfBytes, suffix, pages) {
+function downloadPdfBytes(pdfBytes, suffix, pages, note = '') {
   const baseName = fileName.replace(/\.pdf$/i, '');
-  downloadNamedPdf(pdfBytes, `${baseName}_${suffix}_${pages.map(p => p + 1).join('-')}.pdf`);
+  downloadNamedPdf(pdfBytes, `${baseName}_${suffix}_${pages.map(p => p + 1).join('-')}.pdf`, { note });
 }
 
 // Download a PDF byte buffer under an explicit file name.
 // If the document came with a password, the file gets that too, unless "Protect" is off or
 // it is not a version of the document (`ofDocument`).
-function downloadNamedPdf(pdfBytes, filename, { ofDocument = true } = {}) {
+// `note` is the end of the caller's message, to keep when that is replaced.
+function downloadNamedPdf(pdfBytes, filename, { ofDocument = true, note = '' } = {}) {
   const lock = lockedPdfBytes && ofDocument && protectExport.checked;
   const locked = lock ? lockLikeOriginal(Module, pdfBytes, lockedPdfBytes, lockedPassword) : pdfBytes;
   const rewritten = locked !== pdfBytes;
@@ -6099,7 +6106,7 @@ function downloadNamedPdf(pdfBytes, filename, { ofDocument = true } = {}) {
     setTimeout(() => setOperationStatus(
       (plain ? 'Saved without a password, although the original has one'
         : 'Saved with the password of the original') +
-        (hasSignatures() ? '. Its signatures are no longer valid' : ''), 'info', 8000), 0);
+        (note || (hasSignatures() ? '. Its signatures are no longer valid' : '')), 'info', 8000), 0);
   }
 }
 
@@ -6192,7 +6199,7 @@ function formFieldBaked(f) {
 function pageHasBakeableContent(pageIndex) {
   // Links are viewer-only; they don't get baked into a flattened export.
   if (hasMarks(pageIndex)) return true;
-  // Pages that are copied lose their form fields.
+  // A flattened page shows its form as it is filled in.
   return formPages.has(pageIndex);
 }
 
@@ -6397,41 +6404,39 @@ async function createComposedPdf() {
   showLoading(`Creating PDF from ${composeItems.length} source(s)...`);
   await new Promise((resolve) => setTimeout(resolve, 30));
   try {
-    // First, because it merges pages too.
-    const own = new Map();
-    for (const [index, item] of composeItems.entries()) {
-      if (!item.current) continue;
-      const pages = selections[index] || Array.from({ length: totalPages }, (_, i) => i);
-      if (!pages.some(pageHasBakeableContent)) continue;
-      own.set(index, await organizedPdf(pages.map((src) => ({ src, rot: 0 }))));
+    if (composeItems.some((item) => item.current) && !await prepareFormFont()) {
+      setOperationStatus('Not saved', true);
+      return;
     }
     Module._nanopdf_merge_start();
     for (const [index, item] of composeItems.entries()) {
       loadingText.textContent = `Adding ${index + 1} / ${composeItems.length}: ${item.name}`;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      const bytes = item.current ? own.get(index) || currentPdfBytes : item.kind === 'pdf'
-        ? new Uint8Array(await item.file.arrayBuffer())
-        : await prepareImageForPdf(item.file, maxSide, quality);
+      if (item.current) {
+        const pages = selections[index] || Array.from({ length: totalPages }, (_, i) => i);
+        const lacking = await addDocumentPages(pages.map((src) => ({ src, rot: 0 })));
+        if (lacking.length && !confirmLostText()) { setOperationStatus('Not saved', true); return; }
+        continue;
+      }
       let ok;
       if (item.kind === 'pdf') {
-        const json = selections[index] === null || own.has(index) ? null : JSON.stringify(selections[index]);
-        const jsonPtr = json === null ? 0 : Module.stringToNewUTF8(json);
+        const jsonPtr = selections[index] === null ? 0
+          : Module.stringToNewUTF8(JSON.stringify(selections[index]));
         try {
-          ok = withWasmBytes(Module, bytes,
+          ok = withWasmBytes(Module, new Uint8Array(await item.file.arrayBuffer()),
             (ptr, size) => Module._nanopdf_merge_add_pdf_pages(ptr, size, jsonPtr),
             { label: `PDF ${item.name}` });
         } finally { if (jsonPtr) Module._free(jsonPtr); }
       } else {
-        ok = withWasmBytes(Module, bytes,
+        ok = withWasmBytes(Module, await prepareImageForPdf(item.file, maxSide, quality),
           (ptr, size) => Module._nanopdf_merge_add_image(ptr, size),
           { label: `image ${item.name}` });
       }
       if (!ok) throw new Error(`${item.name}: ${wasmLastError() || 'could not add source'}`);
     }
-    if (Module._nanopdf_merge_finish() !== 1) throw new Error(wasmLastError() || 'Could not finish PDF');
-    let output = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-    if (!output) throw new Error('Empty PDF output');
-    Module._nanopdf_merge_clear();
+    const { bytes, report } = finishMerge();
+    let output = bytes;
+    const left = describeLeftOut(report);
     if (target) {
       loadingText.textContent = 'Reducing PDF to target size...';
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -6442,11 +6447,11 @@ async function createComposedPdf() {
       output = copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
     }
     downloadNamedPdf(output, 'created.pdf',
-      { ofDocument: composeItems.some((item) => item.current) });
+      { ofDocument: composeItems.some((item) => item.current), note: left });
     const targetUnmet = target && output.length > target;
     setOperationStatus(`Created PDF (${formatFileSize(output.length)})` +
-      (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : ''),
-      targetUnmet ? 'info' : 'success', targetUnmet ? 5000 : 2500);
+      (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : '') + left,
+      targetUnmet ? 'info' : 'success', left ? 8000 : targetUnmet ? 5000 : 2500);
     composeDialog.close();
   } finally {
     Module._nanopdf_merge_clear?.();
@@ -6456,7 +6461,7 @@ async function createComposedPdf() {
 }
 
 async function extractSelectedPages() {
-  if (!Module || !Module._nanopdf_split_pages) {
+  if (!Module || !Module._nanopdf_merge_add_page) {
     setStatus('Extract not available', true);
     return;
   }
@@ -6465,23 +6470,14 @@ async function extractSelectedPages() {
     return;
   }
   const pages = [...selectedPages].sort((a, b) => a - b);
-  if (pages.some(pageHasBakeableContent)) { // the button is off for them, but may lag behind
-    setStatus('Extract would lose marks or form fields: use Export', true);
-    return;
-  }
   showLoading(`Extracting ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const jsonPtr = Module.stringToNewUTF8('[' + pages.join(',') + ']');
-    const ok = Module._nanopdf_split_pages(jsonPtr);
-    Module._free(jsonPtr);
-    if (ok !== 1) {
-      throw new Error(wasmLastError() || 'Extract failed');
-    }
-    const out = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-    if (!out) throw new Error('Empty extract output');
-    downloadPdfBytes(out, 'extracted', pages);
-    setStatus(`Extracted ${pages.length} page(s)`);
+    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })));
+    if (!out) { setOperationStatus('Not saved', true); return; }
+    const left = describeLeftOut(out.report);
+    downloadPdfBytes(out.bytes, 'extracted', pages, left);
+    setOperationStatus(`Extracted ${pages.length} page(s)${left}`, 'success', left ? 8000 : undefined);
   } catch (err) {
     setStatus('Extract error: ' + err.message, true);
     console.error(err);
@@ -6698,34 +6694,6 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
     pageWidth: across ? ph : pw, pageHeight: across ? pw : ph }]);
 }
 
-// Extract original pages as a vector PDF (Uint8Array), preserving requested order.
-function extractVectorRun(indices) {
-  if (!indices.length) return null;
-  const jp = Module.stringToNewUTF8('[' + indices.join(',') + ']');
-  const ok = Module._nanopdf_split_pages(jp);
-  Module._free(jp);
-  if (ok !== 1) return null;
-  return copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-}
-
-// One PDF with the pages of all of these.
-function mergePdfs(parts) {
-  if (parts.length === 1) return parts[0];
-  try {
-    Module._nanopdf_merge_start();
-    for (const part of parts) {
-      const ok = withWasmBytes(Module, part,
-        (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size), { label: 'PDF part' });
-      // The number of inputs so far
-      if (!(ok > 0)) throw new Error(wasmLastError() || 'Merge input failed');
-    }
-    if (Module._nanopdf_merge_finish() !== 1) throw new Error(wasmLastError() || 'Merge failed');
-    return copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-  } finally {
-    Module._nanopdf_merge_clear?.();
-  }
-}
-
 // Save with annotations baked in, rasterizing ONLY the pages that actually have
 // annotations / redaction; untouched pages are kept as vector. The result is
 // assembled by merging vector runs with single rasterized pages in order.
@@ -6733,39 +6701,12 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
   if (!Module || !hasRendering) return;
   showLoading(`Saving ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
-  let filledId = -1;
   try {
-    const imgCache = await preloadStampImages();
-    const parts = [];          // ordered PDF byte buffers
-    let vectorRun = [];        // accumulating consecutive vector page indices
-    let flattened = 0;
-    const lackingPages = [];
-    const flushVector = () => {
-      if (!vectorRun.length) return;
-      const b = extractVectorRun(vectorRun);   // uses + copies the merge buffer
-      if (!b) throw new Error(`Could not extract vector pages ${vectorRun.map(p => p + 1).join(', ')}`);
-      parts.push(b);
-      vectorRun = [];
-    };
-    filledId = openFilledDocument();
-    for (let idx = 0; idx < pages.length; idx++) {
-      const p = pages[idx];
-      loadingText.textContent = `Processing page ${idx + 1} / ${pages.length}...`;
-      if (pageHasBakeableContent(p)) {
-        flushVector();
-        const { result: img, lacking } = await drawWithFonts(
-          () => flattenOnePageToImagePdf(p, imgCache, filledId));
-        if (lacking) lackingPages.push(p);
-        if (!img) throw new Error(`Could not render page ${p + 1}`);
-        parts.push(img);
-        flattened++;
-      } else {
-        vectorRun.push(p);
-      }
-      if (idx % 8 === 7) await new Promise((r) => setTimeout(r, 0));
-    }
-    flushVector();
-    if (!parts.length) { setOperationStatus('Nothing to save', true); return false; }
+    const flattened = pages.filter(pageHasBakeableContent).length;
+    Module._nanopdf_merge_start();
+    const lackingPages = await addDocumentPages(pages.map((src) => ({ src, rot: 0 })),
+      pageHasBakeableContent,
+      (i) => { loadingText.textContent = `Processing page ${i + 1} / ${pages.length}...`; });
     if (lackingPages.length && !window.confirm(
       `Some text on ${pageNumbers(lackingPages)} cannot be shown, because its font is not in ` +
       'the PDF and none could be loaded. These pages are saved as pictures, so that text ' +
@@ -6776,8 +6717,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
 
     loadingText.textContent = 'Assembling PDF...';
     await new Promise((r) => setTimeout(r, 30));
-    const out = mergePdfs(parts);
-    if (!out) throw new Error('Empty output');
+    const { bytes: out } = finishMerge();
     downloadPdfBytes(out, suffix || 'flattened', pages);
     setOperationStatus(
       successMessage ||
@@ -6790,7 +6730,6 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     console.error(err);
     return false;
   } finally {
-    if (filledId >= 0) Module._nanopdf_doc_close(filledId);
     Module._nanopdf_merge_clear?.();
     hideLoading();
     renderCurrentPage();
@@ -6827,7 +6766,7 @@ async function exportSelectedPages() {
     hasRedaction,
     protect: protectExport.checked && !keepsOriginalPassword(),
     hasBakeable,
-    canSplit: !!Module._nanopdf_split_pages,
+    canSplit: !!Module._nanopdf_merge_add_page,
   });
 
   // Redaction on any selected page requires the secure client-side burn.
@@ -6857,10 +6796,12 @@ async function exportSelectedPages() {
     showLoading(`Exporting ${pages.length} page(s)...`);
     await new Promise(r => setTimeout(r, 30));
     try {
-      const out = extractVectorRun(pages);
-      if (!out) throw new Error(wasmLastError() || 'Vector export failed');
-      downloadPdfBytes(out, 'pages', pages);
-      setOperationStatus(`Exported ${pages.length} page(s) as vector PDF`, 'success');
+      const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })));
+      if (!out) { setOperationStatus('Not saved', true); return; }
+      const left = describeLeftOut(out.report);
+      downloadPdfBytes(out.bytes, 'pages', pages, left);
+      setOperationStatus(`Exported ${pages.length} page(s) as vector PDF${left}`, 'success',
+        left ? 8000 : undefined);
     } catch (err) {
       setStatus('Export error: ' + err.message, true);
       console.error(err);
@@ -7311,12 +7252,15 @@ if (dietBtn) {
       }
       showLoading('Reducing PDF size...');
       await new Promise(r => setTimeout(r, 30));
-      // Marks have to be drawn, and as pictures, pages would lose their form fields.
+      // Marks have to be drawn. Turning pages into pictures would lose their form fields, so
+      // they are drawn with them before.
       const pages = Array.from({ length: totalPages }, (_, i) => i);
       if (!await prepareFormFont()) return;
       const source = pages.some(hasMarks) || (mode === 1 && formPages.size)
-        ? await organizedPdf(Array.from({ length: totalPages }, (_, src) => ({ src, rot: 0 })))
+        ? (await organizedPdf(pages.map((src) => ({ src, rot: 0 })),
+          mode === 1 ? pageHasBakeableContent : hasMarks))?.bytes
         : filledPdfBytes();
+      if (!source) { setOperationStatus('Not saved', true); return; }
       const ok = withWasmBytes(Module, source,
         (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, mode, dpi, quality, target || 0),
         { label: 'PDF size reduction' });

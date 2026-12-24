@@ -177,7 +177,7 @@ for (const [name, backend] of [['nanopdf-c', NANOPDF_C], ['LightVG', LIGHTVG]]) 
 
 test('extracted and joined pages stay turned and cropped', async () => {
   const Module = await viewer();
-  const pages = [...Array(PAGES).keys()].filter((p) => p !== 8); // /UserUnit is not kept
+  const pages = [...Array(PAGES).keys()];
   assert.equal(withString(Module, JSON.stringify(pages), Module._nanopdf_split_pages), 1);
   const merged = () =>
     bytesFrom(Module, Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);

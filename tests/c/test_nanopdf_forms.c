@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "npdf-forms.h"
+#include "npdf-render.h"
 #include "npdf-object.h"
 
 static _Atomic int failures = 0;
@@ -207,8 +208,69 @@ static void test_pictures(const uint8_t *__counted_by(size) data, size_t size,
   if (font) free(_Take(font));
 }
 
+/* How many dark pixels are in this part of the first page, drawn at twice its size. */
+static size_t dark_pixels(npdf_document *doc, double x0, double y0, double x1, double y1) {
+  npdf_value page;
+  npdf_value_init(&page);
+  uint8_t *__single _Owned _Nullable px = NULL;
+  uint32_t w = 0, h = 0;
+  size_t size = 0, n = 0;
+  int ok = npdf_document_get_page(doc, 0, &page) &&
+           npdf_page_render(doc, &page, 2, &px, &w, &h, &size);
+  if (px) {
+    const uint8_t *__bidi_indexable p = npdf_bytes_view(px, size);
+    for (uint32_t y = !ok ? h : (uint32_t)(h - y1 * 2); y < h - y0 * 2; ++y)
+      for (uint32_t x = (uint32_t)(x0 * 2); x < x1 * 2; ++x) n += p[((size_t)y * w + x) * 3] < 128;
+  }
+  if (px) free(_Take(px));
+  npdf_value_destroy(&page);
+  return n;
+}
+
+static void test_draw_fields(void) {
+  uint8_t *__single _Owned _Nullable data = NULL, *__single _Owned _Nullable out = NULL;
+  size_t size = 0, out_size = 0;
+  uint32_t drawn = 0;
+  CHECK(read_file("tests/fixtures/forms/bare-fields.pdf", &data, &size));
+  if (!data) return;
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  if (w) {
+    CHECK(npdf_writer_load_existing(w, npdf_bytes_view(data, size), size));
+    CHECK(npdf_writer_draw_fields(w, &drawn));
+    CHECK(drawn == 8);
+    /* The second radio button can be chosen now that its state has a name. */
+    CHECK(npdf_writer_set_field_value(w, "radio", "1"));
+    CHECK(npdf_writer_draw_fields(w, &drawn));
+    CHECK(drawn == 0);
+    CHECK(npdf_writer_write_incremental(w, &out, &out_size));
+    npdf_writer_destroy(w);
+  }
+  if (out) {
+    npdf_document_out opened = {0};
+    CHECK(npdf_document_open(npdf_bytes_view(out, out_size), out_size, &opened));
+    npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+    if (doc) {
+      CHECK(!need_appearances(doc));
+      CHECK(field_is(doc, 0, "on", "Btn", "Ja"));
+      CHECK(dark_pixels(doc, 22, 252, 38, 268) > 100);     /* on */
+      CHECK(dark_pixels(doc, 62, 252, 78, 268) == 0);      /* off */
+      CHECK(dark_pixels(doc, 60, 250, 80, 270) > 50);      /* but with its border */
+      CHECK(dark_pixels(doc, 102, 252, 118, 268) > 100);   /* had an empty picture */
+      CHECK(dark_pixels(doc, 26, 206, 34, 214) == 0);      /* first radio button */
+      CHECK(dark_pixels(doc, 63, 203, 77, 217) > 100);     /* second */
+      CHECK(dark_pixels(doc, 25, 152, 95, 173) > 50);      /* caption */
+      CHECK(dark_pixels(doc, 22, 102, 98, 118) > 50);      /* choice */
+      CHECK(dark_pixels(doc, 22, 22, 148, 38) > 50);       /* not an object of its own */
+      npdf_document_close(doc);
+    }
+    free(_Take(out));
+  }
+  free(_Take(data));
+}
+
 int main(void) {
   test_serialize();
+  test_draw_fields();
   uint8_t *__single _Owned _Nullable data = NULL;
   size_t size = 0;
   int ok_read = read_file("tests/fixtures/forms/form.pdf", &data, &size);

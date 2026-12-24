@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * fuzz_pages.c - libFuzzer harness for copying pages into a new file, which must be
- * sound, have the pages asked for, and be good for copying again.
+ * sound, have the pages asked for, and be good for copying again. Also draws the form
+ * fields of the input that have no picture.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 #include "npdf-document.h"
 #include "npdf-forms.h"
 #include "npdf-pages.h"
+#include "npdf-writer.h"
 
 #define MOST 24
 
@@ -42,6 +44,18 @@ __unsafe static int copy(const uint8_t *__counted_by(size) data, size_t size, in
   return ok ? (int)count : 0;
 }
 
+static void draw(const uint8_t *__counted_by(size) data, size_t size) {
+  npdf_writer *_Owned _Nullable w = npdf_writer_create();
+  if (!w) return;
+  uint8_t *__single _Owned _Nullable out = NULL;
+  size_t n = 0;
+  uint32_t drawn = 0;
+  if (npdf_writer_load_existing(w, data, size) && npdf_writer_draw_fields(w, &drawn) && drawn)
+    npdf_writer_write_incremental(w, &out, &n);
+  npdf_writer_destroy(w);
+  if (out) free(_Take(out));
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
 __unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   uint8_t *__single _Owned _Nullable once = NULL;
@@ -49,6 +63,7 @@ __unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size
   size_t n = 0, m = 0;
   int count = copy(data, size, 0, &once, &n);
   if (count) copy(npdf_bytes_view(once, n), n, count, &twice, &m);
+  draw(data, size);
   free(once);
   free(twice);
   return 0;
