@@ -302,8 +302,66 @@ static void test_certificate_files(void) {
   drop(&form);
 }
 
+/* The versions in a file, and what each of them adds. */
+static int open(const blob *b, size_t size, npdf_document_out *out) {
+  return npdf_document_open(view(b), size, out) && out->doc &&
+         !npdf_document_is_repaired(out->doc);
+}
+
+__unsafe static void test_revisions(void) {
+  blob first = {0}, inside = {0}, second = {0}, third = {0};
+  read_file("tests/fixtures/forms/form.pdf", &first);
+  npdf_revision all[4] = {0};
+  CHECK(npdf_revisions(view(&first), first.size, all, 4) == 1);
+  CHECK(all[0].start == 0 && all[0].end == first.size);
+  CHECK(npdf_revisions(view(&first), first.size - 20, all, 4) == 0);
+  edit(&first, COMMENT, &second);
+  /* A file in the file has an end of its own, but is not a version. */
+  npdf_writer *w = npdf_writer_create();
+  CHECK(w && npdf_writer_load_existing(w, view(&second), second.size));
+  npdf_buffer body = {0};
+  npdf_buffer_printf(&body, "<</Length %zu>>\nstream\n", first.size);
+  npdf_buffer_append(&body, view(&first), first.size);
+  npdf_buffer_puts(&body, "\nendstream");
+  const uint32_t number = npdf_writer_add_object(w, npdf_bytes_view(body.data, body.size), body.size);
+  CHECK(number && npdf_writer_write_incremental(w, &inside.data, &inside.size));
+  free(body.data);
+  npdf_writer_destroy(w);
+  edit(&inside, FILL, &third);
+  CHECK(npdf_revisions(view(&third), third.size, all, 4) == 4);
+  CHECK(all[0].end == first.size && all[1].end == second.size && all[2].end == inside.size);
+  CHECK(all[3].start == inside.size && all[3].end == third.size && all[3].xref > inside.size);
+  CHECK(npdf_revisions(view(&third), third.size, NULL, 0) == 4);
+  npdf_document_out d[4] = {0};
+  for (int i = 0; i < 4; ++i) CHECK(open(&third, all[i].end, &d[i]));
+  for (int i = 0; i < 4; ++i) {
+    npdf_revision_objects o = {0};
+    CHECK(npdf_document_new_objects(i ? d[i - 1].doc : NULL, d[i].doc, &o));
+    const struct npdf_revision_object *__bidi_indexable x =
+        NPDF_VIEW(const struct npdf_revision_object *, o.objects, o.count);
+    size_t replaced = 0, added = 0;
+    for (size_t k = 0; k < o.count; ++k) {
+      replaced += x[k].replaced != 0;
+      added += !x[k].replaced;
+    }
+    if (i == 0) CHECK(!replaced && added > 4);
+    if (i == 1) CHECK(replaced == 1 && added >= 2); /* the page; the mark and its picture */
+    if (i == 2) CHECK(!replaced && added == 1 && x[0].number == number);
+    if (i == 3) CHECK(replaced >= 1);
+    free(o.objects);
+  }
+  for (int i = 0; i < 4; ++i)
+    if (d[i].doc) npdf_document_close(d[i].doc);
+  save("revisions", &third);
+  drop(&first);
+  drop(&inside);
+  drop(&second);
+  drop(&third);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) snprintf(save_to, sizeof(save_to), "%s", argv[1]);
+  test_revisions();
   test_certificate_files();
   test_levels();
   test_locked("All", "", 1);

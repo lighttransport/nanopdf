@@ -62,6 +62,36 @@ int npdf_signature_check_changes(const uint8_t *__counted_by(size) pdf, size_t s
                                  const char *_Nullable __null_terminated _Noescape password,
                                  const size_t byte_range[4], npdf_signature_changes *result);
 
+/* --- earlier versions --- */
+
+/* What was appended to a file at one time. The first `end` bytes are the file as it was
+ * then, and can be opened. */
+typedef struct {
+  size_t start, end;
+  size_t xref; /* offset of its index */
+} npdf_revision;
+
+/* The versions a file has in it, oldest first. Returns how many there are, of which up to
+ * `capacity` are stored; 0 if the file has no sound index. PDF files embedded in the file and
+ * the two parts of a file for viewing while it loads are not taken for versions. */
+size_t npdf_revisions(const uint8_t *__counted_by(size) pdf, size_t size,
+                      npdf_revision *_Nullable __counted_by(capacity) out, size_t capacity);
+
+typedef struct {
+  size_t count;
+  /* Object numbers in order. An object that was replaced is there with `replaced`. */
+  struct npdf_revision_object {
+    uint32_t number;
+    int replaced;
+  } *_Nullable _Owned __counted_by_or_null(count) objects;
+} npdf_revision_objects;
+
+/* The objects that `after`, a later version of the file `before`, adds or replaces. All
+ * objects if `before` is NULL. `out` must be zeroed; free its objects. Returns 0 when out of
+ * memory. */
+int npdf_document_new_objects(npdf_document *_Nullable before, npdf_document *after,
+                              npdf_revision_objects *out);
+
 #ifdef __cplusplus
 }
 #endif

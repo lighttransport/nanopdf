@@ -22,7 +22,6 @@
 #include <set>
 #include <functional>
 
-#include "nanopdf.hh"
 #include "npdf.h"
 #include "internal/npdf-dss.h"
 #include "internal/npdf-layers.h"
@@ -39,44 +38,21 @@
 #include "internal/npdf-sign-verify.h"
 #include "internal/npdf-timestamp.h"
 #include "internal/npdf-text-util.h"
-#include "pdf-writer.hh"
-#include "pdf-attachments.hh"
-#include "render-backend.hh"
-#include "string-parse.hh"
-#include "text-layout.hh"
-#include "table-extraction.hh"
-#include "cms.hh"
-#include "crypto.hh"
-#include "x509.hh"
+#include "npdf-rag.h"
+#include "internal/npdf-attachments.h"
+#include "internal/npdf-changes.h"
+#include "ncrypto/nc_hash.h"
+#include <unistd.h>
 #include <ctime>
-
-#ifdef NANOPDF_USE_BLEND2D
-#include "blend2d-backend.hh"
-#endif
-
-#ifdef NANOPDF_USE_THORVG
-#include "thorvg-backend.hh"
-#endif
 
 #ifdef NANOPDF_EMBED_FONTS
 #include "embedded-fonts.hh"
 #endif
 
-#ifdef NANOPDF_EMBED_CJK_FONTS
-#include "embedded-cjk-fonts.hh"
-#endif
-
-#include "font-provider.hh"
-
-#ifdef NANOPDF_USE_FPNGE
-#include "third_party/fpnge/fpnge_dispatch.hh"
-#endif
-
 // ============================================================
 // Global state for PDF reading
 // ============================================================
-static nanopdf::Pdf* g_pdf = nullptr;
-static npdf_document* g_c11_pdf = nullptr;
+static npdf_document* g_pdf = nullptr;
 // Fonts for text whose font is not embedded, by npdf_fallback_face.
 static std::vector<uint8_t> g_fallback_fonts[NPDF_FACE_COUNT];
 static uint8_t* g_pdf_data = nullptr;
@@ -85,6 +61,22 @@ static size_t g_pdf_size = 0;
 static uint8_t* g_signed_data = nullptr;
 static size_t g_signed_size = 0;
 static std::string g_last_error;
+
+// A signature field of the viewed document.
+struct SignatureField {
+  std::string name;
+  bool present = false;  // it is signed
+  std::vector<uint64_t> byte_range;
+  size_t contents_size = 0;
+  std::string reason, location, date, contact, signer;
+  std::string filter, subfilter, transform_method;
+  int certification = 0;  // npdf_certification, if this signature certifies
+  std::vector<std::string> locked_fields;
+  std::vector<double> rect;
+  std::unique_ptr<npdf_signature_check> check;  // null until needed
+};
+static std::vector<SignatureField> g_signatures;
+static bool g_signatures_loaded = false;
 
 // Collecting what is needed to check the signatures of the viewed document later.
 struct KeepSession {
@@ -101,58 +93,14 @@ static void close_keep_session() {
   std::free(g_keep.data.data);
   g_keep = KeepSession();
 }
-// Set true when the most recent render was cancelled by its time budget rather
-// than failing. Lets the JS viewer tell "scrolled away / too slow" apart from a
-// real error and keep its current bitmap instead of clearing it.
-static bool g_last_render_interrupted = false;
-
 // Rendering buffer
 static std::vector<uint8_t> g_render_buffer;
 static uint32_t g_render_width = 0;
 static uint32_t g_render_height = 0;
-static bool g_render_backend_c11 = false;
 static constexpr size_t kMaxRetainedRenderBufferBytes =
     8ull * 1024ull * 1024ull;
-static nanopdf::BackendKind g_render_backend =
-#ifdef NANOPDF_USE_THORVG
-    nanopdf::BackendKind::ThorVG;
-#else
-    nanopdf::BackendKind::LightVG;
-#endif
-;
-static std::unique_ptr<nanopdf::RenderBackend> g_cached_render_backend;
-static nanopdf::BackendKind g_cached_render_backend_kind = g_render_backend;
-static uint32_t g_cached_render_width = 0;
-static uint32_t g_cached_render_height = 0;
-static const nanopdf::Pdf* g_cached_render_pdf = nullptr;
-
-struct CachedRenderPage {
-  const nanopdf::Pdf* pdf{nullptr};
-  int page_index{-1};
-  nanopdf::BackendKind backend{g_render_backend};
-  uint32_t width{0};
-  uint32_t height{0};
-  uint32_t output_width{0};
-  uint32_t output_height{0};
-  float dpi{0.0f};
-  std::vector<uint8_t> pixels;
-};
-static CachedRenderPage g_cached_render_page;
-// A cached full-renderer page is a second RGBA copy alongside the buffer that
-// JavaScript is painting. Keep ordinary viewport pages fast, but do not let a
-// high-zoom page retain tens of MiB after one render.
-static constexpr size_t kMaxCachedRenderPageBytes = 8ull * 1024ull * 1024ull;
-
 // Text buffer
 static std::string g_text_buffer;
-
-// Export settings
-static int g_export_render_scale = 2;  // Default 2x for good quality
-static bool g_export_encryption_enabled = false;
-static nanopdf::EncryptionConfig g_export_encryption_config;
-
-// Font buffer (for embedded fonts)
-static std::vector<uint8_t> g_font_buffer;
 
 static void clear_render_buffer_storage() {
   std::vector<uint8_t>().swap(g_render_buffer);
@@ -161,22 +109,13 @@ static void clear_render_buffer_storage() {
 }
 
 static void release_render_buffer_storage() {
-  if (g_render_backend_c11 &&
-      g_render_buffer.capacity() <= kMaxRetainedRenderBufferBytes) {
+  if (g_render_buffer.capacity() <= kMaxRetainedRenderBufferBytes) {
     g_render_buffer.clear();
   } else {
     std::vector<uint8_t>().swap(g_render_buffer);
   }
   g_render_width = 0;
   g_render_height = 0;
-}
-
-static void reset_cached_render_backend() {
-  g_cached_render_backend.reset();
-  g_cached_render_width = 0;
-  g_cached_render_height = 0;
-  g_cached_render_pdf = nullptr;
-  g_cached_render_backend_kind = g_render_backend;
 }
 
 // The text of pages, as the viewer reads the same ones again and again.
@@ -186,28 +125,19 @@ static void drop_text_pages() {
   g_text_pages.clear();
 }
 
-static void reset_cached_render_page() {
-  g_cached_render_page = CachedRenderPage{};
-}
-
 // Release only the document currently used by the viewer.  Unlike
-// nanopdf_shutdown(), this intentionally leaves renderer initialization,
-// registered fonts, writer state, and separately loaded editing documents
+// nanopdf_shutdown(), this leaves the fonts and separately loaded documents
 // intact so the browser can recover from a failed replacement open.
+static void close_revisions();
 static void close_viewing_document() {
+  close_revisions();
   close_keep_session();
   drop_text_pages();
   clear_render_buffer_storage();
-  reset_cached_render_backend();
-  reset_cached_render_page();
-  if (g_c11_pdf) {
-    npdf_document_close(g_c11_pdf);
-    g_c11_pdf = nullptr;
-  }
-  if (g_pdf) {
-    delete g_pdf;
-    g_pdf = nullptr;
-  }
+  g_signatures.clear();
+  g_signatures_loaded = false;
+  if (g_pdf) npdf_document_close(g_pdf);
+  g_pdf = nullptr;
   free(g_pdf_data);
   g_pdf_data = nullptr;
   g_pdf_size = 0;
@@ -216,52 +146,13 @@ static void close_viewing_document() {
   g_signed_size = 0;
 }
 
-// ============================================================
-// Global state for PDF writing / editing
-// ============================================================
-static nanopdf::PdfWriter* g_writer = nullptr;
-
-// Document structure for editing
-struct PageInfo {
-  int source_doc_id;      // -1 for new pages, 0+ for loaded PDFs
-  int source_page_index;  // Original page index in source
-  double width, height;
-  int rotation;           // 0, 90, 180, 270
-  double crop_x, crop_y, crop_w, crop_h;  // Crop box (0,0,w,h = no crop)
-  std::vector<uint8_t> thumbnail;  // Thumbnail RGBA data
-  uint32_t thumb_width, thumb_height;
-};
-
-struct Annotation {
-  int type;  // 0=text, 1=line, 2=rect, 3=oval, 4=highlight, 5=image
-  double x1, y1, x2, y2;
-  double r, g, b, a;
-  double line_width;
-  std::string text;
-  std::string font_name;
-  double font_size;
-  bool filled;
-  int image_id = -1;          // for type 5 (image stamp): id from register_stamp_image
-  std::string image_name;     // resolved page resource name during export
-};
-
-// Registered image stamps (encoded PNG/JPEG bytes), keyed by id.
-static std::map<int, std::vector<uint8_t>> g_stamp_images;
-static int g_next_stamp_id = 0;
-
+// Documents opened beside the viewed one.
 struct DocumentInfo {
   std::vector<uint8_t> data;
-  nanopdf::Pdf* pdf;
-  npdf_document* c11 = nullptr;  // on the same bytes; null if it cannot be opened
-  std::vector<PageInfo> pages;
+  npdf_document* doc = nullptr;
 };
-
-static std::map<int, DocumentInfo> g_documents;  // Loaded source documents
+static std::map<int, DocumentInfo> g_documents;
 static int g_next_doc_id = 0;
-
-// Working document pages (for concatenation/editing)
-static std::vector<PageInfo> g_working_pages;
-static std::map<int, std::vector<Annotation>> g_page_annotations;  // Page index -> annotations
 
 // ============================================================
 // Pages as they are shown
@@ -309,11 +200,11 @@ struct ShownPage {
   }
 };
 
-static ShownPage shown_page(const nanopdf::Page& page, npdf_document* c11, int page_index) {
+static ShownPage shown_page(npdf_document* doc, int page_index) {
   ShownPage shown;
   npdf_page_view view = {};
-  if (c11 && page_index >= 0 &&
-      npdf_document_page_view(c11, static_cast<uint32_t>(page_index), &view)) {
+  if (doc && page_index >= 0 &&
+      npdf_document_page_view(doc, static_cast<uint32_t>(page_index), &view)) {
     // From the top left to the lower left corner.
     const double* t = view.to_page;
     const double m[6] = {t[0], t[1], -t[2], -t[3],
@@ -328,58 +219,17 @@ static ShownPage shown_page(const nanopdf::Page& page, npdf_document* c11, int p
     shown.to_page(&x1, &y1);
     const double box[4] = {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
     std::copy(box, box + 4, shown.box);
-    return shown;
   }
-  double* b = shown.box;
-  for (const auto* box : {&page.crop_box, &page.media_box}) {
-    if (box->size() < 4 || (*box)[0] == (*box)[2] || (*box)[1] == (*box)[3]) continue;
-    b[0] = std::min((*box)[0], (*box)[2]);
-    b[1] = std::min((*box)[1], (*box)[3]);
-    b[2] = std::max((*box)[0], (*box)[2]);
-    b[3] = std::max((*box)[1], (*box)[3]);
-    break;
-  }
-  shown.width = b[2] - b[0];
-  shown.height = b[3] - b[1];
-  int rotation = static_cast<int>(std::fmod(page.rotate, 360.0));
-  if (rotation < 0) rotation += 360;
-  double m[6] = {1, 0, 0, 1, b[0], b[1]};
-  if (rotation == 90) {
-    const double turned[6] = {0, 1, -1, 0, b[2], b[1]};
-    std::copy(turned, turned + 6, m);
-  } else if (rotation == 180) {
-    const double turned[6] = {-1, 0, 0, -1, b[2], b[3]};
-    std::copy(turned, turned + 6, m);
-  } else if (rotation == 270) {
-    const double turned[6] = {0, -1, 1, 0, b[0], b[3]};
-    std::copy(turned, turned + 6, m);
-  } else {
-    rotation = 0;
-  }
-  if (rotation == 90 || rotation == 270) std::swap(shown.width, shown.height);
-  shown.rotation = rotation;
-  std::copy(m, m + 6, shown.m);
   return shown;
 }
 
 // A page of the viewed document, which must have it.
 static ShownPage viewed_page(int page_index) {
-  return shown_page(g_pdf->catalog.pages[page_index], g_c11_pdf, page_index);
+  return shown_page(g_pdf, page_index);
 }
 
-// The C++ reader does not see a rotation that a page inherits: take it from the C one.
-static void adopt_rotation(nanopdf::Pdf* pdf, npdf_document* c11) {
-  if (!c11) return;
-  for (size_t i = 0; i < pdf->catalog.pages.size(); ++i) {
-    npdf_page_view view = {};
-    if (npdf_document_page_view(c11, static_cast<uint32_t>(i), &view))
-      pdf->catalog.pages[i].rotate = view.rotation;
-  }
-}
-
-// Open with the C reader, which leaves files that it cannot open, or not with this
-// password, to the C++ one: then null. The bytes must outlive the document.
-static npdf_document* open_c11(const uint8_t* data, size_t size, const char* password = "") {
+// Open a document; null if that fails or it needs another password. The bytes must outlive it.
+static npdf_document* open_document(const uint8_t* data, size_t size, const char* password = "") {
   npdf_document_out opened = {};
   const int ok = npdf_document_open_password(data, size, password, &opened);
   if (opened.doc && (!ok || npdf_document_is_encrypted(opened.doc))) {
@@ -389,34 +239,51 @@ static npdf_document* open_c11(const uint8_t* data, size_t size, const char* pas
   return opened.doc;
 }
 
-static void adopt_rotation(nanopdf::Pdf* pdf, const uint8_t* data, size_t size) {
-  npdf_document* c11 = open_c11(data, size);
-  adopt_rotation(pdf, c11);
-  if (c11) npdf_document_close(c11);
-}
-
-static nanopdf::TextQuad to_shown(const ShownPage& shown, nanopdf::TextQuad q) {
-  if (shown.plain()) return q;
-  shown.to_shown(&q.x1, &q.y1);
-  shown.to_shown(&q.x2, &q.y2);
-  shown.to_shown(&q.x3, &q.y3);
-  shown.to_shown(&q.x4, &q.y4);
-  shown.rect(true, &q.x, &q.y, &q.width, &q.height);
-  return q;
-}
+static int page_count() { return g_pdf ? static_cast<int>(npdf_document_page_count(g_pdf)) : 0; }
+static bool has_page(int index) { return index >= 0 && index < page_count(); }
 
 // ============================================================
 // Text as it is shown
 // ============================================================
+
+struct TextQuad {
+  double x = 0, y = 0, width = 0, height = 0;
+  double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
+};
+
+struct TextSelectionSegment {
+  size_t start = 0, length = 0;
+  std::string text;
+  int line_index = 0;
+  bool vertical = false;
+  TextQuad quad;
+};
+
+struct TextSelectionResult {
+  uint32_t page_number = 0;
+  size_t start = 0, length = 0;
+  std::string text;
+  TextQuad bounds;
+  std::vector<TextSelectionSegment> segments;
+};
+
+struct TextSearchResult {
+  uint32_t page_number = 0;
+  size_t char_index = 0, length = 0;
+  double x = 0, y = 0, width = 0, height = 0;
+  bool vertical = false;
+  std::string context;
+  std::vector<TextQuad> quads;
+};
 
 // The characters of a page, null if it cannot be read. Positions in the text ("start",
 // "length", "charIndex") count these characters. Valid until the next call.
 static const npdf_text_page* page_text(int page_index) {
   const auto known = g_text_pages.find(page_index);
   if (known != g_text_pages.end()) return &known->second;
-  if (!g_c11_pdf || page_index < 0) return nullptr;
+  if (!has_page(page_index)) return nullptr;
   npdf_text_page page = {};
-  if (!npdf_document_text_page(g_c11_pdf, static_cast<uint32_t>(page_index), &page)) {
+  if (!npdf_document_text_page(g_pdf, static_cast<uint32_t>(page_index), &page)) {
     npdf_text_page_destroy(&page);
     return nullptr;
   }
@@ -435,8 +302,8 @@ static std::string copy_text(const npdf_text_page& page, size_t first, size_t la
 
 // To points from the lower left corner.
 template <typename Number>
-static nanopdf::TextQuad text_quad(const npdf_text_page& page, const Number* q) {
-  nanopdf::TextQuad quad;
+static TextQuad text_quad(const npdf_text_page& page, const Number* q) {
+  TextQuad quad;
   double* const x[4] = {&quad.x1, &quad.x2, &quad.x3, &quad.x4};
   double* const y[4] = {&quad.y1, &quad.y2, &quad.y3, &quad.y4};
   for (int i = 0; i < 4; ++i) {
@@ -450,7 +317,7 @@ static nanopdf::TextQuad text_quad(const npdf_text_page& page, const Number* q) 
   return quad;
 }
 
-static void extend_bounds(nanopdf::TextQuad* bounds, bool first, const nanopdf::TextQuad& quad) {
+static void extend_bounds(TextQuad* bounds, bool first, const TextQuad& quad) {
   const double x0 = first ? quad.x : std::min(bounds->x, quad.x);
   const double y0 = first ? quad.y : std::min(bounds->y, quad.y);
   const double x1 = std::max(first ? x0 : bounds->x + bounds->width, quad.x + quad.width);
@@ -463,26 +330,22 @@ static void extend_bounds(nanopdf::TextQuad* bounds, bool first, const nanopdf::
   bounds->height = y1 - y0;
 }
 
-static nanopdf::TextWritingMode writing_mode(const npdf_text_char& c) {
-  return c.vertical ? nanopdf::TextWritingMode::Vertical : nanopdf::TextWritingMode::Horizontal;
-}
-
 // Add the characters `first` to `last` to a selection, one segment for each line.
 static void select_chars(const npdf_text_page& page, size_t first, size_t last,
-                         nanopdf::TextSelectionResult* selection) {
+                         TextSelectionResult* selection) {
   while (first <= last && first < page.count) {
     double q[8];
     int visible = 0;
     const size_t n = npdf_text_page_segment(&page, first, last, q, &visible);
     if (!n) break;
     if (visible) {
-      nanopdf::TextSelectionSegment segment;
+      TextSelectionSegment segment;
       segment.quad = text_quad(page, q);
       segment.start = first;
       segment.length = n - (page.chars[first + n - 1].unicode == '\n' ? 1 : 0);
       segment.text = copy_text(page, first, first + segment.length - 1);
       segment.line_index = static_cast<int>(page.chars[first].line);
-      segment.writing_mode = writing_mode(page.chars[first]);
+      segment.vertical = page.chars[first].vertical;
       extend_bounds(&selection->bounds, selection->segments.empty(), segment.quad);
       selection->segments.push_back(segment);
     }
@@ -490,9 +353,9 @@ static void select_chars(const npdf_text_page& page, size_t first, size_t last,
   }
 }
 
-static nanopdf::TextSelectionResult select_range(const npdf_text_page& page, size_t start,
+static TextSelectionResult select_range(const npdf_text_page& page, size_t start,
                                                  size_t length) {
-  nanopdf::TextSelectionResult selection;
+  TextSelectionResult selection;
   selection.start = start;
   if (start >= page.count || !length) return selection;
   selection.length = std::min(length, page.count - start);
@@ -502,11 +365,11 @@ static nanopdf::TextSelectionResult select_range(const npdf_text_page& page, siz
   return selection;
 }
 
-static bool in_rect(const nanopdf::TextQuad& q, double x1, double y1, double x2, double y2) {
+static bool in_rect(const TextQuad& q, double x1, double y1, double x2, double y2) {
   return q.x < x2 && q.x + q.width > x1 && q.y < y2 && q.y + q.height > y1;
 }
 
-static nanopdf::TextSelectionResult select_rect(const npdf_text_page& page, double x1, double y1,
+static TextSelectionResult select_rect(const npdf_text_page& page, double x1, double y1,
                                                 double x2, double y2) {
   if (x1 > x2) std::swap(x1, x2);
   if (y1 > y2) std::swap(y1, y2);
@@ -514,7 +377,7 @@ static nanopdf::TextSelectionResult select_rect(const npdf_text_page& page, doub
     return page.chars[i].unicode != '\n' &&
            in_rect(text_quad(page, page.chars[i].quad), x1, y1, x2, y2);
   };
-  nanopdf::TextSelectionResult selection;
+  TextSelectionResult selection;
   uint32_t line = 0;
   for (size_t i = 0; i < page.count; ++i) {
     if (!inside(i)) continue;
@@ -533,101 +396,21 @@ static nanopdf::TextSelectionResult select_rect(const npdf_text_page& page, doub
   return selection;
 }
 
-// The page put into lines, words and columns, for the exports.
-static std::unique_ptr<nanopdf::TextPage> shown_text(int page_index) {
-  const npdf_text_page* page = page_text(page_index);
-  if (!page) return nullptr;
-  std::map<uint32_t, std::string> names;
-  const auto font_name = [&](uint32_t id) -> const std::string& {
-    const auto known = names.find(id);
-    if (known != names.end()) return known->second;
-    std::string& name = names[id];
-    name = "Unknown";
-    npdf_value ref, font;
-    npdf_value_init(&ref);
-    npdf_value_init(&font);
-    ref.kind = NPDF_VALUE_REFERENCE;
-    ref.ref.object_number = id;
-    if (id && npdf_resolve_copy(g_c11_pdf, &ref, &font)) {
-      const npdf_value* base = npdf_value_dict_get_const(&font, "BaseFont");
-      if (base && base->kind == NPDF_VALUE_NAME && base->name) name = base->name;
-    }
-    npdf_value_destroy(&font);
-    if (name.size() > 7 && name[6] == '+') name.erase(0, 7);  // the mark of a subset
-    return name;
-  };
-  std::vector<nanopdf::TextChar> chars;
-  // What a line is written on: of its largest characters, so that raised ones stay in it.
-  std::vector<std::pair<float, double>> lines;
-  for (size_t i = 0; i < page->count; ++i) {
-    const npdf_text_char& c = page->chars[i];
-    if (c.unicode == '\n') continue;
-    nanopdf::TextChar ch;
-    ch.unicode = c.unicode;
-    ch.quad = text_quad(*page, c.quad);
-    ch.x = ch.quad.x;
-    ch.y = ch.quad.y;
-    ch.width = ch.quad.width;
-    ch.height = ch.quad.height;
-    ch.font_size = c.size;
-    ch.font_name = font_name(c.font_id);
-    ch.writing_mode = writing_mode(c);
-    const double dx = ch.quad.x2 - ch.quad.x1, dy = ch.quad.y2 - ch.quad.y1;
-    const double length = std::hypot(dx, dy);
-    const double ux = length > 1e-6 ? dx / length : 1, uy = length > 1e-6 ? dy / length : 0;
-    const double turned[6] = {ux, uy, -uy, ux, ch.quad.x1, ch.quad.y1};
-    std::copy(turned, turned + 6, ch.matrix);
-    ch.rotation = std::round(std::atan2(uy, ux) * 1800 / 3.14159265358979) / 10 + 0.0;
-    ch.char_index = i;
-    if (lines.size() <= c.line) lines.resize(c.line + 1, {0.0f, 0.0});
-    if (c.size > lines[c.line].first) lines[c.line] = {c.size, ch.y};
-    if (ch.rotation == 0 && !c.vertical) ch.line_index = static_cast<int>(c.line);
-    chars.push_back(std::move(ch));
+// The name of a font, by its object number.
+static std::string font_name(uint32_t id) {
+  std::string name = "Unknown";
+  npdf_value ref, font;
+  npdf_value_init(&ref);
+  npdf_value_init(&font);
+  ref.kind = NPDF_VALUE_REFERENCE;
+  ref.ref.object_number = id;
+  if (id && npdf_resolve_copy(g_pdf, &ref, &font)) {
+    const npdf_value* base = npdf_value_dict_get_const(&font, "BaseFont");
+    if (base && base->kind == NPDF_VALUE_NAME && base->name) name = base->name;
   }
-  // The collector numbers the characters anew: find them again by where they are.
-  std::map<std::tuple<double, double, uint32_t>, size_t> numbers;
-  for (nanopdf::TextChar& ch : chars) {
-    numbers.emplace(std::make_tuple(ch.quad.x1, ch.quad.y1, ch.unicode), ch.char_index);
-    if (ch.line_index >= 0) ch.y = lines[static_cast<size_t>(ch.line_index)].second;
-    ch.line_index = -1;
-  }
-  auto text = nanopdf::extract_text_layout_with_collector(chars, page->width, page->height,
-                                                          nanopdf::TextLayoutOptions());
-  if (!text) return text;
-  const auto finish = [&](nanopdf::TextChar& ch) {
-    ch.y = ch.quad.y;
-    const auto at = numbers.find(std::make_tuple(ch.quad.x1, ch.quad.y1, ch.unicode));
-    if (at != numbers.end()) ch.char_index = at->second;
-  };
-  for (nanopdf::TextChar& ch : text->chars) finish(ch);
-  for (nanopdf::TextLine& line : text->lines)
-    for (nanopdf::TextChar& ch : line.chars) finish(ch);
-  // Words end where there is a space: the text has one wherever a gap is wide enough.
-  text->words.clear();
-  for (size_t i = 0; i < text->lines.size(); ++i) {
-    nanopdf::TextWord word;
-    const auto add = [&] {
-      if (word.chars.empty()) return;
-      nanopdf::TextQuad box;
-      for (size_t k = 0; k < word.chars.size(); ++k) extend_bounds(&box, k == 0, word.chars[k].quad);
-      word.x = box.x;
-      word.y = box.y;
-      word.width = box.width;
-      word.height = box.height;
-      word.line_index = static_cast<int>(i);
-      word.writing_mode = word.chars[0].writing_mode;
-      text->words.push_back(std::move(word));
-      word = nanopdf::TextWord();
-    };
-    for (const nanopdf::TextChar& ch : text->lines[i].chars) {
-      if (ch.unicode == ' ')
-        add();
-      else
-        word.chars.push_back(ch);
-    }
-    add();
-  }
-  return text;
+  npdf_value_destroy(&font);
+  if (name.size() > 7 && name[6] == '+') name.erase(0, 7);  // the mark of a subset
+  return name;
 }
 
 // Fonts may not say which characters they show. Search cannot find text in them.
@@ -644,20 +427,20 @@ static bool is_unreadable(int page_index) {
   return unknown >= 5 && unknown * 5 >= signs;
 }
 
-static std::vector<nanopdf::TextSearchResult> search_shown(int page_index,
+static std::vector<TextSearchResult> search_shown(int page_index,
                                                            const std::string& query,
                                                            bool case_sensitive,
                                                            size_t most = SIZE_MAX) {
-  std::vector<nanopdf::TextSearchResult> results;
+  std::vector<TextSearchResult> results;
   const npdf_text_page* page = page_text(page_index);
   size_t from = 0, first = 0, last = 0;
   while (page && results.size() < most &&
          npdf_text_page_find(page, query.c_str(), case_sensitive, from, &first, &last)) {
     from = last + 1;
-    nanopdf::TextSelectionResult found;
+    TextSelectionResult found;
     select_chars(*page, first, last, &found);
     if (found.segments.empty()) continue;
-    nanopdf::TextSearchResult result;
+    TextSearchResult result;
     result.char_index = first;
     result.length = last + 1 - first;
     result.x = found.bounds.x;
@@ -665,8 +448,7 @@ static std::vector<nanopdf::TextSearchResult> search_shown(int page_index,
     result.width = found.bounds.width;
     result.height = found.bounds.height;
     for (const auto& segment : found.segments) result.quads.push_back(segment.quad);
-    result.writing_mode = found.segments[0].writing_mode;
-    result.score = 1.0;
+    result.vertical = found.segments[0].vertical;
     result.context = copy_text(*page, first > 30 ? first - 30 : 0, last + 30);
     std::replace(result.context.begin(), result.context.end(), '\n', ' ');
     results.push_back(std::move(result));
@@ -682,9 +464,6 @@ extern "C" {
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_init() {
-#ifdef NANOPDF_USE_THORVG
-  tvg::Initializer::init(0);
-#endif
   return 1;
 }
 
@@ -698,30 +477,6 @@ int nanopdf_wasm_simd_enabled() {
 }
 
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_fpnge_available() {
-#ifdef NANOPDF_USE_FPNGE
-  return nanopdf::fpnge_available() ? 1 : 0;
-#else
-  return 0;
-#endif
-}
-
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fpnge_active_isa() {
-#ifdef NANOPDF_USE_FPNGE
-  switch (nanopdf::fpnge_active_isa()) {
-    case nanopdf::FpngeIsa::AVX2: return "avx2";
-    case nanopdf::FpngeIsa::SSE41: return "sse4.1";
-    case nanopdf::FpngeIsa::SSE2: return "sse2";
-    case nanopdf::FpngeIsa::None:
-    default: return "none";
-  }
-#else
-  return "none";
-#endif
-}
-
-EMSCRIPTEN_KEEPALIVE
 void nanopdf_close_pdf() {
   close_viewing_document();
   g_last_error.clear();
@@ -731,27 +486,9 @@ EMSCRIPTEN_KEEPALIVE
 void nanopdf_shutdown() {
   close_viewing_document();
 
-  // Clean up writer
-  if (g_writer) {
-    delete g_writer;
-    g_writer = nullptr;
-  }
-
-  // Clean up loaded documents
-  for (auto& kv : g_documents) {
-    if (kv.second.c11) npdf_document_close(kv.second.c11);
-    if (kv.second.pdf) {
-      delete kv.second.pdf;
-    }
-  }
+  for (auto& entry : g_documents) npdf_document_close(entry.second.doc);
   g_documents.clear();
-  g_working_pages.clear();
-  g_page_annotations.clear();
   g_next_doc_id = 0;
-
-#ifdef NANOPDF_USE_THORVG
-  tvg::Initializer::term();
-#endif
 }
 
 // ============================================================
@@ -765,20 +502,12 @@ static void set_fallback_fonts(npdf_document* doc) {
   }
 }
 
-// The C11 reader beside the C++ one, on the same bytes.
-static void open_c11_document() {
-  drop_text_pages();
-  g_c11_pdf = open_c11(g_pdf_data, g_pdf_size);
-  set_fallback_fonts(g_c11_pdf);
-  adopt_rotation(g_pdf, g_c11_pdf);
-}
-
 // Use a TrueType or OpenType font for text whose font is not in the PDF, in this and
-// later documents, when rendering with nanopdf-c. `face` is an npdf_fallback_face.
+// later documents. `face` is an npdf_fallback_face.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_set_fallback_font(int face, const uint8_t* data, size_t size) {
   if (face < 0 || face >= NPDF_FACE_COUNT || !data || size == 0) return 0;
-  if (g_c11_pdf && !npdf_fallback_font_set(g_c11_pdf, face, data, size)) return 0;
+  if (g_pdf && !npdf_fallback_font_set(g_pdf, face, data, size)) return 0;
   g_fallback_fonts[face].assign(data, data + size);
   return 1;
 }
@@ -787,98 +516,55 @@ int nanopdf_set_fallback_font(int face, const uint8_t* data, size_t size) {
 // (1 << face) each. Fonts that are built into this module are never among them.
 EMSCRIPTEN_KEEPALIVE
 unsigned int nanopdf_take_missing_fonts() {
-  return g_c11_pdf ? npdf_fallback_font_take_missing(g_c11_pdf) : 0;
+  return g_pdf ? npdf_fallback_font_take_missing(g_pdf) : 0;
 }
 
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_load_pdf(const uint8_t* data, size_t size) {
-  // Replacement loading is deliberately destroy-first.  This keeps peak WASM
-  // memory bounded; callers can use nanopdf_close_pdf() to make the same state
-  // transition explicit when staging fails before this function is reached.
-  close_viewing_document();
-  if (!data || size == 0) {
-    g_last_error = "Invalid input data";
-    return 0;
-  }
-
-  g_pdf_data = static_cast<uint8_t*>(malloc(size));
-  if (!g_pdf_data) {
-    g_last_error = "Out of memory copying PDF data";
-    return 0;
-  }
-  memcpy(g_pdf_data, data, size);
-  g_pdf_size = size;
-
-  g_pdf = new nanopdf::Pdf();
-  if (!nanopdf::parse_from_memory(g_pdf_data, g_pdf_size, g_pdf)) {
-    g_last_error = "Failed to parse PDF";
-    close_viewing_document();
-    return 0;
-  }
-
-  if (!g_pdf->load_document_structure()) {
-    g_last_error = "Failed to parse document catalog";
-    close_viewing_document();
-    return 0;
-  }
-
-  // Keep the C11 reader alongside the legacy document during migration. The
-  // source buffer remains owned by g_pdf_data for the lifetime of both views.
-  // Basic text extraction below already prefers this reader; unsupported
-  // documents retain the established C++ fallback while parity work proceeds.
-  open_c11_document();
-
-  g_last_error.clear();
-  return static_cast<int>(g_pdf->catalog.pages.size());
-}
-
-// Zero-copy counterpart for browser callers that allocated `data` with
-// nanopdf_malloc(). Ownership is consumed on every return path.
+// Open the document to view, in place of the one before. Takes over `data`, which is from
+// nanopdf_malloc, whether it succeeds or not. Returns the number of pages, 0 on failure.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_load_pdf_owned(uint8_t* data, size_t size) {
-  close_viewing_document();
+  close_viewing_document();  // first, to keep the peak of memory low
   if (!data || size == 0) {
     free(data);
     g_last_error = "Invalid input data";
     return 0;
   }
-
   g_pdf_data = data;
   g_pdf_size = size;
-  g_pdf = new nanopdf::Pdf();
-  if (!nanopdf::parse_from_memory(g_pdf_data, g_pdf_size, g_pdf)) {
-    g_last_error = "Failed to parse PDF";
+  npdf_document_out opened = {};
+  const int ok = npdf_document_open(data, size, &opened);
+  g_pdf = opened.doc;
+  if (!ok || !g_pdf || npdf_document_is_encrypted(g_pdf) || page_count() == 0) {
+    g_last_error = g_pdf && npdf_document_is_encrypted(g_pdf) ? "The PDF needs a password"
+                                                              : "Failed to parse PDF";
     close_viewing_document();
     return 0;
   }
-  if (!g_pdf->load_document_structure()) {
-    g_last_error = "Failed to parse document catalog";
-    close_viewing_document();
-    return 0;
-  }
-  open_c11_document();
+  set_fallback_fonts(g_pdf);
   g_last_error.clear();
-  return static_cast<int>(g_pdf->catalog.pages.size());
+  return page_count();
 }
 
+// The same with a copy of the data.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_c11_reader_active() {
-  return g_c11_pdf ? 1 : 0;
+int nanopdf_load_pdf(const uint8_t* data, size_t size) {
+  uint8_t* copy = data && size ? static_cast<uint8_t*>(malloc(size)) : nullptr;
+  if (copy) memcpy(copy, data, size);
+  return nanopdf_load_pdf_owned(copy, size);
 }
 
-// Layers, as in npdf/wasm/npdf-wasm-api.c. Only the nanopdf-c renderer and text
-// extraction follow the switches.
+// Layers, as in npdf/wasm/npdf-wasm-api.c. Pages and their text follow the switches.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_layer_count() {
-  return g_c11_pdf ? static_cast<int>(npdf_document_layer_count(g_c11_pdf)) : 0;
+  return g_pdf ? static_cast<int>(npdf_document_layer_count(g_pdf)) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_layer_name(int index) {
   static std::string name;
   name.clear();
-  if (g_c11_pdf && index >= 0) {
-    char* text = npdf_document_layer_name(g_c11_pdf, static_cast<uint32_t>(index));
+  if (g_pdf && index >= 0) {
+    char* text = npdf_document_layer_name(g_pdf, static_cast<uint32_t>(index));
     if (text) name = text;
     free(text);
   }
@@ -890,8 +576,8 @@ const char* nanopdf_get_layer_name(int index) {
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_layer_state(int index) {
   npdf_layer_info info;
-  if (!g_c11_pdf || index < 0 ||
-      !npdf_document_layer_info(g_c11_pdf, static_cast<uint32_t>(index), &info)) return -1;
+  if (!g_pdf || index < 0 ||
+      !npdf_document_layer_info(g_pdf, static_cast<uint32_t>(index), &info)) return -1;
   return info.depth * 16 + (info.visible ? 1 : 0) + (info.heading ? 2 : 0) +
          (info.locked ? 4 : 0) + (info.listed ? 0 : 8);
 }
@@ -899,20 +585,18 @@ int nanopdf_get_layer_state(int index) {
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_set_layer_visible(int index, int visible) {
   drop_text_pages();  // text of hidden layers is not found
-  return g_c11_pdf && index >= 0 &&
-         npdf_document_set_layer_visible(g_c11_pdf, static_cast<uint32_t>(index), visible);
+  return g_pdf && index >= 0 &&
+         npdf_document_set_layer_visible(g_pdf, static_cast<uint32_t>(index), visible);
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_page_count() {
-  if (!g_pdf) return 0;
-  return static_cast<int>(g_pdf->catalog.pages.size());
+  return page_count();
 }
 
 EMSCRIPTEN_KEEPALIVE
 float nanopdf_get_page_width(int page_index) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+  if (!has_page(page_index)) {
     return 0.0f;
   }
 
@@ -921,8 +605,7 @@ float nanopdf_get_page_width(int page_index) {
 
 EMSCRIPTEN_KEEPALIVE
 float nanopdf_get_page_height(int page_index) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+  if (!has_page(page_index)) {
     return 0.0f;
   }
 
@@ -965,11 +648,10 @@ static bool supply_builtin_fonts(npdf_document* doc) {
   return left != missing;
 }
 
-static bool render_page_with_c11(npdf_document* doc, int page_index, int width, float dpi) {
+static bool render_page(npdf_document* doc, int page_index, int width, float dpi) {
   release_render_buffer_storage();
-  g_last_render_interrupted = false;
   if (!doc || page_index < 0 || width <= 0) {
-    g_last_error = "Invalid C11 page render request";
+    g_last_error = "Invalid page render request";
     return false;
   }
 
@@ -978,7 +660,7 @@ static bool render_page_with_c11(npdf_document* doc, int page_index, int width, 
   if (!npdf_document_get_page(doc, static_cast<uint32_t>(page_index),
                               &page)) {
     npdf_value_destroy(&page);
-    g_last_error = "C11 page lookup failed";
+    g_last_error = "Page lookup failed";
     return false;
   }
   npdf_page_view view = {};
@@ -998,7 +680,7 @@ static bool render_page_with_c11(npdf_document* doc, int page_index, int width, 
       static_cast<size_t>(scaled_width) * static_cast<size_t>(scaled_height) >
           SIZE_MAX / 4u) {
     npdf_value_destroy(&page);
-    g_last_error = "Invalid C11 render dimensions";
+    g_last_error = "Invalid render dimensions";
     return false;
   }
   size_t required = static_cast<size_t>(scaled_width) *
@@ -1020,7 +702,7 @@ static bool render_page_with_c11(npdf_document* doc, int page_index, int width, 
   if (!ok || pixels != g_render_buffer.data() ||
       output_size != static_cast<size_t>(output_width) * output_height * 4u) {
     clear_render_buffer_storage();
-    g_last_error = "C11 page rendering failed";
+    g_last_error = "Page rendering failed";
     return false;
   }
   g_render_buffer.resize(output_size);
@@ -1030,243 +712,9 @@ static bool render_page_with_c11(npdf_document* doc, int page_index, int width, 
   return true;
 }
 
-static bool render_page_with_selected_backend(const nanopdf::Pdf& pdf,
-                                              const nanopdf::Page& page,
-                                              int page_index,
-                                              int width, int height,
-                                              float dpi,
-                                              int budget_ms = 0) {
-  release_render_buffer_storage();
-  g_last_render_interrupted = false;
-
-  const bool can_reuse_backend = (&pdf == g_pdf);
-  const uint32_t render_width = static_cast<uint32_t>(width);
-  const uint32_t render_height = static_cast<uint32_t>(height);
-  const float render_dpi = dpi > 0 ? dpi : 72.0f;
-
-  if (can_reuse_backend &&
-      g_cached_render_page.pdf == &pdf &&
-      g_cached_render_page.page_index == page_index &&
-      g_cached_render_page.backend == g_render_backend &&
-      g_cached_render_page.width == render_width &&
-      g_cached_render_page.height == render_height &&
-      std::fabs(g_cached_render_page.dpi - render_dpi) < 0.001f &&
-      !g_cached_render_page.pixels.empty()) {
-    g_render_buffer = g_cached_render_page.pixels;
-    g_render_width = g_cached_render_page.output_width;
-    g_render_height = g_cached_render_page.output_height;
-    return true;
-  }
-
-  std::unique_ptr<nanopdf::RenderBackend> local_backend;
-  nanopdf::RenderBackend* backend = nullptr;
-  if (can_reuse_backend) {
-    const bool cache_matches =
-        g_cached_render_backend &&
-        g_cached_render_backend_kind == g_render_backend &&
-        g_cached_render_width == render_width &&
-        g_cached_render_height == render_height &&
-        g_cached_render_pdf == &pdf;
-    if (!cache_matches) {
-      reset_cached_render_backend();
-      g_cached_render_backend = nanopdf::make_backend(g_render_backend);
-      if (!g_cached_render_backend) {
-        g_last_error = std::string("Rendering backend not available: ") +
-                       nanopdf::backend_kind_name(g_render_backend);
-        return false;
-      }
-      if (!g_cached_render_backend->initialize(render_width, render_height)) {
-        g_last_error = std::string("Failed to initialize ") +
-                       nanopdf::backend_kind_name(g_render_backend) + " backend";
-        reset_cached_render_backend();
-        return false;
-      }
-      g_cached_render_backend_kind = g_render_backend;
-      g_cached_render_width = render_width;
-      g_cached_render_height = render_height;
-      g_cached_render_pdf = &pdf;
-    }
-    backend = g_cached_render_backend.get();
-  } else {
-    local_backend = nanopdf::make_backend(g_render_backend);
-    if (!local_backend) {
-      g_last_error = std::string("Rendering backend not available: ") +
-                     nanopdf::backend_kind_name(g_render_backend);
-      return false;
-    }
-    if (!local_backend->initialize(render_width, render_height)) {
-      g_last_error = std::string("Failed to initialize ") +
-                     nanopdf::backend_kind_name(g_render_backend) + " backend";
-      return false;
-    }
-    backend = local_backend.get();
-  }
-
-  nanopdf::RenderOptions options;
-  options.dpi = render_dpi;
-
-  // Time-budgeted rendering: bound the (synchronous) render to budget_ms so a
-  // fast scroll doesn't block the main thread on one heavy page. The progress
-  // callback fires every 5% of objects and aborts once the budget is spent;
-  // the page reports `interrupted` and is left for a later, unbudgeted render.
-  if (budget_ms > 0) {
-    options.progress_percent_step = 5;
-    options.progress_object_threshold = 1;
-    const auto start = std::chrono::steady_clock::now();
-    options.progress_callback =
-        [start, budget_ms](const nanopdf::RenderProgressInfo&) -> bool {
-          const auto elapsed =
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-          return elapsed < budget_ms;  // false -> abort the render
-        };
-  }
-
-  // They draw the page's own coordinates from (0,0) to the size of the MediaBox, and then
-  // turn the picture. So let that reach the far corner of the shown part, and cut it out.
-  const ShownPage shown =
-      shown_page(page, can_reuse_backend ? g_c11_pdf : nullptr, page_index);
-  const double scale = render_dpi / 72.0 * shown.unit;
-  options.dpi = static_cast<float>(72.0 * scale);
-  const double reach[2] = {std::max(shown.box[2], 1.0), std::max(shown.box[3], 1.0)};
-  const bool whole = shown.box[0] == 0 && shown.box[1] == 0;
-  if (!whole && (reach[0] * scale > 16384 || reach[1] * scale > 16384 ||
-                 reach[0] * scale * reach[1] * scale > 64e6)) {
-    g_last_error = "The shown part of the page is too far out to draw";
-    return false;
-  }
-  // The page is the caller's own, and only const here.
-  auto& drawn = const_cast<nanopdf::Page&>(page);
-  std::vector<double> media_box = {0, 0, reach[0], reach[1]};
-  drawn.media_box.swap(media_box);
-  auto result = backend->render_page(pdf, page, options);
-  drawn.media_box.swap(media_box);
-  if (result.success && !whole) {
-    double left = shown.box[0], top = reach[1] - shown.box[3];
-    if (shown.rotation == 90) {
-      left = shown.box[1];
-      top = shown.box[0];
-    } else if (shown.rotation == 180) {
-      left = reach[0] - shown.box[2];
-      top = shown.box[1];
-    } else if (shown.rotation == 270) {
-      left = reach[1] - shown.box[3];
-      top = reach[0] - shown.box[2];
-    }
-    const long x0 = std::lround(left * scale), y0 = std::lround(top * scale);
-    const long w = std::max(1L, std::lround(shown.width * render_dpi / 72.0));
-    const long h = std::max(1L, std::lround(shown.height * render_dpi / 72.0));
-    std::vector<uint8_t> cut(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 255);
-    const long from = std::max(0L, -x0);
-    const long to = std::min(w, static_cast<long>(result.width) - x0);
-    for (long y = 0; y < h && from < to; ++y) {
-      if (y + y0 < 0 || y + y0 >= static_cast<long>(result.height)) continue;
-      memcpy(&cut[static_cast<size_t>(y * w + from) * 4],
-             &result.pixels[(static_cast<size_t>(y + y0) * result.width +
-                             static_cast<size_t>(from + x0)) * 4],
-             static_cast<size_t>(to - from) * 4);
-    }
-    result.pixels = std::move(cut);
-    result.width = static_cast<uint32_t>(w);
-    result.height = static_cast<uint32_t>(h);
-  }
-  if (result.interrupted) {
-    g_last_render_interrupted = true;
-    return false;  // not an error; caller keeps its current bitmap
-  }
-  if (!result.success) {
-    g_last_error = result.error;
-    return false;
-  }
-
-  g_render_buffer = std::move(result.pixels);
-  g_render_width = result.width;
-  g_render_height = result.height;
-  if (can_reuse_backend && g_render_buffer.size() <= kMaxCachedRenderPageBytes) {
-    g_cached_render_page.pdf = &pdf;
-    g_cached_render_page.page_index = page_index;
-    g_cached_render_page.backend = g_render_backend;
-    g_cached_render_page.width = render_width;
-    g_cached_render_page.height = render_height;
-    g_cached_render_page.output_width = g_render_width;
-    g_cached_render_page.output_height = g_render_height;
-    g_cached_render_page.dpi = render_dpi;
-    g_cached_render_page.pixels = g_render_buffer;
-  } else if (can_reuse_backend) {
-    reset_cached_render_page();
-  }
-  return true;
-}
-
-static bool backend_kind_from_wasm_id(int backend_id,
-                                      nanopdf::BackendKind* out) {
-  if (!out) return false;
-  switch (backend_id) {
-    case 0:
-      *out = nanopdf::BackendKind::LightVG;
-      return true;
-    case 1:
-      *out = nanopdf::BackendKind::ThorVG;
-      return true;
-    default:
-      return false;
-  }
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_render_backend_available(int backend_id) {
-  if (backend_id == 2) return 1;
-  nanopdf::BackendKind kind;
-  if (!backend_kind_from_wasm_id(backend_id, &kind)) return 0;
-  return nanopdf::backend_available(kind) ? 1 : 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_get_render_backend() {
-  if (g_render_backend_c11) return 2;
-  switch (g_render_backend) {
-    case nanopdf::BackendKind::LightVG: return 0;
-    case nanopdf::BackendKind::ThorVG: return 1;
-  }
-  return -1;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_set_render_backend(int backend_id) {
-  if (backend_id == 2) {
-    if (!g_render_backend_c11) {
-      clear_render_buffer_storage();
-      g_render_backend_c11 = true;
-      reset_cached_render_backend();
-      reset_cached_render_page();
-    }
-    return 1;
-  }
-  nanopdf::BackendKind kind;
-  if (!backend_kind_from_wasm_id(backend_id, &kind)) {
-    g_last_error = "Unknown rendering backend";
-    return 0;
-  }
-  if (!nanopdf::backend_available(kind)) {
-    g_last_error = std::string("Rendering backend not available: ") +
-                   nanopdf::backend_kind_name(kind);
-    return 0;
-  }
-  if (g_render_backend_c11 || g_render_backend != kind) {
-    clear_render_buffer_storage();
-    g_render_backend_c11 = false;
-    g_render_backend = kind;
-    reset_cached_render_backend();
-    reset_cached_render_page();
-  }
-  return 1;
-}
-
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_render_page(int page_index, int width, int height, float dpi) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+  if (!has_page(page_index)) {
     g_last_error = "Invalid page index or no PDF loaded";
     return 0;
   }
@@ -1276,102 +724,62 @@ int nanopdf_render_page(int page_index, int width, int height, float dpi) {
     return 0;
   }
 
-  if (g_render_backend_c11) {
-    return render_page_with_c11(g_c11_pdf, page_index, width, dpi) ? 1 : 0;
-  }
-
-  const auto& page = g_pdf->catalog.pages[page_index];
-  return render_page_with_selected_backend(*g_pdf, page, page_index, width, height, dpi) ? 1 : 0;
+  return render_page(g_pdf, page_index, width, dpi) ? 1 : 0;
 }
 
-// Like nanopdf_render_page, but aborts the render once it has spent more than
-// `budget_ms` milliseconds (the render checks the budget every 5% of objects).
-// Returns: 1 = completed, 2 = interrupted by the budget (render buffer is not
-// updated; the viewer should keep its current bitmap and re-render later
-// without a budget), 0 = error. budget_ms <= 0 means "no budget".
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_render_page_budget(int page_index, int width, int height, float dpi,
-                               int budget_ms) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_last_error = "Invalid page index or no PDF loaded";
-    return 0;
+// The document as it was when the file had `byte_len` bytes (see nanopdf_get_revision_history).
+// Kept, as the viewer compares all pages of two versions.
+struct Revision {
+  uint32_t size = 0;
+  npdf_document* doc = nullptr;
+};
+static Revision g_revisions[2];
+
+static void close_revisions() {
+  for (Revision& r : g_revisions) {
+    if (r.doc) npdf_document_close(r.doc);
+    r = Revision();
   }
-  if (width <= 0 || height <= 0) {
-    g_last_error = "Invalid dimensions";
-    return 0;
-  }
-  if (g_render_backend_c11) {
-    return render_page_with_c11(g_c11_pdf, page_index, width, dpi) ? 1 : 0;
-  }
-  const auto& page = g_pdf->catalog.pages[page_index];
-  if (render_page_with_selected_backend(*g_pdf, page, page_index, width, height,
-                                        dpi, budget_ms)) {
-    return 1;
-  }
-  return g_last_render_interrupted ? 2 : 0;
 }
 
-// True (1) if the most recent render was cut short by its time budget.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_last_render_interrupted() {
-  return g_last_render_interrupted ? 1 : 0;
+static npdf_document* open_revision(uint32_t byte_len) {
+  if (!g_pdf || byte_len == 0 || byte_len > g_pdf_size) return nullptr;
+  if (g_revisions[1].doc && g_revisions[1].size == byte_len)
+    std::swap(g_revisions[0], g_revisions[1]);
+  if (g_revisions[0].doc && g_revisions[0].size == byte_len) return g_revisions[0].doc;
+  npdf_document* doc = open_document(g_pdf_data, byte_len);
+  if (!doc) return nullptr;
+  if (g_revisions[1].doc) npdf_document_close(g_revisions[1].doc);
+  g_revisions[1] = g_revisions[0];
+  g_revisions[0].size = byte_len;
+  g_revisions[0].doc = doc;
+  return doc;
 }
 
-// Render a page as the document existed at a given incremental-update
-// revision. `byte_len` is that revision's end offset (see
-// nanopdf_get_revision_history -> revisions[].endOffset); the document is
-// re-parsed from just the first `byte_len` bytes, which reconstructs the file
-// state before any later incremental update. Output lands in the same render
-// buffer as nanopdf_render_page. Used by the viewer's per-revision visual diff.
+// Draw a page of an earlier version, into the same buffer as nanopdf_render_page.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_render_revision_page(unsigned int byte_len, int page_index,
-                                 int width, int height, float dpi) {
-  if (!g_pdf || !g_pdf_data || g_pdf_size == 0) {
-    g_last_error = "No PDF loaded";
-    return 0;
-  }
-  if (byte_len == 0 || byte_len > g_pdf_size) {
-    g_last_error = "Invalid revision byte length";
-    return 0;
-  }
-  if (width <= 0 || height <= 0) {
-    g_last_error = "Invalid dimensions";
-    return 0;
-  }
-
-  // Re-parse the truncated byte range as a standalone document snapshot.
-  nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
-      !rev_pdf.load_document_structure()) {
-    g_last_error = "Failed to parse revision snapshot";
-    return 0;
-  }
-  if (page_index < 0 ||
-      page_index >= static_cast<int>(rev_pdf.catalog.pages.size())) {
+int nanopdf_render_revision_page(unsigned int byte_len, int page_index, int width, int height,
+                                 float dpi) {
+  npdf_document* doc = open_revision(byte_len);
+  if (!doc || page_index < 0 ||
+      static_cast<uint32_t>(page_index) >= npdf_document_page_count(doc)) {
     g_last_error = "Page not present in this revision";
     return 0;
   }
-
-  adopt_rotation(&rev_pdf, g_pdf_data, byte_len);
-  const auto& page = rev_pdf.catalog.pages[page_index];
-  return render_page_with_selected_backend(rev_pdf, page, page_index, width, height, dpi)
-             ? 1
-             : 0;
-}
-
-// Page count for a given revision snapshot (pages can be added across
-// revisions, so the diff UI needs the per-revision count).
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_get_revision_page_count(unsigned int byte_len) {
-  if (!g_pdf || !g_pdf_data || g_pdf_size == 0) return 0;
-  if (byte_len == 0 || byte_len > g_pdf_size) return 0;
-  nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
-      !rev_pdf.load_document_structure()) {
+  if (width <= 0 || height <= 0) {
+    g_last_error = "Invalid dimensions";
     return 0;
   }
-  return static_cast<int>(rev_pdf.catalog.pages.size());
+  set_fallback_fonts(doc);
+  const bool ok = render_page(doc, page_index, width, dpi);
+  npdf_fallback_font_note_missing(g_pdf, npdf_fallback_font_take_missing(doc));
+  return ok ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_get_revision_page_count(unsigned int byte_len) {
+  npdf_document* doc = open_revision(byte_len);
+  return doc ? static_cast<int>(npdf_document_page_count(doc)) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -1405,57 +813,24 @@ uint32_t nanopdf_get_render_height() {
   return g_render_height;
 }
 
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_extract_text(int page_index) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_text_buffer = "";
-    return g_text_buffer.c_str();
-  }
-
-  if (g_c11_pdf) {
-    char* text = nullptr;
-    size_t text_size = 0;
-    if (npdf_document_extract_page_text(
-            g_c11_pdf, static_cast<uint32_t>(page_index), &text,
-            &text_size)) {
-      g_text_buffer.assign(text ? text : "", text_size);
-      std::free(text);
-      return g_text_buffer.c_str();
-    }
-    std::free(text);
-  }
-
-  const auto& page = g_pdf->catalog.pages[page_index];
-  g_text_buffer = nanopdf::extract_text_from_page(*g_pdf, page);
+static const char* extract_text(npdf_document* doc, int page_index) {
+  g_text_buffer.clear();
+  char* text = nullptr;
+  size_t size = 0;
+  if (doc && page_index >= 0 &&
+      npdf_document_extract_page_text(doc, static_cast<uint32_t>(page_index), &text, &size) && text)
+    g_text_buffer.assign(text, size);
+  std::free(text);
   return g_text_buffer.c_str();
 }
 
-// Extract a page's text from a specific revision snapshot. @byte_len is that
-// revision's end offset (revisions[].endOffset); the document is re-parsed from
-// just the first @byte_len bytes (same mechanism as
-// nanopdf_render_revision_page). Used by the viewer's per-revision text diff.
-// Returns "" if the page is absent in that revision.
 EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_extract_revision_text(unsigned int byte_len,
-                                          int page_index) {
-  g_text_buffer.clear();
-  if (!g_pdf || !g_pdf_data || g_pdf_size == 0 || byte_len == 0 ||
-      byte_len > g_pdf_size) {
-    return g_text_buffer.c_str();
-  }
-  nanopdf::Pdf rev_pdf;
-  if (!nanopdf::parse_from_memory(g_pdf_data, byte_len, &rev_pdf) ||
-      !rev_pdf.load_document_structure()) {
-    return g_text_buffer.c_str();
-  }
-  if (page_index < 0 ||
-      page_index >= static_cast<int>(rev_pdf.catalog.pages.size())) {
-    return g_text_buffer.c_str();
-  }
-  g_text_buffer =
-      nanopdf::extract_text_from_page(rev_pdf, rev_pdf.catalog.pages[page_index]);
-  return g_text_buffer.c_str();
+const char* nanopdf_extract_text(int page_index) { return extract_text(g_pdf, page_index); }
+
+// The text of a page of an earlier version; "" if it had no such page.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_extract_revision_text(unsigned int byte_len, int page_index) {
+  return extract_text(open_revision(byte_len), page_index);
 }
 
 // Helper to escape JSON strings
@@ -1504,7 +879,7 @@ static std::string unicode_to_utf8(uint32_t codepoint) {
   return result;
 }
 
-static std::string quad_to_json(const nanopdf::TextQuad& q) {
+static std::string quad_to_json(const TextQuad& q) {
   std::string json = "{";
   json += "\"x\":" + std::to_string(q.x) + ",";
   json += "\"y\":" + std::to_string(q.y) + ",";
@@ -1519,7 +894,7 @@ static std::string quad_to_json(const nanopdf::TextQuad& q) {
   return json;
 }
 
-static std::string search_result_to_json(const nanopdf::TextSearchResult& match) {
+static std::string search_result_to_json(const TextSearchResult& match) {
   std::string json = "{";
   json += "\"page\":" + std::to_string(match.page_number);
   json += ",\"start\":" + std::to_string(match.char_index);
@@ -1528,9 +903,7 @@ static std::string search_result_to_json(const nanopdf::TextSearchResult& match)
   json += ",\"y\":" + std::to_string(match.y);
   json += ",\"width\":" + std::to_string(match.width);
   json += ",\"height\":" + std::to_string(match.height);
-  json += ",\"score\":" + std::to_string(match.score);
-  json += ",\"fuzzy\":" + std::string(match.fuzzy ? "true" : "false");
-  json += ",\"writingMode\":\"" + std::string(nanopdf::text_writing_mode_name(match.writing_mode)) + "\"";
+  json += ",\"writingMode\":\"" + std::string(match.vertical ? "vertical" : "horizontal") + "\"";
   json += ",\"context\":\"" + json_escape(match.context) + "\"";
   json += ",\"quads\":[";
   for (size_t i = 0; i < match.quads.size(); ++i) {
@@ -1541,7 +914,7 @@ static std::string search_result_to_json(const nanopdf::TextSearchResult& match)
   return json;
 }
 
-static std::string selection_to_json(const nanopdf::TextSelectionResult& selection) {
+static std::string selection_to_json(const TextSelectionResult& selection) {
   std::string json = "{";
   json += "\"page\":" + std::to_string(selection.page_number);
   json += ",\"start\":" + std::to_string(selection.start);
@@ -1559,7 +932,7 @@ static std::string selection_to_json(const nanopdf::TextSelectionResult& selecti
     json += ",\"length\":" + std::to_string(segment.length);
     json += ",\"text\":\"" + json_escape(segment.text) + "\"";
     json += ",\"lineIndex\":" + std::to_string(segment.line_index);
-    json += ",\"writingMode\":\"" + std::string(nanopdf::text_writing_mode_name(segment.writing_mode)) + "\"";
+    json += ",\"writingMode\":\"" + std::string(segment.vertical ? "vertical" : "horizontal") + "\"";
     json += ",\"quad\":" + quad_to_json(segment.quad);
     json += "}";
   }
@@ -1567,140 +940,74 @@ static std::string selection_to_json(const nanopdf::TextSelectionResult& selecti
   return json;
 }
 
-// Extract text with position info as JSON
-// Returns: {"pageWidth":W,"pageHeight":H,"chars":[{"c":"X","x":0,"y":0,"w":10,"h":12,"fs":12,"fn":"Arial"},...],
-//           "lines":[{"text":"...","x":0,"y":0,"w":100,"h":12,"baseline":10},...],
-//           "words":[{"text":"...","x":0,"y":0,"w":50,"h":12},...]}
+// The text of a page with its place, as JSON:
+// {"pageWidth","pageHeight","chars":[{"c","u","x","y","w","h","fs","fn","rot","writingMode",
+//  "quad","charIndex","li"}],"lines":[{"text","x","y","w","h","writingMode"}],"words":[the same
+//  with "lineIndex"]}
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_extract_text_layout(int page_index) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_text_buffer = "{\"error\":\"Invalid page index\"}";
-    return g_text_buffer.c_str();
-  }
-
-  auto text_page = shown_text(page_index);
-
-  if (!text_page) {
+  const npdf_text_page* page = has_page(page_index) ? page_text(page_index) : nullptr;
+  if (!page) {
     g_text_buffer = "{\"error\":\"Failed to extract text layout\"}";
     return g_text_buffer.c_str();
   }
-
-  // Build JSON response
-  std::string json = "{";
-
-  // Page dimensions
-  json += "\"pageWidth\":" + std::to_string(text_page->page_width) + ",";
-  json += "\"pageHeight\":" + std::to_string(text_page->page_height) + ",";
-  json += "\"numColumns\":" + std::to_string(text_page->num_columns) + ",";
-
-  // Characters with positions
-  json += "\"chars\":[";
-  for (size_t i = 0; i < text_page->chars.size(); ++i) {
-    const auto& ch = text_page->chars[i];
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"c\":\"" + json_escape(unicode_to_utf8(ch.unicode)) + "\",";
-    json += "\"u\":" + std::to_string(ch.unicode) + ",";
-    json += "\"x\":" + std::to_string(ch.x) + ",";
-    json += "\"y\":" + std::to_string(ch.y) + ",";
-    json += "\"w\":" + std::to_string(ch.width) + ",";
-    json += "\"h\":" + std::to_string(ch.height) + ",";
-    json += "\"fs\":" + std::to_string(ch.font_size) + ",";
-    json += "\"fn\":\"" + json_escape(ch.font_name) + "\",";
-    json += "\"rot\":" + std::to_string(ch.rotation) + ",";
-    json += "\"writingMode\":\"" + std::string(nanopdf::text_writing_mode_name(ch.writing_mode)) + "\",";
-    json += "\"quad\":" + quad_to_json(ch.quad) + ",";
-    json += "\"charIndex\":" + std::to_string(ch.char_index) + ",";
-    json += "\"li\":" + std::to_string(ch.line_index) + ",";
-    json += "\"wi\":" + std::to_string(ch.word_index);
-    json += "}";
+  std::map<uint32_t, std::string> fonts;
+  std::string chars, lines, words;
+  const auto mode = [&](size_t i) {
+    return std::string(page->chars[i].vertical ? "vertical" : "horizontal");
+  };
+  const auto place = [](const TextQuad& q) {
+    return "\"x\":" + std::to_string(q.x) + ",\"y\":" + std::to_string(q.y) +
+           ",\"w\":" + std::to_string(q.width) + ",\"h\":" + std::to_string(q.height);
+  };
+  // The angle that a text runs in, counterclockwise from the right.
+  const auto turn = [](const TextQuad& q) {
+    const double angle = std::atan2(q.y2 - q.y1, q.x2 - q.x1) * 180 / 3.14159265358979;
+    return std::to_string(std::round(angle * 10) / 10 + 0.0);
+  };
+  const auto piece = [&](std::string& list, size_t first, size_t last) {
+    double q[8];
+    int visible = 0;
+    if (!npdf_text_page_segment(page, first, last, q, &visible) || !visible) return;
+    const TextQuad quad = text_quad(*page, q);
+    list += (list.empty() ? "{\"text\":\"" : ",{\"text\":\"") +
+            json_escape(copy_text(*page, first, last)) + "\"," + place(quad) +
+            ",\"rotation\":" + turn(quad) +
+            ",\"lineIndex\":" + std::to_string(page->chars[first].line) +
+            ",\"writingMode\":\"" + mode(first) + "\"}";
+  };
+  size_t line = 0, word = 0;  // where they begin
+  for (size_t i = 0; i <= page->count; ++i) {
+    const uint32_t c = i < page->count ? page->chars[i].unicode : '\n';
+    if (c == '\n' || c == ' ') {
+      if (word < i) piece(words, word, i - 1);
+      word = i + 1;
+    }
+    if (c == '\n') {
+      if (line < i) piece(lines, line, i - 1);
+      line = i + 1;
+      continue;
+    }
+    const npdf_text_char& ch = page->chars[i];
+    const TextQuad quad = text_quad(*page, ch.quad);
+    if (!fonts.count(ch.font_id)) fonts[ch.font_id] = json_escape(font_name(ch.font_id));
+    chars += (chars.empty() ? "{\"c\":\"" : ",{\"c\":\"") + json_escape(unicode_to_utf8(c)) +
+             "\",\"u\":" + std::to_string(c) + "," + place(quad) +
+             ",\"fs\":" + std::to_string(ch.size) + ",\"fn\":\"" + fonts[ch.font_id] +
+             "\",\"rot\":" + turn(quad) +
+             ",\"writingMode\":\"" + mode(i) + "\",\"quad\":" + quad_to_json(quad) +
+             ",\"charIndex\":" + std::to_string(i) + ",\"li\":" + std::to_string(ch.line) + "}";
   }
-  json += "],";
-
-  // Lines with bounding boxes
-  json += "\"lines\":[";
-  for (size_t i = 0; i < text_page->lines.size(); ++i) {
-    const auto& line = text_page->lines[i];
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"text\":\"" + json_escape(line.get_text()) + "\",";
-    json += "\"x\":" + std::to_string(line.x) + ",";
-    json += "\"y\":" + std::to_string(line.y) + ",";
-    json += "\"w\":" + std::to_string(line.width) + ",";
-    json += "\"h\":" + std::to_string(line.height) + ",";
-    json += "\"baseline\":" + std::to_string(line.baseline) + ",";
-    json += "\"rotation\":" + std::to_string(line.rotation) + ",";
-    json += "\"writingMode\":\"" + std::string(nanopdf::text_writing_mode_name(line.writing_mode)) + "\",";
-    json += "\"readingOrder\":" + std::to_string(line.reading_order) + ",";
-    json += "\"isRtl\":" + std::string(line.is_rtl ? "true" : "false");
-    json += "}";
-  }
-  json += "],";
-
-  // Words with bounding boxes
-  json += "\"words\":[";
-  for (size_t i = 0; i < text_page->words.size(); ++i) {
-    const auto& word = text_page->words[i];
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"text\":\"" + json_escape(word.get_text()) + "\",";
-    json += "\"x\":" + std::to_string(word.x) + ",";
-    json += "\"y\":" + std::to_string(word.y) + ",";
-    json += "\"w\":" + std::to_string(word.width) + ",";
-    json += "\"h\":" + std::to_string(word.height) + ",";
-    json += "\"writingMode\":\"" + std::string(nanopdf::text_writing_mode_name(word.writing_mode)) + "\",";
-    json += "\"lineIndex\":" + std::to_string(word.line_index);
-    json += "}";
-  }
-  json += "]";
-
-  json += "}";
-
-  g_text_buffer = json;
+  g_text_buffer = "{\"pageWidth\":" + std::to_string(page->width) +
+                  ",\"pageHeight\":" + std::to_string(page->height) + ",\"chars\":[" + chars +
+                  "],\"lines\":[" + lines + "],\"words\":[" + words + "]}";
   return g_text_buffer.c_str();
 }
 
-// Get text in a rectangular region
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_get_text_in_rect(int page_index, double x1, double y1, double x2, double y2) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_text_buffer = "";
-    return g_text_buffer.c_str();
-  }
-
-  const npdf_text_page* page = page_text(page_index);
-  g_text_buffer = page ? select_rect(*page, x1, y1, x2, y2).text : "";
-  return g_text_buffer.c_str();
-}
-
-// Find text occurrences, returns JSON array of character indices
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_find_text(int page_index, const char* search_term) {
-  if (!g_pdf || page_index < 0 || !search_term ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_text_buffer = "[]";
-    return g_text_buffer.c_str();
-  }
-
-  auto results = search_shown(page_index, search_term, false);
-
-  std::string json = "[";
-  for (size_t i = 0; i < results.size(); ++i) {
-    if (i > 0) json += ",";
-    json += std::to_string(results[i].char_index);
-  }
-  json += "]";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Search text on selected pages. fuzzy=0 returns exact matches only.
+// Search text on selected pages, a list like "0,1,2", or on "all".
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_search_text(const char* search_term, const char* page_indices,
-                                int case_sensitive, int fuzzy, int max_results) {
+                                int case_sensitive, int max_results) {
   if (!g_pdf) {
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
@@ -1711,21 +1018,15 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
   }
 
   std::vector<int> pages;
-  std::string indices_str(page_indices ? page_indices : "all");
-  if (indices_str == "all") {
-    for (size_t i = 0; i < g_pdf->catalog.pages.size(); ++i) {
-      pages.push_back(static_cast<int>(i));
-    }
+  if (!page_indices || strcmp(page_indices, "all") == 0) {
+    for (int i = 0; i < page_count(); ++i) pages.push_back(i);
   } else {
-    size_t pos = 0;
-    while ((pos = indices_str.find(',')) != std::string::npos) {
-      int idx = nanopdf::stoi_or(indices_str.substr(0, pos).c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) pages.push_back(idx);
-      indices_str.erase(0, pos + 1);
-    }
-    if (!indices_str.empty()) {
-      int idx = nanopdf::stoi_or(indices_str.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) pages.push_back(idx);
+    for (const char* at = page_indices; *at;) {
+      char* end = nullptr;
+      const long index = std::strtol(at, &end, 10);
+      if (end == at) break;
+      if (index >= 0 && index < page_count()) pages.push_back(static_cast<int>(index));
+      at = *end ? end + 1 : end;
     }
   }
 
@@ -1740,7 +1041,6 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
     auto matches = search_shown(page_idx, search, case_sensitive != 0,
                                 max_results < 0 ? SIZE_MAX : static_cast<size_t>(max_results));
     for (auto& match : matches) {
-      if (!fuzzy && match.fuzzy) continue;
       if (!first) json += ",";
       first = false;
       match.page_number = static_cast<uint32_t>(page_idx);
@@ -1758,8 +1058,7 @@ const char* nanopdf_search_text(const char* search_term, const char* page_indice
 
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_select_text_range(int page_index, int start, int length) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size()) ||
+  if (!has_page(page_index) ||
       start < 0 || length < 0) {
     g_text_buffer = "{\"error\":\"Invalid range selection\"}";
     return g_text_buffer.c_str();
@@ -1781,8 +1080,7 @@ EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_select_text_points(int page_index, double start_x,
                                        double start_y, double end_x,
                                        double end_y) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+  if (!has_page(page_index)) {
     g_text_buffer = "{\"error\":\"Invalid point selection\"}";
     return g_text_buffer.c_str();
   }
@@ -1821,8 +1119,7 @@ const char* nanopdf_select_text_points(int page_index, double start_x,
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_select_text_rect(int page_index, double x1, double y1,
                                     double x2, double y2) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
+  if (!has_page(page_index)) {
     g_text_buffer = "{\"error\":\"Invalid rectangle selection\"}";
     return g_text_buffer.c_str();
   }
@@ -1848,926 +1145,67 @@ const char* nanopdf_get_last_error() {
 // Document Management (for editing/concatenation)
 // ============================================================
 
-// Load a PDF document for editing, returns document ID
+// Open a document beside the viewed one. Returns its number, or -1.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_doc_load(const uint8_t* data, size_t size) {
-  if (!data || size == 0) {
-    g_last_error = "Invalid input data";
-    return -1;
-  }
-
-  DocumentInfo doc;
-  doc.data.assign(data, data + size);
-  doc.pdf = new nanopdf::Pdf();
-
-  if (!nanopdf::parse_from_memory(doc.data.data(), doc.data.size(), doc.pdf)) {
+  DocumentInfo info;
+  if (data) info.data.assign(data, data + size);
+  info.doc = size && data ? open_document(info.data.data(), size) : nullptr;
+  if (!info.doc || npdf_document_page_count(info.doc) == 0) {
+    if (info.doc) npdf_document_close(info.doc);
     g_last_error = "Failed to parse PDF";
-    delete doc.pdf;
     return -1;
   }
-
-  if (!doc.pdf->load_document_structure()) {
-    g_last_error = "Failed to parse document catalog";
-    delete doc.pdf;
-    return -1;
-  }
-  doc.c11 = open_c11(doc.data.data(), doc.data.size());
-  adopt_rotation(doc.pdf, doc.c11);
-
-  // Store page info
-  for (size_t i = 0; i < doc.pdf->catalog.pages.size(); i++) {
-    const auto& page = doc.pdf->catalog.pages[i];
-    PageInfo pinfo;
-    pinfo.source_doc_id = g_next_doc_id;
-    pinfo.source_page_index = static_cast<int>(i);
-
-    const ShownPage shown = shown_page(page, doc.c11, static_cast<int>(i));
-    pinfo.width = shown.width;
-    pinfo.height = shown.height;
-
-    pinfo.rotation = 0;  // beyond the page's own
-    pinfo.crop_x = 0;
-    pinfo.crop_y = 0;
-    pinfo.crop_w = pinfo.width;
-    pinfo.crop_h = pinfo.height;
-
-    doc.pages.push_back(pinfo);
-  }
-
-  int doc_id = g_next_doc_id++;
-  g_documents[doc_id] = std::move(doc);
-
-  return doc_id;
+  g_documents[g_next_doc_id] = std::move(info);  // the bytes stay where they are
+  return g_next_doc_id++;
 }
 
-// Get page count in a loaded document
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_doc_get_page_count(int doc_id) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) return 0;
-  return static_cast<int>(it->second.pages.size());
+  const auto it = g_documents.find(doc_id);
+  return it == g_documents.end() ? 0 : static_cast<int>(npdf_document_page_count(it->second.doc));
 }
 
-// Get page width from a loaded document
-EMSCRIPTEN_KEEPALIVE
-float nanopdf_doc_get_page_width(int doc_id, int page_index) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) return 0.0f;
-  if (page_index < 0 || page_index >= static_cast<int>(it->second.pages.size())) return 0.0f;
-  return static_cast<float>(it->second.pages[page_index].width);
-}
-
-// Get page height from a loaded document
-EMSCRIPTEN_KEEPALIVE
-float nanopdf_doc_get_page_height(int doc_id, int page_index) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) return 0.0f;
-  if (page_index < 0 || page_index >= static_cast<int>(it->second.pages.size())) return 0.0f;
-  return static_cast<float>(it->second.pages[page_index].height);
-}
-
-// Close a loaded document
 EMSCRIPTEN_KEEPALIVE
 void nanopdf_doc_close(int doc_id) {
-  auto it = g_documents.find(doc_id);
-  if (it != g_documents.end()) {
-    if (it->second.c11) npdf_document_close(it->second.c11);
-    if (it->second.pdf) {
-      delete it->second.pdf;
-    }
-    g_documents.erase(it);
-  }
+  const auto it = g_documents.find(doc_id);
+  if (it == g_documents.end()) return;
+  npdf_document_close(it->second.doc);
+  g_documents.erase(it);
 }
 
-// Render a page from loaded document. With nanopdf-c if that can open it, as only it draws
-// filled fields, and with the layers that the viewed document shows.
+// Draw a page of such a document, with the layers that the viewed document shows.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_doc_render_page(int doc_id, int page_index, int width, int height, float dpi) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) {
-    g_last_error = "Document not found";
+  const auto it = g_documents.find(doc_id);
+  if (it == g_documents.end() || page_index < 0 || width <= 0 || height <= 0 ||
+      static_cast<uint32_t>(page_index) >= npdf_document_page_count(it->second.doc)) {
+    g_last_error = "Invalid page or dimensions";
     return 0;
   }
-
-  if (!it->second.pdf || page_index < 0 ||
-      page_index >= static_cast<int>(it->second.pdf->catalog.pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  if (width <= 0 || height <= 0) {
-    g_last_error = "Invalid dimensions";
-    return 0;
-  }
-
-  if (npdf_document* doc = it->second.c11) {
-    set_fallback_fonts(doc);
-    const uint32_t layers = g_c11_pdf ? npdf_document_layer_count(g_c11_pdf) : 0;
-    if (layers == npdf_document_layer_count(doc)) {
-      for (int visible = 0; visible < 2; ++visible)  // showing one can hide others
-        for (uint32_t i = 0; i < layers; ++i) {
-          npdf_layer_info layer = {};
-          if (npdf_document_layer_info(g_c11_pdf, i, &layer) && !layer.heading &&
-              layer.visible == visible)
-            npdf_document_set_layer_visible(doc, i, visible);
-        }
-    }
-    const bool ok = render_page_with_c11(doc, page_index, width, dpi);
-    if (g_c11_pdf)  // for nanopdf_take_missing_fonts
-      npdf_fallback_font_note_missing(g_c11_pdf, npdf_fallback_font_take_missing(doc));
-    return ok ? 1 : 0;
-  }
-  const auto& page = it->second.pdf->catalog.pages[page_index];
-  return render_page_with_selected_backend(*it->second.pdf, page, page_index, width, height, dpi) ? 1 : 0;
-}
-
-// ============================================================
-// Working Document Operations
-// ============================================================
-
-// Clear working document
-EMSCRIPTEN_KEEPALIVE
-void nanopdf_work_clear() {
-  g_working_pages.clear();
-  g_page_annotations.clear();
-}
-
-// Get working page count
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_get_page_count() {
-  return static_cast<int>(g_working_pages.size());
-}
-
-// Add page from loaded document to working document
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_add_page(int doc_id, int page_index) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) {
-    g_last_error = "Document not found";
-    return -1;
-  }
-
-  if (page_index < 0 || page_index >= static_cast<int>(it->second.pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  PageInfo pinfo = it->second.pages[page_index];
-  g_working_pages.push_back(pinfo);
-
-  return static_cast<int>(g_working_pages.size() - 1);
-}
-
-// Add all pages from a document
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_add_all_pages(int doc_id) {
-  auto it = g_documents.find(doc_id);
-  if (it == g_documents.end()) {
-    g_last_error = "Document not found";
-    return -1;
-  }
-
-  int first_index = static_cast<int>(g_working_pages.size());
-  for (const auto& page : it->second.pages) {
-    g_working_pages.push_back(page);
-  }
-
-  return first_index;
-}
-
-// Remove page from working document
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_remove_page(int page_index) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  g_working_pages.erase(g_working_pages.begin() + page_index);
-  g_page_annotations.erase(page_index);
-
-  // Shift annotation indices
-  std::map<int, std::vector<Annotation>> new_annotations;
-  for (auto& kv : g_page_annotations) {
-    if (kv.first > page_index) {
-      new_annotations[kv.first - 1] = std::move(kv.second);
-    } else {
-      new_annotations[kv.first] = std::move(kv.second);
-    }
-  }
-  g_page_annotations = std::move(new_annotations);
-
-  return 1;
-}
-
-// Move page in working document
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_move_page(int from_index, int to_index) {
-  if (from_index < 0 || from_index >= static_cast<int>(g_working_pages.size()) ||
-      to_index < 0 || to_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  if (from_index == to_index) return 1;
-
-  PageInfo page = g_working_pages[from_index];
-  g_working_pages.erase(g_working_pages.begin() + from_index);
-  g_working_pages.insert(g_working_pages.begin() + to_index, page);
-
-  // Also move annotations
-  auto annot_it = g_page_annotations.find(from_index);
-  std::vector<Annotation> annots;
-  if (annot_it != g_page_annotations.end()) {
-    annots = std::move(annot_it->second);
-    g_page_annotations.erase(annot_it);
-  }
-
-  // Rebuild annotation map with shifted indices
-  std::map<int, std::vector<Annotation>> new_annotations;
-  for (auto& kv : g_page_annotations) {
-    int new_idx = kv.first;
-    if (from_index < to_index) {
-      if (kv.first > from_index && kv.first <= to_index) {
-        new_idx = kv.first - 1;
+  npdf_document* doc = it->second.doc;
+  set_fallback_fonts(doc);
+  const uint32_t layers = g_pdf ? npdf_document_layer_count(g_pdf) : 0;
+  if (layers == npdf_document_layer_count(doc)) {
+    for (int visible = 0; visible < 2; ++visible)  // showing one can hide others
+      for (uint32_t i = 0; i < layers; ++i) {
+        npdf_layer_info layer = {};
+        if (npdf_document_layer_info(g_pdf, i, &layer) && !layer.heading &&
+            layer.visible == visible)
+          npdf_document_set_layer_visible(doc, i, visible);
       }
-    } else {
-      if (kv.first >= to_index && kv.first < from_index) {
-        new_idx = kv.first + 1;
-      }
-    }
-    new_annotations[new_idx] = std::move(kv.second);
   }
-  new_annotations[to_index] = std::move(annots);
-  g_page_annotations = std::move(new_annotations);
-
-  return 1;
-}
-
-// Get working page width
-EMSCRIPTEN_KEEPALIVE
-float nanopdf_work_get_page_width(int page_index) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    return 0.0f;
-  }
-  const auto& pinfo = g_working_pages[page_index];
-  // Account for rotation
-  if (pinfo.rotation == 90 || pinfo.rotation == 270) {
-    return static_cast<float>(pinfo.crop_h);
-  }
-  return static_cast<float>(pinfo.crop_w);
-}
-
-// Get working page height
-EMSCRIPTEN_KEEPALIVE
-float nanopdf_work_get_page_height(int page_index) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    return 0.0f;
-  }
-  const auto& pinfo = g_working_pages[page_index];
-  // Account for rotation
-  if (pinfo.rotation == 90 || pinfo.rotation == 270) {
-    return static_cast<float>(pinfo.crop_w);
-  }
-  return static_cast<float>(pinfo.crop_h);
-}
-
-// Get page rotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_get_rotation(int page_index) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    return 0;
-  }
-  return g_working_pages[page_index].rotation;
-}
-
-// Rotate page (angle: 0, 90, 180, 270)
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_rotate_page(int page_index, int angle) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  // Normalize angle
-  angle = ((angle % 360) + 360) % 360;
-  if (angle != 0 && angle != 90 && angle != 180 && angle != 270) {
-    g_last_error = "Rotation must be 0, 90, 180, or 270";
-    return 0;
-  }
-
-  g_working_pages[page_index].rotation = angle;
-  return 1;
-}
-
-// Crop page
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_crop_page(int page_index, float x, float y, float w, float h) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  auto& pinfo = g_working_pages[page_index];
-
-  // Validate crop box
-  if (x < 0 || y < 0 || w <= 0 || h <= 0 ||
-      x + w > pinfo.width || y + h > pinfo.height) {
-    g_last_error = "Invalid crop box";
-    return 0;
-  }
-
-  pinfo.crop_x = x;
-  pinfo.crop_y = y;
-  pinfo.crop_w = w;
-  pinfo.crop_h = h;
-
-  return 1;
-}
-
-// Reset crop
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_work_reset_crop(int page_index) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return 0;
-  }
-
-  auto& pinfo = g_working_pages[page_index];
-  pinfo.crop_x = 0;
-  pinfo.crop_y = 0;
-  pinfo.crop_w = pinfo.width;
-  pinfo.crop_h = pinfo.height;
-
-  return 1;
+  const bool ok = render_page(doc, page_index, width, dpi);
+  if (g_pdf)  // for nanopdf_take_missing_fonts
+    npdf_fallback_font_note_missing(g_pdf, npdf_fallback_font_take_missing(doc));
+  return ok ? 1 : 0;
 }
 
 // ============================================================
-// Annotations
+// Changed copies of a PDF: with or without passwords, and smaller
 // ============================================================
-
-// Add text annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_text(int page_index, float x, float y,
-                           const char* text, const char* font_name, float font_size,
-                           float r, float g, float b, float a) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  Annotation annot;
-  annot.type = 0;  // Text
-  annot.x1 = x;
-  annot.y1 = y;
-  annot.x2 = 0;
-  annot.y2 = 0;
-  annot.r = r;
-  annot.g = g;
-  annot.b = b;
-  annot.a = a;
-  annot.text = text ? text : "";
-  annot.font_name = font_name ? font_name : "Helvetica";
-  annot.font_size = font_size > 0 ? font_size : 12;
-  annot.line_width = 0;
-  annot.filled = false;
-
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Add line annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_line(int page_index, float x1, float y1, float x2, float y2,
-                           float line_width, float r, float g, float b, float a) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  Annotation annot;
-  annot.type = 1;  // Line
-  annot.x1 = x1;
-  annot.y1 = y1;
-  annot.x2 = x2;
-  annot.y2 = y2;
-  annot.r = r;
-  annot.g = g;
-  annot.b = b;
-  annot.a = a;
-  annot.line_width = line_width > 0 ? line_width : 1;
-  annot.filled = false;
-
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Add rectangle annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_rect(int page_index, float x, float y, float w, float h,
-                           float line_width, float r, float g, float b, float a, int filled) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  Annotation annot;
-  annot.type = 2;  // Rectangle
-  annot.x1 = x;
-  annot.y1 = y;
-  annot.x2 = w;  // Width
-  annot.y2 = h;  // Height
-  annot.r = r;
-  annot.g = g;
-  annot.b = b;
-  annot.a = a;
-  annot.line_width = line_width > 0 ? line_width : 1;
-  annot.filled = (filled != 0);
-
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Add oval/ellipse annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_oval(int page_index, float cx, float cy, float rx, float ry,
-                           float line_width, float r, float g, float b, float a, int filled) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  Annotation annot;
-  annot.type = 3;  // Oval
-  annot.x1 = cx;
-  annot.y1 = cy;
-  annot.x2 = rx;  // Radius X
-  annot.y2 = ry;  // Radius Y
-  annot.r = r;
-  annot.g = g;
-  annot.b = b;
-  annot.a = a;
-  annot.line_width = line_width > 0 ? line_width : 1;
-  annot.filled = (filled != 0);
-
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Add highlight annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_highlight(int page_index, float x, float y, float w, float h,
-                                float r, float g, float b, float a) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-
-  Annotation annot;
-  annot.type = 4;  // Highlight
-  annot.x1 = x;
-  annot.y1 = y;
-  annot.x2 = w;
-  annot.y2 = h;
-  annot.r = r;
-  annot.g = g;
-  annot.b = b;
-  annot.a = a;
-  annot.line_width = 0;
-  annot.filled = true;
-
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Register an image (PNG/JPEG bytes) for use as a stamp. Returns an id (>=0),
-// or -1 if the image cannot be decoded.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_register_stamp_image(const uint8_t* data, size_t len) {
-  if (!data || len == 0) {
-    g_last_error = "Invalid image data";
-    return -1;
-  }
-  // Validate it decodes before storing.
-  nanopdf::ImageData img = nanopdf::ImageData::FromMemory(data, len);
-  if (!img.valid()) {
-    g_last_error = "Unsupported or corrupt image";
-    return -1;
-  }
-  int id = g_next_stamp_id++;
-  g_stamp_images[id].assign(data, data + len);
-  return id;
-}
-
-// Add an image-stamp annotation. (x,y) is the lower-left corner; (w,h) the size
-// in page points. image_id comes from nanopdf_register_stamp_image.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_add_image(int page_index, float x, float y, float w, float h,
-                            int image_id) {
-  if (page_index < 0 || page_index >= static_cast<int>(g_working_pages.size())) {
-    g_last_error = "Invalid page index";
-    return -1;
-  }
-  if (g_stamp_images.find(image_id) == g_stamp_images.end()) {
-    g_last_error = "Unknown image id";
-    return -1;
-  }
-  Annotation annot;
-  annot.type = 5;  // Image stamp
-  annot.x1 = x;
-  annot.y1 = y;
-  annot.x2 = w;
-  annot.y2 = h;
-  annot.r = annot.g = annot.b = annot.a = 1.0;
-  annot.line_width = 0;
-  annot.filled = false;
-  annot.image_id = image_id;
-  g_page_annotations[page_index].push_back(annot);
-  return static_cast<int>(g_page_annotations[page_index].size() - 1);
-}
-
-// Remove annotation
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_remove(int page_index, int annot_index) {
-  auto it = g_page_annotations.find(page_index);
-  if (it == g_page_annotations.end()) {
-    g_last_error = "No annotations on page";
-    return 0;
-  }
-
-  if (annot_index < 0 || annot_index >= static_cast<int>(it->second.size())) {
-    g_last_error = "Invalid annotation index";
-    return 0;
-  }
-
-  it->second.erase(it->second.begin() + annot_index);
-  return 1;
-}
-
-// Clear all annotations on a page
-EMSCRIPTEN_KEEPALIVE
-void nanopdf_annot_clear_page(int page_index) {
-  g_page_annotations.erase(page_index);
-}
-
-// Get annotation count on a page
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_annot_get_count(int page_index) {
-  auto it = g_page_annotations.find(page_index);
-  if (it == g_page_annotations.end()) return 0;
-  return static_cast<int>(it->second.size());
-}
-
-// ============================================================
-// PDF Export
-// ============================================================
-
-// Set export render quality (1-4, default 2)
-// 1 = 72 DPI (fast, smaller files)
-// 2 = 144 DPI (good quality, default)
-// 3 = 216 DPI (high quality)
-// 4 = 288 DPI (maximum quality, large files)
-EMSCRIPTEN_KEEPALIVE
-void nanopdf_export_set_quality(int scale) {
-  if (scale < 1) scale = 1;
-  if (scale > 4) scale = 4;
-  g_export_render_scale = scale;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_export_get_quality() {
-  return g_export_render_scale;
-}
-
-// Configure password protection for writer-backed PDF export.
-// algorithm: 1=RC4-40, 2=RC4-128, 3=AES-128, 4=AES-256.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_export_set_passwords(const char* user_password,
-                                 const char* owner_password,
-                                 int algorithm) {
-  std::string user = user_password ? user_password : "";
-  std::string owner = owner_password ? owner_password : "";
-  if (user.empty() && owner.empty()) {
-    g_export_encryption_enabled = false;
-    g_export_encryption_config = nanopdf::EncryptionConfig();
-    return 1;
-  }
-
-  if (owner.empty()) {
-    owner = user;
-  }
-  if (owner.empty()) {
-    g_last_error = "Owner password is required for encryption";
-    return 0;
-  }
-
-  nanopdf::EncryptionConfig config;
-  switch (algorithm) {
-    case 1:
-      config.algorithm = nanopdf::EncryptionAlgorithm::RC4_40;
-      break;
-    case 2:
-      config.algorithm = nanopdf::EncryptionAlgorithm::RC4_128;
-      break;
-    case 4:
-      config.algorithm = nanopdf::EncryptionAlgorithm::AES_256;
-      break;
-    case 3:
-    default:
-      config.algorithm = nanopdf::EncryptionAlgorithm::AES_128;
-      break;
-  }
-  config.user_password = user;
-  config.owner_password = owner;
-  config.permissions = nanopdf::UserPermissions::view_only();
-  config.permissions.allow_print = true;
-  config.permissions.allow_copy = false;
-  config.encrypt_metadata = true;
-
-  g_export_encryption_config = config;
-  g_export_encryption_enabled = true;
-  return 1;
-}
 
 static std::vector<uint8_t> g_output_buffer;
-
-// Helper: Render a source page and add it to the writer
-// Returns image name or empty string on failure
-static std::string render_source_page_to_image(
-    nanopdf::PdfWriter* writer,
-    const DocumentInfo& doc,
-    int source_page_index,
-    const PageInfo& pinfo,
-    int render_scale = 2) {  // 2x resolution for quality
-
-  if (!doc.pdf || source_page_index < 0 ||
-      source_page_index >= static_cast<int>(doc.pdf->catalog.pages.size())) {
-    return "";
-  }
-
-  if (pinfo.width <= 0 || pinfo.height <= 0) return "";
-  nanopdf::ImageData img;
-  img.channels = 3;
-  img.format = nanopdf::ImageFormat::Unknown;
-
-  // The C++ renderers do not draw the values of filled fields.
-  if (doc.c11 && (g_render_backend_c11 || npdf_document_form_field_count(doc.c11) > 0)) {
-    uint8_t* pixels = nullptr;
-    uint32_t width = 0, height = 0;
-    size_t size = 0;
-    int ok = 0;
-    do {
-      std::free(pixels);
-      pixels = nullptr;
-      npdf_render_context* context = npdf_render_context_create(doc.c11, 0);
-      if (!context) break;
-      ok = npdf_render_context_page(context, static_cast<uint32_t>(source_page_index),
-                                    render_scale, 8192, NPDF_PIXEL_FORMAT_RGB, &pixels, &width,
-                                    &height, &size);
-      npdf_render_context_destroy(context);
-    } while (ok && supply_builtin_fonts(doc.c11));
-    // For nanopdf_take_missing_fonts.
-    if (g_c11_pdf)
-      npdf_fallback_font_note_missing(g_c11_pdf, npdf_fallback_font_take_missing(doc.c11));
-    if (ok && pixels) img.raw_data.assign(pixels, pixels + size);
-    std::free(pixels);
-    img.width = static_cast<int>(width);
-    img.height = static_cast<int>(height);
-  }
-  if (img.raw_data.empty()) {
-    const auto& page = doc.pdf->catalog.pages[source_page_index];
-    if (!render_page_with_selected_backend(
-            *doc.pdf, page, source_page_index, static_cast<int>(pinfo.width * render_scale),
-            static_cast<int>(pinfo.height * render_scale), 72.0f * render_scale))
-      return "";
-    img.raw_data.reserve(g_render_buffer.size() / 4 * 3);
-    for (size_t i = 0; i + 3 < g_render_buffer.size(); i += 4) {
-      const float alpha = g_render_buffer[i + 3] / 255.0f;
-      for (size_t c = 0; c < 3; ++c)
-        img.raw_data.push_back(
-            static_cast<uint8_t>(g_render_buffer[i + c] * alpha + 255 * (1 - alpha)));
-    }
-    img.width = static_cast<int>(g_render_width);
-    img.height = static_cast<int>(g_render_height);
-    release_render_buffer_storage();
-  }
-  return writer->add_image(img, nanopdf::ImageCompression::DCT);
-}
-
-// Export working document to PDF
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_export_pdf() {
-  if (g_working_pages.empty()) {
-    g_last_error = "No pages to export";
-    return 0;
-  }
-
-  if (g_writer) {
-    delete g_writer;
-  }
-  g_writer = new nanopdf::PdfWriter();
-  g_writer->set_title("nanopdf Document");
-  g_writer->set_creator("nanopdf WASM");
-  if (g_export_encryption_enabled) {
-    g_writer->set_encryption(g_export_encryption_config);
-    if (!g_writer->is_encrypted()) {
-      g_last_error = "Failed to enable PDF encryption";
-      return 0;
-    }
-  }
-
-  std::string std_font = g_writer->add_standard_font(nanopdf::StandardFont::Helvetica);
-
-  // Pre-render all source pages to images
-  for (auto& kv : g_documents) set_fallback_fonts(kv.second.c11);
-  std::vector<std::string> page_images(g_working_pages.size());
-  for (size_t i = 0; i < g_working_pages.size(); i++) {
-    const auto& pinfo = g_working_pages[i];
-    if (pinfo.source_doc_id >= 0) {
-      auto doc_it = g_documents.find(pinfo.source_doc_id);
-      if (doc_it != g_documents.end()) {
-        page_images[i] = render_source_page_to_image(
-            g_writer, doc_it->second, pinfo.source_page_index, pinfo,
-            g_export_render_scale);
-        if (page_images[i].empty()) {
-          g_last_error = "Page " + std::to_string(i + 1) + " could not be drawn";
-          return 0;
-        }
-      }
-    }
-  }
-
-  for (size_t i = 0; i < g_working_pages.size(); i++) {
-    const auto& pinfo = g_working_pages[i];
-
-    // Calculate page size accounting for rotation
-    double page_w, page_h;
-    if (pinfo.rotation == 90 || pinfo.rotation == 270) {
-      page_w = pinfo.crop_h;
-      page_h = pinfo.crop_w;
-    } else {
-      page_w = pinfo.crop_w;
-      page_h = pinfo.crop_h;
-    }
-
-    nanopdf::PageSize size{page_w, page_h};
-
-    // Get annotations for this page
-    std::vector<Annotation>* annots = nullptr;
-    auto annot_it = g_page_annotations.find(static_cast<int>(i));
-    if (annot_it != g_page_annotations.end()) {
-      annots = &annot_it->second;
-    }
-
-    // Pre-register image-stamp resources on the writer (PageBuilder cannot add
-    // resources, only draw them), recording the resolved name per annotation.
-    if (annots) {
-      for (auto& annot : *annots) {
-        if (annot.type == 5 && annot.image_name.empty()) {
-          auto sit = g_stamp_images.find(annot.image_id);
-          if (sit != g_stamp_images.end()) {
-            nanopdf::ImageData img =
-                nanopdf::ImageData::FromMemory(sit->second.data(), sit->second.size());
-            if (img.valid()) {
-              annot.image_name = img.has_alpha() ? g_writer->add_image_with_alpha(img)
-                                                 : g_writer->add_image(img);
-            }
-          }
-        }
-      }
-    }
-
-    // Capture image name for this page
-    std::string img_name = page_images[i];
-    int rotation = pinfo.rotation;
-
-    g_writer->add_page(size, [&pinfo, &std_font, annots, page_w, page_h, img_name, rotation](nanopdf::PageBuilder& builder) {
-      // Draw background (white)
-      builder.save_state();
-      builder.set_fill_color(1.0, 1.0, 1.0);
-      builder.rectangle(0, 0, page_w, page_h);
-      builder.fill();
-      builder.restore_state();
-
-      // Draw source page content as image
-      if (!img_name.empty()) {
-        builder.save_state();
-
-        // Handle rotation, which is clockwise
-        if (rotation == 90) {
-          builder.concat_matrix(0, -1, 1, 0, 0, page_h);
-          builder.draw_image(img_name, 0, 0, page_h, page_w);
-        } else if (rotation == 180) {
-          builder.concat_matrix(-1, 0, 0, -1, page_w, page_h);
-          builder.draw_image(img_name, 0, 0, page_w, page_h);
-        } else if (rotation == 270) {
-          builder.concat_matrix(0, 1, -1, 0, page_w, 0);
-          builder.draw_image(img_name, 0, 0, page_h, page_w);
-        } else {
-          // No rotation
-          builder.draw_image(img_name, 0, 0, page_w, page_h);
-        }
-
-        builder.restore_state();
-      }
-
-      // Draw annotations
-      if (annots) {
-        for (const auto& annot : *annots) {
-          builder.save_state();
-
-          if (annot.a < 1.0) {
-            builder.set_fill_alpha(annot.a);
-            builder.set_stroke_alpha(annot.a);
-          }
-
-          switch (annot.type) {
-            case 0:  // Text
-              builder.begin_text();
-              builder.set_font(std_font, annot.font_size);
-              builder.set_fill_color(annot.r, annot.g, annot.b);
-              builder.show_text_at(annot.x1, annot.y1, annot.text);
-              builder.end_text();
-              break;
-
-            case 1:  // Line
-              builder.set_line_width(annot.line_width);
-              builder.set_stroke_color(annot.r, annot.g, annot.b);
-              builder.move_to(annot.x1, annot.y1);
-              builder.line_to(annot.x2, annot.y2);
-              builder.stroke();
-              break;
-
-            case 2:  // Rectangle
-              builder.set_line_width(annot.line_width);
-              if (annot.filled) {
-                builder.set_fill_color(annot.r, annot.g, annot.b);
-                builder.rectangle(annot.x1, annot.y1, annot.x2, annot.y2);
-                builder.fill();
-              } else {
-                builder.set_stroke_color(annot.r, annot.g, annot.b);
-                builder.rectangle(annot.x1, annot.y1, annot.x2, annot.y2);
-                builder.stroke();
-              }
-              break;
-
-            case 3:  // Oval
-              builder.set_line_width(annot.line_width);
-              if (annot.filled) {
-                builder.set_fill_color(annot.r, annot.g, annot.b);
-              } else {
-                builder.set_stroke_color(annot.r, annot.g, annot.b);
-              }
-              // Approximate ellipse with bezier curves
-              {
-                double cx = annot.x1, cy = annot.y1;
-                double rx = annot.x2, ry = annot.y2;
-                double k = 0.5522847498;  // Magic number for circle approximation
-                builder.move_to(cx + rx, cy);
-                builder.curve_to(cx + rx, cy + ry*k, cx + rx*k, cy + ry, cx, cy + ry);
-                builder.curve_to(cx - rx*k, cy + ry, cx - rx, cy + ry*k, cx - rx, cy);
-                builder.curve_to(cx - rx, cy - ry*k, cx - rx*k, cy - ry, cx, cy - ry);
-                builder.curve_to(cx + rx*k, cy - ry, cx + rx, cy - ry*k, cx + rx, cy);
-                builder.close_path();
-              }
-              if (annot.filled) {
-                builder.fill();
-              } else {
-                builder.stroke();
-              }
-              break;
-
-            case 4:  // Highlight
-              builder.set_fill_color(annot.r, annot.g, annot.b);
-              builder.rectangle(annot.x1, annot.y1, annot.x2, annot.y2);
-              builder.fill();
-              break;
-
-            case 5:  // Image stamp (x1,y1 = lower-left; x2,y2 = w,h)
-              if (!annot.image_name.empty()) {
-                builder.draw_image(annot.image_name, annot.x1, annot.y1,
-                                   annot.x2, annot.y2);
-              }
-              break;
-          }
-
-          builder.restore_state();
-        }
-      }
-    });
-  }
-
-  // Write to memory
-  g_output_buffer.clear();
-  auto result = g_writer->write_to_memory(g_output_buffer);
-
-  if (!result.success) {
-    g_last_error = result.error;
-    return 0;
-  }
-
-  return 1;
-}
 
 // Get export buffer pointer
 EMSCRIPTEN_KEEPALIVE
@@ -2847,7 +1285,7 @@ int nanopdf_lock_like(const uint8_t* data, size_t size, const uint8_t* like, siz
   const bool encrypted = opened.doc && npdf_document_has_encryption(opened.doc);
   if (opened.doc) npdf_document_close(opened.doc);
   if (encrypted) return 2;
-  npdf_document* model = open_c11(like, like_size, password);
+  npdf_document* model = open_document(like, like_size, password);
   if (!model || !npdf_document_has_encryption(model)) {
     if (model) npdf_document_close(model);
     g_last_error = "Cannot read how the original is encrypted";
@@ -2869,100 +1307,73 @@ int nanopdf_lock_like(const uint8_t* data, size_t size, const uint8_t* like, siz
   return ok ? 1 : 0;
 }
 
-static int diet_pdf(const nanopdf::Pdf& pdf, int mode, int max_image_dpi, int jpeg_quality) {
-  nanopdf::PdfDietOptions options;
-  options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
-                           : nanopdf::PdfDietMode::Structural;
-  options.max_image_dpi = max_image_dpi > 0 ? static_cast<uint32_t>(max_image_dpi) : 150;
-  options.jpeg_quality = jpeg_quality > 0 ? jpeg_quality : 75;
+// Encrypt a PDF with new passwords (UTF-8), in place of any it has: AES-256. What opens it
+// with the user's password may print it, but not copy or change it. Without an owner's
+// password, the user's is that too. The result is in the export buffer.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_lock_new(const uint8_t* data, size_t size, const char* user, const char* owner) {
   g_output_buffer.clear();
-  nanopdf::WriteResult result =
-      nanopdf::diet_pdf(pdf, options, g_output_buffer, nullptr);
-  if (!result.success) {
-    g_last_error = result.error;
-    g_output_buffer.clear();
+  if (!data || !size || !user || (!user[0] && (!owner || !owner[0]))) {
+    g_last_error = "A password is required";
     return 0;
   }
-  return 1;
+  npdf_new_passwords passwords = {};
+  passwords.user_password = user;
+  passwords.owner_password = owner && owner[0] ? owner : user;
+  // Printing (bits 3 and 12); all reserved bits are 1.
+  passwords.permissions = 0xFFFFF0C0u | 1u << 2 | 1u << 11;
+  if (getentropy(passwords.random, sizeof(passwords.random)) != 0) {
+    g_last_error = "No random numbers for the encryption";
+    return 0;
+  }
+  npdf_shrink_options options = {};
+  options.keep_streams = 1;
+  options.keep_fonts = 1;
+  options.allow_signed = 1;  // the caller knows
+  options.new_passwords = &passwords;
+  npdf_shrink_report report = {};
+  uint8_t* locked = nullptr;
+  size_t locked_size = 0;
+  const int ok = npdf_shrink(data, size, &options, &locked, &locked_size, &report) && locked;
+  if (ok) g_output_buffer.assign(locked, locked + locked_size);
+  else g_last_error = report.error ? report.error : "out of memory";
+  free(locked);
+  return ok ? 1 : 0;
 }
 
-// Diet the currently loaded document while preserving reachable structure.
-// Visual flattening remains available through nanopdf_export_pdf(), which is
-// the existing renderer-backed export path used by the viewer.
+// Make a PDF smaller, with images of at most `max_image_dpi`. With `target_bytes`, try smaller
+// and smaller images until that is met. The result, in the export buffer, is never larger
+// than the PDF was.
 EMSCRIPTEN_KEEPALIVE
-int nanopdf_diet_pdf(int mode, int max_image_dpi, int jpeg_quality) {
-  if (!g_pdf) {
-    g_last_error = "No PDF loaded";
-    return 0;
-  }
-  return diet_pdf(*g_pdf, mode, max_image_dpi, jpeg_quality);
-}
-
-// Try progressively smaller image settings until the requested byte limit is
-// met. Keep only one candidate and the best result at a time. The original is
-// a fallback, so an impossible target never makes the document larger.
-static int diet_to_target(const nanopdf::Pdf& pdf, const uint8_t* original,
-                          size_t original_size, int mode, int max_image_dpi,
-                          int jpeg_quality, size_t target_bytes) {
-  if (!original || !original_size || !target_bytes) {
-    g_last_error = "Invalid PDF or target size";
-    return 0;
-  }
-  const int base_dpi = std::max(50, std::min(600, max_image_dpi));
-  const int base_quality = std::max(25, std::min(100, jpeg_quality));
-  g_output_buffer.assign(original, original + original_size);
-  if (original_size <= target_bytes) return 1;
-  for (int attempt = 0; attempt < 6; ++attempt) {
-    nanopdf::PdfDietOptions options;
-    options.mode = mode == 1 ? nanopdf::PdfDietMode::VisualFlatten
-                             : nanopdf::PdfDietMode::Structural;
-    options.max_image_dpi = static_cast<uint32_t>(
-        std::max(50, base_dpi * (100 - attempt * 15) / 100));
-    options.jpeg_quality = std::max(25, base_quality - attempt * 12);
-    std::vector<uint8_t> candidate;
-    nanopdf::WriteResult result = nanopdf::diet_pdf(pdf, options, candidate);
-    if (!result.success) {
-      g_last_error = result.error;
-      g_output_buffer.clear();
-      return 0;
-    }
-    if (!candidate.empty() && candidate.size() < g_output_buffer.size()) {
-      g_output_buffer.swap(candidate);
-    }
-    if (g_output_buffer.size() <= target_bytes) break;
-  }
-  return 1;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_diet_pdf_target(int mode, int max_image_dpi, int jpeg_quality,
-                            size_t target_bytes) {
-  if (!g_pdf || !g_pdf_data) {
-    g_last_error = "No PDF loaded";
-    return 0;
-  }
-  return diet_to_target(*g_pdf, g_pdf_data, g_pdf_size, mode,
-                        max_image_dpi, jpeg_quality, target_bytes);
-}
-
-// The same for a PDF that is not loaded; `target_bytes` may be 0 for no target.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_diet_bytes_target(const uint8_t* data, size_t size, int mode,
-                              int max_image_dpi, int jpeg_quality,
-                              size_t target_bytes) {
+int nanopdf_diet_bytes_target(const uint8_t* data, size_t size, int max_image_dpi,
+                              int jpeg_quality, size_t target_bytes) {
+  g_output_buffer.clear();
   if (!data || !size) {
     g_last_error = "No PDF input";
     return 0;
   }
-  nanopdf::Pdf pdf;
-  if (!nanopdf::parse_from_memory(data, size, &pdf)) {
-    g_last_error = "Could not parse PDF input";
-    return 0;
+  const int dpi = std::clamp(max_image_dpi, 50, 600);
+  const int quality = std::clamp(jpeg_quality, 25, 100);
+  std::vector<uint8_t> best(data, data + size);
+  for (int attempt = 0; attempt < (target_bytes ? 6 : 1); ++attempt) {
+    if (target_bytes && best.size() <= target_bytes) break;
+    npdf_shrink_options options = {};
+    options.image_dpi = std::max(50, dpi * (100 - attempt * 15) / 100);
+    options.jpeg_quality = std::max(25, quality - attempt * 12);
+    options.allow_signed = 1;
+    npdf_shrink_report report = {};
+    uint8_t* out = nullptr;
+    size_t out_size = 0;
+    if (!npdf_shrink(data, size, &options, &out, &out_size, &report) || !out) {
+      g_last_error = report.error ? report.error : "out of memory";
+      free(out);
+      return 0;
+    }
+    if (out_size < best.size()) best.assign(out, out + out_size);
+    free(out);
   }
-  adopt_rotation(&pdf, data, size);
-  if (!target_bytes) return diet_pdf(pdf, mode, max_image_dpi, jpeg_quality);
-  return diet_to_target(pdf, data, size, mode, max_image_dpi,
-                        jpeg_quality, target_bytes);
+  g_output_buffer = std::move(best);
+  return 1;
 }
 
 // Get export buffer size
@@ -2974,276 +1385,6 @@ size_t nanopdf_export_get_size() {
 EMSCRIPTEN_KEEPALIVE
 void nanopdf_export_clear_buffer() {
   std::vector<uint8_t>().swap(g_output_buffer);
-}
-
-// ============================================================
-// Batch Processing API
-// ============================================================
-
-// Batch extract text from multiple pages
-// page_indices: comma-separated list like "0,1,2" or "all" for all pages
-// Returns JSON: {"pages":[{"page":0,"text":"..."},{"page":1,"text":"..."}]}
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_batch_extract_text(const char* page_indices) {
-  if (!g_pdf) {
-    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
-    return g_text_buffer.c_str();
-  }
-
-  std::vector<int> pages;
-  std::string indices_str(page_indices ? page_indices : "all");
-
-  if (indices_str == "all") {
-    for (size_t i = 0; i < g_pdf->catalog.pages.size(); i++) {
-      pages.push_back(static_cast<int>(i));
-    }
-  } else {
-    // Parse comma-separated page indices
-    size_t pos = 0;
-    std::string token;
-    while ((pos = indices_str.find(',')) != std::string::npos) {
-      token = indices_str.substr(0, pos);
-      int idx = nanopdf::stoi_or(token.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-      indices_str.erase(0, pos + 1);
-    }
-    if (!indices_str.empty()) {
-      int idx = nanopdf::stoi_or(indices_str.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-    }
-  }
-
-  std::string json = "{\"pages\":[";
-  bool first = true;
-  for (int page_idx : pages) {
-    if (!first) json += ",";
-    first = false;
-
-    const auto& page = g_pdf->catalog.pages[page_idx];
-    std::string text = nanopdf::extract_text_from_page(*g_pdf, page);
-
-    json += "{\"page\":" + std::to_string(page_idx);
-    json += ",\"text\":\"" + json_escape(text) + "\"}";
-  }
-  json += "]}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Batch get page info for multiple pages
-// Returns JSON with page dimensions, rotation, etc.
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_batch_get_page_info(const char* page_indices) {
-  if (!g_pdf) {
-    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
-    return g_text_buffer.c_str();
-  }
-
-  std::vector<int> pages;
-  std::string indices_str(page_indices ? page_indices : "all");
-
-  if (indices_str == "all") {
-    for (size_t i = 0; i < g_pdf->catalog.pages.size(); i++) {
-      pages.push_back(static_cast<int>(i));
-    }
-  } else {
-    size_t pos = 0;
-    std::string token;
-    while ((pos = indices_str.find(',')) != std::string::npos) {
-      token = indices_str.substr(0, pos);
-      int idx = nanopdf::stoi_or(token.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-      indices_str.erase(0, pos + 1);
-    }
-    if (!indices_str.empty()) {
-      int idx = nanopdf::stoi_or(indices_str.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-    }
-  }
-
-  std::string json = "{\"pages\":[";
-  bool first = true;
-  for (int page_idx : pages) {
-    if (!first) json += ",";
-    first = false;
-
-    const auto& page = g_pdf->catalog.pages[page_idx];
-    double width = (page.media_box.size() >= 4) ? (page.media_box[2] - page.media_box[0]) : 612.0;
-    double height = (page.media_box.size() >= 4) ? (page.media_box[3] - page.media_box[1]) : 792.0;
-
-    json += "{\"page\":" + std::to_string(page_idx);
-    json += ",\"width\":" + std::to_string(width);
-    json += ",\"height\":" + std::to_string(height);
-    json += ",\"rotation\":" + std::to_string(page.rotate);
-
-    // Crop box if different from media box
-    if (page.crop_box.size() >= 4 &&
-        (page.crop_box[0] != 0 || page.crop_box[1] != 0 ||
-         page.crop_box[2] != width || page.crop_box[3] != height)) {
-      json += ",\"cropBox\":{";
-      json += "\"llx\":" + std::to_string(page.crop_box[0]) + ",";
-      json += "\"lly\":" + std::to_string(page.crop_box[1]) + ",";
-      json += "\"urx\":" + std::to_string(page.crop_box[2]) + ",";
-      json += "\"ury\":" + std::to_string(page.crop_box[3]) + "}";
-    }
-
-    json += ",\"fontCount\":" + std::to_string(page.fonts.size());
-    json += ",\"annotationCount\":" + std::to_string(page.annotations.size());
-    json += "}";
-  }
-  json += "]}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Batch search text across multiple pages
-// Returns JSON: {"results":[{"page":0,"matches":[{"start":10,"end":15,"context":"..."}]}]}
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_batch_find_text(const char* search_term, const char* page_indices) {
-  if (!g_pdf) {
-    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
-    return g_text_buffer.c_str();
-  }
-
-  if (!search_term || strlen(search_term) == 0) {
-    g_text_buffer = "{\"error\":\"Empty search term\"}";
-    return g_text_buffer.c_str();
-  }
-
-  std::vector<int> pages;
-  std::string indices_str(page_indices ? page_indices : "all");
-
-  if (indices_str == "all") {
-    for (size_t i = 0; i < g_pdf->catalog.pages.size(); i++) {
-      pages.push_back(static_cast<int>(i));
-    }
-  } else {
-    size_t pos = 0;
-    std::string token;
-    while ((pos = indices_str.find(',')) != std::string::npos) {
-      token = indices_str.substr(0, pos);
-      int idx = nanopdf::stoi_or(token.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-      indices_str.erase(0, pos + 1);
-    }
-    if (!indices_str.empty()) {
-      int idx = nanopdf::stoi_or(indices_str.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-    }
-  }
-
-  std::string search(search_term);
-  std::string json = "{\"searchTerm\":\"" + json_escape(search) + "\",\"results\":[";
-  bool first_page = true;
-  int total_matches = 0;
-
-  for (int page_idx : pages) {
-    std::vector<nanopdf::TextSearchResult> matches =
-        search_shown(page_idx, search, false);
-
-    if (!matches.empty()) {
-      if (!first_page) json += ",";
-      first_page = false;
-
-      json += "{\"page\":" + std::to_string(page_idx);
-      json += ",\"matchCount\":" + std::to_string(matches.size());
-      json += ",\"matches\":[";
-
-      bool first_match = true;
-      for (const auto& match : matches) {
-        if (!first_match) json += ",";
-        first_match = false;
-        auto match_copy = match;
-        match_copy.page_number = static_cast<uint32_t>(page_idx);
-        json += search_result_to_json(match_copy);
-      }
-      json += "]}";
-      total_matches += static_cast<int>(matches.size());
-    }
-  }
-  json += "],\"totalMatches\":" + std::to_string(total_matches) + "}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Batch extract text with layout from multiple pages
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_batch_extract_text_layout(const char* page_indices) {
-  if (!g_pdf) {
-    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
-    return g_text_buffer.c_str();
-  }
-
-  std::vector<int> pages;
-  std::string indices_str(page_indices ? page_indices : "all");
-
-  if (indices_str == "all") {
-    for (size_t i = 0; i < g_pdf->catalog.pages.size(); i++) {
-      pages.push_back(static_cast<int>(i));
-    }
-  } else {
-    size_t pos = 0;
-    std::string token;
-    while ((pos = indices_str.find(',')) != std::string::npos) {
-      token = indices_str.substr(0, pos);
-      int idx = nanopdf::stoi_or(token.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-      indices_str.erase(0, pos + 1);
-    }
-    if (!indices_str.empty()) {
-      int idx = nanopdf::stoi_or(indices_str.c_str());
-      if (idx >= 0 && idx < static_cast<int>(g_pdf->catalog.pages.size())) {
-        pages.push_back(idx);
-      }
-    }
-  }
-
-  std::string json = "{\"pages\":[";
-  bool first_page = true;
-
-  for (int page_idx : pages) {
-    if (!first_page) json += ",";
-    first_page = false;
-
-      auto text_page = shown_text(page_idx);
-
-    json += "{\"page\":" + std::to_string(page_idx);
-
-    if (!text_page) {
-      json += ",\"error\":\"Failed to extract layout\"}";
-      continue;
-    }
-
-    json += ",\"pageWidth\":" + std::to_string(text_page->page_width);
-    json += ",\"pageHeight\":" + std::to_string(text_page->page_height);
-    json += ",\"charCount\":" + std::to_string(text_page->chars.size());
-    json += ",\"lineCount\":" + std::to_string(text_page->lines.size());
-    json += ",\"wordCount\":" + std::to_string(text_page->words.size());
-
-    // Include plain text
-    json += ",\"text\":\"" + json_escape(text_page->get_text()) + "\"}";
-  }
-  json += "]}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
 }
 
 // ============================================================
@@ -3260,56 +1401,15 @@ struct Bookmark {
   bool bold = false, italic = false, open = true;
 };
 
-static void add_bookmarks(const nanopdf::OutlineItem& parent, uint32_t depth,
-                          std::vector<Bookmark>& all) {
-  for (const auto& item : parent.children) {
-    Bookmark mark;
-    mark.title = item->title;
-    mark.depth = depth;
-    switch (item->action_type) {
-      case nanopdf::OutlineAction::GoTo:
-        mark.action = NPDF_OUTLINE_GOTO;
-        mark.page = item->dest_page;
-        break;
-      case nanopdf::OutlineAction::URI:
-        mark.action = NPDF_OUTLINE_URI;
-        mark.target = item->uri;
-        break;
-      case nanopdf::OutlineAction::GoToR:
-        mark.action = NPDF_OUTLINE_GOTO_R;
-        mark.target = item->file;
-        break;
-      case nanopdf::OutlineAction::Launch:
-        mark.action = NPDF_OUTLINE_LAUNCH;
-        mark.target = item->file;
-        break;
-      default:
-        break;
-    }
-    for (size_t i = 0; i < 3 && item->color.size() >= 3; ++i) mark.color[i] = item->color[i];
-    mark.bold = item->bold;
-    mark.italic = item->italic;
-    mark.open = item->open;
-    all.push_back(std::move(mark));
-    add_bookmarks(*item, depth + 1, all);
-  }
-}
-
-// The outline, depth first. From nanopdf-c, which reads encrypted titles and finds the
-// pages of named targets; from the C++ core only for files that nanopdf-c cannot open.
+// The outline, depth first.
 static std::vector<Bookmark> bookmarks() {
   std::vector<Bookmark> all;
-  if (!g_c11_pdf) {
-    if (!g_pdf) return all;
-    g_pdf->ensure_outline_loaded();
-    if (g_pdf->catalog.outline_root) add_bookmarks(*g_pdf->catalog.outline_root, 0, all);
-    return all;
-  }
-  const uint32_t count = npdf_document_outline_count(g_c11_pdf);
+  if (!g_pdf) return all;
+  const uint32_t count = npdf_document_outline_count(g_pdf);
   all.reserve(count);
   for (uint32_t i = 0; i < count; ++i) {
     npdf_outline_item item = {};
-    if (npdf_document_get_outline(g_c11_pdf, i, &item)) {
+    if (npdf_document_get_outline(g_pdf, i, &item)) {
       Bookmark mark;
       if (item.title) {
         char* title = npdf_pdf_string(item.title, item.title_len);
@@ -3399,8 +1499,7 @@ const char* nanopdf_get_outline_flat() {
 // The number of outline items, on all levels.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_outline_count() {
-  if (g_c11_pdf) return static_cast<int>(npdf_document_outline_count(g_c11_pdf));
-  return static_cast<int>(bookmarks().size());
+  return g_pdf ? static_cast<int>(npdf_document_outline_count(g_pdf)) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -3483,6 +1582,17 @@ class DocValue {
   npdf_value value_;
 };
 
+// Field flags (/Ff), ISO 32000-1 tables 221, 226 and 228.
+enum FieldFlag : uint32_t {
+  kReadOnly = 1u << 0,
+  kRequired = 1u << 1,
+  kMultiline = 1u << 12,
+  kPassword = 1u << 13,
+  kNoToggleToOff = 1u << 14,
+  kRadio = 1u << 15,
+  kPushbutton = 1u << 16,
+};
+
 // A form field that has no fields inside, with what it inherits from those around it. The
 // pointers are valid during the visit.
 struct FormNode {
@@ -3499,7 +1609,7 @@ struct FormNode {
   const DocValue* dict = nullptr;
   const DocValue* kids = nullptr;  // widgets; without any, the field is its own
 
-  bool is(nanopdf::FormFieldFlags flag) const { return flags & static_cast<uint32_t>(flag); }
+  bool is(FieldFlag flag) const { return flags & flag; }
   size_t widgets() const { return std::max<size_t>(kids->size(), 1); }
 };
 
@@ -3571,15 +1681,15 @@ static std::vector<std::pair<std::string, std::string>> form_options(const FormN
 class WidgetPages {
  public:
   int find(const DocValue& widget, uint32_t object) {
-    const uint32_t page = npdf_document_page_index_of_object(g_c11_pdf, widget.ref("P").first);
+    const uint32_t page = npdf_document_page_index_of_object(g_pdf, widget.ref("P").first);
     if (widget.has("P") && page != UINT32_MAX) return static_cast<int>(page);
     if (!built_) {  // /P is optional
       built_ = true;
-      const auto& pages = g_pdf->catalog.pages;
-      for (size_t i = 0; i < pages.size(); ++i) {
-        const DocValue annots = DocValue::object(g_c11_pdf, pages[i].object_number)["Annots"];
+      for (int i = 0; i < page_count(); ++i) {
+        const uint32_t number = npdf_document_object_of_page(g_pdf, static_cast<uint32_t>(i));
+        const DocValue annots = DocValue::object(g_pdf, number)["Annots"];
         for (size_t k = 0; k < annots.size(); ++k)
-          pages_.emplace(annots.ref(k).first, static_cast<int>(i));
+          pages_.emplace(annots.ref(k).first, i);
       }
     }
     const auto it = pages_.find(object);
@@ -3605,7 +1715,7 @@ static std::vector<std::string> button_states(const FormNode& field) {
         break;
       }
   }
-  if (!field.is(nanopdf::FormFieldFlags::Radio))
+  if (!field.is(kRadio))
     for (std::string& state : states)
       if (state.empty()) state = known;
   return states;
@@ -3629,7 +1739,6 @@ static std::string widget_json(const DocValue& widget, uint32_t object, WidgetPa
 }
 
 static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
-  using Flags = nanopdf::FormFieldFlags;
   const auto quoted = [](const std::string& text) { return "\"" + json_escape(text) + "\""; };
   const auto truth = [](bool yes) { return std::string(yes ? "true" : "false"); };
   std::string value, details;
@@ -3637,15 +1746,15 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
   if (field.value) value = field.value->is_string() ? field.value->text() : field.value->name();
   if (field.type == "Tx") {
     details = ",\"type\":\"text\",\"maxLength\":" + std::to_string(field.max_length) +
-              ",\"multiline\":" + truth(field.is(Flags::Multiline)) +
-              ",\"password\":" + truth(field.is(Flags::Password));
+              ",\"multiline\":" + truth(field.is(kMultiline)) +
+              ",\"password\":" + truth(field.is(kPassword));
   } else if (field.type == "Btn") {
     if (!field.value) value = (*field.dict)["AS"].name();
     details = std::string(",\"type\":\"button\",\"buttonType\":\"") +
-              (field.is(Flags::Pushbutton) ? "push" : field.is(Flags::Radio) ? "radio" : "checkbox") +
+              (field.is(kPushbutton) ? "push" : field.is(kRadio) ? "radio" : "checkbox") +
               "\",\"canClear\":" +
-              truth(!field.is(Flags::Radio) || !field.is(Flags::NoToggleToOff));
-    if (!field.is(Flags::Pushbutton)) states = button_states(field);
+              truth(!field.is(kRadio) || !field.is(kNoToggleToOff));
+    if (!field.is(kPushbutton)) states = button_states(field);
   } else if (field.type == "Ch") {
     details = ",\"type\":\"choice\",\"options\":[";
     bool first = true, found = false;
@@ -3664,8 +1773,8 @@ static std::string form_field_json(const FormNode& field, WidgetPages& pages) {
   }
   std::string json = "{\"name\":" + quoted(field.partial) + ",\"fullName\":" + quoted(field.name) +
                      ",\"value\":" + quoted(value) + details +
-                     ",\"readOnly\":" + truth(field.is(Flags::ReadOnly)) +
-                     ",\"required\":" + truth(field.is(Flags::Required)) + ",\"widgets\":[";
+                     ",\"readOnly\":" + truth(field.is(kReadOnly)) +
+                     ",\"required\":" + truth(field.is(kRequired)) + ",\"widgets\":[";
   bool first = true;
   for (size_t i = 0; i < field.widgets(); ++i) {
     const auto entry = [&](const DocValue& widget, uint32_t object) {
@@ -3701,470 +1810,20 @@ const char* nanopdf_get_form_fields() {
   std::string list;
   size_t count = 0;
   WidgetPages pages;
-  if (g_c11_pdf)
-    walk_form(g_c11_pdf, [&](const FormNode& field) {
-      list += (count++ ? "," : "") + form_field_json(field, pages);
-    });
+  walk_form(g_pdf, [&](const FormNode& field) {
+    list += (count++ ? "," : "") + form_field_json(field, pages);
+  });
   g_text_buffer = "{\"fields\":[" + list + "],\"count\":" + std::to_string(count) + "}";
   return g_text_buffer.c_str();
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_get_form_field_count() {
-  return g_c11_pdf ? static_cast<int>(npdf_document_form_field_count(g_c11_pdf)) : 0;
+  return g_pdf ? static_cast<int>(npdf_document_form_field_count(g_pdf)) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_has_form_fields() { return nanopdf_get_form_field_count() > 0; }
-
-// ============================================================
-// Embedded Fonts API
-// ============================================================
-
-#ifdef NANOPDF_EMBED_FONTS
-
-// Check if embedded fonts are available
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_fonts_available() {
-  return 1;
-}
-
-// Get number of embedded fonts
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_fonts_get_count() {
-  return static_cast<int>(nanopdf::embedded_fonts::font_count);
-}
-
-// Get list of all embedded fonts as JSON
-// Returns: {"fonts":[{"name":"Arimo-Regular","filename":"Arimo-Regular.ttf","originalSize":123,"compressedSize":456,"compressionRatio":0.409},...]}
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_list() {
-  std::string json = "{\"fonts\":[";
-
-  for (size_t i = 0; i < nanopdf::embedded_fonts::font_count; ++i) {
-    const auto& font = nanopdf::embedded_fonts::font_registry[i];
-
-    if (i > 0) json += ",";
-
-    float ratio = 1.0f - static_cast<float>(font.compressed_size) / static_cast<float>(font.original_size);
-
-    json += "{";
-    json += "\"name\":\"" + json_escape(font.base_name) + "\",";
-    json += "\"filename\":\"" + json_escape(font.filename) + "\",";
-    json += "\"originalSize\":" + std::to_string(font.original_size) + ",";
-    json += "\"compressedSize\":" + std::to_string(font.compressed_size) + ",";
-    json += "\"compressionRatio\":" + std::to_string(ratio);
-    json += "}";
-  }
-
-  json += "],\"count\":" + std::to_string(nanopdf::embedded_fonts::font_count) + "}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Get PDF Standard 14 font mapping as JSON
-// Returns: {"mapping":[{"pdfName":"Helvetica","substituteName":"Arimo-Regular"},...]}
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_get_pdf_mapping() {
-  std::string json = "{\"mapping\":[";
-
-  for (size_t i = 0; i < nanopdf::embedded_fonts::pdf_mapping_count; ++i) {
-    const auto& mapping = nanopdf::embedded_fonts::pdf_standard_14_mapping[i];
-
-    if (i > 0) json += ",";
-
-    json += "{";
-    json += "\"pdfName\":\"" + json_escape(mapping.pdf_name) + "\",";
-    json += "\"substituteName\":\"" + json_escape(mapping.substitute_name) + "\"";
-    json += "}";
-  }
-
-  json += "],\"count\":" + std::to_string(nanopdf::embedded_fonts::pdf_mapping_count) + "}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Load a font by base name (e.g., "Arimo-Regular")
-// Returns pointer to decompressed font data (valid until next font load)
-// Returns nullptr on error
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_fonts_load(const char* name) {
-  if (!name) {
-    g_last_error = "Font name is null";
-    return nullptr;
-  }
-
-  const auto* font = nanopdf::embedded_fonts::find_font(name);
-  if (!font) {
-    g_last_error = std::string("Font not found: ") + name;
-    return nullptr;
-  }
-
-  // Decompress font
-  g_font_buffer.clear();
-  if (!nanopdf::embedded_fonts::decompress_font(font, g_font_buffer)) {
-    g_last_error = std::string("Failed to decompress font: ") + name;
-    return nullptr;
-  }
-
-  return g_font_buffer.data();
-}
-
-// Load a PDF Standard 14 font (e.g., "Helvetica", "Times-Bold")
-// Returns pointer to decompressed font data (valid until next font load)
-// Returns nullptr on error
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_fonts_load_pdf_standard(const char* pdf_name) {
-  if (!pdf_name) {
-    g_last_error = "PDF font name is null";
-    return nullptr;
-  }
-
-  const auto* font = nanopdf::embedded_fonts::get_pdf_standard_font(pdf_name);
-  if (!font) {
-    g_last_error = std::string("PDF Standard 14 font not found: ") + pdf_name;
-    return nullptr;
-  }
-
-  // Decompress font
-  g_font_buffer.clear();
-  if (!nanopdf::embedded_fonts::decompress_font(font, g_font_buffer)) {
-    g_last_error = std::string("Failed to decompress font: ") + pdf_name;
-    return nullptr;
-  }
-
-  return g_font_buffer.data();
-}
-
-// Get size of currently loaded font data
-EMSCRIPTEN_KEEPALIVE
-size_t nanopdf_fonts_get_loaded_size() {
-  return g_font_buffer.size();
-}
-
-// Get font info by name as JSON
-// Returns: {"found":true,"name":"...","filename":"...","originalSize":123,"compressedSize":456}
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_get_info(const char* name) {
-  if (!name) {
-    g_text_buffer = "{\"found\":false,\"error\":\"Font name is null\"}";
-    return g_text_buffer.c_str();
-  }
-
-  const auto* font = nanopdf::embedded_fonts::find_font(name);
-  if (!font) {
-    g_text_buffer = "{\"found\":false,\"error\":\"Font not found\"}";
-    return g_text_buffer.c_str();
-  }
-
-  float ratio = 1.0f - static_cast<float>(font->compressed_size) / static_cast<float>(font->original_size);
-
-  std::string json = "{\"found\":true";
-  json += ",\"name\":\"" + json_escape(font->base_name) + "\"";
-  json += ",\"filename\":\"" + json_escape(font->filename) + "\"";
-  json += ",\"originalSize\":" + std::to_string(font->original_size);
-  json += ",\"compressedSize\":" + std::to_string(font->compressed_size);
-  json += ",\"compressionRatio\":" + std::to_string(ratio);
-  json += "}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Register ALL embedded fonts with FontProvider at init time.
-// This eagerly decompresses every font so they're available for rendering.
-// Returns the number of fonts successfully registered.
-EMSCRIPTEN_KEEPALIVE
-// Helper: detect weight and italic from font base name
-// e.g. "Arimo-Bold" → weight=700, italic=false
-//      "Tinos-BoldItalic" → weight=700, italic=true
-//      "Cousine-Italic" → weight=400, italic=true
-//      "Arimo-Regular" → weight=400, italic=false
-static void detect_weight_italic(const char* name, int& weight, bool& italic) {
-  weight = 400;
-  italic = false;
-  std::string s(name);
-  // Check for Bold
-  if (s.find("Bold") != std::string::npos) weight = 700;
-  // Check for Light
-  if (s.find("Light") != std::string::npos) weight = 300;
-  // Check for Thin
-  if (s.find("Thin") != std::string::npos) weight = 100;
-  // Check for Medium
-  if (s.find("Medium") != std::string::npos) weight = 500;
-  // Check for SemiBold/DemiBold
-  if (s.find("SemiBold") != std::string::npos ||
-      s.find("DemiBold") != std::string::npos ||
-      s.find("DemiLight") != std::string::npos) weight = 350;
-  if (s.find("SemiBold") != std::string::npos) weight = 600;
-  // Check for Black/Heavy
-  if (s.find("Black") != std::string::npos ||
-      s.find("Heavy") != std::string::npos) weight = 900;
-  // Check for ExtraLight
-  if (s.find("ExtraLight") != std::string::npos) weight = 200;
-  // Check for Italic/Oblique
-  if (s.find("Italic") != std::string::npos ||
-      s.find("Oblique") != std::string::npos) italic = true;
-}
-
-int nanopdf_register_embedded_fonts() {
-  int registered = 0;
-
-  for (size_t i = 0; i < nanopdf::embedded_fonts::font_count; ++i) {
-    const auto& entry = nanopdf::embedded_fonts::font_registry[i];
-
-    // Determine FontCategory from font name prefix
-    nanopdf::FontCategory cat;
-    const char* name = entry.base_name;
-    if (strncmp(name, "Arimo", 5) == 0) {
-      cat = nanopdf::FontCategory::kSans;
-    } else if (strncmp(name, "Cousine", 7) == 0) {
-      cat = nanopdf::FontCategory::kMono;
-    } else if (strncmp(name, "Tinos", 5) == 0) {
-      cat = nanopdf::FontCategory::kSerif;
-    } else if (strncmp(name, "STIXTwoMath", 10) == 0) {
-      cat = nanopdf::FontCategory::kSymbol;
-    } else if (strncmp(name, "NotoSansSymbols", 15) == 0) {
-      cat = nanopdf::FontCategory::kSymbol;
-    } else if (strncmp(name, "NotoSans", 8) == 0) {
-      cat = nanopdf::FontCategory::kSymbol;
-    } else {
-      cat = nanopdf::FontCategory::kSans;  // fallback
-    }
-
-    // Detect weight and italic from font name
-    int weight;
-    bool italic;
-    detect_weight_italic(name, weight, italic);
-
-    // Decompress font data
-    std::vector<uint8_t> font_data;
-    if (!nanopdf::embedded_fonts::decompress_font(&entry, font_data)) {
-      continue;
-    }
-
-    // Register with FontProvider (including weight/italic)
-    if (nanopdf::FontProvider::instance().register_font_blob(
-            entry.base_name, cat, weight, italic,
-            font_data.data(), font_data.size())) {
-      ++registered;
-    }
-  }
-
-  return registered;
-}
-
-#else  // !NANOPDF_EMBED_FONTS
-
-// Stub functions when fonts are not embedded
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_fonts_available() {
-  return 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_fonts_get_count() {
-  return 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_list() {
-  g_text_buffer = "{\"error\":\"Embedded fonts not available\",\"fonts\":[]}";
-  return g_text_buffer.c_str();
-}
-
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_get_pdf_mapping() {
-  g_text_buffer = "{\"error\":\"Embedded fonts not available\",\"mapping\":[]}";
-  return g_text_buffer.c_str();
-}
-
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_fonts_load(const char* name) {
-  (void)name;
-  g_last_error = "Embedded fonts not available in this build";
-  return nullptr;
-}
-
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_fonts_load_pdf_standard(const char* pdf_name) {
-  (void)pdf_name;
-  g_last_error = "Embedded fonts not available in this build";
-  return nullptr;
-}
-
-EMSCRIPTEN_KEEPALIVE
-size_t nanopdf_fonts_get_loaded_size() {
-  return 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_fonts_get_info(const char* name) {
-  (void)name;
-  g_text_buffer = "{\"found\":false,\"error\":\"Embedded fonts not available\"}";
-  return g_text_buffer.c_str();
-}
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_register_embedded_fonts() {
-  return 0;
-}
-
-#endif  // NANOPDF_EMBED_FONTS
-
-// ============================================================
-// Generic Font Registration API (always available)
-// ============================================================
-
-// Helper: convert category int to FontCategory enum
-static nanopdf::FontCategory category_from_int(int category) {
-  switch (category) {
-    case 0: return nanopdf::FontCategory::kSans;
-    case 1: return nanopdf::FontCategory::kMono;
-    case 2: return nanopdf::FontCategory::kSerif;
-    case 3: return nanopdf::FontCategory::kSymbol;
-    case 4: return nanopdf::FontCategory::kCJKSans;
-    case 5: return nanopdf::FontCategory::kCJKSerif;
-    default: return nanopdf::FontCategory::kSans;
-  }
-}
-
-// Helper: generate a unique runtime font name
-static std::string make_runtime_font_name(int category, int weight, bool italic) {
-  static const char* cat_prefixes[] = {
-    "Sans", "Mono", "Serif", "Symbol", "CJKSans", "CJKSerif"
-  };
-  int idx = (category >= 0 && category <= 5) ? category : 0;
-  std::string name = std::string(cat_prefixes[idx]) + "-w" + std::to_string(weight);
-  if (italic) name += "-italic";
-  return name;
-}
-
-// Register any font from a memory blob (legacy, weight=400, italic=false)
-// category: 0=sans, 1=mono, 2=serif, 3=symbol, 4=cjk_sans, 5=cjk_serif
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_register_font(const uint8_t* data, size_t size, int category) {
-  if (!data || size == 0) return 0;
-  nanopdf::FontCategory cat = category_from_int(category);
-  std::string name = make_runtime_font_name(category, 400, false);
-  return nanopdf::FontProvider::instance().register_font_blob(
-      name, cat, 400, false, data, size) ? 1 : 0;
-}
-
-// Register a font with explicit weight and italic
-// category: 0=sans, 1=mono, 2=serif, 3=symbol, 4=cjk_sans, 5=cjk_serif
-// weight: CSS font-weight 100-900 (default 400)
-// is_italic: 0=normal, 1=italic
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_register_font_ex(const uint8_t* data, size_t size,
-                              int category, int weight, int is_italic) {
-  if (!data || size == 0) return 0;
-  nanopdf::FontCategory cat = category_from_int(category);
-  bool italic = (is_italic != 0);
-  std::string name = make_runtime_font_name(category, weight, italic);
-  return nanopdf::FontProvider::instance().register_font_blob(
-      name, cat, weight, italic, data, size) ? 1 : 0;
-}
-
-// ============================================================
-// CJK Font Registration API (always available, legacy wrapper)
-// ============================================================
-
-// Register a CJK font from a memory blob
-// category: 4 = CJK sans, 5 = CJK serif
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_register_cjk_font(const uint8_t* data, size_t size, int category) {
-  if (!data || size == 0) return 0;
-  nanopdf::FontCategory cat;
-  if (category == 5) {
-    cat = nanopdf::FontCategory::kCJKSerif;
-  } else {
-    cat = nanopdf::FontCategory::kCJKSans;
-  }
-  const char* name = (category == 5) ? "CJKSerif-Runtime" : "CJKSans-Runtime";
-  return nanopdf::FontProvider::instance().register_font_blob(name, cat, data, size) ? 1 : 0;
-}
-
-// Check if CJK fonts are available (registered via FontProvider or embedded)
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_cjk_fonts_ready() {
-  if (nanopdf::FontProvider::instance().has_cjk_fonts()) {
-    return 1;
-  }
-#ifdef NANOPDF_EMBED_CJK_FONTS
-  return 1;
-#else
-  return 0;
-#endif
-}
-
-#ifdef NANOPDF_EMBED_CJK_FONTS
-
-// Check if embedded CJK fonts are compiled in
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_cjk_embedded_fonts_available() {
-  return 1;
-}
-
-// Get list of embedded CJK fonts as JSON
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_cjk_fonts_list() {
-  std::string json = "{\"fonts\":[";
-
-  for (size_t i = 0; i < nanopdf::embedded_cjk_fonts::font_count; ++i) {
-    const auto& font = nanopdf::embedded_cjk_fonts::font_registry[i];
-    if (i > 0) json += ",";
-    json += "{\"name\":\"" + std::string(font.base_name) + "\"";
-    json += ",\"filename\":\"" + std::string(font.filename) + "\"";
-    json += ",\"originalSize\":" + std::to_string(font.original_size);
-    json += ",\"compressedSize\":" + std::to_string(font.compressed_size);
-    json += "}";
-  }
-
-  json += "],\"count\":" + std::to_string(nanopdf::embedded_cjk_fonts::font_count) + "}";
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// Load an embedded CJK font by name, returns pointer to decompressed data
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_cjk_fonts_load(const char* name) {
-  if (!name) return nullptr;
-  const auto* font = nanopdf::embedded_cjk_fonts::find_font(name);
-  if (!font) {
-    g_last_error = std::string("CJK font not found: ") + name;
-    return nullptr;
-  }
-  g_font_buffer.clear();
-  if (!nanopdf::embedded_cjk_fonts::decompress_font(font, g_font_buffer)) {
-    g_last_error = std::string("Failed to decompress CJK font: ") + name;
-    return nullptr;
-  }
-  return g_font_buffer.data();
-}
-
-#else  // !NANOPDF_EMBED_CJK_FONTS
-
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_cjk_embedded_fonts_available() {
-  return 0;
-}
-
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_cjk_fonts_list() {
-  g_text_buffer = "{\"fonts\":[],\"count\":0}";
-  return g_text_buffer.c_str();
-}
-
-EMSCRIPTEN_KEEPALIVE
-uint8_t* nanopdf_cjk_fonts_load(const char* /*name*/) {
-  g_last_error = "CJK fonts not embedded in this build";
-  return nullptr;
-}
-
-#endif  // NANOPDF_EMBED_CJK_FONTS
 
 // ============================================================
 // Form Fill API (for existing PDFs)
@@ -4241,7 +1900,7 @@ EMSCRIPTEN_KEEPALIVE
 int nanopdf_form_load(const uint8_t* data, size_t size, const char* password) {
   g_form_fill.reset();
   if (!password) password = "";
-  npdf_document* doc = data && size ? open_c11(data, size, password) : nullptr;
+  npdf_document* doc = data && size ? open_document(data, size, password) : nullptr;
   if (!doc) {
     g_last_error = "Failed to load PDF for editing";
     return 0;
@@ -4398,12 +2057,13 @@ int nanopdf_marks_add(int kind, int page, const double* points, size_t point_cou
   return 1;
 }
 
-// Add the collected marks to a PDF as an update, encrypted as it was. `font` (may be null) is
+// Add the collected marks to a PDF as an update, encrypted as it was; with `draw`, they become
+// part of the pages, except for notes and links. `font` (may be null) is
 // a font file for text beyond Latin letters. The result is in nanopdf_export_get_buffer().
 // Returns 0 on failure, or 1 + the number of characters that no font has.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_marks_write(const uint8_t* data, size_t size, const char* password,
-                        const uint8_t* font, size_t font_size) {
+                        const uint8_t* font, size_t font_size, int draw) {
   nanopdf_export_clear_buffer();
   const std::string pass = password ? password : "";
   std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(npdf_writer_create(),
@@ -4462,7 +2122,8 @@ int nanopdf_marks_write(const uint8_t* data, size_t size, const char* password,
                                                      writer.get(), "MarkFont", font, font_size));
   size_t missing = 0;
   ok = ok && (marks.empty() ||
-              npdf_writer_add_marks(writer.get(), marks.data(), marks.size(), &missing));
+              (draw ? npdf_writer_draw_marks : npdf_writer_add_marks)(
+                  writer.get(), marks.data(), marks.size(), &missing));
   uint8_t* out = nullptr;
   size_t out_size = 0;
   ok = ok && npdf_writer_write_incremental(writer.get(), &out, &out_size) && out;
@@ -4511,13 +2172,13 @@ static const char* timestamp_error(npdf_timestamp_status status) {
 
 // A name that no field of the viewed document has.
 static std::string free_signature_name() {
-  const uint32_t count = npdf_document_form_field_count(g_c11_pdf);
+  const uint32_t count = npdf_document_form_field_count(g_pdf);
   auto field = std::make_unique<npdf_form_field_info>();
   for (uint32_t i = 1;; ++i) {
     const std::string name = "Signature" + std::to_string(i);
     bool taken = false;
     for (uint32_t k = 0; k < count && !taken; ++k)
-      taken = npdf_document_get_form_field(g_c11_pdf, k, field.get()) && name == field->name;
+      taken = npdf_document_get_form_field(g_pdf, k, field.get()) && name == field->name;
     if (!taken) return name;
   }
 }
@@ -4537,14 +2198,14 @@ EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_sign_page_view(int page, int max_pixels) {
   nanopdf_sign_page_release();
   npdf_page_view view = {};
-  if (!g_c11_pdf || page < 0 || max_pixels <= 0 ||
-      !npdf_document_page_view(g_c11_pdf, static_cast<uint32_t>(page), &view))
+  if (!g_pdf || page < 0 || max_pixels <= 0 ||
+      !npdf_document_page_view(g_pdf, static_cast<uint32_t>(page), &view))
     return nullptr;
   uint32_t width = 0, height = 0;
   size_t size = 0;
   do {
     nanopdf_sign_page_release();
-    npdf_render_context* context = npdf_render_context_create(g_c11_pdf, 0);
+    npdf_render_context* context = npdf_render_context_create(g_pdf, 0);
     if (!context) break;
     if (!npdf_render_context_page(context, static_cast<uint32_t>(page),
                                   max_pixels / std::max(view.width, view.height),
@@ -4552,7 +2213,7 @@ const char* nanopdf_sign_page_view(int page, int max_pixels) {
                                   &g_sign_page, &width, &height, &size))
       width = height = 0;
     npdf_render_context_destroy(context);
-  } while (width && supply_builtin_fonts(g_c11_pdf));
+  } while (width && supply_builtin_fonts(g_pdf));
   const double* m = view.to_page;
   char json[512];
   snprintf(json, sizeof(json),
@@ -4598,7 +2259,7 @@ int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_passwo
   g_sign_output.clear();
   g_sign_tsreq.clear();
   g_sign_session = SignSession();
-  if (!g_c11_pdf || !g_pdf_data) {
+  if (!g_pdf) {
     g_last_error = "No PDF loaded";
     return 0;
   }
@@ -4615,14 +2276,13 @@ int nanopdf_sign_pdf(const uint8_t* p12, size_t p12_size, const char* p12_passwo
     g_last_error = "This PDF cannot be signed; it may be damaged";
     return 0;
   }
-  if (npdf_document_certification(g_c11_pdf) == NPDF_CERTIFY_NO_CHANGES) {
+  if (npdf_document_certification(g_pdf) == NPDF_CERTIFY_NO_CHANGES) {
     g_last_error = "This PDF was certified and allows no more signatures";
     return 0;
   }
   load_signature_fields();
-  if (certify && g_pdf && std::any_of(g_pdf->catalog.signature_fields.begin(),
-                                      g_pdf->catalog.signature_fields.end(),
-                                      [](const auto& f) { return f.signature_present; })) {
+  if (certify && std::any_of(g_signatures.begin(), g_signatures.end(),
+                             [](const auto& f) { return f.present; })) {
     g_last_error = "Only the first signature of a PDF can certify it";
     return 0;
   }
@@ -4799,7 +2459,7 @@ void nanopdf_merge_start() {
 }
 
 static bool has_form(const std::vector<uint8_t>& bytes) {
-  npdf_document* doc = open_c11(bytes.data(), bytes.size());
+  npdf_document* doc = open_document(bytes.data(), bytes.size());
   if (!doc) return false;
   npdf_value form;
   npdf_value_init(&form);
@@ -4856,7 +2516,7 @@ const char* nanopdf_redact(const uint8_t* data, size_t size, const double* numbe
     g_last_error = "No areas to remove";
     return nullptr;
   }
-  npdf_document* doc = open_c11(data, size);
+  npdf_document* doc = open_document(data, size);
   std::vector<npdf_redact_area> areas(static_cast<size_t>(count));
   bool ok = doc != nullptr;
   for (int i = 0; ok && i < count; ++i) {
@@ -4970,45 +2630,69 @@ int nanopdf_merge_add_pdf(const uint8_t* data, size_t size) {
       ? static_cast<int>(g_merge_sources.size()) : 0;
 }
 
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_merge_add_image(const uint8_t* data, size_t size) {
-  if (!g_merging || !data || !size) {
+// A page that is filled by a picture, a point for each pixel.
+static int add_picture_page(const npdf_mark& picture, uint32_t width, uint32_t height) {
+  if (!g_merging || width == 0 || height == 0) {
     g_last_error = "Invalid image input";
     return 0;
   }
-  nanopdf::ImageData image = size >= 2 && data[0] == 0xff && data[1] == 0xd8
-      ? nanopdf::ImageData::FromJpegPassthrough(data, size)
-      : nanopdf::ImageData::FromMemory(data, size);
-  if (!image.valid()) {
-    g_last_error = "Could not decode image input";
+  using Writer = std::unique_ptr<npdf_writer, void (*)(npdf_writer*)>;
+  const Writer blank(npdf_writer_create(), npdf_writer_destroy);
+  const Writer writer(npdf_writer_create(), npdf_writer_destroy);
+  npdf_mark mark = picture;
+  mark.kind = NPDF_MARK_IMAGE;
+  mark.opacity = 1;
+  mark.rect[2] = width;
+  mark.rect[3] = height;
+  uint8_t *page = nullptr, *out = nullptr;
+  size_t page_size = 0, size = 0;
+  const bool ok =
+      blank && writer &&
+      npdf_writer_add_page(blank.get(), width, height, reinterpret_cast<const uint8_t*>(""), 0) &&
+      npdf_writer_write(blank.get(), &page, &page_size) && page &&
+      npdf_writer_load_existing(writer.get(), page, page_size) &&
+      npdf_writer_draw_marks(writer.get(), &mark, 1, nullptr) &&
+      npdf_writer_write_incremental(writer.get(), &out, &size) && out;
+  std::vector<uint8_t> pdf;
+  if (ok) pdf.assign(out, out + size);
+  free(page);
+  free(out);
+  if (!ok) {
+    g_last_error = "Could not use the image";
     return 0;
   }
-  if (image.channels == 2 || image.channels == 4) {
-    const size_t count = static_cast<size_t>(image.width) * image.height;
-    std::vector<uint8_t> rgb(count * 3);
-    for (size_t i = 0; i < count; ++i) {
-      const uint8_t alpha = image.raw_data[i * image.channels + image.channels - 1];
-      for (int channel = 0; channel < 3; ++channel) {
-        const uint8_t source = image.raw_data[i * image.channels +
-            (image.channels == 2 ? 0 : channel)];
-        rgb[i * 3 + channel] = static_cast<uint8_t>(
-            (static_cast<unsigned>(source) * alpha +
-             255u * (255u - alpha) + 127u) / 255u);
-      }
-    }
-    image.raw_data.swap(rgb);
-    image.channels = 3;
-  }
-  nanopdf::PdfWriter writer;
-  writer.add_image_page_fit(image);
-  std::vector<uint8_t> page;
-  const auto result = writer.write_to_memory(page);
-  if (!result.success) {
-    g_last_error = result.error;
-    return 0;
-  }
-  const int source = add_merge_source(std::move(page));
+  const int source = add_merge_source(std::move(pdf));
   return source >= 0 ? nanopdf_merge_add_page(source, 0, 0) : 0;
+}
+
+// Add a page with a JPEG, which is stored as it is.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_image(const uint8_t* data, size_t size) {
+  uint32_t width = 0, height = 0;
+  if (!data || !npdf_jpeg_size(data, size, &width, &height)) {
+    g_last_error = "This is not a JPEG image";
+    return 0;
+  }
+  npdf_mark mark = {};
+  mark.jpeg = data;
+  mark.jpeg_size = size;
+  return add_picture_page(mark, width, height);
+}
+
+// Add a page with pixels, RGBA, of a photo as JPEG and of a drawing without loss. The page shows
+// through where they are transparent.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_merge_add_pixels(const uint8_t* rgba, int width, int height) {
+  if (!rgba || width <= 0 || height <= 0 || width > 30000 || height > 30000) {
+    g_last_error = "Invalid image input";
+    return 0;
+  }
+  npdf_mark mark = {};
+  mark.image = rgba;
+  mark.image_width = static_cast<uint32_t>(width);
+  mark.image_height = static_cast<uint32_t>(height);
+  mark.image_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+  return add_picture_page(mark, mark.image_width, mark.image_height);
 }
 
 static int copy_picked_pages(const std::vector<npdf_page_pick>& picks) {
@@ -5070,7 +2754,7 @@ size_t nanopdf_merge_get_size() {
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_split_pages(const char* page_indices_json) {
   std::vector<int> indices;
-  if (!g_c11_pdf) {
+  if (!g_pdf) {
     g_last_error = "No PDF loaded, or it cannot be read";
     return 0;
   }
@@ -5080,7 +2764,7 @@ int nanopdf_split_pages(const char* page_indices_json) {
   }
   std::vector<npdf_page_pick> picks(indices.size());
   for (size_t i = 0; i < indices.size(); ++i) {
-    picks[i].doc = g_c11_pdf;
+    picks[i].doc = g_pdf;
     picks[i].page = static_cast<uint32_t>(indices[i]);
   }
   g_merge_output.clear();  // Reuse merge output buffer
@@ -5091,187 +2775,76 @@ int nanopdf_split_pages(const char* page_indices_json) {
 // Signature Validation API
 // ============================================================
 
-// Put the texts of `field` into `sig`, readable also if the file is encrypted.
-static void read_signature_texts(const FormNode& field, nanopdf::SignatureField& sig) {
-  sig.name = field.name;
-  if (!field.value) return;
-  const DocValue& dict = *field.value;
-  for (const char* key : {"Reason", "Location", "M", "ContactInfo", "Name"}) {
-    const DocValue text = dict[key];
-    if (!text.is_string()) continue;
-    nanopdf::Value& to = sig.signature_dict[key];
-    to.type = nanopdf::Value::STRING;
-    to.str = text.bytes();
-  }
-  if (!sig.signing_date.empty()) sig.signing_date = dict["M"].text();
-  if (sig.locked_fields.empty()) return;
-  sig.locked_fields.clear();
-  const DocValue references = dict["Reference"];
-  for (size_t i = 0; i < references.size(); ++i) {
-    const DocValue fields = references[i]["TransformParams"]["Fields"];
-    for (size_t j = 0; j < fields.size(); ++j) sig.locked_fields.push_back(fields[j].text());
-  }
+// The bytes that signatures are for.
+static std::pair<const uint8_t*, size_t> signed_file() {
+  if (g_signed_data) return {g_signed_data, g_signed_size};
+  return {g_pdf_data, g_pdf_size};
 }
 
-// List the signature fields, once. The C++ core finds only those that are not inside other
-// fields, and does not decrypt their texts, so nanopdf-c finds and reads them.
+// List the signature fields, once.
 static void load_signature_fields() {
-  auto& signatures = g_pdf->catalog.signature_fields;
-  if (!signatures.empty()) return;
-  if (!g_c11_pdf) {
-    g_pdf->parse_signature_fields();
-    return;
-  }
-  const auto dictionary = [](uint32_t object, uint16_t generation) {
-    const nanopdf::ResolvedObject found = nanopdf::resolve_reference(*g_pdf, object, generation);
-    return found.success && found.value.type == nanopdf::Value::DICTIONARY ? found.value.dict
-                                                                            : nanopdf::Dictionary();
-  };
-  walk_form(g_c11_pdf, [&](const FormNode& field) {
-    if (field.type != "Sig" || !field.object) return;
-    nanopdf::Dictionary dict = dictionary(field.object, field.generation);
-    if (dict.empty()) return;
-    if (!dict.count("V") && field.value_object) {
-      nanopdf::Dictionary above = dictionary(field.value_object, field.value_generation);
-      if (above.count("V")) dict["V"] = above["V"];
+  if (g_signatures_loaded || !g_pdf) return;
+  g_signatures_loaded = true;
+  walk_form(g_pdf, [](const FormNode& field) {
+    if (field.type != "Sig") return;
+    SignatureField sig;
+    sig.name = field.name;
+    const DocValue widget_rect = (*field.dict)["Rect"];
+    const DocValue kid_rect = (*field.kids)[size_t{0}]["Rect"];
+    const DocValue& rect = widget_rect.size() ? widget_rect : kid_rect;
+    for (size_t i = 0; i < 4 && rect.size() >= 4; ++i) sig.rect.push_back(rect[i].number(0));
+    if (field.value && field.value->is_dict()) {
+      const DocValue& dict = *field.value;
+      sig.contents_size = dict["Contents"].bytes().size();
+      sig.present = sig.contents_size > 0;
+      const DocValue range = dict["ByteRange"];
+      for (size_t i = 0; i < range.size() && i < 64; ++i)
+        sig.byte_range.push_back(
+            static_cast<uint64_t>(std::clamp(range[i].number(0), 0.0, 9007199254740992.0)));
+      sig.reason = dict["Reason"].text();
+      sig.location = dict["Location"].text();
+      sig.date = dict["M"].text();
+      sig.contact = dict["ContactInfo"].text();
+      sig.signer = dict["Name"].text();
+      sig.filter = dict["Filter"].name();
+      sig.subfilter = dict["SubFilter"].name();
+      const DocValue references = dict["Reference"];
+      for (size_t i = 0; i < references.size(); ++i) {
+        const DocValue reference = references[i], parameters = reference["TransformParams"];
+        const std::string method = reference["TransformMethod"].name();
+        if (sig.transform_method.empty() || method == "DocMDP") sig.transform_method = method;
+        if (method == "DocMDP")
+          sig.certification = std::clamp(static_cast<int>(parameters["P"].number(2)), 1, 3);
+        const DocValue fields = parameters["Fields"];
+        for (size_t k = 0; k < fields.size(); ++k) sig.locked_fields.push_back(fields[k].text());
+      }
     }
-    if (!dict.count("Rect") && field.kids->size()) {
-      const auto [object, generation] = field.kids->ref(size_t{0});
-      nanopdf::Dictionary widget = dictionary(object, generation);
-      for (const char* key : {"Rect", "P", "F"})
-        if (widget.count(key)) dict[key] = widget[key];
-    }
-    nanopdf::SignatureField sig = nanopdf::Pdf::parse_signature_field(*g_pdf, dict);
-    read_signature_texts(field, sig);
-    signatures.push_back(std::move(sig));
+    g_signatures.push_back(std::move(sig));
   });
 }
 
-// Get all signature fields as JSON
-EMSCRIPTEN_KEEPALIVE
-const char* nanopdf_get_signatures() {
-  if (!g_pdf) {
-    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
-    return g_text_buffer.c_str();
-  }
-
-  load_signature_fields();
-
-  std::string json = "{\"signatures\":[";
-  for (size_t i = 0; i < g_pdf->catalog.signature_fields.size(); ++i) {
-    const auto& sig = g_pdf->catalog.signature_fields[i];
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"name\":\"" + json_escape(sig.name) + "\"";
-    json += ",\"signed\":" + std::string(sig.is_signed ? "true" : "false");
-    json += ",\"signaturePresent\":" + std::string(sig.signature_present ? "true" : "false");
-    json += ",\"byteRangeValid\":" + std::string(sig.byte_range_valid ? "true" : "false");
-    json += ",\"contentsLength\":" + std::to_string(sig.signature_contents.size());
-    if (!sig.byte_range.empty()) {
-      json += ",\"byteRange\":[";
-      for (size_t j = 0; j < sig.byte_range.size(); ++j) {
-        if (j > 0) json += ",";
-        json += std::to_string(sig.byte_range[j]);
-      }
-      json += "]";
-    }
-    if (!sig.digest_algorithm.empty())
-      json += ",\"digestAlgorithm\":\"" + json_escape(sig.digest_algorithm) + "\"";
-    // From the dictionary, as the parser only takes them from one that is part of the field.
-    const std::pair<const char*, const char*> texts[] = {
-        {"Reason", "reason"}, {"Location", "location"}, {"M", "date"},
-        {"ContactInfo", "contact"}, {"Name", "signerName"}};
-    for (const auto& [key, label] : texts) {
-      const auto it = sig.signature_dict.find(key);
-      if (it == sig.signature_dict.end() || it->second.type != nanopdf::Value::STRING) continue;
-      char* text = npdf_pdf_string(reinterpret_cast<const uint8_t*>(it->second.str.data()),
-                                   it->second.str.size());
-      if (text && text[0])
-        json += ",\"" + std::string(label) + "\":\"" + json_escape(text) + "\"";
-      std::free(text);
-    }
-    if (!sig.filter.empty())
-      json += ",\"filter\":\"" + json_escape(sig.filter) + "\"";
-    if (!sig.subfilter.empty())
-      json += ",\"subFilter\":\"" + json_escape(sig.subfilter) + "\"";
-    json += ",\"isCertification\":" + std::string(sig.is_certification_signature ? "true" : "false");
-    json += ",\"mdpPermissions\":" + std::to_string(sig.mdp_permissions);
-    if (!sig.transform_method.empty())
-      json += ",\"transformMethod\":\"" + json_escape(sig.transform_method) + "\"";
-    if (!sig.locked_fields.empty()) {
-      json += ",\"lockedFields\":[";
-      for (size_t j = 0; j < sig.locked_fields.size(); ++j) {
-        if (j > 0) json += ",";
-        json += "\"" + json_escape(sig.locked_fields[j]) + "\"";
-      }
-      json += "]";
-    }
-    json += ",\"hasTimestamp\":" + std::string(sig.has_timestamp ? "true" : "false");
-    json += ",\"isDocumentTimestamp\":" + std::string(sig.is_document_timestamp ? "true" : "false");
-    if (sig.has_timestamp)
-      json += ",\"timestampType\":\"" + std::string(sig.is_document_timestamp ? "document_timestamp" : "embedded") + "\"";
-    if (sig.has_timestamp && !sig.timestamp_date.empty())
-      json += ",\"timestampDate\":\"" + json_escape(sig.timestamp_date) + "\"";
-    if (sig.has_timestamp && !sig.timestamp_authority.empty())
-      json += ",\"timestampAuthority\":\"" + json_escape(sig.timestamp_authority) + "\"";
-    if (sig.has_timestamp && !sig.timestamp_hash_algorithm.empty())
-      json += ",\"timestampHashAlgorithm\":\"" + json_escape(sig.timestamp_hash_algorithm) + "\"";
-    if (sig.has_timestamp && !sig.timestamp_token.empty())
-      json += ",\"timestampTokenLength\":" + std::to_string(sig.timestamp_token.size());
-    if (sig.rect.size() >= 4) {
-      json += ",\"rect\":[" + std::to_string(sig.rect[0]) + ","
-              + std::to_string(sig.rect[1]) + ","
-              + std::to_string(sig.rect[2]) + ","
-              + std::to_string(sig.rect[3]) + "]";
-    }
-    json += "}";
-  }
-  json += "],\"count\":" + std::to_string(g_pdf->catalog.signature_fields.size()) + "}";
-
-  g_text_buffer = json;
-  return g_text_buffer.c_str();
-}
-
-// After loading a decrypted copy: the encrypted file it was made from, which is what
-// its signatures are checked against, and what is signed. Takes over `data` from malloc.
-// Without data, the loaded PDF is used again.
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_set_signed_original(uint8_t* data, size_t size) {
-  free(g_signed_data);
-  g_signed_data = nullptr;
-  g_signed_size = 0;
-  if (!g_pdf || !data || size == 0) {
-    free(data);
-    return 0;
-  }
-  g_signed_data = data;
-  g_signed_size = size;
-  return 1;
-}
-
 // The /ByteRange of a signature, which must have four numbers.
-static npdf_signature_range signed_range(const nanopdf::SignatureField& sig) {
+static npdf_signature_range signed_range(const SignatureField& sig) {
   npdf_signature_range range;
   for (int i = 0; i < 4; ++i)
     range.byte_range[i] = static_cast<size_t>(std::min<uint64_t>(sig.byte_range[i], SIZE_MAX));
   return range;
 }
 
-// Check signature `sig` of the viewed document: against the file it came from if that
-// was encrypted.
-static std::unique_ptr<npdf_signature_check> check_signature(
-    const nanopdf::SignatureField& sig) {
-  auto check = std::make_unique<npdf_signature_check>();
-  if (!sig.signature_present || sig.byte_range.size() != 4) {
-    std::snprintf(check->reason, sizeof(check->reason), "%s",
-                  sig.signature_present ? "the signed range is missing or unusual"
-                                        : "the field is not signed");
-    return check;
+// Check a signature of the viewed document: against the file it came from if that was
+// encrypted. Valid until the document is closed.
+static const npdf_signature_check& check_signature(SignatureField& sig) {
+  if (sig.check) return *sig.check;
+  sig.check = std::make_unique<npdf_signature_check>();
+  if (!sig.present || sig.byte_range.size() != 4) {
+    std::snprintf(sig.check->reason, sizeof(sig.check->reason), "%s",
+                  sig.present ? "the signed range is missing or unusual"
+                              : "the field is not signed");
+  } else {
+    const auto [pdf, size] = signed_file();
+    npdf_signature_verify(pdf, size, signed_range(sig).byte_range, sig.check.get());
   }
-  npdf_signature_verify(g_signed_data ? g_signed_data : g_pdf_data,
-                        g_signed_data ? g_signed_size : g_pdf_size,
-                        signed_range(sig).byte_range, check.get());
-  return check;
+  return *sig.check;
 }
 
 // "2026-01-02 03:04:05 UTC" for an ASN.1 time.
@@ -5285,6 +2858,87 @@ static std::string readable_time(const std::string& raw) {
          t.substr(8, 2) + ":" + t.substr(10, 2) + ":" + t.substr(12, 2) + " UTC";
 }
 
+// ,"key":"text", or nothing without text.
+static std::string json_text(const char* key, const std::string& text) {
+  return text.empty() ? "" : ",\"" + std::string(key) + "\":\"" + json_escape(text) + "\"";
+}
+
+// All signature fields as JSON.
+EMSCRIPTEN_KEEPALIVE
+const char* nanopdf_get_signatures() {
+  if (!g_pdf) {
+    g_text_buffer = "{\"error\":\"No PDF loaded\"}";
+    return g_text_buffer.c_str();
+  }
+  load_signature_fields();
+  const auto truth = [](bool yes) { return std::string(yes ? "true" : "false"); };
+  std::string json = "{\"signatures\":[";
+  for (SignatureField& sig : g_signatures) {
+    const npdf_signature_check& check = check_signature(sig);
+    if (json.back() != '[') json += ",";
+    json += "{\"name\":\"" + json_escape(sig.name) + "\",\"signed\":" + truth(sig.present) +
+            ",\"signaturePresent\":" + truth(sig.present);
+    const auto [pdf, size] = signed_file();
+    const auto& r = sig.byte_range;
+    json += ",\"byteRangeValid\":" + truth(r.size() == 4 && r[0] == 0 && r[1] <= r[2] &&
+                                           r[2] <= size && r[3] <= size - r[2]);
+    json += ",\"contentsLength\":" + std::to_string(sig.contents_size);
+    if (!r.empty()) {
+      json += ",\"byteRange\":[";
+      for (size_t i = 0; i < r.size(); ++i) json += (i ? "," : "") + std::to_string(r[i]);
+      json += "]";
+    }
+    json += json_text("digestAlgorithm", check.digest) + json_text("reason", sig.reason) +
+            json_text("location", sig.location) + json_text("date", sig.date) +
+            json_text("contact", sig.contact) + json_text("signerName", sig.signer) +
+            json_text("filter", sig.filter) + json_text("subFilter", sig.subfilter) +
+            json_text("transformMethod", sig.transform_method);
+    json += ",\"isCertification\":" + truth(sig.certification != 0) +
+            ",\"mdpPermissions\":" + std::to_string(sig.certification);
+    if (!sig.locked_fields.empty()) {
+      json += ",\"lockedFields\":[";
+      for (size_t i = 0; i < sig.locked_fields.size(); ++i)
+        json += (i ? ",\"" : "\"") + json_escape(sig.locked_fields[i]) + "\"";
+      json += "]";
+    }
+    const bool stamp = sig.present && sig.subfilter == "ETSI.RFC3161";
+    json += ",\"hasTimestamp\":" + truth(stamp || check.has_timestamp) +
+            ",\"isDocumentTimestamp\":" + truth(stamp);
+    if (stamp || check.has_timestamp) {
+      json += json_text("timestampType", stamp ? "document_timestamp" : "embedded") +
+              json_text("timestampDate",
+                        readable_time(stamp ? check.signing_time : check.timestamp_time)) +
+              json_text("timestampAuthority", stamp ? check.signer : check.timestamp_authority);
+    }
+    if (sig.rect.size() == 4) {
+      json += ",\"rect\":[";
+      for (size_t i = 0; i < 4; ++i) json += (i ? "," : "") + std::to_string(sig.rect[i]);
+      json += "]";
+    }
+    json += "}";
+  }
+  g_text_buffer = json + "],\"count\":" + std::to_string(g_signatures.size()) + "}";
+  return g_text_buffer.c_str();
+}
+
+// After loading a decrypted copy: the encrypted file it was made from, which is what
+// its signatures are checked against, and what is signed. Takes over `data` from malloc.
+// Without data, the loaded PDF is used again.
+EMSCRIPTEN_KEEPALIVE
+int nanopdf_set_signed_original(uint8_t* data, size_t size) {
+  free(g_signed_data);
+  g_signed_data = nullptr;
+  g_signed_size = 0;
+  for (SignatureField& sig : g_signatures) sig.check.reset();
+  if (!g_pdf || !data || size == 0) {
+    free(data);
+    return 0;
+  }
+  g_signed_data = data;
+  g_signed_size = size;
+  return 1;
+}
+
 // Validate a specific signature by index
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_validate_signature(int sig_index) {
@@ -5295,13 +2949,12 @@ const char* nanopdf_validate_signature(int sig_index) {
 
   load_signature_fields();
 
-  if (sig_index < 0 || sig_index >= static_cast<int>(g_pdf->catalog.signature_fields.size())) {
+  if (sig_index < 0 || sig_index >= static_cast<int>(g_signatures.size())) {
     g_text_buffer = "{\"error\":\"Invalid signature index\"}";
     return g_text_buffer.c_str();
   }
 
-  const auto& sig = g_pdf->catalog.signature_fields[sig_index];
-  const auto check = check_signature(sig);
+  const npdf_signature_check* check = &check_signature(g_signatures[sig_index]);
   const char* status = check->status == NPDF_SIGNATURE_VALID     ? "valid"
                        : check->status == NPDF_SIGNATURE_INVALID ? "invalid"
                                                                  : "unknown";
@@ -5331,6 +2984,15 @@ const char* nanopdf_validate_signature(int sig_index) {
   return g_text_buffer.c_str();
 }
 
+static std::string change_names(unsigned changes) {
+  static const char* const kNames[] = {"validation", "metadata", "fields", "signatures",
+                                       "comments", "locked", "content"};
+  std::string list;
+  for (int i = 0; i < 7; ++i)
+    if (changes & (1u << i)) list += (list.empty() ? "\"" : ",\"") + std::string(kNames[i]) + "\"";
+  return list;
+}
+
 // What was changed after signature `sig_index`, as JSON; `password` opens the original of an
 // unlocked document. "changes" lists validation, metadata, fields, signatures, comments,
 // locked and content.
@@ -5339,21 +3001,16 @@ const char* nanopdf_signature_changes(int sig_index, const char* password) {
   g_text_buffer = "{\"checked\":false}";
   if (!g_pdf || !g_pdf_data) return g_text_buffer.c_str();
   load_signature_fields();
-  const auto& fields = g_pdf->catalog.signature_fields;
+  const auto& fields = g_signatures;
   if (sig_index < 0 || sig_index >= static_cast<int>(fields.size()) ||
-      !fields[sig_index].signature_present || fields[sig_index].byte_range.size() != 4)
+      !fields[sig_index].present || fields[sig_index].byte_range.size() != 4)
     return g_text_buffer.c_str();
   npdf_signature_changes r = {};
-  if (!npdf_signature_check_changes(g_signed_data ? g_signed_data : g_pdf_data,
-                                    g_signed_data ? g_signed_size : g_pdf_size,
-                                    password ? password : "",
+  const auto [pdf, pdf_size] = signed_file();
+  if (!npdf_signature_check_changes(pdf, pdf_size, password ? password : "",
                                     signed_range(fields[sig_index]).byte_range, &r))
     return g_text_buffer.c_str();
-  static const char* const kNames[] = {"validation", "metadata", "fields", "signatures",
-                                       "comments", "locked", "content"};
-  std::string list;
-  for (int i = 0; i < 7; ++i)
-    if (r.changes & (1u << i)) list += (list.empty() ? "\"" : ",\"") + std::string(kNames[i]) + "\"";
+  const std::string list = change_names(r.changes);
   g_text_buffer = "{\"checked\":true,\"changes\":[" + list + "],\"certification\":" +
                   std::to_string(static_cast<int>(r.certification)) + ",\"certifies\":" +
                   (r.certifies ? "true" : "false") + ",\"allowed\":" +
@@ -5363,11 +3020,10 @@ const char* nanopdf_signature_changes(int sig_index, const char* password) {
 
 // Validate the signer certificate chain of signature @sig_index against a
 // trust store built from the PEM CA bundle in @ca_pem (length @ca_len). Returns
-// JSON: {certCount, trustChecked, trusted, anchorCN, error}. With no CA bundle
+// JSON: {trustChecked, trusted, timeProven, revocation, rootCN, error, ...}. With no CA bundle
 // (@ca_len == 0) trustChecked is false — the signer's integrity is still valid
 // (see nanopdf_validate_signature), but trust against a root store is "not
-// checked". This is path validation only: signature chain + validity period +
-// CA basic-constraints; CRL/OCSP revocation is out of scope.
+// checked". Revocation is judged by what the PDF stores.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
                                  size_t ca_len) {
@@ -5377,47 +3033,41 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
   }
   load_signature_fields();
   if (sig_index < 0 ||
-      sig_index >= static_cast<int>(g_pdf->catalog.signature_fields.size())) {
+      sig_index >= static_cast<int>(g_signatures.size())) {
     g_text_buffer = "{\"error\":\"Invalid signature index\"}";
     return g_text_buffer.c_str();
   }
 
-  const auto& sig = g_pdf->catalog.signature_fields[sig_index];
-  auto chain = nanopdf::cms::extract_certificates(sig.signature_contents);
-  // What counts is the certificate of the key that signed, wherever it is listed.
-  const auto check = check_signature(sig);
-  if (check->status != NPDF_SIGNATURE_VALID || check->certificate_size == 0) {
-    g_text_buffer = "{\"certCount\":" + std::to_string(chain.size()) +
-                    ",\"trustChecked\":false,\"error\":\"" +
-                    json_escape(std::string("signature not valid: ") + check->reason) + "\"}";
+  SignatureField& sig = g_signatures[sig_index];
+  const npdf_signature_check& check = check_signature(sig);
+  if (check.status != NPDF_SIGNATURE_VALID || check.certificate_size == 0) {
+    g_text_buffer = "{\"trustChecked\":false,\"error\":\"" +
+                    json_escape(std::string("signature not valid: ") + check.reason) + "\"}";
     return g_text_buffer.c_str();
   }
-  std::string json = "{\"certCount\":" + std::to_string(chain.size());
 
   // No CA bundle supplied: integrity is checked elsewhere, trust is not.
   if (!ca_pem || ca_len == 0) {
-    json += ",\"trustChecked\":false}";
-    g_text_buffer = json;
+    g_text_buffer = "{\"trustChecked\":false}";
     return g_text_buffer.c_str();
   }
 
   std::vector<npdf_signature_range> all;
-  for (const auto& other : g_pdf->catalog.signature_fields)
+  for (const auto& other : g_signatures)
     if (other.byte_range.size() == 4) all.push_back(signed_range(other));
   // Revocation data that was stored for later. It is signed, so a decrypted copy will do.
   npdf_validation_data stored = {};
-  if (g_c11_pdf) npdf_document_validation_data(g_c11_pdf, &stored);
+  npdf_document_validation_data(g_pdf, &stored);
   auto trust = std::make_unique<npdf_signature_trust>();
-  npdf_signature_check_trust(g_signed_data ? g_signed_data : g_pdf_data,
-                             g_signed_data ? g_signed_size : g_pdf_size,
-                             signed_range(sig).byte_range, all.data(), all.size(), ca_pem, ca_len,
+  const auto [pdf, pdf_size] = signed_file();
+  npdf_signature_check_trust(pdf, pdf_size, signed_range(sig).byte_range, all.data(), all.size(), ca_pem, ca_len,
                              stored.data, stored.size,
                              static_cast<int64_t>(std::time(nullptr)), trust.get());
   std::free(stored.data);
   const std::time_t when = static_cast<std::time_t>(trust->time);
   char date[16] = "";
   if (const std::tm* utc = std::gmtime(&when)) std::strftime(date, sizeof(date), "%Y-%m-%d", utc);
-  json += ",\"trustChecked\":" + std::string(trust->checked ? "true" : "false");
+  std::string json = "{\"trustChecked\":" + std::string(trust->checked ? "true" : "false");
   json += ",\"trusted\":" + std::string(trust->trusted ? "true" : "false");
   json += ",\"timeProven\":" + std::string(trust->proven ? "true" : "false");
   json += ",\"revocation\":\"" +
@@ -5449,24 +3099,23 @@ const char* nanopdf_verify_trust(int sig_index, const uint8_t* ca_pem,
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_keep_start() {
   close_keep_session();
-  if (!g_pdf || !g_c11_pdf) {
+  if (!g_pdf) {
     g_last_error = "No PDF loaded";
     return -1;
   }
   load_signature_fields();
   g_keep.active = true;
-  npdf_document_validation_data(g_c11_pdf, &g_keep.data);
+  npdf_document_validation_data(g_pdf, &g_keep.data);
   int valid = 0;
-  for (const auto& sig : g_pdf->catalog.signature_fields)
-    valid += check_signature(sig)->status == NPDF_SIGNATURE_VALID;
+  for (SignatureField& sig : g_signatures)
+    valid += check_signature(sig).status == NPDF_SIGNATURE_VALID;
   return valid;
 }
 
 // The PDF that is being added to.
 static std::pair<const uint8_t*, size_t> keep_source() {
   if (!g_keep.stamped.empty()) return {g_keep.stamped.data(), g_keep.stamped.size()};
-  if (g_signed_data) return {g_signed_data, g_signed_size};
-  return {g_pdf_data, g_pdf_size};
+  return signed_file();
 }
 
 // [{"kind":"certificate"|"crl"|"ocsp","url":...,"body":hex}], for all signatures. The
@@ -5476,8 +3125,8 @@ const char* nanopdf_keep_requests() {
   std::string json = "[";
   if (g_keep.active && g_pdf) {
     std::vector<npdf_signature_range> all;
-    for (const auto& sig : g_pdf->catalog.signature_fields)
-      if (sig.signature_present && sig.byte_range.size() == 4) all.push_back(signed_range(sig));
+    for (const auto& sig : g_signatures)
+      if (sig.present && sig.byte_range.size() == 4) all.push_back(signed_range(sig));
     if (!g_keep.stamped.empty()) all.push_back(g_keep.stamp);
     const auto [pdf, pdf_size] = keep_source();
     std::vector<npdf_signature_fetch> found(16);
@@ -5597,77 +3246,107 @@ int nanopdf_keep_finish(const uint8_t* response, size_t size) {
   return 1;
 }
 
-// Get document revision history and DocMDP analysis as JSON.
+static std::string hex(const uint8_t* bytes, size_t size) {
+  std::string text;
+  for (size_t i = 0; i < size; ++i) {
+    text += "0123456789abcdef"[bytes[i] >> 4];
+    text += "0123456789abcdef"[bytes[i] & 15];
+  }
+  return text;
+}
+
+// The versions of the file that updates have left in it, as JSON, with the objects that each
+// adds or replaces, its signature, and whether a certification allows it.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_get_revision_history() {
   if (!g_pdf) {
     g_text_buffer = "{\"error\":\"No PDF loaded\"}";
     return g_text_buffer.c_str();
   }
-
-  load_signature_fields();  // whose names it takes
-  nanopdf::RevisionHistory history = nanopdf::detect_revision_history(*g_pdf);
-
-  auto append_object_array = [](std::string& json,
-                                const char* name,
-                                const std::vector<uint32_t>& objects) {
-    json += ",\"" + std::string(name) + "\":[";
-    for (size_t i = 0; i < objects.size(); ++i) {
-      if (i > 0) json += ",";
-      json += std::to_string(objects[i]);
+  load_signature_fields();
+  std::vector<npdf_revision> all(npdf_revisions(g_pdf_data, g_pdf_size, nullptr, 0));
+  npdf_revisions(g_pdf_data, g_pdf_size, all.data(), all.size());
+  // The signature that each version was made for, and the last one that certifies.
+  std::vector<SignatureField*> made(all.size(), nullptr);
+  const SignatureField* certifies = nullptr;
+  size_t certified = 0;
+  for (SignatureField& sig : g_signatures) {
+    if (!sig.present || sig.byte_range.size() != 4 || g_signed_data) continue;
+    const auto range = signed_range(sig);
+    const size_t end = range.byte_range[2] + range.byte_range[3];
+    size_t i = 0;
+    while (i < all.size() && all[i].end < end) ++i;
+    if (i < all.size()) made[i] = &sig;
+    if (sig.certification && end > certified) {
+      certifies = &sig;
+      certified = end;
     }
-    json += "]";
-  };
-
-  std::string json = "{";
-  json += "\"count\":" + std::to_string(history.revisions.size());
-  if (!history.current_md5.empty())
-    json += ",\"currentMd5\":\"" + json_escape(history.current_md5) + "\"";
-  if (!history.current_sha256.empty())
-    json += ",\"currentSha256\":\"" + json_escape(history.current_sha256) + "\"";
-
-  json += ",\"revisions\":[";
-  for (size_t i = 0; i < history.revisions.size(); ++i) {
-    const auto& rev = history.revisions[i];
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"revision\":" + std::to_string(rev.revision_number);
-    json += ",\"startOffset\":" + std::to_string(rev.start_offset);
-    json += ",\"endOffset\":" + std::to_string(rev.end_offset);
-    json += ",\"sizeBytes\":" + std::to_string(rev.size_bytes);
-    json += ",\"xrefOffset\":" + std::to_string(rev.xref_offset);
-    json += ",\"prevXrefOffset\":" + std::to_string(rev.prev_xref_offset);
-    if (!rev.md5_hash.empty())
-      json += ",\"md5\":\"" + json_escape(rev.md5_hash) + "\"";
-    if (!rev.sha256_hash.empty())
-      json += ",\"sha256\":\"" + json_escape(rev.sha256_hash) + "\"";
-    append_object_array(json, "addedObjects", rev.added_objects);
-    append_object_array(json, "modifiedObjects", rev.modified_objects);
-    append_object_array(json, "deletedObjects", rev.deleted_objects);
-    if (!rev.associated_signature.empty())
-      json += ",\"associatedSignature\":\"" + json_escape(rev.associated_signature) + "\"";
-    if (!rev.signer_name.empty())
-      json += ",\"signerName\":\"" + json_escape(rev.signer_name) + "\"";
-    if (!rev.signing_time.empty())
-      json += ",\"signingTime\":\"" + json_escape(rev.signing_time) + "\"";
-    json += ",\"modifiedAfterSignature\":" + std::string(rev.modified_after_signature ? "true" : "false");
-    json += ",\"hasDocMDP\":" + std::string(rev.has_docmdp ? "true" : "false");
-    if (rev.has_docmdp) {
-      json += ",\"mdpPermissions\":" + std::to_string(rev.mdp_permissions);
-      json += ",\"docMDPAllowed\":" + std::string(rev.docmdp_allowed ? "true" : "false");
-      json += ",\"docMDPStatus\":\"" + json_escape(rev.docmdp_status) + "\"";
-      json += ",\"docMDPViolations\":[";
-      for (size_t j = 0; j < rev.docmdp_violations.size(); ++j) {
-        if (j > 0) json += ",";
-        json += "\"" + json_escape(rev.docmdp_violations[j]) + "\"";
-      }
-      json += "]";
-    }
-    json += "}";
   }
-  json += "]}";
-
-  g_text_buffer = json;
+  std::string list;
+  npdf_document* before = nullptr;
+  nc_sha256_ctx sha;
+  nc_sha256_init(&sha);
+  std::string digest;
+  for (size_t i = 0; i < all.size(); ++i) {
+    const npdf_revision& rev = all[i];
+    nc_sha256_update(&sha, g_pdf_data + rev.start, rev.end - rev.start);
+    nc_sha256_ctx so_far = sha;
+    uint8_t out[NC_SHA256_LEN];
+    nc_sha256_final(&so_far, out);
+    digest = hex(out, sizeof(out));
+    list += (i ? ",{" : "{") + std::string("\"revision\":") + std::to_string(i + 1) +
+            ",\"startOffset\":" + std::to_string(rev.start) +
+            ",\"endOffset\":" + std::to_string(rev.end) +
+            ",\"sizeBytes\":" + std::to_string(rev.end - rev.start) +
+            ",\"xrefOffset\":" + std::to_string(rev.xref) +
+            ",\"prevXrefOffset\":" + std::to_string(i ? all[i - 1].xref : 0) +
+            ",\"sha256\":\"" + digest + "\"";
+    npdf_document* doc = open_document(g_pdf_data, rev.end);
+    npdf_revision_objects objects = {};
+    if (doc) npdf_document_new_objects(before, doc, &objects);
+    for (int replaced = 0; replaced < 2; ++replaced) {
+      list += replaced ? ",\"modifiedObjects\":[" : ",\"addedObjects\":[";
+      bool first = true;
+      for (size_t k = 0; k < objects.count; ++k) {
+        if ((objects.objects[k].replaced != 0) != (replaced != 0)) continue;
+        list += (first ? "" : ",") + std::to_string(objects.objects[k].number);
+        first = false;
+      }
+      list += "]";
+    }
+    std::free(objects.objects);
+    if (doc) {
+      if (before) npdf_document_close(before);
+      before = doc;
+    }
+    const bool later = certifies && rev.start >= certified;
+    bool changed = later;
+    if (SignatureField* sig = made[i]) {
+      const npdf_signature_check& check = check_signature(*sig);
+      const auto range = signed_range(*sig);
+      changed = changed || range.byte_range[2] + range.byte_range[3] < g_pdf_size;
+      list += json_text("associatedSignature", sig->name) + json_text("signerName", check.signer) +
+              json_text("signingTime",
+                        check.signing_time[0] ? readable_time(check.signing_time) : sig->date);
+    }
+    list += std::string(",\"modifiedAfterSignature\":") + (changed ? "true" : "false") +
+            ",\"hasDocMDP\":" + (later ? "true" : "false");
+    if (later) {
+      npdf_signature_changes r = {};
+      const int checked = npdf_signature_check_changes(g_pdf_data, rev.end, "",
+                                                       signed_range(*certifies).byte_range, &r);
+      list += ",\"mdpPermissions\":" + std::to_string(certifies->certification) +
+              ",\"docMDPAllowed\":" + (checked && r.allowed ? "true" : "false") +
+              ",\"docMDPStatus\":\"" +
+              (!checked ? "unknown" : r.allowed ? "allowed" : "disallowed") +
+              "\",\"docMDPViolations\":[" +
+              (checked && !r.allowed ? change_names(r.changes) : "") + "]";
+    }
+    list += "}";
+  }
+  if (before) npdf_document_close(before);
+  g_text_buffer = "{\"count\":" + std::to_string(all.size()) + json_text("currentSha256", digest) +
+                  ",\"revisions\":[" + list + "]}";
   return g_text_buffer.c_str();
 }
 
@@ -5675,61 +3354,45 @@ const char* nanopdf_get_revision_history() {
 // Markdown Conversion API
 // ============================================================
 
+// The text of a page put into headings, paragraphs, lists and tables. Null if that fails.
+static std::unique_ptr<npdf_page_layout, void (*)(npdf_page_layout*)> page_layout(int page_index) {
+  npdf_page_layout* layout = nullptr;
+  npdf_rag_options options;
+  npdf_rag_options_init(&options);
+  options.detect_tables = 1;
+  if (has_page(page_index))
+    npdf_document_extract_page_layout(g_pdf, static_cast<uint32_t>(page_index), &options, &layout);
+  return {layout, npdf_page_layout_destroy};
+}
+
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_page_to_markdown(int page_index) {
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    g_text_buffer = "";
-    return g_text_buffer.c_str();
+  g_text_buffer.clear();
+  if (const auto layout = page_layout(page_index)) {
+    char* text = npdf_page_layout_to_markdown(layout.get());
+    if (text) g_text_buffer = text;
+    npdf_rag_free(text);
   }
-
-  auto text_page = shown_text(page_index);
-
-  if (!text_page) {
-    g_text_buffer = "";
-    return g_text_buffer.c_str();
-  }
-
-  g_text_buffer = text_page->to_markdown();
   return g_text_buffer.c_str();
 }
 
-// Detect tables on @page_index and serialize them in @format
-// (0=CSV, 1=HTML, 2=JSON, 3=Markdown). Multiple tables are concatenated (CSV/MD
-// separated by a blank line; JSON as an array). Returns "" if the page has no
-// detectable table.
+// The tables of a page: 0 as CSV, 1 as HTML, 2 as a JSON array, 3 as Markdown. "" without any.
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_extract_tables(int page_index, int format) {
   g_text_buffer.clear();
-  if (!g_pdf || page_index < 0 ||
-      page_index >= static_cast<int>(g_pdf->catalog.pages.size())) {
-    return g_text_buffer.c_str();
+  const auto layout = page_layout(page_index);
+  if (!layout || layout->table_count == 0) return g_text_buffer.c_str();
+  const auto write = format == 1   ? npdf_table_to_html
+                     : format == 2 ? npdf_table_to_json
+                     : format == 3 ? npdf_table_to_markdown
+                                   : npdf_table_to_csv;
+  for (size_t i = 0; i < layout->table_count; ++i) {
+    char* text = write(&layout->tables[i]);
+    if (i) g_text_buffer += format == 2 ? "," : "\n\n";
+    if (text) g_text_buffer += text;
+    npdf_rag_free(text);
   }
-  auto text_page = shown_text(page_index);
-  if (!text_page) return g_text_buffer.c_str();
-
-  auto tables = nanopdf::extract_tables(*text_page);
-  if (tables.empty()) return g_text_buffer.c_str();
-
-  std::string out;
-  if (format == 2) {  // JSON array
-    out = "[";
-    for (size_t i = 0; i < tables.size(); ++i) {
-      if (i) out += ",";
-      out += tables[i].to_json();
-    }
-    out += "]";
-  } else {
-    for (size_t i = 0; i < tables.size(); ++i) {
-      if (i) out += "\n\n";
-      switch (format) {
-        case 1: out += tables[i].to_html(); break;
-        case 3: out += tables[i].to_markdown(); break;
-        default: out += tables[i].to_csv(); break;  // 0 = CSV
-      }
-    }
-  }
-  g_text_buffer = std::move(out);
+  if (format == 2) g_text_buffer = "[" + g_text_buffer + "]";
   return g_text_buffer.c_str();
 }
 
@@ -5739,56 +3402,51 @@ const char* nanopdf_extract_tables(int page_index, int format) {
 
 static std::vector<uint8_t> g_attachment_buffer;
 
-EMSCRIPTEN_KEEPALIVE
-int nanopdf_attachments_count() {
-  if (!g_pdf) return 0;
-  nanopdf::AttachmentExtractor ex(*g_pdf);
-  return ex.get_count();
+static bool read_attachment(uint32_t index, std::vector<uint8_t>* out) {
+  npdf_decoded_stream file = {};
+  const bool ok = npdf_document_get_attachment_data(g_pdf, index, &file) != 0;
+  out->clear();
+  if (ok && file.data) out->assign(file.data, file.data + file.size);
+  npdf_decoded_stream_destroy(&file);
+  return ok;
 }
 
-// JSON: {"attachments":[{index,name,description,mimeType,size,creationDate,
-//        modDate,relationship}],"count":N}
+// JSON: {"attachments":[{index,name,description,mimeType,size,creationDate,modDate,
+// relationship}],"count":N}
 EMSCRIPTEN_KEEPALIVE
 const char* nanopdf_attachments_list() {
-  if (!g_pdf) {
-    g_text_buffer = "{\"attachments\":[],\"count\":0}";
-    return g_text_buffer.c_str();
+  const uint32_t count = g_pdf ? npdf_document_attachment_count(g_pdf) : 0;
+  auto info = std::make_unique<npdf_attachment_info>();
+  std::string list;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!npdf_document_get_attachment_info(g_pdf, i, info.get())) continue;
+    int64_t size = info->size;
+    if (size < 0) {  // the file does not say
+      std::vector<uint8_t> file;
+      read_attachment(i, &file);
+      size = static_cast<int64_t>(file.size());
+    }
+    const auto text = [](const char* key, const char* value) {
+      return ",\"" + std::string(key) + "\":\"" + json_escape(value) + "\"";
+    };
+    list += (list.empty() ? "{\"index\":" : ",{\"index\":") + std::to_string(i) +
+            text("name", info->filename[0] ? info->filename : info->key) +
+            text("description", info->description) + text("mimeType", info->mime_type) +
+            ",\"size\":" + std::to_string(size) + text("creationDate", info->creation_date) +
+            text("modDate", info->modification_date) + text("relationship", info->relationship) +
+            "}";
   }
-  nanopdf::AttachmentExtractor ex(*g_pdf);
-  int n = ex.get_count();
-  std::string json = "{\"attachments\":[";
-  for (int i = 0; i < n; ++i) {
-    nanopdf::FileAttachment a = ex.get_attachment(i);
-    if (i) json += ",";
-    json += "{\"index\":" + std::to_string(i);
-    json += ",\"name\":\"" + json_escape(a.name) + "\"";
-    json += ",\"description\":\"" + json_escape(a.description) + "\"";
-    json += ",\"mimeType\":\"" + json_escape(a.mime_type) + "\"";
-    json += ",\"size\":" + std::to_string(a.success ? a.data.size() : a.size);
-    json += ",\"creationDate\":\"" + json_escape(a.creation_date) + "\"";
-    json += ",\"modDate\":\"" + json_escape(a.modification_date) + "\"";
-    json += ",\"relationship\":\"" + json_escape(a.relationship) + "\"}";
-  }
-  json += "],\"count\":" + std::to_string(n) + "}";
-  g_text_buffer = json;
+  g_text_buffer = "{\"attachments\":[" + list + "],\"count\":" + std::to_string(count) + "}";
   return g_text_buffer.c_str();
 }
 
-// Extract one attachment's bytes into a buffer retrievable via the getters.
+// Put one attachment into nanopdf_attachment_get_buffer.
 EMSCRIPTEN_KEEPALIVE
 int nanopdf_attachment_extract(int index) {
-  g_attachment_buffer.clear();
-  if (!g_pdf) {
-    g_last_error = "No PDF loaded";
+  if (!g_pdf || index < 0 || !read_attachment(static_cast<uint32_t>(index), &g_attachment_buffer)) {
+    g_last_error = "Failed to extract attachment";
     return 0;
   }
-  nanopdf::AttachmentExtractor ex(*g_pdf);
-  nanopdf::FileAttachment a = ex.get_attachment(index);
-  if (!a.success) {
-    g_last_error = a.error.empty() ? "Failed to extract attachment" : a.error;
-    return 0;
-  }
-  g_attachment_buffer = std::move(a.data);
   return 1;
 }
 

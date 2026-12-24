@@ -18,7 +18,7 @@ async function viewer(path) {
     search(term, { pages = 'all', caseSensitive = 0, most = -1 } = {}) {
       const t = Module.stringToNewUTF8(term), p = Module.stringToNewUTF8(pages);
       try {
-        return JSON.parse(text(Module._nanopdf_search_text(t, p, caseSensitive, 0, most)));
+        return JSON.parse(text(Module._nanopdf_search_text(t, p, caseSensitive, most)));
       } finally {
         Module._free(t);
         Module._free(p);

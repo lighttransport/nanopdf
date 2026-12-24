@@ -834,3 +834,129 @@ int npdf_signature_check_changes(const uint8_t *__counted_by(size) pdf, size_t s
   result->allowed = result->checked && !(result->changes & ~kAllowed[result->certification]);
   return result->checked;
 }
+
+/* --- earlier versions --- */
+
+static int is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
+
+static int is_at(const uint8_t *__counted_by(size) pdf, size_t size, size_t at,
+                 const char *__counted_by(n) word, size_t n) {
+  if (at > size || n > size - at) return 0;
+  for (size_t i = 0; i < n; ++i)
+    if (pdf[at + i] != (uint8_t)word[i]) return 0;
+  return 1;
+}
+
+/* Whether an index begins at `at`: "xref", or the object that has it. */
+static int is_index(const uint8_t *__counted_by(size) pdf, size_t size, size_t at) {
+  while (at < size && is_space(pdf[at])) ++at;
+  if (is_at(pdf, size, at, "xref", 4)) return 1;
+  for (int part = 0; part < 2; ++part) {
+    if (at >= size || !is_digit(pdf[at])) return 0;
+    while (at < size && is_digit(pdf[at])) ++at;
+    if (at >= size || !is_space(pdf[at])) return 0;
+    while (at < size && is_space(pdf[at])) ++at;
+  }
+  return is_at(pdf, size, at, "obj", 3);
+}
+
+/* The number after the "startxref" that comes right before `end`, 0 if there is none. */
+static size_t index_before(const uint8_t *__counted_by(end) pdf, size_t end) {
+  size_t at = end, from = 0, power = 1;
+  while (at > 0 && is_space(pdf[at - 1])) --at;
+  if (at == 0 || !is_digit(pdf[at - 1])) return 0;
+  for (; at > 0 && is_digit(pdf[at - 1]); --at) {
+    const size_t digit = pdf[at - 1] - '0';
+    if (digit && (power > SIZE_MAX / 10 || digit * power > SIZE_MAX - from)) return 0;
+    from += digit * power;
+    power = power > SIZE_MAX / 10 ? SIZE_MAX : power * 10;
+  }
+  while (at > 0 && is_space(pdf[at - 1])) --at;
+  return at >= 9 && is_at(pdf, end, at - 9, "startxref", 9) ? from : 0;
+}
+
+size_t npdf_revisions(const uint8_t *__counted_by(size) pdf, size_t size,
+                      npdf_revision *_Nullable __counted_by(capacity) out, size_t capacity) {
+  size_t count = 0, start = 0;
+  int linear = 0; /* the first index of a file for viewing while it loads */
+  for (size_t i = 0; i < size && i < 1024 && !linear; ++i)
+    linear = is_at(pdf, size, i, "/Linearized", 11);
+  for (size_t at = 0; at + 5 <= size; ++at) {
+    if (pdf[at] != '%' || !is_at(pdf, size, at, "%%EOF", 5)) continue;
+    size_t end = at + 5;
+    if (end < size && pdf[end] == '\r') ++end;
+    if (end < size && pdf[end] == '\n') ++end;
+    const size_t xref = index_before(pdf, at);
+    if (linear) {
+      /* The end of the first part, which most programs give "startxref 0". */
+      linear = 0;
+      int more = 0;
+      for (size_t i = end; i < size && !more; ++i)
+        more = pdf[i] == '%' && is_at(pdf, size, i, "%%EOF", 5);
+      if (more) {
+        at = end - 1;
+        continue;
+      }
+    }
+    /* The index is in what was appended. In a file inside this one the offset leads to
+     * something else. */
+    if (xref < start || xref == 0 || xref >= at || !is_index(pdf, at, xref)) continue;
+    /* Some programs store a second index at once, for readers of different age. */
+    int added = count == 0;
+    for (size_t i = start; i < xref && !added; ++i) added = !is_space(pdf[i]);
+    if (!added) {
+      if (out && count <= capacity) {
+        out[count - 1].end = end;
+        out[count - 1].xref = xref;
+      }
+      start = end;
+      at = end - 1;
+      continue;
+    }
+    if (out && count < capacity) {
+      out[count].start = start;
+      out[count].end = end;
+      out[count].xref = xref;
+    }
+    ++count;
+    start = end;
+    at = end - 1;
+  }
+  return count;
+}
+
+static int is_new(npdf_document *_Nullable before, npdf_document *after, uint64_t key,
+                  int *_Nullable replaced) {
+  uint64_t was[2] = {0}, now[2] = {0};
+  if (!npdf_document_object_place(after, key, now)) return 0;
+  const int known = before && npdf_document_object_place(before, key, was);
+  if (replaced) *replaced = known;
+  return !known || was[0] != now[0] || was[1] != now[1];
+}
+
+int npdf_document_new_objects(npdf_document *_Nullable before, npdf_document *after,
+                              npdf_revision_objects *out) {
+  npdf_object_list all = {0};
+  if (!npdf_document_objects(after, &all)) {
+    free(_Take(all.keys));
+    return 0;
+  }
+  const uint64_t *_Nullable __bidi_indexable keys = all.keys;
+  size_t n = 0;
+  for (size_t i = 0; keys && i < all.count; ++i) n += is_new(before, after, keys[i], NULL);
+  struct npdf_revision_object *_Owned _Nullable objects =
+      (struct npdf_revision_object *)calloc(n ? n : 1, sizeof(struct npdf_revision_object));
+  const int ok = objects != NULL;
+  size_t k = 0;
+  for (size_t i = 0; objects && keys && i < all.count && k < n; ++i) {
+    int replaced = 0;
+    if (!is_new(before, after, keys[i], &replaced)) continue;
+    objects[k].number = (uint32_t)(keys[i] >> 32);
+    objects[k++].replaced = replaced;
+  }
+  free(_Take(out->objects));
+  out->count = ok ? n : 0;
+  out->objects = objects;
+  free(_Take(all.keys));
+  return ok;
+}

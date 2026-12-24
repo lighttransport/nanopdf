@@ -1,5 +1,8 @@
 # WASM Embedded Fonts Integration - Complete Summary
 
+> **Out of date.** The web module no longer contains fonts or the functions below. See
+> `examples/wasm/FONTS_API.md`.
+
 ## Overview
 
 Successfully integrated the embedded fonts system into the nanopdf WASM API, making all 14 PDF Standard 14 alternative fonts accessible from JavaScript. The fonts are now included in the WASM bundle and can be loaded, decompressed, and used directly in web applications.

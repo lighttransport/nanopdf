@@ -79,6 +79,8 @@ typedef struct _View {
   uint32_t image_width, image_height;           /* RGBA, rows from the top */
   size_t image_size;                            /* 4 * width * height */
   const uint8_t *_Nullable __counted_by_or_null(image_size) image;
+  size_t jpeg_size; /* or, in place of all that, a JPEG file, which is stored as it is */
+  const uint8_t *_Nullable __counted_by_or_null(jpeg_size) jpeg;
   uint32_t target; /* page a link goes to */
 } npdf_mark;
 
@@ -88,6 +90,15 @@ typedef struct _View {
  * how many characters no font has. Nothing is added if one of the marks cannot be. */
 int npdf_writer_add_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks, size_t count,
                           size_t *_Nullable missing);
+
+/* The same, but the marks become part of the pages and cannot be taken off again.
+ * Notes and links stay annotations, as they would lose what they are for. */
+int npdf_writer_draw_marks(npdf_writer *w, const npdf_mark *__counted_by(count) marks,
+                           size_t count, size_t *_Nullable missing);
+
+/* The size of a JPEG that a mark can show. Returns 0 if it cannot. */
+int npdf_jpeg_size(const uint8_t *__counted_by(size) data, size_t size, uint32_t *width,
+                   uint32_t *height);
 
 #ifdef __cplusplus
 }

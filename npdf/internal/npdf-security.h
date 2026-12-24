@@ -13,6 +13,7 @@
 
 #include "npdf-object.h"
 #include "npdf-safec.h"
+#include "npdf-text-util.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,24 @@ typedef struct npdf_security {
  * unencrypted or authentication succeeded. */
 int npdf_security_init(npdf_security *sec, npdf_document *doc,
                        const char *__null_terminated password);
+
+/* Passwords (UTF-8) for a file that is to be encrypted with AES-256. The user's opens the
+ * file with `permissions` (/P: see npdf_document_permissions()), and "" is no password;
+ * the owner's allows everything, and "" is the same as the user's. At most 127 bytes of
+ * each count. */
+typedef struct {
+  const char *_Nullable _Unchecked __null_terminated user_password; /* NULL is "" */
+  const char *_Nullable _Unchecked __null_terminated owner_password;
+  uint32_t permissions;
+  uint8_t random[32]; /* unpredictable, and new each time: from the operating system */
+} npdf_new_passwords;
+
+/* Make the encryption state for a new file. Returns 0 without any password, without random
+ * bytes and when out of memory. */
+int npdf_security_create(npdf_security *sec, const npdf_new_passwords *passwords);
+
+/* Append the /Encrypt dictionary of a state from npdf_security_create(). */
+int npdf_security_put_dict(const npdf_security *sec, npdf_buffer *out);
 
 /* The encryption state of a document, for as long as that is open. */
 const npdf_security *npdf_document_security(const npdf_document *doc);

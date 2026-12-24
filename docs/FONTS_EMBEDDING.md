@@ -30,12 +30,11 @@ Font embedding is controlled by the `NANOPDF_EMBED_FONTS` option:
 option(NANOPDF_EMBED_FONTS "Embed PDF Standard 14 alternative fonts as binary data" OFF)
 ```
 
-For WASM builds, this is automatically enabled:
+The web module does not contain fonts by default (the viewer fetches those that a page needs,
+see `examples/wasm/FONTS_API.md`). To build it with fonts, use the same option:
 
 ```cmake
-if(NANOPDF_BUILD_WASM)
-  set(NANOPDF_EMBED_FONTS ON CACHE BOOL "Embed fonts for WASM build" FORCE)
-endif()
+-DNANOPDF_BUILD_WASM=ON -DNANOPDF_EMBED_FONTS=ON
 ```
 
 When enabled, the build system:
@@ -189,7 +188,7 @@ mkdir build && cd build
 cmake -DNANOPDF_EMBED_FONTS=ON ..
 make
 
-# WASM build (fonts auto-enabled)
+# WASM build (fonts only with -DNANOPDF_EMBED_FONTS=ON)
 ./scripts/bootstrap-emscripten.sh
 cd build && make
 

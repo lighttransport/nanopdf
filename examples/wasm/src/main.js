@@ -2,11 +2,10 @@ import './style.css';
 import createModule from 'nanopdf-wasm';
 import wasmUrl from 'nanopdf-wasm-bin';
 import { createFontSupply, describeMissingFonts, takeMissingFonts } from './fallback-fonts.js';
-import { fetchJapaneseFont, loadStandardFonts, loadCDNCJKFonts } from './font-loader.js';
+import { fetchJapaneseFont } from './font-loader.js';
 import {
   annotLabel,
   assertOkOrThrow,
-  chooseSelectedExportRoute,
   clamp,
   computeRenderSize,
   createByteBoundedLruCache,
@@ -18,7 +17,6 @@ import {
   formatPdfDate,
   formatRecoveryAge,
   fileNameFromPdfUrl,
-  getWasmAccelerationInfo,
   getMdpPermissionLabel,
   highlightContext,
   looksLikePdf,
@@ -36,6 +34,7 @@ import {
   shouldRenderPageStatus,
   unlockPdf,
   lockLikeOriginal,
+  lockWithPassword,
   withWasmBytes,
   describeChanges,
   describeSignature,
@@ -57,17 +56,10 @@ const FONTS_BASE = `${import.meta.env.BASE_URL}fonts`;
 
 // State
 let Module = null;
-let RasterModule = null;
-let c11DocumentReady = false;
-let c11RasterFailedPages = new Set();
 let currentPage = 0;
 let totalPages = 0;
 let hasRendering = false;
-let renderBackend = 1; // 0 = LightVG, 1 = ThorVG, 2 = nanopdf-c
-let renderBackends = { c11: false, lightvg: false, thorvg: false };
-let fullRendererStandardFontsPromise = null;
-let fullRendererCjkFontsPromise = null;
-let fontSupply = null; // fonts for the nanopdf-c renderer
+let fontSupply = null; // fonts that PDFs lack
 let fontRedrawTimer = 0;
 let lastMissingFonts = 0; // that the last page drawn lacked
 let pendingPageScrollPlacement = null;
@@ -113,7 +105,7 @@ let zoomLevel = 1.0;
 let rotation = 0; // 0, 90, 180, 270
 let fitMode = 'width'; // 'width' or 'page'
 
-// Persisted view preferences (zoom, fit mode, backend) + per-file last page.
+// Persisted view preferences (zoom, fit mode) + per-file last page.
 const VIEW_STATE_KEY = 'nanopdf-view-state';
 function loadViewState() {
   try { return JSON.parse(localStorage.getItem(VIEW_STATE_KEY) || '{}') || {}; }
@@ -124,7 +116,7 @@ function saveViewState() {
     const s = loadViewState();
     s.zoom = zoomLevel;
     s.fitMode = fitMode;
-    s.backend = renderBackend;
+    delete s.backend; // of older versions
     if (fileName) {
       s.pages = s.pages || {};
       s.pages[fileName] = currentPage;
@@ -270,9 +262,6 @@ function modKeyLabel(key) {
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
-const BACKEND_LIGHTVG = 0;
-const BACKEND_THORVG = 1;
-const BACKEND_NANOPDF_C = 2;
 
 // DOM refs
 const loadingOverlay = document.getElementById('loading-overlay');
@@ -300,7 +289,6 @@ const organizeBtn = document.getElementById('organize-btn');
 const signBtn = document.getElementById('sign-btn');
 const renderBtn = document.getElementById('render-btn');
 const extractBtn = document.getElementById('extract-btn');
-const backendToggleBtn = document.getElementById('backend-toggle-btn');
 const prevBtn = document.getElementById('prev-btn');
 const nextBtn = document.getElementById('next-btn');
 const bookmarkBtn = document.getElementById('bookmark-btn');
@@ -434,19 +422,7 @@ function updateZoomDisplay() {
   }
 }
 
-function backendLabel(backendId) {
-  if (backendId === BACKEND_NANOPDF_C) return 'nanopdf-c';
-  return backendId === BACKEND_LIGHTVG ? 'LightVG' : 'ThorVG';
-}
-
-function activeRasterModule(pageIndex = -1) {
-  return renderBackend === BACKEND_NANOPDF_C && c11DocumentReady &&
-      !c11RasterFailedPages.has(pageIndex)
-    ? RasterModule
-    : Module;
-}
-
-// Call after drawing with nanopdf-c. If text was left out because its font is not in the
+// Call after drawing. If text was left out because its font is not in the
 // PDF, get a font and draw what is on screen again; if there is none, say so.
 function handleMissingFonts() {
   lastMissingFonts = takeMissingFonts(Module);
@@ -494,12 +470,6 @@ async function drawWithFonts(draw) {
     result = draw();
   }
   return { result, lacking: lastMissingFonts !== 0 };
-}
-
-function exportWorkPages() {
-  const ok = Module._nanopdf_export_pdf();
-  handleMissingFonts();
-  return ok;
 }
 
 function confirmLostText(pages = null) {
@@ -554,111 +524,15 @@ function hideFontNotice() {
 }
 
 function renderRasterPageIntoImageData(pageIndex, width, height, dpi, budgetMs = 0) {
-  const raster = activeRasterModule(pageIndex);
-  let result = renderPageIntoImageData(raster, pageIndex, width, height, dpi, budgetMs);
-  if (!result.ok && !result.interrupted && raster === RasterModule) {
-    c11RasterFailedPages.add(pageIndex);
-    console.warn(`nanopdf-c could not rasterize page ${pageIndex + 1}; using full renderer:`,
-      result.error || 'unknown error');
-    if (RasterModule === Module) {
-      const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
-      setRenderBackendIfAvailable(fallback);
-    }
-    warmFullRendererFonts({ includeCjk: true, rerender: true });
-    result = renderPageIntoImageData(Module, pageIndex, width, height, dpi, budgetMs);
-  }
+  const result = renderPageIntoImageData(Module, pageIndex, width, height, dpi, budgetMs);
   handleMissingFonts();
   return result;
 }
 
 function renderRasterPageIntoCanvas(pageIndex, width, height, dpi, canvas, budgetMs = 0) {
-  const raster = activeRasterModule(pageIndex);
-  let result = renderPageIntoCanvas(raster, pageIndex, width, height, dpi, canvas, budgetMs);
-  if (!result.ok && !result.interrupted && raster === RasterModule) {
-    c11RasterFailedPages.add(pageIndex);
-    console.warn(`nanopdf-c could not rasterize page ${pageIndex + 1}; using full renderer:`,
-      result.error || 'unknown error');
-    if (RasterModule === Module) {
-      const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
-      setRenderBackendIfAvailable(fallback);
-    }
-    warmFullRendererFonts({ includeCjk: true, rerender: true });
-    result = renderPageIntoCanvas(Module, pageIndex, width, height, dpi, canvas, budgetMs);
-  }
+  const result = renderPageIntoCanvas(Module, pageIndex, width, height, dpi, canvas, budgetMs);
   handleMissingFonts();
   return result;
-}
-
-function c11RasterAvailable() {
-  return renderBackends.c11 && (totalPages === 0 || c11DocumentReady);
-}
-
-function syncRenderBackendFromModule() {
-  if (!Module || !hasRendering) return;
-
-  renderBackends = {
-    c11: Module._nanopdf_render_backend_available
-      ? Module._nanopdf_render_backend_available(BACKEND_NANOPDF_C) === 1
-      : false,
-    lightvg: Module._nanopdf_render_backend_available
-      ? Module._nanopdf_render_backend_available(BACKEND_LIGHTVG) === 1
-      : false,
-    thorvg: Module._nanopdf_render_backend_available
-      ? Module._nanopdf_render_backend_available(BACKEND_THORVG) === 1
-      : true,
-  };
-
-  if (renderBackends.c11) {
-    // The C11 renderer shares the full module's PDF bytes and heap, avoiding a
-    // second module and document copy while editing/signing remain available.
-    renderBackend = BACKEND_NANOPDF_C;
-    if (Module._nanopdf_set_render_backend) {
-      Module._nanopdf_set_render_backend(BACKEND_NANOPDF_C);
-    }
-  } else if (Module._nanopdf_get_render_backend) {
-    const current = Module._nanopdf_get_render_backend();
-    if (current === BACKEND_LIGHTVG || current === BACKEND_THORVG) {
-      renderBackend = current;
-    }
-  } else if (!renderBackends.thorvg && renderBackends.lightvg) {
-    renderBackend = BACKEND_LIGHTVG;
-  }
-
-  updateBackendToggle();
-}
-
-function updateBackendToggle() {
-  if (!backendToggleBtn) return;
-  const availableCount = (c11RasterAvailable() ? 1 : 0) +
-    (renderBackends.lightvg ? 1 : 0) + (renderBackends.thorvg ? 1 : 0);
-  backendToggleBtn.textContent = backendLabel(renderBackend);
-  backendToggleBtn.disabled = !hasRendering || availableCount < 2;
-  backendToggleBtn.hidden = !hasRendering || availableCount === 0;
-  backendToggleBtn.title = availableCount > 1
-    ? `Rendering backend: ${backendLabel(renderBackend)}`
-    : `Rendering backend: ${backendLabel(renderBackend)} (only backend available)`;
-}
-
-function switchRenderBackend() {
-  if (!Module || !hasRendering) return;
-  const available = [BACKEND_NANOPDF_C, BACKEND_LIGHTVG, BACKEND_THORVG]
-    .filter((id) => id === BACKEND_NANOPDF_C ? c11RasterAvailable()
-      : id === BACKEND_LIGHTVG ? renderBackends.lightvg : renderBackends.thorvg);
-  if (available.length < 2) return;
-  const currentIndex = available.indexOf(renderBackend);
-  const nextBackend = available[(currentIndex + 1) % available.length];
-  if (!setRenderBackendIfAvailable(nextBackend)) {
-    setStatus('Backend switch failed: ' + (wasmLastError() || 'backend unavailable'), true);
-    return;
-  }
-  resetThumbnailCache();
-  thumbnailRenderQueue = [];
-  isThumbnailRendering = false;
-  updateBackendToggle();
-  if (activeSidebarTab === 'info') renderInfoTab();
-  if (activeSidebarTab === 'thumbs') updateSidebar();
-  if (totalPages > 0) renderCurrentPage();
-  saveViewState();
 }
 
 // ---- Sidebar ----
@@ -769,7 +643,6 @@ function renderInfoTab() {
     { label: 'Pages', value: totalPages || 'N/A' },
     ...(lockedPdfBytes ? [{ label: 'Protection', value: 'Unlocked with a password' }] : []),
     { label: 'Rendering', value: hasRendering ? 'Available' : 'Not available' },
-    { label: 'Backend', value: hasRendering ? backendLabel(renderBackend) : 'N/A' },
   ];
 
   if (totalPages > 0 && Module) {
@@ -2168,11 +2041,13 @@ function redactedPdf(bytes, pages) {
 }
 
 // Add pages of the document, { src, rot }, to the merge that was started. They keep their
-// links, comments and form fields with what was typed in, and the marks become comments. Pages
-// for which asPicture() holds become pictures, and so do pages with redaction boxes if it is
-// not certain what is under them. Returns `lacking`, the pages of which a picture lacks text for want of a font, and
-// `pictures`, how many are pictures.
-async function addDocumentPages(model, asPicture = () => false, progress = null) {
+// links, comments and form fields with what was typed in. The marks become comments, or part of
+// the page with `draw`. Pages for which asPicture() holds become pictures (see
+// flattenOnePageToImagePdf for `picture`), and so do pages with redaction boxes if it is not
+// certain what is under them. Returns `lacking`, the pages of which a picture lacks text for
+// want of a font, and `pictures`, how many are pictures.
+async function addDocumentPages(model,
+  { asPicture = () => false, progress = null, draw = false, picture = {} } = {}) {
   const lacking = [];
   let bytes = filledPdfBytes();
   let refused = new Set();
@@ -2183,9 +2058,9 @@ async function addDocumentPages(model, asPicture = () => false, progress = null)
   // What a box was drawn over goes with what is under it. Marks on top of a box stay.
   const lastBox = (page) => (annotations[page] || []).findLastIndex((a) => a.type === 'redact');
   const under = (a) => annotations[a.page].findIndex((b) => b.id === a.id) < lastBox(a.page);
-  bytes = withMarks(bytes, marks.filter(under));
+  bytes = withMarks(bytes, marks.filter(under), '', draw);
   if (redacted.length) ({ bytes, refused } = redactedPdf(bytes, redacted));
-  bytes = withMarks(bytes, marks.filter((a) => !under(a)));
+  bytes = withMarks(bytes, marks.filter((a) => !under(a)), '', draw);
   const isPicture = (page) => asPicture(page) || refused.has(page);
   const pictures = model.filter((e) => isPicture(e.src)).length;
   let filledId = -1;
@@ -2197,7 +2072,7 @@ async function addDocumentPages(model, asPicture = () => false, progress = null)
       progress?.(index);
       if (isPicture(e.src)) {
         const { result, lacking: some } = await drawWithFonts(
-          () => flattenOnePageToImagePdf(e.src, images, filledId, e.rot));
+          () => flattenOnePageToImagePdf(e.src, images, filledId, e.rot, picture));
         if (!result) throw new Error(`Could not render page ${e.src + 1}`);
         if (some) lacking.push(e.src);
         addMergePage(addMergeSource(result, `page ${e.src + 1}`), 0);
@@ -2223,12 +2098,12 @@ function finishMerge() {
 }
 
 // A PDF with these pages, { src, rot }, in this order: { bytes, report, pictures }, or null if
-// the user does not want to go on.
-async function organizedPdf(model, asPicture = undefined, progress = null) {
+// the user does not want to go on. For `options`, see addDocumentPages.
+async function organizedPdf(model, options = {}) {
   if (!await prepareEdits()) return null;
   try {
     Module._nanopdf_merge_start();
-    const { lacking, pictures } = await addDocumentPages(model, asPicture, progress);
+    const { lacking, pictures } = await addDocumentPages(model, options);
     if (lacking.length && !confirmLostText(lacking)) return null;
     return { ...finishMerge(), pictures };
   } finally {
@@ -2241,10 +2116,12 @@ async function saveOrganized() {
   showLoading('Saving reorganized PDF...');
   await new Promise((r) => setTimeout(r, 30));
   try {
+    const passwords = newPasswords();
     const out = await organizedPdf(organizeModel);
     if (!out) { setOperationStatus('Not saved', true); return; }
     const left = describeLeftOut(out.report);
-    downloadNamedPdf(out.bytes, fileName.replace(/\.pdf$/i, '') + '_organized.pdf', { note: left });
+    downloadNamedPdf(out.bytes, fileName.replace(/\.pdf$/i, '') + '_organized.pdf',
+      { note: left, passwords });
     setOperationStatus(`Saved reorganized PDF (${organizeModel.length} page(s))${left}`, 'success',
       left ? 8000 : undefined);
     closeOrganize();
@@ -2414,7 +2291,7 @@ function updateExportButton() {
   exportOwnerPassword.disabled = !passwordEnabled;
 
   exportBtn.disabled = !hasSelection;
-  if (dietBtn) dietBtn.disabled = !(docLoaded && Module && Module._nanopdf_diet_pdf);
+  if (dietBtn) dietBtn.disabled = !(docLoaded && Module && Module._nanopdf_diet_bytes_target);
   exportBtn.classList.toggle('has-selection', hasSelection);
   exportBtn.textContent = hasSelection
     ? `Export (${selectedPages.size})`
@@ -2621,10 +2498,6 @@ function renderLayersTab() {
 }
 
 function switchLayer(index, visible) {
-  // Only this renderer follows the switches.
-  if (renderBackend !== BACKEND_NANOPDF_C && setRenderBackendIfAvailable(BACKEND_NANOPDF_C)) {
-    updateBackendToggle();
-  }
   if (Module._nanopdf_set_layer_visible(index, visible ? 1 : 0) !== 1) {
     setStatus('Could not switch the layer', true);
   }
@@ -2637,7 +2510,7 @@ function switchLayer(index, visible) {
 
 // The tab is only there for documents with layers.
 function updateLayersTab() {
-  layersTab.hidden = !(totalPages > 0 && c11DocumentReady && readLayers(Module).length > 0);
+  layersTab.hidden = !(totalPages > 0 && readLayers(Module).length > 0);
   if (layersTab.hidden && activeSidebarTab === 'layers') {
     activeSidebarTab = 'outline';
     document.querySelectorAll('.sidebar-tabs button').forEach(b => {
@@ -3042,24 +2915,6 @@ function resetZoom() {
   saveViewState();
 }
 
-function setRenderBackendIfAvailable(backendId) {
-  if (!Module || !hasRendering) return false;
-  const available = backendId === BACKEND_NANOPDF_C
-    ? c11RasterAvailable()
-    : backendId === BACKEND_LIGHTVG ? renderBackends.lightvg : renderBackends.thorvg;
-  if (!available) return false;
-  if (!Module._nanopdf_set_render_backend ||
-      Module._nanopdf_set_render_backend(backendId) !== 1) return false;
-  renderBackend = backendId;
-  if (backendId === BACKEND_NANOPDF_C) {
-    c11RasterFailedPages = new Set();
-  }
-  if (backendId !== BACKEND_NANOPDF_C) {
-    warmFullRendererFonts({ includeCjk: true, rerender: true });
-  }
-  return true;
-}
-
 // ---- Rotation ----
 
 function rotateClockwise() {
@@ -3181,7 +3036,6 @@ function mainRenderKey(pageIndex) {
   return [
     renderDocumentVersion,
     pageIndex,
-    renderBackend,
     fitMode,
     Math.round(zoomLevel * 1000),
     Math.round(dpr * 100),
@@ -3228,7 +3082,6 @@ function adjacentPreviewKey(pageIndex) {
   return [
     renderDocumentVersion,
     pageIndex,
-    renderBackend,
     fitMode,
     Math.round(zoomLevel * 1000),
     Math.round(dpr * 100),
@@ -4161,36 +4014,24 @@ function pickStampImage() {
   if (stampInput) stampInput.click();
 }
 
+let stampImages = 0; // how many were added
+
 async function loadStampImage(file) {
-  if (!Module || !Module._nanopdf_register_stamp_image) {
-    setStatus('Image stamps need a rebuilt WASM module', true);
-    return;
-  }
   try {
-    const buf = new Uint8Array(await file.arrayBuffer());
     const dataURL = await new Promise((resolve, reject) => {
       const r = new FileReader();
       r.onload = () => resolve(r.result);
-      r.onerror = reject;
+      r.onerror = () => reject(r.error);
       r.readAsDataURL(file);
     });
     // Natural size (for aspect ratio).
-    const aspect = await new Promise((resolve) => {
+    const aspect = await new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => resolve(img.naturalWidth / Math.max(1, img.naturalHeight));
-      img.onerror = () => resolve(1);
+      img.onerror = () => reject(new Error('this is not an image that the browser can show'));
       img.src = dataURL;
     });
-    // Register the encoded bytes with the WASM module.
-    const id = withWasmBytes(Module, buf,
-      (ptr, size) => Module._nanopdf_register_stamp_image(ptr, size),
-      { label: 'stamp image' });
-    if (id < 0) {
-      setStatus('Could not load image: ' +
-        wasmLastError(), true);
-      return;
-    }
-    pendingStampImage = { imageId: id, dataURL, aspect };
+    pendingStampImage = { imageId: `${Date.now()}-${++stampImages}`, dataURL, aspect };
     setAnnotTool('image');
     setStatus('Click or drag on the page to place the image');
   } catch (err) {
@@ -4695,8 +4536,8 @@ function marksToSave() {
   return marks;
 }
 
-const withMarks = (bytes, marks, password = '') => (marks.length
-  ? addMarks(Module, bytes, marks, { password, font: japaneseFont }).bytes : bytes);
+const withMarks = (bytes, marks, password = '', draw = false) => (marks.length
+  ? addMarks(Module, bytes, marks, { password, font: japaneseFont, draw }).bytes : bytes);
 
 // The document with what was typed in its form and drawn on it. The locked file, if it is
 // `locked` and that is wanted, else one that is not encrypted.
@@ -4717,11 +4558,12 @@ async function saveEditableForm() {
   try {
     refuseRedaction('the filled form');
     if (!await prepareEdits()) return;
+    const passwords = newPasswords();
     // Adding to the locked file keeps its password.
-    const bytes = editedPdf(protectExport.checked);
+    const bytes = editedPdf(!passwords && protectExport.checked);
     const count = new Set(Object.values(formFieldsByPage).flat().filter(formFieldChanged)
       .map((f) => f.name)).size;
-    downloadNamedPdf(bytes, fileName.replace(/\.pdf$/i, '') + '_filled.pdf');
+    downloadNamedPdf(bytes, fileName.replace(/\.pdf$/i, '') + '_filled.pdf', { passwords });
     setStatus(`Saved editable filled form (${count} changed field(s))`, 'success');
   } catch (err) {
     setStatus('Form save error: ' + err.message, true);
@@ -4880,7 +4722,7 @@ function renderCurrentPage(options = {}) {
     const rasterMs = result.reused
       ? ' | raster cached'
       : Number.isFinite(result.renderMs) ? ` | raster ${result.renderMs.toFixed(1)} ms` : '';
-    setStatus(`Page ${currentPage + 1} / ${totalPages} | ${backendLabel(renderBackend)} | ${pageWidth.toFixed(0)} x ${pageHeight.toFixed(0)} pts | ${zoomPct}%${rotation !== 0 ? ' | ' + rotation + '°' : ''}${rasterMs}`);
+    setStatus(`Page ${currentPage + 1} / ${totalPages} | ${pageWidth.toFixed(0)} x ${pageHeight.toFixed(0)} pts | ${zoomPct}%${rotation !== 0 ? ' | ' + rotation + '°' : ''}${rasterMs}`);
   }
   statusRight.textContent = fileName;
 
@@ -5006,7 +4848,7 @@ function performSearch(term) {
   const termPtr = Module.stringToNewUTF8(term);
   const pagesPtr = Module.stringToNewUTF8('all');
   const resultPtr = Module._nanopdf_search_text(
-    termPtr, pagesPtr, searchCaseSensitive ? 1 : 0, 0, -1);
+    termPtr, pagesPtr, searchCaseSensitive ? 1 : 0, -1);
   const resultStr = Module.UTF8ToString(resultPtr);
   Module._free(termPtr);
   Module._free(pagesPtr);
@@ -5360,8 +5202,6 @@ function invalidateDocumentWork() {
 
 function closeNativeViewingDocuments() {
   if (Module && Module._nanopdf_close_pdf) Module._nanopdf_close_pdf();
-  if (RasterModule && RasterModule !== Module &&
-      RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
 }
 
 function clearViewerDocumentState() {
@@ -5377,9 +5217,7 @@ function clearViewerDocumentState() {
   currentPdfBytes = null;
   lockedPdfBytes = null;
   lockedPassword = '';
-  c11DocumentReady = false;
   updateLayersTab();
-  c11RasterFailedPages = new Set();
   resetThumbnailCache();
   selectedPages = new Set();
   lastClickedPage = 0;
@@ -5428,7 +5266,6 @@ function clearViewerDocumentState() {
   rotateBtn.disabled = true;
   setAnnotControlsEnabled(false);
   updateExportButton();
-  updateBackendToggle();
 }
 
 function beginPdfOpenRequest(message) {
@@ -5638,67 +5475,17 @@ async function loadPDF(arrayBuffer, name, requestId) {
     return false;
   }
   const { bytes, password } = unlocked;
-  const fullLoadOwnsBytes = typeof Module._nanopdf_load_pdf_owned === 'function';
   const loadedPages = withWasmBytes(Module, bytes,
-    (ptr, size) => fullLoadOwnsBytes
-      ? Module._nanopdf_load_pdf_owned(ptr, size)
-      : Module._nanopdf_load_pdf(ptr, size),
+    (ptr, size) => Module._nanopdf_load_pdf_owned(ptr, size),
     {
       malloc: Module._nanopdf_malloc,
       free: Module._nanopdf_free,
       label: 'PDF data',
-      transferOwnership: fullLoadOwnsBytes,
+      transferOwnership: true,
     });
   if (loadedPages <= 0) {
     const error = wasmLastError();
     throw new Error(error || 'Failed to load PDF');
-  }
-
-  c11DocumentReady = false;
-  c11RasterFailedPages = new Set();
-  if (RasterModule === Module) {
-    c11DocumentReady = Module._nanopdf_c11_reader_active
-      ? Module._nanopdf_c11_reader_active() === 1
-      : false;
-  } else if (RasterModule) {
-    let rasterPtr = 0;
-    try {
-      rasterPtr = RasterModule._malloc(bytes.length);
-      const rasterEnd = rasterPtr + bytes.length;
-      if (!Number.isSafeInteger(rasterPtr) || rasterPtr <= 0) {
-        throw new Error('out of C11 WASM memory');
-      }
-      if (!Number.isSafeInteger(rasterEnd) || rasterEnd > RasterModule.HEAPU8.byteLength) {
-        throw new Error('invalid C11 WASM allocation');
-      }
-      RasterModule.HEAPU8.set(bytes, rasterPtr);
-      let c11Pages;
-      if (RasterModule._nanopdf_load_pdf_owned) {
-        const ownedPtr = rasterPtr;
-        rasterPtr = 0; // ownership is consumed on every native return path
-        c11Pages = RasterModule._nanopdf_load_pdf_owned(ownedPtr, bytes.length);
-      } else {
-        c11Pages = RasterModule._nanopdf_load_pdf(rasterPtr, bytes.length);
-      }
-      c11DocumentReady = c11Pages === loadedPages;
-      if (!c11DocumentReady) {
-        const detail = RasterModule._nanopdf_get_last_error
-          ? readWasmString(RasterModule, RasterModule._nanopdf_get_last_error())
-          : '';
-        if (RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
-        console.warn('nanopdf-c raster fallback:', detail ||
-          `page count mismatch (${c11Pages} != ${loadedPages})`);
-      }
-    } catch (e) {
-      if (RasterModule._nanopdf_close_pdf) RasterModule._nanopdf_close_pdf();
-      console.warn('nanopdf-c could not load this document; using full renderer:', e);
-    } finally {
-      if (rasterPtr) RasterModule._free(rasterPtr);
-    }
-  }
-  if (renderBackend === BACKEND_NANOPDF_C && !c11DocumentReady) {
-    const fallback = renderBackends.thorvg ? BACKEND_THORVG : BACKEND_LIGHTVG;
-    setRenderBackendIfAvailable(fallback);
   }
 
   totalPages = loadedPages;
@@ -5710,7 +5497,6 @@ async function loadPDF(arrayBuffer, name, requestId) {
   updateLayersTab();
   currentPage = 0;
   const docVersion = invalidateDocumentWork();
-  updateBackendToggle();
     outlineData = null;
     signatureData = null;
     editHistoryData = null;
@@ -5729,12 +5515,6 @@ async function loadPDF(arrayBuffer, name, requestId) {
     }
     if (savedView.fitMode === 'width' || savedView.fitMode === 'page') {
       fitMode = savedView.fitMode;
-    }
-    // Restore the backend if the saved one is available.
-    if (savedView.backend === BACKEND_LIGHTVG ||
-        savedView.backend === BACKEND_THORVG ||
-        savedView.backend === BACKEND_NANOPDF_C) {
-      setRenderBackendIfAvailable(savedView.backend);
     }
     // Restore the last viewed page for this specific file.
     if (savedView.pages && Number.isInteger(savedView.pages[fileName])) {
@@ -5769,7 +5549,6 @@ async function loadPDF(arrayBuffer, name, requestId) {
 
   // Enable controls
     renderBtn.disabled = !hasRendering;
-    updateBackendToggle();
     extractBtn.disabled = false;
     prevBtn.disabled = false;
     nextBtn.disabled = false;
@@ -6077,8 +5856,8 @@ function checkSignatureTrust(index) {
 
 // ---- PDF Export ----
 
-function canvasToJpegBytes(cvs) {
-  const dataUrl = cvs.toDataURL('image/jpeg', 0.92);
+function canvasToJpegBytes(cvs, quality) {
+  const dataUrl = cvs.toDataURL('image/jpeg', quality / 100);
   const base64 = dataUrl.split(',')[1];
   const binaryString = atob(base64);
   const bytes = new Uint8Array(binaryString.length);
@@ -6179,16 +5958,37 @@ function buildPdf(pageImages) {
   return result;
 }
 
-function downloadPdfBytes(pdfBytes, suffix, pages, note = '') {
+// "_1-3-4", unless that is all pages or too long for a file name.
+function pagesInName(pages) {
+  const list = pages.map((p) => p + 1).join('-');
+  return !pages.length || pages.length === totalPages || list.length > 40 ? '' : `_${list}`;
+}
+
+function downloadPdfBytes(pdfBytes, suffix, pages, options) {
   const baseName = fileName.replace(/\.pdf$/i, '');
-  downloadNamedPdf(pdfBytes, `${baseName}_${suffix}_${pages.map(p => p + 1).join('-')}.pdf`, { note });
+  downloadNamedPdf(pdfBytes, `${baseName}_${suffix}${pagesInName(pages)}.pdf`, options);
+}
+
+// The new passwords to save with, { user, owner }, or null if "Protect" is off or on with the
+// password that the document came with: then the file gets the original's passwords and
+// permissions. Throws if there is none.
+function newPasswords() {
+  const user = exportPassword.value;
+  if (!protectExport.checked) return null;
+  if (lockedPdfBytes && !exportOwnerPassword.value && (!user || user === lockedPassword)) return null;
+  if (!user) {
+    exportPassword.focus();
+    throw new Error('"Protect" is on, so enter a password first');
+  }
+  return { user, owner: exportOwnerPassword.value };
 }
 
 // Download a PDF byte buffer under an explicit file name.
-// If the document came with a password, the file gets that too, unless "Protect" is off or
-// it is not a version of the document (`ofDocument`).
+// It gets the new `passwords`, if any. Otherwise, if the document came with a password, the file
+// gets that too, unless "Protect" is off or it is not a version of the document (`ofDocument`).
 // `note` is the end of the caller's message, to keep when that is replaced.
-function downloadNamedPdf(pdfBytes, filename, { ofDocument = true, note = '' } = {}) {
+function downloadNamedPdf(pdfBytes, filename, { ofDocument = true, note = '', passwords = null } = {}) {
+  if (passwords) pdfBytes = lockWithPassword(Module, pdfBytes, passwords.user, passwords.owner);
   const lock = lockedPdfBytes && ofDocument && protectExport.checked;
   const locked = lock ? lockLikeOriginal(Module, pdfBytes, lockedPdfBytes, lockedPassword) : pdfBytes;
   const rewritten = locked !== pdfBytes;
@@ -6220,7 +6020,7 @@ function copyWasmBuffer(getPtr, getSize) {
   return new Uint8Array(Module.HEAPU8.buffer, ptr, size).slice();
 }
 
-// ---- Annotation baking (PDF points -> nanopdf_annot_* export API) ----
+// ---- Pages as pictures ----
 
 function arrowHeadPdf(x1, y1, x2, y2) {
   const ang = Math.atan2(y2 - y1, x2 - x1);
@@ -6232,181 +6032,9 @@ function arrowHeadPdf(x1, y1, x2, y2) {
   ];
 }
 
-function bakeTextLines(workIndex, text, x, topY, fontSize, c, alpha) {
-  const lines = String(text).split('\n');
-  const fontPtr = Module.stringToNewUTF8('Helvetica');
-  let baseline = topY - fontSize;
-  for (const line of lines) {
-    const txtPtr = Module.stringToNewUTF8(line);
-    Module._nanopdf_annot_add_text(workIndex, x, baseline, txtPtr, fontPtr,
-      fontSize, c.r, c.g, c.b, alpha);
-    Module._free(txtPtr);
-    baseline -= fontSize * 1.25;
-  }
-  Module._free(fontPtr);
-}
-
-function bakeAnnotationForWorkPage(workIndex, a) {
-  const c = a.color || { r: 0, g: 0, b: 0 };
-  const lw = a.lineWidth || 2;
-  const alpha = a.alpha != null ? a.alpha : 1;
-  switch (a.type) {
-    case 'highlight':
-      Module._nanopdf_annot_add_highlight(workIndex, a.x, a.y, a.w, a.h, c.r, c.g, c.b, alpha);
-      break;
-    case 'rect':
-      Module._nanopdf_annot_add_rect(workIndex, a.x, a.y, a.w, a.h, lw, c.r, c.g, c.b, alpha, a.filled ? 1 : 0);
-      break;
-    case 'oval':
-      Module._nanopdf_annot_add_oval(workIndex, a.x + a.w / 2, a.y + a.h / 2, a.w / 2, a.h / 2, lw, c.r, c.g, c.b, alpha, a.filled ? 1 : 0);
-      break;
-    case 'line':
-      Module._nanopdf_annot_add_line(workIndex, a.x1, a.y1, a.x2, a.y2, lw, c.r, c.g, c.b, alpha);
-      break;
-    case 'arrow':
-      Module._nanopdf_annot_add_line(workIndex, a.x1, a.y1, a.x2, a.y2, lw, c.r, c.g, c.b, alpha);
-      for (const s of arrowHeadPdf(a.x1, a.y1, a.x2, a.y2)) {
-        Module._nanopdf_annot_add_line(workIndex, s.x1, s.y1, s.x2, s.y2, lw, c.r, c.g, c.b, alpha);
-      }
-      break;
-    case 'ink':
-      for (let i = 1; i < a.points.length; i++) {
-        const p = a.points[i - 1], q = a.points[i];
-        Module._nanopdf_annot_add_line(workIndex, p.x, p.y, q.x, q.y, lw, c.r, c.g, c.b, alpha);
-      }
-      break;
-    case 'text':
-      if (a.text && a.text.trim()) {
-        bakeTextLines(workIndex, a.text, a.x, a.y + a.h, a.fontSize || 14, c, alpha);
-      }
-      break;
-    case 'redact':
-      // Opaque black box. Because export flattens the page to a raster image
-      // first, the text underneath is gone (not just visually covered).
-      Module._nanopdf_annot_add_rect(workIndex, a.x, a.y, a.w, a.h, 0, 0, 0, 0, 1, 1);
-      break;
-    case 'image':
-      if (a.imageId != null && Module._nanopdf_annot_add_image) {
-        Module._nanopdf_annot_add_image(workIndex, a.x, a.y, a.w, a.h, a.imageId);
-      }
-      break;
-  }
-}
-
 function formFieldBaked(f) {
   if (isButtonField(f)) return f.checked ? 'X' : '';
   return (f.value || '').trim();
-}
-
-function pageHasBakeableContent(pageIndex) {
-  // Links cannot be seen in a picture.
-  if (hasMarks(pageIndex)) return true;
-  // A flattened page shows its form as it is filled in.
-  return formPages.has(pageIndex);
-}
-
-// Unified export through the C++ flatten path: rasterizes each page, draws
-// annotations + form-field text on top, optionally encrypts, and downloads.
-// "Protect" is on with the password that the document came with: then what is downloaded
-// gets the original's passwords and permissions anyway.
-function keepsOriginalPassword() {
-  return !!lockedPdfBytes && protectExport.checked && !exportOwnerPassword.value &&
-    (!exportPassword.value || exportPassword.value === lockedPassword);
-}
-
-async function exportViaWasm(pages, { protect, suffix }) {
-  if (keepsOriginalPassword()) protect = false;
-  if (!currentPdfBytes || currentPdfBytes.length === 0) {
-    setStatus('Export failed: no source PDF loaded', true);
-    return false;
-  }
-  if (!Module._nanopdf_doc_load || !Module._nanopdf_export_pdf) {
-    setStatus('Export requires rebuilding the nanopdf WASM module', true);
-    return false;
-  }
-  let userPassword = '', ownerPassword = '';
-  if (protect) {
-    userPassword = exportPassword.value;
-    ownerPassword = exportOwnerPassword.value || userPassword;
-    if (!userPassword) {
-      setStatus('Protected export requires a user password', true);
-      exportPassword.focus();
-      return false;
-    }
-    if (!Module._nanopdf_export_set_passwords) {
-      setStatus('Protected export requires rebuilding the nanopdf WASM module', true);
-      return false;
-    }
-  }
-
-  showLoading(`Exporting ${pages.length} page(s)...`);
-  await new Promise(r => setTimeout(r, 50));
-
-  let docId = -1;
-  try {
-    docId = withWasmBytes(Module, filledPdfBytes(),
-      (ptr, size) => Module._nanopdf_doc_load(ptr, size),
-      { label: 'export PDF source' });
-    if (docId < 0) {
-      throw new Error(wasmLastError() ||
-        'Failed to load source document for export');
-    }
-
-    Module._nanopdf_work_clear();
-    pages.forEach((pageIdx) => {
-      const workIndex = Module._nanopdf_work_add_page(docId, pageIdx);
-      if (workIndex < 0) {
-        throw new Error(wasmLastError() ||
-          `Failed to add page ${pageIdx + 1}`);
-      }
-      Module._nanopdf_annot_clear_page(workIndex);
-      for (const a of (annotations[pageIdx] || [])) {
-        bakeAnnotationForWorkPage(workIndex, a);
-      }
-    });
-
-    if (protect) {
-      const userPtr = Module.stringToNewUTF8(userPassword);
-      const ownerPtr = Module.stringToNewUTF8(ownerPassword);
-      const pr = Module._nanopdf_export_set_passwords(userPtr, ownerPtr, 3);
-      Module._free(userPtr);
-      Module._free(ownerPtr);
-      if (pr !== 1) {
-        throw new Error(wasmLastError() ||
-          'Failed to configure password protection');
-      }
-    }
-
-    // The pages become pictures, so text whose font is missing would be lost.
-    const { result: exportResult, lacking } = await drawWithFonts(exportWorkPages);
-    if (exportResult !== 1) {
-      throw new Error(wasmLastError() || 'Export failed');
-    }
-    if (lacking && !confirmLostText()) {
-      setOperationStatus('Not saved: a font is missing', true);
-      return false;
-    }
-
-    const outPtr = Module._nanopdf_export_get_buffer();
-    const outSize = Module._nanopdf_export_get_size();
-    const pdfBytes = new Uint8Array(Module.HEAPU8.buffer, outPtr, outSize).slice();
-    downloadPdfBytes(pdfBytes, suffix || (protect ? 'protected' : 'annotated'), pages);
-    setOperationStatus(`Exported ${pages.length} page(s)${protect ? ' (protected)' : ''}`, 'success');
-    return true;
-  } catch (err) {
-    setStatus('Export error: ' + err.message, true);
-    console.error(err);
-    return false;
-  } finally {
-    if (protect && Module._nanopdf_export_set_passwords) {
-      const emptyPtr = Module.stringToNewUTF8('');
-      Module._nanopdf_export_set_passwords(emptyPtr, emptyPtr, 3);
-      Module._free(emptyPtr);
-    }
-    if (docId >= 0) Module._nanopdf_doc_close(docId);
-    Module._nanopdf_work_clear();
-    hideLoading();
-  }
 }
 
 // ---- Create PDF from selected PDF pages and images ----
@@ -6501,6 +6129,7 @@ async function createComposedPdf() {
       !Number.isInteger(quality) || quality < 25 || quality > 100) {
     throw new Error('Image settings are out of range');
   }
+  const passwords = newPasswords();
   const selections = composeItems.map((item) => item.kind === 'pdf'
     ? parsePageSelection(item.pages, item.current ? totalPages : null) : null);
   showLoading(`Creating PDF from ${composeItems.length} source(s)...`);
@@ -6543,13 +6172,13 @@ async function createComposedPdf() {
       loadingText.textContent = 'Reducing PDF to target size...';
       await new Promise((resolve) => setTimeout(resolve, 0));
       const ok = withWasmBytes(Module, output,
-        (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, 0, 150, quality, target),
+        (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, 150, quality, target),
         { label: 'PDF size reduction' });
       if (ok !== 1) throw new Error(wasmLastError() || 'Could not reduce PDF size');
       output = copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
     }
     downloadNamedPdf(output, 'created.pdf',
-      { ofDocument: composeItems.some((item) => item.current), note: left });
+      { ofDocument: composeItems.some((item) => item.current), note: left, passwords });
     const targetUnmet = target && output.length > target;
     setOperationStatus(`Created PDF (${formatFileSize(output.length)})` +
       (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : '') + left,
@@ -6575,10 +6204,11 @@ async function extractSelectedPages() {
   showLoading(`Extracting ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
+    const passwords = newPasswords();
     const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })));
     if (!out) { setOperationStatus('Not saved', true); return; }
     const left = describeLeftOut(out.report);
-    downloadPdfBytes(out.bytes, 'extracted', pages, left);
+    downloadPdfBytes(out.bytes, 'extracted', pages, { note: left, passwords });
     setOperationStatus(`Extracted ${pages.length} page(s)${left}`, 'success', left ? 8000 : undefined);
   } catch (err) {
     setStatus('Extract error: ' + err.message, true);
@@ -6603,8 +6233,9 @@ async function saveEditableAnnotations() {
     if (!await prepareEdits()) return;
     const marks = marksToSave();
     if (!marks.length) throw new Error('there are no marks to save');
-    downloadNamedPdf(editedPdf(protectExport.checked),
-      fileName.replace(/\.pdf$/i, '') + '_annotated.pdf');
+    const passwords = newPasswords();
+    downloadNamedPdf(editedPdf(!passwords && protectExport.checked),
+      fileName.replace(/\.pdf$/i, '') + '_annotated.pdf', { passwords });
     setStatus(`Saved ${marks.length} editable annotation(s)`, 'success');
   } catch (err) {
     setStatus('Editable save error: ' + err.message, true);
@@ -6614,19 +6245,12 @@ async function saveEditableAnnotations() {
   }
 }
 
-// Save the whole document (all pages) with annotations + form fills baked in.
+// Save the whole document with the marks drawn into its pages. What is under a redaction box is
+// removed; the rest of the pages can still be searched, and the form filled in.
 async function saveAnnotatedPdf() {
   if (!Module || totalPages <= 0 || !hasRendering) return;
-  const pages = [];
-  for (let i = 0; i < totalPages; i++) pages.push(i);
-  // Password protection isn't applied on that path, so prefer security when both are set.
-  if (docHasRedaction()) {
-    await saveRedactedPdf(pages, 'redacted', protectExport.checked && !lockedPdfBytes
-      ? 'Saved redacted PDF without password protection' : 'Saved redacted PDF');
-    return;
-  }
-  await exportViaWasm(pages, { protect: protectExport.checked, suffix: 'annotated' });
-  renderCurrentPage();
+  const pages = Array.from({ length: totalPages }, (_, i) => i);
+  await savePages(pages, docHasRedaction() ? 'redacted' : 'annotated', { draw: true });
 }
 
 // ---- Client-side flatten: burn annotations into the page raster ----
@@ -6710,11 +6334,10 @@ function flattenAnnotationsToCanvas(ctx, pageIdx, sc, phPts, imgCache) {
 
 // Render one page (with its annotations + redaction burned in) to a 1-page
 // image PDF (Uint8Array), or null on failure.
-function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
+function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0, { dpi: dots = 150, quality = 92 } = {}) {
   const pw = Module._nanopdf_get_page_width(pageIdx);
   const ph = Module._nanopdf_get_page_height(pageIdx);
-  const scale = 150 / 72;
-  const { width, height } = computeRenderSize(pw, ph, scale, 4096);
+  const { width, height } = computeRenderSize(pw, ph, dots / 72, 4096);
   const dpi = 72 * (width / pw);
   const result = renderFilledPage(filledId, pageIdx, width, height, dpi);
   if (!result.ok || !result.imageData) return null;
@@ -6727,7 +6350,7 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
   flattenAnnotationsToCanvas(ctx, pageIdx, rw / pw, ph, imgCache);  // burns redaction
   const quarters = (((turn / 90) % 4) + 4) % 4; // clockwise
   if (!quarters) {
-    return buildPdf([{ jpegBytes: canvasToJpegBytes(cvs), imgWidth: rw, imgHeight: rh, pageWidth: pw, pageHeight: ph }]);
+    return buildPdf([{ jpegBytes: canvasToJpegBytes(cvs, quality), imgWidth: rw, imgHeight: rh, pageWidth: pw, pageHeight: ph }]);
   }
   const across = quarters % 2 === 1;
   const turned = document.createElement('canvas');
@@ -6736,24 +6359,25 @@ function flattenOnePageToImagePdf(pageIdx, imgCache, filledId, turn = 0) {
   to.translate(turned.width / 2, turned.height / 2);
   to.rotate(quarters * Math.PI / 2);
   to.drawImage(cvs, -rw / 2, -rh / 2);
-  return buildPdf([{ jpegBytes: canvasToJpegBytes(turned), imgWidth: turned.width, imgHeight: turned.height,
+  return buildPdf([{ jpegBytes: canvasToJpegBytes(turned, quality), imgWidth: turned.width, imgHeight: turned.height,
     pageWidth: across ? ph : pw, pageHeight: across ? pw : ph }]);
 }
 
-// Save pages without what is under their redaction boxes. The rest of a page stays as it is
-// and can be searched.
-async function saveRedactedPdf(pages, suffix, what) {
-  if (!Module || !hasRendering) return;
+// Save some pages. They stay as they are, except for the marks and what is under redaction boxes.
+async function savePages(pages, suffix, options = {}) {
   showLoading(`Saving ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })), undefined,
-      (i) => { loadingText.textContent = `Processing page ${i + 1} / ${pages.length}...`; });
+    const passwords = newPasswords();
+    const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })), {
+      ...options,
+      progress: (i) => { loadingText.textContent = `Processing page ${i + 1} / ${pages.length}...`; },
+    });
     if (!out) { setOperationStatus('Not saved', true); return; }
     const left = describeLeftOut(out.report);
-    downloadPdfBytes(out.bytes, suffix, pages, left);
-    setOperationStatus(`${what} (${pages.length} page(s)` +
-      (out.pictures ? `, ${out.pictures} as pictures` : '') + `)${left}`, 'success',
+    downloadPdfBytes(out.bytes, suffix, pages, { note: left, passwords });
+    setOperationStatus(`Saved ${pages.length} page(s)` + (passwords ? ' with a password' : '') +
+      (out.pictures ? `, ${out.pictures} as pictures` : '') + left, 'success',
       left ? 8000 : undefined);
   } catch (err) {
     setOperationStatus('Save error: ' + err.message, true);
@@ -6761,7 +6385,6 @@ async function saveRedactedPdf(pages, suffix, what) {
   } finally {
     Module._nanopdf_merge_clear?.();
     hideLoading();
-    renderCurrentPage();
   }
 }
 
@@ -6778,53 +6401,8 @@ const docHasRedaction = () => Object.keys(annotations).some(hasRedaction);
 
 async function exportSelectedPages() {
   if (selectedPages.size === 0 || !hasRendering || !Module) return;
-
   const pages = [...selectedPages].sort((a, b) => a - b);
-
-  const route = chooseSelectedExportRoute({
-    hasRedaction: pages.some(hasRedaction),
-    protect: protectExport.checked && !keepsOriginalPassword(),
-    canSplit: !!Module._nanopdf_merge_add_page,
-  });
-
-  if (route === 'redact') {
-    await saveRedactedPdf(pages, 'redacted', protectExport.checked && !lockedPdfBytes
-      ? 'Exported redacted PDF without password protection' : 'Exported redacted PDF');
-    return;
-  }
-
-  // New passwords can only be set for pages that become pictures.
-  if (route === 'wasm-flatten') {
-    await exportViaWasm(pages, {
-      protect: protectExport.checked,
-      suffix: protectExport.checked ? 'protected_pages' : 'pages',
-    });
-    renderCurrentPage();
-    return;
-  }
-
-  if (route === 'vector-split') {
-    showLoading(`Exporting ${pages.length} page(s)...`);
-    await new Promise(r => setTimeout(r, 30));
-    try {
-      const out = await organizedPdf(pages.map((src) => ({ src, rot: 0 })));
-      if (!out) { setOperationStatus('Not saved', true); return; }
-      const left = describeLeftOut(out.report);
-      downloadPdfBytes(out.bytes, 'pages', pages, left);
-      setOperationStatus(`Exported ${pages.length} page(s) as vector PDF${left}`, 'success',
-        left ? 8000 : undefined);
-    } catch (err) {
-      setStatus('Export error: ' + err.message, true);
-      console.error(err);
-    } finally {
-      Module._nanopdf_merge_clear?.();
-      hideLoading();
-    }
-    return;
-  }
-
-  setStatus('Export requires rebuilding the nanopdf WASM module', true);
-  return;
+  await savePages(pages, pages.some(hasRedaction) ? 'redacted' : 'pages');
 }
 
 // ---- Window Resize ----
@@ -7240,7 +6818,6 @@ document.addEventListener('keydown', (e) => {
 
 // Render / Extract / Export buttons
 renderBtn.addEventListener('click', renderCurrentPage);
-backendToggleBtn.addEventListener('click', switchRenderBackend);
 extractBtn.addEventListener('click', extractText);
 exportBtn.addEventListener('click', exportSelectedPages);
 if (dietBtn) {
@@ -7248,10 +6825,7 @@ if (dietBtn) {
   document.getElementById('diet-cancel').addEventListener('click', () => dietDialog.close());
   dietForm.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!currentPdfBytes || !Module._nanopdf_diet_pdf) {
-      setStatus('Diet requires rebuilding the nanopdf WASM module', true);
-      return;
-    }
+    if (!currentPdfBytes) return;
     try {
       const mode = Number(dietMode.value);
       const dpi = Number(document.getElementById('diet-dpi').value);
@@ -7263,25 +6837,35 @@ if (dietBtn) {
       }
       showLoading('Reducing PDF size...');
       await new Promise(r => setTimeout(r, 30));
-      // Turning pages into pictures would lose their marks and form fields, so they are drawn
-      // with them before.
-      const pages = Array.from({ length: totalPages }, (_, i) => i);
-      if (!await prepareEdits()) return;
-      const source = docHasRedaction() || (mode === 1 && pages.some(pageHasBakeableContent))
-        ? (await organizedPdf(pages.map((src) => ({ src, rot: 0 })),
-          mode === 1 ? pageHasBakeableContent : undefined))?.bytes
-        : editedPdf();
-      if (!source) { setOperationStatus('Not saved', true); return; }
-      const ok = withWasmBytes(Module, source,
-        (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, mode, dpi, quality, target || 0),
-        { label: 'PDF size reduction' });
-      if (ok !== 1) {
-        throw new Error(wasmLastError() || 'PDF diet failed');
+      const passwords = newPasswords();
+      const pages = Array.from({ length: totalPages }, (_, src) => ({ src, rot: 0 }));
+      let bytes = null;
+      if (mode === 1) {
+        // Without a target, one try. Never larger than the document was.
+        for (let i = 0; i < (target ? 6 : 1) && (!i || bytes.length > target); ++i) {
+          const picture = { dpi: Math.max(50, Math.round(dpi * (1 - i * 0.15))),
+            quality: Math.max(25, quality - i * 12) };
+          const out = await organizedPdf(pages, { asPicture: () => true, picture,
+            progress: (page) => {
+              loadingText.textContent = `Drawing page ${page + 1} / ${totalPages}` +
+                (i ? ` (try ${i + 1})` : '') + '...';
+            } });
+          if (!out) { setOperationStatus('Not saved', true); return; }
+          if (!bytes || out.bytes.length < bytes.length) bytes = out.bytes;
+        }
       }
-      const outPtr = Module._nanopdf_export_get_buffer();
-      const outSize = Module._nanopdf_export_get_size();
-      const bytes = new Uint8Array(Module.HEAPU8.buffer, outPtr, outSize).slice();
-      downloadPdfBytes(bytes, 'dieted', []);
+      if (!bytes || bytes.length > currentPdfBytes.length) {
+        if (!await prepareEdits()) return;
+        const source = docHasRedaction() ? (await organizedPdf(pages))?.bytes : editedPdf();
+        if (!source) { setOperationStatus('Not saved', true); return; }
+        const ok = withWasmBytes(Module, source,
+          (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, dpi, quality, target || 0),
+          { label: 'PDF size reduction' });
+        if (ok !== 1) throw new Error(wasmLastError() || 'PDF diet failed');
+        const smaller = copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
+        if (!bytes || smaller.length < bytes.length) bytes = smaller;
+      }
+      downloadPdfBytes(bytes, 'dieted', [], { passwords });
       const targetUnmet = target && bytes.length > target;
       setOperationStatus(`PDF size: ${formatFileSize(currentPdfBytes.length)} → ${formatFileSize(bytes.length)}` +
         (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : ''),
@@ -7624,81 +7208,6 @@ function hideRecoveryBanner() {
   if (el) el.classList.add('hidden');
 }
 
-async function loadExternalStandardFontsForWasm(showProgress = false) {
-  if (showProgress) showLoading('Loading fonts...');
-  const stdCount = await loadStandardFonts(Module, FONTS_BASE, (ratio, name) => {
-    if (showProgress) {
-      loadingText.textContent = `Loading font: ${name} (${Math.round(ratio * 100)}%)`;
-    }
-  });
-  console.log(`Loaded ${stdCount} standard fonts from external files`);
-  return stdCount;
-}
-
-function ensureFullRendererStandardFonts({ showProgress = false } = {}) {
-  if (fullRendererStandardFontsPromise) return fullRendererStandardFontsPromise;
-  fullRendererStandardFontsPromise = (async () => {
-    const embeddedFontsAvailable = Module._nanopdf_fonts_available() === 1;
-    if (embeddedFontsAvailable) {
-      try {
-        if (showProgress) showLoading('Registering embedded fonts...');
-        if (typeof Module._nanopdf_register_embedded_fonts !== 'function') {
-          throw new Error('Module._nanopdf_register_embedded_fonts is not a function');
-        }
-        const count = Module._nanopdf_register_embedded_fonts();
-        if (count > 0) {
-          console.log(`Registered ${count} embedded fonts with FontProvider`);
-          return count;
-        }
-      } catch (e) {
-        console.log('Embedded fonts not available:', e.message);
-      }
-    }
-    try {
-      return await loadExternalStandardFontsForWasm(showProgress);
-    } catch (e) {
-      console.log('External fonts not available:', e.message);
-      return 0;
-    }
-  })();
-  return fullRendererStandardFontsPromise;
-}
-
-function ensureFullRendererCjkFonts() {
-  if (Module._nanopdf_cjk_fonts_ready?.() === 1) return Promise.resolve(0);
-  if (fullRendererCjkFontsPromise) return fullRendererCjkFontsPromise;
-  fullRendererCjkFontsPromise = loadCDNCJKFonts(Module, (ratio, name) => {
-    console.log(`CJK font: ${name} (${Math.round(ratio * 100)}%)`);
-  }).then(count => {
-    if (count > 0) console.log(`Loaded ${count} CJK fonts from CDN`);
-    return count;
-  }).catch(e => {
-    console.log('CJK fonts not available:', e.message);
-    return 0;
-  });
-  return fullRendererCjkFontsPromise;
-}
-
-function warmFullRendererFonts({ includeCjk = false, rerender = false,
-                                 showProgress = false } = {}) {
-  if (!Module) return Promise.resolve([]);
-  const documentVersion = renderDocumentVersion;
-  const jobs = [ensureFullRendererStandardFonts({ showProgress })];
-  if (includeCjk) jobs.push(ensureFullRendererCjkFonts());
-  const ready = Promise.all(jobs);
-  if (rerender) {
-    ready.then(() => {
-      if (isCurrentDocumentVersion(documentVersion) && totalPages > 0 &&
-          hasRendering && (renderBackend !== BACKEND_NANOPDF_C ||
-            c11RasterFailedPages.has(currentPage))) {
-        lastMainFullRenderKey = '';
-        renderCurrentPage();
-      }
-    });
-  }
-  return ready;
-}
-
 // ---- Initialize ----
 
 async function init() {
@@ -7716,36 +7225,19 @@ async function init() {
       throw new Error('Failed to initialize nanopdf');
     }
 
-    RasterModule = Module._nanopdf_render_backend_available &&
-        Module._nanopdf_render_backend_available(BACKEND_NANOPDF_C) === 1
-      ? Module
-      : null;
-
-    hasRendering = Module._nanopdf_has_rendering() === 1 || !!RasterModule;
-    syncRenderBackendFromModule();
+    hasRendering = Module._nanopdf_has_rendering() === 1;
     updateExportButton();
-
-    // nanopdf-c renders embedded PDF fonts itself. Keep the much larger full
-    // renderer fallback cold until it is actually selected or needed, avoiding
-    // font downloads and retained FontProvider blobs during the normal path.
-    if (!RasterModule) {
-      await ensureFullRendererStandardFonts({ showProgress: true });
-      warmFullRendererFonts({ includeCjk: true, rerender: true });
-    }
 
     hideLoading();
 
     if (!hasRendering) {
-      setStatus('Ready (rendering not available - build with NANOPDF_USE_LIGHTVG or NANOPDF_USE_THORVG for rendering)');
+      setStatus('Ready, but this build cannot show pages');
       renderBtn.style.display = 'none';
-      updateBackendToggle();
     } else {
-      setStatus(`Ready - ${backendLabel(renderBackend)} backend`);
+      setStatus('Ready');
     }
 
-    const accel = getWasmAccelerationInfo(Module);
-    console.log('nanopdf WASM loaded. Rendering:', hasRendering,
-                'SIMD:', accel.simd, 'fpnge:', accel.fastPng ? accel.fpngeIsa : 'none');
+    console.log('nanopdf loaded. SIMD:', Module._nanopdf_wasm_simd_enabled() === 1);
 
     // Deep-link support: ?pdf=<pdf>, #pdf=<pdf>, or #url=<pdf>.
     // Avoid ?url= because Vite dev treats that as an import URL query.

@@ -2993,6 +2993,21 @@ __unsafe int npdf_document_objects(npdf_document *doc, npdf_object_list *out) {
   return 1;
 }
 
+int npdf_document_object_place(npdf_document *doc, uint64_t key, uint64_t place[2]) {
+  const npdf_imap_entry *e = npdf_imap_get(&doc->object_offsets, key);
+  if (e && e->v1) return 0;
+  if (e) {
+    place[0] = e->v0;
+    place[1] = UINT64_MAX;
+    return 1;
+  }
+  e = npdf_imap_get(&doc->object_stream_entries, key);
+  if (!e) return 0;
+  place[0] = e->v0;
+  place[1] = e->v1;
+  return 1;
+}
+
 size_t npdf_document_xref_count(const npdf_document *doc) {
   return npdf_imap_count(&doc->object_offsets) +
          npdf_imap_count(&doc->object_stream_entries);

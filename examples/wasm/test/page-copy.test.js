@@ -100,9 +100,7 @@ test('turned pages stay pages', async () => {
 
 test('images and pages can be mixed, and wrong input is refused', async () => {
   const { Module } = await open(other);
-  const png = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
-    'base64');
+  const pixels = new Uint8Array([255, 0, 0, 255]);
   assert.equal(source(Module, other), -1); // nothing was started
   Module._nanopdf_merge_start();
   assert.equal(Module._nanopdf_merge_finish(), 0);
@@ -114,7 +112,8 @@ test('images and pages can be mixed, and wrong input is refused', async () => {
   assert.equal(Module._nanopdf_merge_add_page(0, 99, 0), 0);
   assert.equal(Module._nanopdf_merge_add_page(0, 0, 45), 0);
   assert.equal(Module._nanopdf_merge_add_page(1, 0, 0), 0);
-  assert.equal(withWasmBytes(Module, png, (p, n) => Module._nanopdf_merge_add_image(p, n)), 1);
+  assert.equal(withWasmBytes(Module, pixels, (p) => Module._nanopdf_merge_add_image(p, 4)), 0);
+  assert.equal(withWasmBytes(Module, pixels, (p) => Module._nanopdf_merge_add_pixels(p, 1, 1)), 1);
   assert.equal(Module._nanopdf_merge_add_page(0, 0, 0), 1);
   const { bytes, report } = finish(Module);
   assert.equal(report.pages, 2);

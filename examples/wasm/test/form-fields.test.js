@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import createModule from '../src/nanopdf.js';
 import { withWasmBytes, unlockPdf, lockLikeOriginal } from '../src/viewer-utils.js';
+import { addStandardFonts } from './standard-fonts.js';
 
 const fixture = (name) => new Uint8Array(fs.readFileSync(
   new URL(`../../../tests/fixtures/${name}`, import.meta.url)));
@@ -101,6 +102,7 @@ const draw = (Module, doc, width = 306) => {
 test('filled values replace the old ones when a page is drawn', async () => {
   const Module = await createModule();
   Module._nanopdf_init();
+  await addStandardFonts(Module);
   const text = (s) => Module.stringToNewUTF8(s);
   const fill = (bytes, value) => {
     assert.equal(withWasmBytes(Module, bytes, (p, n) => Module._nanopdf_form_load(p, n, 0)), 1);

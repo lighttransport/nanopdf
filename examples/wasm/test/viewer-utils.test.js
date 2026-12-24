@@ -4,7 +4,6 @@ import test from 'node:test';
 import {
   annotLabel,
   assertOkOrThrow,
-  chooseSelectedExportRoute,
   clamp,
   computeRenderSize,
   createByteBoundedLruCache,
@@ -16,7 +15,6 @@ import {
   formatPdfDate,
   formatRecoveryAge,
   fileNameFromPdfUrl,
-  getWasmAccelerationInfo,
   getMdpPermissionLabel,
   highlightContext,
   looksLikePdf,
@@ -172,60 +170,12 @@ test('formatPdfDate falls back to the raw string for partial-mangled input', () 
   assert.equal(formatPdfDate('2024-01-02'), '2024-01-02');
 });
 
-test('getWasmAccelerationInfo reports SIMD and fpnge probes when exported', () => {
-  const Module = {
-    _nanopdf_wasm_simd_enabled: () => 1,
-    _nanopdf_fpnge_available: () => 1,
-    _nanopdf_fpnge_active_isa: () => 0x4000,
-    UTF8ToString: (ptr) => ptr === 0x4000 ? 'sse2' : '',
-  };
-  assert.deepEqual(getWasmAccelerationInfo(Module), {
-    simd: true,
-    fastPng: true,
-    fpngeIsa: 'sse2',
-  });
-});
-
-test('getWasmAccelerationInfo handles older modules without probes', () => {
-  assert.deepEqual(getWasmAccelerationInfo({}), {
-    simd: false,
-    fastPng: false,
-    fpngeIsa: 'none',
-  });
-});
-
 test('getMdpPermissionLabel normalizes permission labels', () => {
   assert.equal(getMdpPermissionLabel(1), 'No changes allowed');
   assert.equal(getMdpPermissionLabel('2'), 'Form fill and sign only');
   assert.equal(getMdpPermissionLabel(3), 'Form fill, sign, annotate');
   assert.equal(getMdpPermissionLabel('7'), 'Unknown (7)');
   assert.equal(getMdpPermissionLabel('<script>'), 'Not specified');
-});
-
-test('chooseSelectedExportRoute prioritizes redaction', () => {
-  assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: true, protect: true, canSplit: true }),
-    'redact',
-  );
-  assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: true, canSplit: true }),
-    'wasm-flatten',
-  );
-  assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: false, canSplit: true }),
-    'vector-split',
-  );
-  assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: false, protect: false, canSplit: false }),
-    'unavailable',
-  );
-});
-
-test('chooseSelectedExportRoute applies redaction without protection too', () => {
-  assert.equal(
-    chooseSelectedExportRoute({ hasRedaction: true, protect: false, canSplit: true }),
-    'redact',
-  );
 });
 
 test('resolvePdfDeepLink avoids the legacy ?url query and accepts pdf/hash forms', () => {

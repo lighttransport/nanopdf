@@ -18,7 +18,6 @@ globalThis.ImageData ??= class {
 async function viewer() {
   const Module = await createModule();
   assert.equal(Module._nanopdf_init(), 1);
-  assert.equal(Module._nanopdf_set_render_backend(2), 1);
   const load = () => withWasmBytes(Module, pdf, (p, n) => Module._nanopdf_load_pdf(p, n));
   assert.equal(load(), 8);
   const dark = (page) => {
@@ -31,18 +30,26 @@ async function viewer() {
   return { Module, load, dark };
 }
 
-test('text in the standard fonts is drawn without loading anything', async () => {
+test('the site has the standard fonts', async () => {
   const { Module, load, dark } = await viewer();
+  const supply = createFontSupply(Module, 'fonts', async ([url]) => read(`examples/wasm/public/${url}`));
+  assert.equal(dark(2), 0);
+  const missing = takeMissingFonts(Module);
+  assert.notEqual(missing, 0);
+  assert.deepEqual(await supply.load(missing), { loaded: missing, failed: 0 });
+  assert.ok(dark(2) > 100);
+  assert.equal(takeMissingFonts(Module), 0);
+  assert.equal((await supply.load(0x3fff & ~missing)).failed, 0);
   for (const page of [0, 2, 3]) assert.ok(dark(page) > 100, `page ${page + 1}`);
   assert.equal(takeMissingFonts(Module), 0);
   const shown = dark(2);
   assert.equal(load(), 8);
   assert.equal(dark(2), shown);
-  // The page in the Sign dialog too, also as the first thing drawn.
+  // The page in the Sign dialog says what it lacks too, also as the first thing drawn.
   const other = await viewer();
   const { image } = pagePreview(other.Module, 2, 400);
-  assert.ok(image.pixels.some((v, i) => i % 4 === 0 && v < 128));
-  assert.equal(takeMissingFonts(other.Module), 0);
+  assert.ok(image.pixels.every((v, i) => i % 4 !== 0 || v >= 128));
+  assert.equal(takeMissingFonts(other.Module), missing);
 });
 
 test('a font that a page lacks is fetched once, and later documents keep it', async () => {
