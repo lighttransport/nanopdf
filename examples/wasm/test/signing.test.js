@@ -59,6 +59,34 @@ test('PDFs are signed with a certificate file', async () => {
     [['Signature1', 'valid', false], ['Signature2', 'valid', true]]);
 });
 
+test('a form can be signed with values that are not in the loaded PDF', async () => {
+  const Module = await start();
+  const original = fixture('forms/form.pdf');
+  view(Module, original);
+  const text = (value) => Module.stringToNewUTF8(value);
+  assert.equal(withWasmBytes(Module, original, (p, n) => Module._nanopdf_form_load(p, n, 0)), 1);
+  assert.equal(Module._nanopdf_form_set_text(text('name'), text('typed')), 1);
+  assert.equal(Module._nanopdf_form_set_button(text('color'), 1), 1);
+  assert.equal(Module._nanopdf_form_save(), 1);
+  const at = Module._nanopdf_form_get_buffer();
+  const filled = Module.HEAPU8.slice(at, at + Module._nanopdf_form_get_size());
+
+  withWasmBytes(Module, filled, (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
+    { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free, transferOwnership: true });
+  const { pdf } = signPdf(Module, { p12, password: 'test' });
+  assert.deepEqual(pdf.subarray(0, filled.length), filled);
+  // Back to the loaded one
+  Module._nanopdf_set_signed_original(0, 0);
+  const plain = signPdf(Module, { p12, password: 'test' }).pdf;
+  assert.ok(plain.length < pdf.length);
+
+  view(Module, pdf);
+  assert.deepEqual(signatures(Module).map((s) => [s.status, s.coversWholeFile]), [['valid', true]]);
+  const { fields } = JSON.parse(readWasmString(Module, Module._nanopdf_get_form_fields()));
+  const value = (name) => fields.find((f) => f.fullName === name).value;
+  assert.deepEqual([value('name'), value('color')], ['typed', 'Blue']);
+});
+
 test('signatures get a timestamp that fits the request only', async () => {
   const Module = await start();
   for (const [name, password] of [['plain', ''], ['locked-r6', 'usr'], ['locked-signed-r6', 'usr']]) {

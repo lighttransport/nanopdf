@@ -179,6 +179,7 @@ let annotDragState = null;       // moving an existing annotation in select mode
 let pendingStampImage = null;    // { imageId, dataURL, aspect } awaiting placement
 // formFields[pageIndex] = [{name, type, value, rect:{x,y,width,height}, multiline, ...}]
 let formFieldsByPage = {};
+let formPages = new Set(); // the pages that show any form field, also those that cannot be filled
 
 // ---- Undo/redo ----
 // Snapshot-based: every discrete annotation or form-field change captures the
@@ -890,8 +891,10 @@ function renderSignaturesTab() {
 function openLongTerm() {
   const signed = hasSignatures();
   try {
+    if (signed && formChanged() && !window.confirm('What you entered in the form will not be ' +
+        'in this copy, because the signatures are for the form as it was. Go on without it?')) return;
     // What is saved comes from the locked file; it has been passed on if there are signatures.
-    if (lockedPdfBytes && !signed) passOnLockedOriginal();
+    if (!signed) passOnOriginal(filledOriginal());
     openLongTermDialog({
       Module,
       name: `${fileName.replace(/\.pdf$/i, '')}_${signed ? 'long_term' : 'timestamped'}.pdf`,
@@ -1907,11 +1910,17 @@ async function signAndDownload() {
       setSignStatus('Signing…');
     }
     // A locked file is signed as it came, so that it stays locked.
-    if (lockedPdfBytes && !hasSignatures()) passOnLockedOriginal();
-    const { pdf, request, missing } = signPdf(Module, {
-      p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
-      page, rect, timestamp: wantTsa,
-    });
+    let signature;
+    try {
+      passOnOriginal(filledOriginal());
+      signature = signPdf(Module, {
+        p12, font, password: pass, pdfPassword: lockedPassword, reason, location,
+        page, rect, timestamp: wantTsa,
+      });
+    } finally {
+      passOnOriginal(lockedPdfBytes); // which its signatures are checked against
+    }
+    const { pdf, request, missing } = signature;
     let signed = pdf;
     if (wantTsa) {
       setSignStatus('Requesting timestamp from TSA…');
@@ -2095,16 +2104,17 @@ function renderOrganizeGrid() {
   });
   const info = document.getElementById('organize-info');
   if (info) {
-    const anyRot = organizeModel.some((e) => e.rot % 360 !== 0);
+    const drawn = organizeModel.filter(isDrawnPage).length;
     info.textContent = `${organizeModel.length} page(s)` +
-      (anyRot ? ' — rotated pages are flattened on save' : ' — vector preserved');
+      (drawn ? ` — ${drawn} saved as pictures, because they are rotated or have form fields`
+        : ' — vector preserved');
   }
   const saveBtn = document.getElementById('organize-save');
   if (saveBtn) saveBtn.disabled = organizeModel.length === 0;
 }
 
 async function exportOrganizedViaWork(model) {
-  const docId = withWasmBytes(Module, currentPdfBytes,
+  const docId = withWasmBytes(Module, filledPdfBytes(),
     (ptr, size) => Module._nanopdf_doc_load(ptr, size),
     { label: 'organized PDF source' });
   if (docId < 0) throw new Error(wasmLastError() || 'Failed to load doc');
@@ -2127,25 +2137,29 @@ async function exportOrganizedViaWork(model) {
   }
 }
 
+const isDrawnPage = (e) => e.rot % 360 !== 0 || formPages.has(e.src);
+
+// A PDF with these pages, { src, rot }, in this order. Pages are copied; those that are turned
+// or show form fields, which copies do not have, become pictures.
+async function organizedPdf(model) {
+  const parts = [];
+  for (let from = 0, to; from < model.length; from = to) {
+    const drawn = isDrawnPage(model[from]);
+    for (to = from + 1; to < model.length && isDrawnPage(model[to]) === drawn;) to++;
+    const run = model.slice(from, to);
+    const part = drawn ? await exportOrganizedViaWork(run) : extractVectorRun(run.map((e) => e.src));
+    if (!part) throw new Error(wasmLastError() || 'Could not copy pages');
+    parts.push(part);
+  }
+  return mergePdfs(parts);
+}
+
 async function saveOrganized() {
   if (!organizeModel.length) { setStatus('No pages to save', true); return; }
-  const order = organizeModel.map((e) => e.src);
-  const anyRot = organizeModel.some((e) => e.rot % 360 !== 0);
   showLoading('Saving reorganized PDF...');
   await new Promise((r) => setTimeout(r, 30));
   try {
-    let out;
-    if (!anyRot && Module._nanopdf_split_pages) {
-      // Pure reorder/delete: vector-preserving via split.
-      const jp = Module.stringToNewUTF8('[' + order.join(',') + ']');
-      const ok = Module._nanopdf_split_pages(jp);
-      Module._free(jp);
-      if (ok !== 1) throw new Error(wasmLastError() || 'Reorder failed');
-      out = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-    } else {
-      // Rotation present: route through the work/export path (flattened).
-      out = await exportOrganizedViaWork(organizeModel);
-    }
+    const out = await organizedPdf(organizeModel);
     if (!out) throw new Error('Empty output');
     downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_organized.pdf');
     setOperationStatus(`Saved reorganized PDF (${organizeModel.length} page(s))`, 'success');
@@ -2332,7 +2346,7 @@ function updateExportButton() {
     extractPagesBtn.disabled = !(hasSelection && Module && Module._nanopdf_split_pages) || hasBakeableOnSelection;
     extractPagesBtn.textContent = selectedPages.size > 0 ? `Extract (${selectedPages.size})` : 'Extract';
     extractPagesBtn.title = hasBakeableOnSelection
-      ? 'Extract keeps vector content but ignores annotations — use Export to bake them in'
+      ? 'Extract keeps vector content but ignores annotations and form fields — use Export to bake them in'
       : 'Extract selected pages into a new PDF (vector content preserved, annotations not baked in)';
   }
   if (organizeBtn) organizeBtn.disabled = !docLoaded;
@@ -4289,14 +4303,11 @@ function deleteSelectedAnnot() {
 
 // ---- Form-field visual fill ----
 
-function isCheckboxOn(value) {
-  if (!value) return false;
-  const v = String(value).replace(/^\//, '').toLowerCase();
-  return v !== '' && v !== 'off';
-}
+const isButtonField = (f) => f.kind === 'checkbox' || f.kind === 'radio';
 
 function loadFormFields() {
   formFieldsByPage = {};
+  formPages = new Set();
   if (!Module || !Module._nanopdf_get_form_fields) return;
   if (Module._nanopdf_has_form_fields && Module._nanopdf_has_form_fields() !== 1) return;
   let json;
@@ -4305,23 +4316,33 @@ function loadFormFields() {
   } catch (e) { return; }
   if (!json || !json.fields) return;
   for (const f of json.fields) {
+    for (const w of (f.widgets || [])) {
+      if (w.page >= 0 && w.rect && w.rect.width > 0 && w.rect.height > 0) formPages.add(w.page);
+    }
     if (f.readOnly) continue;
     // Map the field type to an editable control kind.
     let kind = null;
     if (f.type === 'text') kind = 'text';
-    else if (f.type === 'button' && f.buttonType === 'checkbox') kind = 'checkbox';
+    else if (f.type === 'button' && f.buttonType !== 'push') kind = f.buttonType;
     else if (f.type === 'choice') kind = 'choice';
-    if (!kind) continue;  // radios/pushbuttons/signatures not yet editable
-    for (const w of (f.widgets || [])) {
+    if (!kind) continue;  // push buttons and signatures
+    const isButton = kind === 'checkbox' || kind === 'radio';
+    for (const [i, w] of (f.widgets || []).entries()) {
       if (w.page == null || w.page < 0 || !w.rect) continue;
+      if (isButton && w.state < 0) continue; // it does not say what it stands for
       if (!formFieldsByPage[w.page]) formFieldsByPage[w.page] = [];
       formFieldsByPage[w.page].push({
         name: f.fullName || f.name || '',
         kind,
         rect: w.rect,
         value: f.value || '',
-        checked: kind === 'checkbox' ? isCheckboxOn(f.value) : false,
-        stored: kind === 'checkbox' ? isCheckboxOn(f.value) : f.value || '',
+        checked: isButton && w.on,
+        stored: isButton ? w.on : f.value || '',
+        state: w.state,
+        canClear: !!f.canClear,
+        // Counts those with the same state, which are on together. The browser allows only one
+        // of a group to be on.
+        twin: isButton ? f.widgets.slice(0, i).filter((other) => other.state === w.state).length : 0,
         multiline: !!f.multiline,
         password: !!f.password,
         required: !!f.required,
@@ -4338,17 +4359,38 @@ function loadFormFields() {
 let renderedFormFieldsPage = -1;
 let renderedFormFieldsKey = '';
 
+// Change a field in all places where it is shown. `source` is the control that has the value.
+function updateFormField(fld, change, source = null) {
+  for (const fields of Object.values(formFieldsByPage)) {
+    for (const f of fields) if (f.name === fld.name) change(f);
+  }
+  if (renderedFormFieldsPage === currentPage) {
+    const inputs = annotHtml.querySelectorAll('.annot-formfield');
+    (formFieldsByPage[currentPage] || []).forEach((f, i) => {
+      if (f.name !== fld.name || !inputs[i] || inputs[i] === source) return;
+      if (isButtonField(f)) inputs[i].checked = f.checked;
+      else inputs[i].value = f.value;
+    });
+  }
+  updateSaveAnnotState();
+}
+
 function buildFormFieldControl(fld) {
   let input;
-  if (fld.kind === 'checkbox') {
+  if (isButtonField(fld)) {
     input = document.createElement('input');
-    input.type = 'checkbox';
+    input.type = fld.kind;
     input.checked = fld.checked;
-    // For checkboxes we can treat each change as one undo step.
-    input.addEventListener('change', () => {
+    if (fld.kind === 'radio') input.name = `form-field-${fld.name}-${fld.twin}`;
+    // For these we can treat each change as one undo step.
+    const turn = (on) => {
       pushUndo();
-      fld.checked = input.checked;
-      updateSaveAnnotState();
+      updateFormField(fld, (f) => { f.checked = on && f.state === fld.state; });
+    };
+    input.addEventListener('change', () => turn(input.checked));
+    // Some radio buttons go off when they are clicked again.
+    input.addEventListener('click', () => {
+      if (fld.kind === 'radio' && fld.checked && fld.canClear) turn(false);
     });
   } else if (fld.kind === 'choice') {
     input = document.createElement('select');
@@ -4360,8 +4402,7 @@ function buildFormFieldControl(fld) {
     }
     input.addEventListener('change', () => {
       pushUndo();
-      fld.value = input.value;
-      updateSaveAnnotState();
+      updateFormField(fld, (f) => { f.value = input.value; }, input);
     });
   } else {
     input = document.createElement(fld.multiline ? 'textarea' : 'input');
@@ -4372,7 +4413,8 @@ function buildFormFieldControl(fld) {
     input.addEventListener('focus', () => {
       formFieldEditSnapshot = snapshotState();
     });
-    input.addEventListener('input', () => { fld.value = input.value; updateSaveAnnotState(); });
+    input.addEventListener('input',
+      () => updateFormField(fld, (f) => { f.value = input.value; }, input));
     input.addEventListener('blur', () => {
       // Only push if the value actually changed during this focus session.
       if (formFieldEditSnapshot) {
@@ -4452,7 +4494,7 @@ function renderFormFields() {
 
 // Save filled form fields as a real editable PDF via incremental update.
 function formFieldChanged(f) {
-  return (f.kind === 'checkbox' ? f.checked : f.value) !== f.stored;
+  return (isButtonField(f) ? f.checked : f.value) !== f.stored;
 }
 
 function formChanged() {
@@ -4478,13 +4520,17 @@ function fillForm(source, password = '') {
     // A field can have several widgets: set each field once.
     const done = new Set();
     const missing = [];
-    for (const f of Object.values(formFieldsByPage).flat()) {
+    const fields = Object.values(formFieldsByPage).flat();
+    for (const f of fields) {
       if (done.has(f.name) || !formFieldChanged(f)) continue;
       done.add(f.name);
       const name = text(f.name);
       let set = 0;
       if (f.kind === 'text') set = Module._nanopdf_form_set_text(name, text(f.value || ''));
-      else if (f.kind === 'checkbox') set = Module._nanopdf_form_set_checkbox(name, f.checked ? 1 : 0);
+      else if (isButtonField(f)) {
+        const on = fields.find((other) => other.name === f.name && other.checked);
+        set = Module._nanopdf_form_set_button(name, on ? on.state : -1);
+      }
       else if (f.kind === 'choice') set = Module._nanopdf_form_set_choice(name, text(f.value || ''));
       if (!set) missing.push(f.name);
     }
@@ -4500,7 +4546,7 @@ function fillForm(source, password = '') {
   }
 }
 
-// The document as it is to be drawn into saved pages: its fields hold what was typed.
+// The document with what was typed in its form; it is not encrypted.
 function filledPdfBytes() {
   return formChanged() ? fillForm(currentPdfBytes).bytes : currentPdfBytes;
 }
@@ -4556,6 +4602,7 @@ function updateSaveAnnotState() {
 function resetAnnotations() {
   annotations = {};
   formFieldsByPage = {};
+  formPages = new Set();
   selectedAnnotId = null;
   hoveredAnnotId = null;
   annotDraft = null;
@@ -5173,6 +5220,7 @@ function clearViewerDocumentState() {
   signatureData = null;
   editHistoryData = null;
   formFieldsByPage = {};
+  formPages = new Set();
   searchResults = [];
   currentSearchIndex = -1;
   currentSearchTerm = '';
@@ -5500,6 +5548,7 @@ async function loadPDF(arrayBuffer, name, requestId) {
     signatureData = null;
     editHistoryData = null;
     formFieldsByPage = {};
+    formPages = new Set();
     clearFormFieldControls();
     if (sidebarContent) sidebarContent.textContent = '';
 
@@ -5623,11 +5672,26 @@ function hasSignatures() {
 }
 
 function passOnLockedOriginal() {
-  const ok = withWasmBytes(Module, lockedPdfBytes,
+  passOnOriginal(lockedPdfBytes);
+}
+
+// What signing and the timestamps add to: a PDF that shows the same as the loaded one, or
+// null for the loaded one itself.
+function passOnOriginal(bytes) {
+  if (!bytes) {
+    Module._nanopdf_set_signed_original(0, 0);
+    return;
+  }
+  const ok = withWasmBytes(Module, bytes,
     (ptr, size) => Module._nanopdf_set_signed_original(ptr, size),
     { malloc: Module._nanopdf_malloc, free: Module._nanopdf_free,
       label: 'locked PDF', transferOwnership: true });
   if (!ok) throw new Error('Could not use the locked PDF');
+}
+
+// The file as it came, still locked, with what was typed in its form.
+function filledOriginal() {
+  return formChanged() ? fillForm(lockedPdfBytes || currentPdfBytes, lockedPassword).bytes : lockedPdfBytes;
 }
 
 function loadSignatureInfo() {
@@ -6058,15 +6122,15 @@ function bakeAnnotationForWorkPage(workIndex, a) {
 }
 
 function formFieldBaked(f) {
-  if (f.kind === 'checkbox') return f.checked ? 'X' : '';
+  if (isButtonField(f)) return f.checked ? 'X' : '';
   return (f.value || '').trim();
 }
 
 function pageHasBakeableContent(pageIndex) {
   // Links are viewer-only; they don't get baked into a flattened export.
   if (annotations[pageIndex] && annotations[pageIndex].some((a) => a.type !== 'link')) return true;
-  const fields = formFieldsByPage[pageIndex];
-  return !!(fields && fields.some((f) => formFieldBaked(f) || formFieldChanged(f)));
+  // Pages that are copied lose their form fields.
+  return formPages.has(pageIndex);
 }
 
 // Unified export through the C++ flatten path: rasterizes each page, draws
@@ -6270,16 +6334,24 @@ async function createComposedPdf() {
   showLoading(`Creating PDF from ${composeItems.length} source(s)...`);
   await new Promise((resolve) => setTimeout(resolve, 30));
   try {
+    // First, because it merges pages too.
+    const own = new Map();
+    for (const [index, item] of composeItems.entries()) {
+      if (!item.current) continue;
+      const pages = selections[index] || Array.from({ length: totalPages }, (_, i) => i);
+      if (!pages.some((p) => formPages.has(p))) continue;
+      own.set(index, await organizedPdf(pages.map((src) => ({ src, rot: 0 }))));
+    }
     Module._nanopdf_merge_start();
     for (const [index, item] of composeItems.entries()) {
       loadingText.textContent = `Adding ${index + 1} / ${composeItems.length}: ${item.name}`;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      const bytes = item.current ? currentPdfBytes : item.kind === 'pdf'
+      const bytes = item.current ? own.get(index) || currentPdfBytes : item.kind === 'pdf'
         ? new Uint8Array(await item.file.arrayBuffer())
         : await prepareImageForPdf(item.file, maxSide, quality);
       let ok;
       if (item.kind === 'pdf') {
-        const json = selections[index] === null ? null : JSON.stringify(selections[index]);
+        const json = selections[index] === null || own.has(index) ? null : JSON.stringify(selections[index]);
         const jsonPtr = json === null ? 0 : Module.stringToNewUTF8(json);
         try {
           ok = withWasmBytes(Module, bytes,
@@ -6386,7 +6458,7 @@ async function saveEditableAnnotations() {
   showLoading('Saving editable annotations...');
   await new Promise((r) => setTimeout(r, 30));
   try {
-    const ok = withWasmBytes(Module, currentPdfBytes,
+    const ok = withWasmBytes(Module, filledPdfBytes(),
       (ptr, size) => Module._nanopdf_edit_load(ptr, size),
       { label: 'editable PDF source' });
     if (ok !== 1) {
@@ -6555,6 +6627,24 @@ function extractVectorRun(indices) {
   return copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
 }
 
+// One PDF with the pages of all of these.
+function mergePdfs(parts) {
+  if (parts.length === 1) return parts[0];
+  try {
+    Module._nanopdf_merge_start();
+    for (const part of parts) {
+      const ok = withWasmBytes(Module, part,
+        (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size), { label: 'PDF part' });
+      // The number of inputs so far
+      if (!(ok > 0)) throw new Error(wasmLastError() || 'Merge input failed');
+    }
+    if (Module._nanopdf_merge_finish() !== 1) throw new Error(wasmLastError() || 'Merge failed');
+    return copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
+  } finally {
+    Module._nanopdf_merge_clear?.();
+  }
+}
+
 // Save with annotations baked in, rasterizing ONLY the pages that actually have
 // annotations / redaction; untouched pages are kept as vector. The result is
 // assembled by merging vector runs with single rasterized pages in order.
@@ -6605,25 +6695,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
 
     loadingText.textContent = 'Assembling PDF...';
     await new Promise((r) => setTimeout(r, 30));
-    let out;
-    if (parts.length === 1) {
-      out = parts[0];
-    } else {
-      // Merge the ordered parts (vector runs + rasterized pages) into one PDF.
-      Module._nanopdf_merge_start();
-      for (const b of parts) {
-        const ok = withWasmBytes(Module, b,
-          (ptr, size) => Module._nanopdf_merge_add_pdf(ptr, size),
-          { label: 'flattened PDF part' });
-        if (!(ok > 0)) { // the number of inputs so far
-          throw new Error(wasmLastError() || 'Merge input failed');
-        }
-      }
-      if (Module._nanopdf_merge_finish() !== 1) {
-        throw new Error(wasmLastError() || 'Merge failed');
-      }
-      out = copyWasmBuffer(Module._nanopdf_merge_get_buffer, Module._nanopdf_merge_get_size);
-    }
+    const out = mergePdfs(parts);
     if (!out) throw new Error('Empty output');
     downloadPdfBytes(out, suffix || 'flattened', pages);
     setOperationStatus(
@@ -7146,9 +7218,13 @@ if (dietBtn) {
       }
       showLoading('Reducing PDF size...');
       await new Promise(r => setTimeout(r, 30));
-      const ok = target
-        ? Module._nanopdf_diet_pdf_target(mode, dpi, quality, target)
-        : Module._nanopdf_diet_pdf(mode, dpi, quality);
+      // As pictures, pages would lose their form fields: draw those first.
+      const source = mode === 1 && formPages.size
+        ? await organizedPdf(Array.from({ length: totalPages }, (_, src) => ({ src, rot: 0 })))
+        : filledPdfBytes();
+      const ok = withWasmBytes(Module, source,
+        (ptr, size) => Module._nanopdf_diet_bytes_target(ptr, size, mode, dpi, quality, target || 0),
+        { label: 'PDF size reduction' });
       if (ok !== 1) {
         throw new Error(wasmLastError() || 'PDF diet failed');
       }

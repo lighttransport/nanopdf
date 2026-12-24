@@ -21,6 +21,7 @@ async function open(bytes) {
       text: (name, value) => Module._nanopdf_form_set_text(text(name), text(value)),
       choice: (name, value) => Module._nanopdf_form_set_choice(text(name), text(value)),
       check: (name, on) => Module._nanopdf_form_set_checkbox(text(name), on),
+      button: (name, widget) => Module._nanopdf_form_set_button(text(name), widget),
     });
     assert.equal(Module._nanopdf_form_save(), 1);
     const at = Module._nanopdf_form_get_buffer();
@@ -164,4 +165,75 @@ test('a PDF gets the passwords of another', async () => {
     assert.throws(() => lockLikeOriginal(Module, plain, original, 'wrong'), /Not saved/);
     if (process.env.LOCKED_OUT) fs.writeFileSync(`${process.env.LOCKED_OUT}/${name}.pdf`, out);
   }
+});
+
+// The fixture with changes that keep all offsets.
+const edited = (name, changes) => {
+  let text = Buffer.from(fixture(name)).toString('latin1');
+  for (const [from, to] of changes) {
+    assert.equal(from.length, to.length);
+    assert.ok(text.includes(from));
+    text = text.replace(from, to);
+  }
+  return new Uint8Array(Buffer.from(text, 'latin1'));
+};
+
+// Which widgets of a field are on.
+const buttons = async (bytes, name) => {
+  const { json } = await open(bytes);
+  const field = json('_nanopdf_get_form_fields').fields.find((f) => f.fullName === name);
+  return { ...field, on: field.widgets.map((w) => w.on), states: field.widgets.map((w) => w.state) };
+};
+
+const press = async (bytes, name, ...widgets) => {
+  const { fill } = await open(bytes);
+  return fill((set) => { for (const w of widgets) assert.equal(set.button(name, w), 1); });
+};
+
+test('radio buttons can be filled, one at a time', async () => {
+  const source = fixture('forms/form.pdf');
+  const before = await buttons(source, 'color');
+  assert.deepEqual([before.buttonType, before.on, before.states, before.canClear],
+    ['radio', [false, false], [0, 1], false]);
+  const blue = await press(source, 'color', 1);
+  assert.deepEqual((await buttons(blue, 'color')).on, [false, true]);
+  assert.equal(values((await open(blue)).json).color, 'Blue');
+  const red = await press(blue, 'color', 0);
+  assert.deepEqual((await buttons(red, 'color')).on, [true, false]);
+  assert.deepEqual((await buttons(await press(red, 'color', -1), 'color')).on, [false, false]);
+  const { fill } = await open(source);
+  fill((set) => { assert.equal(set.button('color', 2), 0); });
+});
+
+test('the states of radio buttons can have any name', async () => {
+  // Not UTF-8
+  const odd = edited('forms/form.pdf', [['/Red 13', '/\xe9ed 13']]);
+  assert.deepEqual((await buttons(await press(odd, 'color', 0), 'color')).on, [true, false]);
+  // The same: they are on together.
+  const same = edited('forms/form.pdf', [['/Blue 13', '/Red  13']]);
+  assert.deepEqual((await buttons(same, 'color')).states, [0, 0]);
+  assert.deepEqual((await buttons(await press(same, 'color', 1), 'color')).on, [true, true]);
+  // None
+  const mute = edited('forms/form.pdf', [['/AP << /N << /Red', '/XP << /N << /Red']]);
+  assert.deepEqual((await buttons(mute, 'color')).states, [-1, 1]);
+  const { fill } = await open(mute);
+  fill((set) => { assert.equal(set.button('color', 0), 0); });
+});
+
+test('a check box without pictures can be ticked and cleared', async () => {
+  const bare = edited('forms/form.pdf', [['/AP << /N << /Yes', '/XP << /N << /Yes']]);
+  const ticked = await press(bare, 'agree', 0);
+  assert.deepEqual((await buttons(ticked, 'agree')).on, [true]);
+  assert.deepEqual((await buttons(await press(ticked, 'agree', -1), 'agree')).on, [false]);
+});
+
+test('a filled form that is not the loaded PDF can be made smaller', async () => {
+  const Module = await createModule();
+  Module._nanopdf_init();
+  const source = fixture('forms/form.pdf');
+  assert.equal(withWasmBytes(Module, source,
+    (p, n) => Module._nanopdf_diet_bytes_target(p, n, 0, 150, 75, 0)), 1);
+  const at = Module._nanopdf_export_get_buffer();
+  const out = Module.HEAPU8.slice(at, at + Module._nanopdf_export_get_size());
+  assert.deepEqual(values((await open(out)).json), values((await open(source)).json));
 });
