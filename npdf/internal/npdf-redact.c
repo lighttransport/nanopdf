@@ -447,7 +447,7 @@ __unsafe static int select_font(redactor *c, const npdf_value *resources, const 
 /* Bytes of the next character, 0 if there is none; its code goes to `code`. */
 __unsafe static size_t next_code(const npdf_font *f, const uint8_t *__counted_by(n) s, size_t n,
                                  uint32_t *code) {
-  char scratch[8];
+  char scratch[64];
   const char *text = NULL;
   int unmapped = 0;
   return npdf_font_decode(f, s, n, code, &text, scratch, &unmapped, NULL);
@@ -479,7 +479,7 @@ static int show(redactor *c, const uint8_t *__counted_by(n) s, size_t n, npdf_bu
     size_t used = next_code(f, s + i, n - i, &code);
     if (!used || used > n - i) return fail(c, "text cannot be read");
     const double size = c->gs.size;
-    const double extra = c->gs.spacing + (code == 32 && used == 1 ? c->gs.word : 0);
+    const double extra = c->gs.spacing + (s[i] == 32 && used == 1 ? c->gs.word : 0);
     double width = npdf_font_width(f, code) / 1000 * size;
     double advance = (width + extra) * c->gs.hscale, dx = 0, dy = 0;
     if (f->vertical) {

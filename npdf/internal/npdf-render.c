@@ -5828,7 +5828,7 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
       for (size_t at = 0; at < len;) {
         uint32_t code = 0;
         const char* unicode;
-        char scratch[8];
+        char scratch[64];
         int unmapped;
         size_t text_len = 0;
         const uint8_t* __bidi_indexable s = str;
@@ -5854,7 +5854,7 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
   for (size_t i = 0; i < len;) {
     uint32_t code;
     const char* unicode;
-    char scratch[8];
+    char scratch[64];
     int unmapped;
     size_t text_len = 0;
     const uint8_t* __bidi_indexable s = str;
@@ -6079,7 +6079,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
   for (size_t i = 0; i < len;) {
     uint32_t code;
     const char* unicode;
-    char scratch[8];
+    char scratch[64];
     int unmapped;
     size_t text_len = 0;
     const uint8_t* __bidi_indexable sw = str;
@@ -6278,6 +6278,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
           }
       }
     }
+    const int space = consumed == 1 && sw[i - 1] == 32;
     double width = npdf_font_width(r->semantic, code) / 1000 * r->gs.font_size;
     if (!r->semantic->has_widths && !r->semantic->composite)
       width = cg->advance / upem * r->gs.font_size;
@@ -6286,11 +6287,11 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     if (r->vec && !unmapped && unicode && text_len)
       npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y, width);
     double advance = (width + r->gs.text_spacing +
-                      (code == 32 && consumed == 1 ? r->gs.text_word : 0)) *
+                      (space ? r->gs.text_word : 0)) *
                      r->gs.text_hscale;
     if (r->semantic->vertical) {
       advance = down / 1000 * r->gs.font_size + r->gs.text_spacing +
-                (code == 32 && consumed == 1 ? r->gs.text_word : 0);
+                (space ? r->gs.text_word : 0);
       *pen_x += r->text_matrix[2] * advance;
       *pen_y += r->text_matrix[3] * advance;
     } else {

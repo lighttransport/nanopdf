@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "npdf-font.h"
 #include "npdf-fallback-font.h"
-#include "npdf-japan1.h"
 #include "npdf-std-widths.h"
 #include "npdf-encodings.h"
 
@@ -302,6 +301,10 @@ __unsafe void npdf_font_destroy(npdf_font *_Empties f) {
   free(_Take(f->map));
   f->map_cap = 0;
   f->map = NULL;
+  npdf_cmap_destroy(&f->cmap);
+  free(_Take(f->characters.data));
+  f->characters.size = 0;
+  f->characters.data = NULL;
   npdf_value_destroy(&f->dictionary);
   npdf_value_destroy(&f->widths);
   npdf_value_destroy(&f->vertical_widths);
@@ -380,21 +383,49 @@ static void standard_widths(npdf_font* f, const npdf_value* descriptor) {
       f->simple_widths[i] = kStdWidths[lo][column];
   }
 }
-/* Whether a CIDFont numbers its glyphs as in Adobe-Japan1. */
-static int is_japan1(npdf_document* doc, const npdf_value* cid) {
+/* The collection that a CIDFont takes its glyph numbers from, or 0. */
+static int collection_of(npdf_document* doc, const npdf_value* cid) {
   npdf_value info, ordering;
   npdf_value_init(&info);
   npdf_value_init(&ordering);
-  int yes = 0;
+  int which = 0;
   __unsafe {
     if (npdf_resolve_copy(doc, npdf_value_dict_get_const(cid, "CIDSystemInfo"), &info) &&
         npdf_resolve_copy(doc, npdf_value_dict_get_const(&info, "Ordering"), &ordering) &&
-        ordering.kind == NPDF_VALUE_STRING && npdf_value_string_size(&ordering) == 6)
-      yes = npdf_memcmp_bytes(npdf_value_string_data(&ordering), "Japan1", 6) == 0;
+        ordering.kind == NPDF_VALUE_STRING) {
+      const size_t n = npdf_value_string_size(&ordering);
+      which = npdf_collection_find(npdf_bytes_view(npdf_value_string_data(&ordering), n), n);
+    }
   }
   npdf_value_destroy(&ordering);
   npdf_value_destroy(&info);
-  return yes;
+  return which;
+}
+/* Read an encoding that is a stream, and what it is based on, into f->cmap. */
+static void embedded_cmap(npdf_document* doc, const npdf_value* stream, npdf_font* f,
+                          int depth) {
+  const npdf_value* dict = npdf_value_stream_dict_const(stream);
+  if (!dict) return;
+  npdf_value base;
+  npdf_value_init(&base);
+  const npdf_value* use = npdf_value_dict_get_const(dict, "UseCMap");
+  if (depth < 4 && use && npdf_resolve_copy(doc, use, &base)) {
+    const char *_Nullable __null_terminated name =
+        base.kind == NPDF_VALUE_NAME ? npdf_value_name(&base) : NULL;
+    if (name)
+      npdf_cmap_predefined(name, &f->cmap);
+    else if (base.kind == NPDF_VALUE_STREAM)
+      embedded_cmap(doc, &base, f, depth + 1);
+  }
+  npdf_value_destroy(&base);
+  npdf_decoded_stream d;
+  npdf_document_decode_stream(doc, stream, stream->object_number, stream->generation, &d);
+  if (d.success && d.data) npdf_cmap_parse(d.data, d.size, &f->cmap);
+  npdf_decoded_stream_destroy(&d);
+  const double mode = npdf_dict_number(dict, "WMode", -1);
+  if (mode >= 0) f->cmap.vertical = mode == 1;
+  f->vertical = f->cmap.vertical;
+  f->has_cmap = f->cmap.layer_count > 0 || (f->cmap.identity && f->cmap.space_count > 0);
 }
 __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* name, npdf_font* f) {
@@ -506,9 +537,13 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     f->vertical = n >= 2 && ev[n - 2] == '-' && ev[n - 1] == 'V';
     f->code_is_unicode = f->composite && !strncmp(encoding, "Uni", 3) &&
                          (strstr(encoding, "UCS2") || strstr(encoding, "UTF16"));
-    f->code_is_japan1 = f->composite && !strncmp(encoding, "Identity", 8) &&
-                        is_japan1(doc, &cid);
+    if (f->composite && strncmp(encoding, "Identity", 8))
+      f->has_cmap = npdf_cmap_predefined(encoding, &f->cmap);
   }
+  if (f->composite && enc.kind == NPDF_VALUE_STREAM) embedded_cmap(doc, &enc, f, 0);
+  if (f->composite)
+    npdf_collection_load(f->cmap.collection ? f->cmap.collection : collection_of(doc, &cid),
+                         &f->characters);
   if (!f->composite)
     base_encoding(f, encoding,
                   npdf_value_dict_get_const(&desc, "FontFile") ||
@@ -548,20 +583,6 @@ __unsafe int npdf_font_load(npdf_document* doc, const npdf_value* resources,
     if (d.success) ok = cmap(f, d.data, d.size);
     npdf_decoded_stream_destroy(&d);
   }
-  if (enc.kind == NPDF_VALUE_STREAM) {
-    npdf_decoded_stream d;
-    npdf_document_decode_stream(
-        doc, &enc, enc.object_number, enc.generation, &d);
-    if (d.success) {
-      for (size_t i = 0; i + 8 < d.size; i++)
-        if (!npdf_memcmp_bytes(d.data + i, "/WMode", 6)) {
-          size_t j = i + 6;
-          while (j < d.size && d.data[j] <= 32) j++;
-          if (j < d.size) f->vertical = d.data[j] == '1';
-        }
-    }
-    npdf_decoded_stream_destroy(&d);
-  }
 done:
   npdf_value_destroy(&fonts);
   npdf_value_destroy(&enc);
@@ -573,13 +594,15 @@ done:
   return ok;
 }
 __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by(n) s, size_t n,
-                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[8],
+                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
                         int* unmapped, size_t *_Nullable text_len) {
   if (!n) return 0;
   unsigned len = f->composite && n >= 2 ? 2 : 1;
-  for (unsigned j = 1; j <= 4 && j <= n; j++) {
+  uint32_t raw = 0, cid = 0;
+  if (f->has_cmap) len = (unsigned)npdf_cmap_next(&f->cmap, s, n, &raw, &cid);
+  for (unsigned j = f->has_cmap ? len : 1; j <= 4 && j <= n; j++) {
     uint32_t v = be(s, j);
-    int valid = 0;
+    int valid = f->has_cmap;
     for (size_t k = 0; k < f->space_count; k++)
       if (f->spaces[k].len == j && v >= f->spaces[k].lo && v <= f->spaces[k].hi)
         valid = 1;
@@ -590,7 +613,7 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
                            sizeof(*f->map), cmp_map)
                      : NULL;
     if (e) {
-      *code = v;
+      *code = f->has_cmap ? cid : v;
       *text = e->text;
       if (text_len) *text_len = e->text ? strlen(e->text) : 0;
       *unmapped = 0;
@@ -601,16 +624,21 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
       break;
     }
   }
-  *code = be(s, len);
-  uint32_t cp = f->composite ? 0xfffd : f->encoding[*code & 255];
-  if (f->code_is_unicode && !(*code >= 0xd800 && *code <= 0xdfff)) cp = *code;
-  if (f->map_count && !f->code_is_unicode && (f->composite || !f->encoding_known[*code & 255]))
-    cp = 0xfffd;
-  if (f->code_is_japan1 && *code < sizeof(kJapan1) / sizeof(*kJapan1)) {
-    cp = kJapan1[*code];
-    if (cp >= 0xd800 && cp <= 0xdfff) {
-      *text = (const char*)&kJapan1Text[kJapan1Start[cp - 0xd800]];
-      if (text_len) *text_len = strlen(*text);
+  if (!f->has_cmap) raw = cid = be(s, len);
+  *code = cid;
+  uint32_t cp = f->composite ? 0xfffd : f->encoding[cid & 255];
+  if (f->map_count && (f->composite || !f->encoding_known[cid & 255])) cp = 0xfffd;
+  if (f->code_is_unicode) {
+    if (!(raw >= 0xd800 && raw <= 0xdfff) && raw < 0x10000)
+      cp = raw;
+    else if (len == 4 && (raw >> 26) == 0x36 && (raw >> 10 & 63) == 0x37)
+      cp = 0x10000 + ((raw >> 16 & 0x3ff) << 10) + (raw & 0x3ff);
+  }
+  if (cp == 0xfffd && f->composite) {
+    const size_t z = npdf_collection_get(&f->characters, cid, scratch);
+    if (z) {
+      *text = scratch;
+      if (text_len) *text_len = z;
       *unmapped = 0;
       return len;
     }
