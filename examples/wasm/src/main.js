@@ -28,7 +28,7 @@ import {
   readLayers,
   signatureChanges,
   readWasmString,
-  renderPageIntoCanvas,
+  paintPixels,
   renderPageIntoImageData,
   resolvePdfDeepLink,
   shouldRenderPageStatus,
@@ -48,6 +48,7 @@ import { download, openLongTermDialog, webAddress } from './long-term.js';
 import { boxToRect, createBoxPlacer, pagePreview } from './signature-box.js';
 import { addSignatureTimestamp, signPdf, signatureNeedsFont, textNeedsFont } from './signing.js';
 import { parsePageSelection, targetMiBToBytes } from './authoring-utils.js';
+import { createPageDrawer } from './page-drawer.js';
 
 // External fonts live alongside the site under <base>/fonts. Derive the path
 // from Vite's BASE_URL so it works both at the dev-server root ('/') and under
@@ -60,21 +61,19 @@ let currentPage = 0;
 let totalPages = 0;
 let hasRendering = false;
 let fontSupply = null; // fonts that PDFs lack
+let pageDrawer = null; // draws what is on screen, in the background
 let fontRedrawTimer = 0;
 let lastMissingFonts = 0; // that the last page drawn lacked
 let pendingPageScrollPlacement = null;
 let pendingSeamlessOffset = null;
-let pendingSeamlessPreview = null;
 let lastPromoteTime = 0;
 let scrollSnapLocked = false;
 let lastCanvasScrollTop = 0;
 let renderDocumentVersion = 0;
 const pdfOpenRequests = createLatestRequestGate();
-let adjacentPreviewJobId = 0;
-let adjacentPreviewTimer = 0;
-let adjacentPreviewTimerKind = '';
 const adjacentPreviewRenderKeys = { prev: '', next: '' };
 let fullRenderJobId = 0;
+let mainDrawingKey = ''; // of the picture that is being drawn for the main canvas
 let lastMainFullRenderKey = '';
 let fileName = '';
 let fileSize = 0;
@@ -145,16 +144,7 @@ function cachedThumbnail(pageIndex) {
 function cacheThumbnail(pageIndex, imageData) {
   thumbnailCache.set(pageIndex, imageData);
 }
-let thumbnailRenderQueue = [];
-let isThumbnailRendering = false;
-// Monotonic counter incremented on every main-canvas render. The thumbnail
-// queue records the counter at queue-start; if a user re-renders the main
-// page mid-queue, the recorded value is stale and the main canvas no longer
-// needs restoring when the queue drains.
-let mainRenderCounter = 0;
-let thumbnailQueueStartedBeforeMainRender = 0;
 let thumbnailObserver = null;
-let thumbnailRenderTimer = 0;
 
 // Page selection state
 let selectedPages = new Set();
@@ -431,7 +421,8 @@ function handleMissingFonts() {
 
 async function loadMissingFonts(missing, options) {
   const version = renderDocumentVersion;
-  fontSupply ??= createFontSupply(Module, FONTS_BASE);
+  fontSupply ??= createFontSupply(Module, FONTS_BASE, undefined,
+    (face, data) => pageDrawer.setFont(face, data));
   const { loaded, failed } = await fontSupply.load(missing, options);
   if (!isCurrentDocumentVersion(version)) return failed;
   if (loaded && !fontRedrawTimer) {
@@ -523,16 +514,29 @@ function hideFontNotice() {
   document.getElementById('font-notice')?.classList.add('hidden');
 }
 
-function renderRasterPageIntoImageData(pageIndex, width, height, dpi, budgetMs = 0) {
-  const result = renderPageIntoImageData(Module, pageIndex, width, height, dpi, budgetMs);
+// Draw a page in this thread, for prints, files and dialogs.
+function renderRasterPageIntoImageData(pageIndex, width, height, dpi) {
+  const result = renderPageIntoImageData(Module, pageIndex, width, height, dpi);
   handleMissingFonts();
   return result;
 }
 
-function renderRasterPageIntoCanvas(pageIndex, width, height, dpi, canvas, budgetMs = 0) {
-  const result = renderPageIntoCanvas(Module, pageIndex, width, height, dpi, canvas, budgetMs);
-  handleMissingFonts();
+// Draw a page of the document in the background: see createPageDrawer. Null if the result is no
+// longer wanted.
+async function drawPage(kind, pageIndex, width, height) {
+  const version = renderDocumentVersion;
+  const dpi = 72 * (width / Module._nanopdf_get_page_width(pageIndex));
+  const result = await pageDrawer.draw(kind, { page: pageIndex, width, height, dpi });
+  if (!result || !isCurrentDocumentVersion(version)) return null;
+  if (result.missing) loadMissingFonts(result.missing);
   return result;
+}
+
+const THUMBNAIL_WIDTH = 120;
+
+function thumbnailHeight(pageIndex) {
+  return Math.max(1, Math.floor(Module._nanopdf_get_page_height(pageIndex) * THUMBNAIL_WIDTH /
+    Module._nanopdf_get_page_width(pageIndex)));
 }
 
 // ---- Sidebar ----
@@ -1901,12 +1905,17 @@ function renderFilledPage(docId, pageIdx, w, h, dpi) {
   return result;
 }
 
+// Resolves to a picture of the page as a URL, or to '' if there is none.
 function organizeThumb(src) {
-  if (organizeThumbCache[src]) return organizeThumbCache[src];
-  const c = document.createElement('canvas');
-  const url = renderPageToCanvas(src, c, 120) ? c.toDataURL('image/png') : '';
-  organizeThumbCache[src] = url;
-  return url;
+  const cache = organizeThumbCache;
+  cache[src] ??= drawPage('organize', src, THUMBNAIL_WIDTH, thumbnailHeight(src)).then((result) => {
+    if (!result) delete cache[src]; // given up: again when it is needed
+    if (!result?.ok) return '';
+    const c = document.createElement('canvas');
+    paintPixels(c, result);
+    return c.toDataURL('image/png');
+  });
+  return cache[src];
 }
 
 function ensureOrganizeOverlay() {
@@ -1971,7 +1980,7 @@ function renderOrganizeGrid() {
     card.draggable = true;
     card.dataset.idx = idx;
     const img = document.createElement('img');
-    img.src = organizeThumb(entry.src);
+    organizeThumb(entry.src).then((url) => { if (url) img.src = url; });
     img.style.transform = entry.rot ? `rotate(${entry.rot}deg)` : '';
     const label = document.createElement('div');
     label.className = 'org-card-label';
@@ -2331,7 +2340,7 @@ function setupThumbnailObserver() {
       if (entry.isIntersecting) {
         const canvasEl = entry.target;
         const pageIdx = parseInt(canvasEl.dataset.page, 10);
-        queueThumbnailRender(pageIdx, canvasEl, docVersion);
+        drawThumbnail(pageIdx, canvasEl);
         thumbnailObserver.unobserve(canvasEl);
       }
     }
@@ -2343,11 +2352,8 @@ function setupThumbnailObserver() {
   sidebarContent.querySelectorAll('.thumb-canvas').forEach(c => {
     const pageIdx = parseInt(c.dataset.page, 10);
     // Set placeholder size
-    const pw = Module._nanopdf_get_page_width(pageIdx);
-    const ph = Module._nanopdf_get_page_height(pageIdx);
-    const thumbWidth = 120;
-    const thumbScale = thumbWidth / pw;
-    const thumbHeight = Math.floor(ph * thumbScale);
+    const thumbWidth = THUMBNAIL_WIDTH;
+    const thumbHeight = thumbnailHeight(pageIdx);
     c.width = thumbWidth;
     c.height = thumbHeight;
     c.style.width = thumbWidth + 'px';
@@ -2364,78 +2370,14 @@ function setupThumbnailObserver() {
   });
 }
 
-function queueThumbnailRender(pageIdx, canvasEl, docVersion = renderDocumentVersion) {
-  if (!isCurrentDocumentVersion(docVersion)) return;
-  // Don't queue if already cached and drawn
-  const cached = cachedThumbnail(pageIdx);
-  if (cached) {
-    const ctx = canvasEl.getContext('2d');
-    ctx.putImageData(cached, 0, 0);
+async function drawThumbnail(pageIdx, canvasEl) {
+  const result = await drawPage('thumb', pageIdx, THUMBNAIL_WIDTH, thumbnailHeight(pageIdx));
+  if (!result) return;
+  if (!result.ok) {
+    console.warn('Thumbnail render failed for page', pageIdx, result.error);
     return;
   }
-  if (thumbnailRenderQueue.length === 0) {
-    // First item in a fresh queue: snapshot the main-render counter so we
-    // can tell at drain-time whether the main canvas was clobbered.
-    thumbnailQueueStartedBeforeMainRender = mainRenderCounter;
-  }
-  thumbnailRenderQueue.push({ pageIdx, canvasEl, docVersion });
-  processThumbnailQueue();
-}
-
-function processThumbnailQueue() {
-  thumbnailRenderTimer = 0;
-  if (isThumbnailRendering || thumbnailRenderQueue.length === 0) return;
-
-  const { pageIdx, canvasEl, docVersion } = thumbnailRenderQueue.shift();
-  if (!isCurrentDocumentVersion(docVersion)) {
-    if (thumbnailRenderQueue.length > 0) {
-      thumbnailRenderTimer = setTimeout(processThumbnailQueue, 0);
-    }
-    return;
-  }
-  isThumbnailRendering = true;
-
-  try {
-    // Render at small thumbnail size to minimize memory usage
-    const pw = Module._nanopdf_get_page_width(pageIdx);
-    const ph = Module._nanopdf_get_page_height(pageIdx);
-    const thumbWidth = 120;
-    const thumbScale = thumbWidth / pw;
-    const width = thumbWidth;
-    const height = Math.floor(ph * thumbScale);
-    const dpi = 72 * thumbScale;
-
-    const result = renderRasterPageIntoImageData(pageIdx, width, height, dpi);
-    if (result.ok && result.imageData) {
-      const renderWidth = result.w;
-      const renderHeight = result.h;
-      // Draw at display size by scaling
-      canvasEl.width = renderWidth;
-      canvasEl.height = renderHeight;
-      const ctx = canvasEl.getContext('2d');
-      ctx.putImageData(result.imageData, 0, 0);
-      cacheThumbnail(pageIdx, result.imageData);
-    }
-  } catch (e) {
-    console.warn('Thumbnail render failed for page', pageIdx, e);
-  }
-
-  isThumbnailRendering = false;
-
-  if (thumbnailRenderQueue.length > 0) {
-    // Use rAF to let the browser paint between renders; the 50 ms backstop
-    // gives WASM memory time to settle on the first iteration.
-    thumbnailRenderTimer = setTimeout(processThumbnailQueue, 50);
-  } else {
-    // All visible thumbnails done; only re-render the main page if it was
-    // rendered *before* the queue started (i.e. it was clobbered by our work).
-    if (thumbnailQueueStartedBeforeMainRender) {
-      thumbnailRenderTimer = setTimeout(() => {
-        thumbnailRenderTimer = 0;
-        if (isCurrentDocumentVersion(docVersion)) renderCurrentPage();
-      }, 100);
-    }
-  }
+  cacheThumbnail(pageIdx, paintPixels(canvasEl, result));
 }
 
 function cancelThumbnailWork() {
@@ -2443,11 +2385,7 @@ function cancelThumbnailWork() {
     thumbnailObserver.disconnect();
     thumbnailObserver = null;
   }
-  if (thumbnailRenderTimer) clearTimeout(thumbnailRenderTimer);
-  thumbnailRenderTimer = 0;
-  thumbnailRenderQueue = [];
-  isThumbnailRendering = false;
-  thumbnailQueueStartedBeforeMainRender = 0;
+  pageDrawer?.cancel('thumb');
 }
 
 function updateThumbnailHighlight() {
@@ -2501,6 +2439,8 @@ function switchLayer(index, visible) {
   if (Module._nanopdf_set_layer_visible(index, visible ? 1 : 0) !== 1) {
     setStatus('Could not switch the layer', true);
   }
+  pageDrawer.setLayers(readLayers(Module)
+    .map((layer) => ({ index: layer.index, visible: layer.visible ? 1 : 0 })));
   invalidateDocumentWork();
   resetThumbnailCache();
   renderLayersTab(); // others may have gone off with it
@@ -2722,7 +2662,6 @@ function goToPage(pageIndex, placement = 'top') {
   if (pageIndex < 0 || pageIndex >= totalPages) return;
   pendingPageScrollPlacement = placement;
   pendingSeamlessOffset = null;
-  pendingSeamlessPreview = null;
   scrollSnapLocked = true;
   lastCanvasScrollTop = canvasScroll.scrollTop || 0;
   setTimeout(() => { scrollSnapLocked = false; }, 220);
@@ -2998,38 +2937,6 @@ function computePageRenderLayout(pageIndex, options = {}) {
   return { pageWidth, pageHeight, cssWidth, cssHeight, ...renderSize };
 }
 
-function renderViewerPageToCanvas(pageIndex, targetCanvas, options = {}) {
-  if (!Module || pageIndex < 0 || pageIndex >= totalPages || !targetCanvas) {
-    return null;
-  }
-
-  const layout = computePageRenderLayout(pageIndex, options);
-  const dpi = 72 * (layout.width / layout.pageWidth);
-  // options.budgetMs (>0): cap this render's wall-clock so a fast scroll doesn't
-  // block on one heavy page. On a budget interruption keep the existing bitmap;
-  // the idle scheduleFullResolutionRender re-renders the page without a budget.
-  const budgetMs = Number.isFinite(options.budgetMs) && options.budgetMs > 0 ? options.budgetMs : 0;
-  const result = renderRasterPageIntoCanvas(pageIndex, layout.width, layout.height, dpi, targetCanvas, budgetMs);
-  if (!result.ok) {
-    if (result.interrupted) return { ok: false, interrupted: true };
-    return { ok: false, error: result.error || 'unknown' };
-  }
-
-  const renderWidth = result.w;
-  const renderHeight = result.h;
-  targetCanvas.style.width = `${layout.cssWidth}px`;
-  targetCanvas.style.height = `${layout.cssHeight}px`;
-  return {
-    ok: true,
-    ...layout,
-    width: renderWidth,
-    height: renderHeight,
-    renderMs: result.renderMs,
-    paintMs: result.paintMs,
-    totalMs: result.totalMs,
-  };
-}
-
 function mainRenderKey(pageIndex) {
   const sidebarState = sidebar.classList.contains('hidden') ? 'hidden' : 'open';
   const dpr = window.devicePixelRatio || 1;
@@ -3043,37 +2950,6 @@ function mainRenderKey(pageIndex) {
     window.innerHeight,
     sidebarState,
   ].join(':');
-}
-
-function scheduleFullResolutionRender(key, pageIndex) {
-  const jobId = ++fullRenderJobId;
-  setTimeout(() => {
-    if (jobId !== fullRenderJobId) return;
-    if (pageIndex !== currentPage || key !== mainRenderKey(currentPage)) return;
-    renderCurrentPage({ forceFull: true, expectedKey: key });
-  }, 32);
-}
-
-function cancelScheduledAdjacentPreviewRender() {
-  adjacentPreviewJobId++;
-  if (!adjacentPreviewTimer) return;
-  if (adjacentPreviewTimerKind === 'idle' && typeof window.cancelIdleCallback === 'function') {
-    window.cancelIdleCallback(adjacentPreviewTimer);
-  } else {
-    clearTimeout(adjacentPreviewTimer);
-  }
-  adjacentPreviewTimer = 0;
-  adjacentPreviewTimerKind = '';
-}
-
-function schedulePreviewWork(callback) {
-  if (typeof window.requestIdleCallback === 'function') {
-    adjacentPreviewTimerKind = 'idle';
-    adjacentPreviewTimer = window.requestIdleCallback(callback, { timeout: 120 });
-  } else {
-    adjacentPreviewTimerKind = 'timeout';
-    adjacentPreviewTimer = setTimeout(callback, 16);
-  }
 }
 
 function adjacentPreviewKey(pageIndex) {
@@ -3106,11 +2982,14 @@ function setPreviewVisible(wrapper, visible) {
 function prepareAdjacentPreviewSlot(slot, pageIndex, targetCanvas, wrapper) {
   if (!targetCanvas || !wrapper || pageIndex < 0 || pageIndex >= totalPages) {
     adjacentPreviewRenderKeys[slot] = '';
+    if (targetCanvas) targetCanvas.dataset.key = '';
+    pageDrawer.cancel(slot);
     setPreviewVisible(wrapper, false);
     return null;
   }
 
   const key = adjacentPreviewKey(pageIndex);
+  targetCanvas.dataset.key = key;
   const layout = computePageRenderLayout(pageIndex, { preview: true });
   targetCanvas.style.width = `${layout.cssWidth}px`;
   targetCanvas.style.height = `${layout.cssHeight}px`;
@@ -3124,28 +3003,21 @@ function prepareAdjacentPreviewSlot(slot, pageIndex, targetCanvas, wrapper) {
   return key;
 }
 
-function renderAdjacentPreviewSlot(slot, pageIndex, targetCanvas, wrapper, key, jobId) {
-  if (jobId !== adjacentPreviewJobId || !key) return;
-  if (adjacentPreviewRenderKeys[slot] === key && targetCanvas.width > 1 && targetCanvas.height > 1) {
-    return;
-  }
-
-  const result = renderViewerPageToCanvas(pageIndex, targetCanvas, { preview: true, budgetMs: ADJACENT_PREVIEW_BUDGET_MS });
-  if (jobId !== adjacentPreviewJobId) return;
-  if (result && result.ok) {
+async function drawAdjacentPreview(slot, pageIndex, targetCanvas, wrapper, key) {
+  if (!key || adjacentPreviewRenderKeys[slot] === key) return;
+  const { width, height } = computePageRenderLayout(pageIndex, { preview: true });
+  const result = await drawPage(slot, pageIndex, width, height);
+  // The slot may be for another page by now.
+  if (!result || targetCanvas.dataset.key !== key) return;
+  if (result.ok) {
+    paintPixels(targetCanvas, result);
     adjacentPreviewRenderKeys[slot] = key;
-    setPreviewVisible(wrapper, true);
   } else {
-    // Includes budget interruption: leave the slot unkeyed so it re-renders on
-    // the next settle; keep the previous preview hidden rather than erroring.
-    adjacentPreviewRenderKeys[slot] = '';
     setPreviewVisible(wrapper, false);
   }
 }
 
 function renderAdjacentPagePreviews() {
-  cancelScheduledAdjacentPreviewRender();
-
   if (!hasRendering || !Module || totalPages <= 0) {
     adjacentPreviewRenderKeys.prev = '';
     adjacentPreviewRenderKeys.next = '';
@@ -3154,26 +3026,14 @@ function renderAdjacentPagePreviews() {
     return;
   }
 
-  const prevPage = currentPage - 1;
-  const nextPage = currentPage + 1;
-  const prevKey = prepareAdjacentPreviewSlot('prev', prevPage, prevPageCanvas, prevPageWrapper);
-  const nextKey = prepareAdjacentPreviewSlot('next', nextPage, nextPageCanvas, nextPageWrapper);
-
   const transform = rotation === 0 ? '' : `rotate(${rotation}deg)`;
-  if (prevPageCanvas) prevPageCanvas.style.transform = transform;
-  if (nextPageCanvas) nextPageCanvas.style.transform = transform;
-
-  const jobId = adjacentPreviewJobId;
-  schedulePreviewWork(() => {
-    adjacentPreviewTimer = 0;
-    adjacentPreviewTimerKind = '';
-    renderAdjacentPreviewSlot('prev', prevPage, prevPageCanvas, prevPageWrapper, prevKey, jobId);
-    schedulePreviewWork(() => {
-      adjacentPreviewTimer = 0;
-      adjacentPreviewTimerKind = '';
-      renderAdjacentPreviewSlot('next', nextPage, nextPageCanvas, nextPageWrapper, nextKey, jobId);
-    });
-  });
+  for (const [slot, pageIndex, slotCanvas, wrapper] of [
+    ['next', currentPage + 1, nextPageCanvas, nextPageWrapper],
+    ['prev', currentPage - 1, prevPageCanvas, prevPageWrapper]]) {
+    const key = prepareAdjacentPreviewSlot(slot, pageIndex, slotCanvas, wrapper);
+    if (slotCanvas) slotCanvas.style.transform = transform;
+    drawAdjacentPreview(slot, pageIndex, slotCanvas, wrapper, key);
+  }
 }
 
 function getPageScale() {
@@ -4617,13 +4477,91 @@ function resetAnnotations() {
   renderedFormFieldsKey = '';
 }
 
-// Wall-clock budgets (ms) for the low-res renders that run on the scroll
-// critical path. A heavy page is interrupted past its budget and finished by
-// the idle full-resolution pass, so fast scrolling never blocks on one page.
-const COLD_PREVIEW_BUDGET_MS = 80;
-const ADJACENT_PREVIEW_BUDGET_MS = 60;
+// What the main canvas shows: { document, page }, or null.
+let shownPage = null;
+let blankPageTimer = 0;
+const BLANK_PAGE_AFTER_MS = 120;
 
-function renderCurrentPage(options = {}) {
+// Put what there is of the current page on the main canvas, until it is drawn: the picture of
+// it beside the page before, or else nothing, unless the drawing comes soon.
+function preparePagePicture() {
+  clearTimeout(blankPageTimer);
+  const document_ = currentPdfBytes;
+  if (shownPage?.document === document_ && shownPage.page === currentPage) return;
+  const slots = { prev: prevPageCanvas, next: nextPageCanvas };
+  const copy = (from, to) => {
+    to.width = from.width;
+    to.height = from.height;
+    to.getContext('2d').drawImage(from, 0, 0);
+  };
+  const ready = Object.keys(slots).find((slot) =>
+    adjacentPreviewRenderKeys[slot] === adjacentPreviewKey(currentPage) && slots[slot].width > 1);
+  // The page before goes to the place beside this one.
+  if (shownPage?.document === document_ && Math.abs(shownPage.page - currentPage) === 1) {
+    const slot = shownPage.page < currentPage ? 'prev' : 'next';
+    if (slot !== ready && canvas.width > 1) {
+      copy(canvas, slots[slot]);
+      adjacentPreviewRenderKeys[slot] = adjacentPreviewKey(shownPage.page);
+    }
+  }
+  const show = () => { shownPage = { document: document_, page: currentPage }; };
+  if (ready) {
+    copy(slots[ready], canvas);
+    show();
+    return;
+  }
+  blankPageTimer = setTimeout(() => {
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, 1, 1);
+    show();
+  }, BLANK_PAGE_AFTER_MS);
+}
+
+// Draw the current page on the main canvas: first small, if nothing of it can be seen yet.
+async function drawCurrentPage(key) {
+  const job = ++fullRenderJobId;
+  const document_ = currentPdfBytes;
+  const page = currentPage;
+  mainDrawingKey = key;
+  const visible = shownPage?.document === document_ && shownPage.page === page && canvas.width > 1;
+  let result = null;
+  for (const options of visible ? [{}] : [{ preview: true, maxDim: 960 }, {}]) {
+    const { width, height } = computePageRenderLayout(page, options);
+    result = await drawPage('main', page, width, height);
+    if (job !== fullRenderJobId) return;
+    if (!result) { // the document is gone, or shown with other layers
+      mainDrawingKey = '';
+      return;
+    }
+    if (!result.ok) break;
+    clearTimeout(blankPageTimer);
+    paintPixels(canvas, result);
+    shownPage = { document: document_, page };
+  }
+  mainDrawingKey = '';
+  if (!result.ok) {
+    setStatus('Render error: ' + (result.error || 'unknown'), true);
+    return;
+  }
+  lastMainFullRenderKey = key;
+  showPageStatus(result.renderMs);
+}
+
+function showPageStatus(renderMs = null) {
+  if (!shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) return;
+  const { pageWidth, pageHeight } = computePageRenderLayout(currentPage);
+  setStatus(`Page ${currentPage + 1} / ${totalPages} | ${pageWidth.toFixed(0)} x ` +
+    `${pageHeight.toFixed(0)} pts | ${Math.round(zoomLevel * 100)}%` +
+    `${rotation !== 0 ? ' | ' + rotation + '°' : ''}` +
+    (mainDrawingKey ? ' | drawing…' : renderMs === null ? '' : ` | drawn in ${renderMs.toFixed(1)} ms`));
+}
+
+// Show the current page. Its size and all that lies over it are there at once, and the picture
+// as soon as it is drawn.
+function renderCurrentPage({ forceFull = false } = {}) {
   if (!Module || totalPages <= 0) return;
   if (!hasRendering) {
     setStatus(`Page ${currentPage + 1} / ${totalPages} (rendering not available)`);
@@ -4631,77 +4569,14 @@ function renderCurrentPage(options = {}) {
     return;
   }
 
-  // Don't render main page while thumbnails are being rendered
-  if (isThumbnailRendering) return;
-
-  const fullKey = mainRenderKey(currentPage);
-  if (options.expectedKey && options.expectedKey !== fullKey) return;
-  const useColdPreview = options.forceFull !== true && lastMainFullRenderKey !== fullKey;
-  // The low-res -> full-res upgrade (forceFull) re-renders the same page in
-  // place; it must not move the viewport. Capture the scroll position so a
-  // canvas resize during the upgrade can't snap us back to the page top. Skip
-  // this when a deliberate (re)placement is pending.
-  const preserveScrollTop =
-    (options.forceFull === true && pendingSeamlessOffset === null &&
-     pendingPageScrollPlacement === null)
-      ? canvasScroll.scrollTop
-      : null;
-  const renderOptions = useColdPreview
-    ? { preview: true, maxDim: 960, budgetMs: COLD_PREVIEW_BUDGET_MS }
-    : {};
-  const canReuseCanvas = options.forceFull !== true && !useColdPreview &&
-    lastMainFullRenderKey === fullKey && canvas.width > 1 && canvas.height > 1;
-  let result = canReuseCanvas
-    ? {
-        ok: true,
-        ...computePageRenderLayout(currentPage),
-        width: canvas.width,
-        height: canvas.height,
-        renderMs: 0,
-        paintMs: 0,
-        totalMs: 0,
-        reused: true,
-      }
-    : renderViewerPageToCanvas(currentPage, canvas, renderOptions);
-  if (result && result.interrupted) {
-    // A timed-out handoff must not leave the previous page's bitmap under the
-    // new page number. Promote the adjacent preview if available; otherwise
-    // show a blank page at the correct size until the idle render completes.
-    if (pendingSeamlessOffset !== null) {
-      const layout = computePageRenderLayout(currentPage, { preview: true });
-      const preview = pendingSeamlessPreview;
-      canvas.width = preview && preview.width > 1 ? preview.width : 1;
-      canvas.height = preview && preview.height > 1 ? preview.height : 1;
-      const context = canvas.getContext('2d');
-      context.fillStyle = '#fff';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      if (preview && preview.width > 1 && preview.height > 1) {
-        context.drawImage(preview, 0, 0);
-      }
-      canvas.style.width = `${layout.cssWidth}px`;
-      canvas.style.height = `${layout.cssHeight}px`;
-      result = { ok: true, ...layout, renderMs: 0, paintMs: 0, totalMs: 0 };
-    } else {
-      if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
-        setStatus(`Page ${currentPage + 1} / ${totalPages} | rendering…`);
-      }
-      scheduleFullResolutionRender(fullKey, currentPage);
-      return;
-    }
-  }
-  if (!result || !result.ok) {
-    pendingSeamlessOffset = null;
-    pendingSeamlessPreview = null;
-    scrollSnapLocked = false;
-    setStatus('Render error: ' + (result.error || 'unknown'), true);
-    return;
-  }
-  lastMainFullRenderKey = useColdPreview ? '' : fullKey;
-
-  const { pageWidth, pageHeight, cssWidth, cssHeight } = result;
+  const key = mainRenderKey(currentPage);
+  const { cssWidth, cssHeight } = computePageRenderLayout(currentPage);
+  preparePagePicture();
+  canvas.style.width = `${cssWidth}px`;
+  canvas.style.height = `${cssHeight}px`;
+  if (forceFull || (lastMainFullRenderKey !== key && mainDrawingKey !== key)) drawCurrentPage(key);
   pageDisplayWidth = cssWidth;
   pageDisplayHeight = cssHeight;
-  mainRenderCounter++;
 
   emptyState.style.display = 'none';
   canvas.style.display = 'block';
@@ -4717,35 +4592,16 @@ function renderCurrentPage(options = {}) {
   // until the full render leaves stale preview slots in the scroll stack.
   renderAdjacentPagePreviews();
 
-  const zoomPct = Math.round(zoomLevel * 100);
-  if (shouldRenderPageStatus(Date.now(), operationStatusHoldUntil)) {
-    const rasterMs = result.reused
-      ? ' | raster cached'
-      : Number.isFinite(result.renderMs) ? ` | raster ${result.renderMs.toFixed(1)} ms` : '';
-    setStatus(`Page ${currentPage + 1} / ${totalPages} | ${pageWidth.toFixed(0)} x ${pageHeight.toFixed(0)} pts | ${zoomPct}%${rotation !== 0 ? ' | ' + rotation + '°' : ''}${rasterMs}`);
-  }
+  showPageStatus();
   statusRight.textContent = fileName;
 
   if (activeSidebarTab === 'info') renderInfoTab();
 
-  if (preserveScrollTop !== null) {
-    // Hold the viewport still across the full-resolution upgrade.
-    if (canvasScroll.scrollTop !== preserveScrollTop) {
-      canvasScroll.scrollTop = preserveScrollTop;
-    }
-    lastCanvasScrollTop = canvasScroll.scrollTop;
-    requestAnimationFrame(() => {
-      if (canvasScroll.scrollTop !== preserveScrollTop) {
-        canvasScroll.scrollTop = preserveScrollTop;
-        lastCanvasScrollTop = preserveScrollTop;
-      }
-    });
-  } else if (pendingSeamlessOffset !== null) {
+  if (pendingSeamlessOffset !== null) {
     // Seamless wheel paging: position the just-promoted page at the same
     // viewport offset its preview occupied, so the content does not jump.
     const offset = pendingSeamlessOffset;
     pendingSeamlessOffset = null;
-    pendingSeamlessPreview = null;
     // Two frames: the first lets the adjacent-page previews toggle visibility
     // (which changes the layout at the first/last page); the second measures the
     // settled position so the promoted page lands exactly where its preview was.
@@ -4765,10 +4621,6 @@ function renderCurrentPage(options = {}) {
     const placement = pendingPageScrollPlacement;
     pendingPageScrollPlacement = null;
     placeCanvasScroll(placement);
-  }
-
-  if (useColdPreview) {
-    scheduleFullResolutionRender(fullKey, currentPage);
   }
 }
 
@@ -5188,7 +5040,7 @@ let urlFetchController = null;
 
 function invalidateDocumentWork() {
   renderDocumentVersion++;
-  cancelScheduledAdjacentPreviewRender();
+  for (const kind of ['main', 'next', 'prev', 'organize']) pageDrawer?.cancel(kind);
   adjacentPreviewRenderKeys.prev = '';
   adjacentPreviewRenderKeys.next = '';
   setPreviewVisible(prevPageWrapper, false);
@@ -5202,6 +5054,7 @@ function invalidateDocumentWork() {
 
 function closeNativeViewingDocuments() {
   if (Module && Module._nanopdf_close_pdf) Module._nanopdf_close_pdf();
+  pageDrawer?.close();
 }
 
 function clearViewerDocumentState() {
@@ -5488,6 +5341,7 @@ async function loadPDF(arrayBuffer, name, requestId) {
     throw new Error(error || 'Failed to load PDF');
   }
 
+  pageDrawer.open(bytes);
   totalPages = loadedPages;
   fileName = String(name || 'document.pdf');
   fileSize = source.length;
@@ -6557,7 +6411,6 @@ function seamlessAdvancePage(dir) {
   const incomingOffset = incoming.getBoundingClientRect().top - scrollRect.top;
   scrollSnapLocked = true;
   pendingSeamlessOffset = incomingOffset;
-  pendingSeamlessPreview = dir > 0 ? nextPageCanvas : prevPageCanvas;
   currentPage += dir;
   selectedAnnotId = null;
   hoveredAnnotId = null;
@@ -6817,7 +6670,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Render / Extract / Export buttons
-renderBtn.addEventListener('click', renderCurrentPage);
+renderBtn.addEventListener('click', () => renderCurrentPage({ forceFull: true }));
 extractBtn.addEventListener('click', extractText);
 exportBtn.addEventListener('click', exportSelectedPages);
 if (dietBtn) {
@@ -7226,6 +7079,12 @@ async function init() {
     }
 
     hasRendering = Module._nanopdf_has_rendering() === 1;
+    pageDrawer = createPageDrawer(
+      () => new Worker(new URL('./page-worker.js', import.meta.url), { type: 'module' }),
+      ({ page, width, height, dpi }) => {
+        const { imageData, ...result } = renderPageIntoImageData(Module, page, width, height, dpi);
+        return { ...result, missing: takeMissingFonts(Module), pixels: imageData?.data.buffer };
+      });
     updateExportButton();
 
     hideLoading();

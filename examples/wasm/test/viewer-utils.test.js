@@ -22,7 +22,7 @@ import {
   outlineBranchMatches,
   pdfQuadToScreenPoints,
   readWasmString,
-  renderPageIntoCanvas,
+  paintPixels,
   renderPageIntoImageData,
   resolvePdfDeepLink,
   shouldRenderPageStatus,
@@ -305,82 +305,36 @@ test('render helpers reject invalid buffer metadata and still release storage', 
   const image = renderPageIntoImageData(Module, 0, 2, 2, 72);
   assert.equal(image.ok, false);
   assert.equal(image.error, 'invalid render buffer size');
-  const canvas = renderPageIntoCanvas(Module, 0, 2, 2, 72, { width: 0, height: 0 });
-  assert.equal(canvas.ok, false);
-  assert.equal(canvas.error, 'invalid render buffer size');
-  assert.equal(releases, 2);
+  assert.equal(releases, 1);
 });
 
-test('renderPageIntoCanvas paints from the WASM buffer and releases it', () => {
-  const w = 2, h = 2;
-  const size = w * h * 4;
-  const heap = new ArrayBuffer(0x10000);
-  new Uint8Array(heap, 0x1000, size).fill(0x7F);
-  const calls = { render: 0, release: 0, paint: 0 };
-  const Module = {
-    _nanopdf_render_page: () => { calls.render++; return 1; },
-    _nanopdf_get_render_buffer: () => 0x1000,
-    _nanopdf_get_render_buffer_size: () => size,
-    _nanopdf_get_render_width: () => w,
-    _nanopdf_get_render_height: () => h,
-    _nanopdf_release_render_buffer: () => { calls.release++; },
-    HEAPU8: { buffer: heap },
-  };
-  let painted = null;
-  const canvas = {
-    width: 0,
-    height: 0,
-    getContext: () => ({
-      putImageData: (imageData, x, y) => {
-        calls.paint++;
-        painted = { imageData, x, y };
+test('paintPixels sizes the canvas, and keeps its context when the size stays', () => {
+  const hadImageData = globalThis.ImageData;
+  globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
+  try {
+    const calls = { context: 0, paint: 0, resize: 0 };
+    let contextOptions = null;
+    let width = 0;
+    const canvas = {
+      get width() { return width; },
+      set width(w) { width = w; calls.resize++; },
+      height: 0,
+      getContext: (_kind, options) => {
+        calls.context++;
+        contextOptions = options;
+        return { putImageData: () => { calls.paint++; } };
       },
-    }),
-  };
-
-  const result = renderPageIntoCanvas(Module, 0, w, h, 72, canvas);
-  assert.equal(result.ok, true);
-  assert.equal(canvas.width, w);
-  assert.equal(canvas.height, h);
-  assert.equal(painted.x, 0);
-  assert.equal(painted.y, 0);
-  assert.equal(painted.imageData.data.buffer, heap);
-  assert.equal(painted.imageData.data[0], 0x7F);
-  assert.equal(calls.render, 1);
-  assert.equal(calls.paint, 1);
-  assert.equal(calls.release, 1);
-});
-
-test('renderPageIntoCanvas reuses a same-size opaque canvas context', () => {
-  const w = 2, h = 2, size = w * h * 4;
-  const heap = new ArrayBuffer(0x10000);
-  const calls = { context: 0, paint: 0 };
-  let contextOptions = null;
-  const context = { putImageData: () => { calls.paint++; } };
-  const canvas = {
-    width: w,
-    height: h,
-    getContext: (_kind, options) => {
-      calls.context++;
-      contextOptions = options;
-      return context;
-    },
-  };
-  const Module = {
-    _nanopdf_render_page: () => 1,
-    _nanopdf_get_render_buffer: () => 0x1000,
-    _nanopdf_get_render_buffer_size: () => size,
-    _nanopdf_get_render_width: () => w,
-    _nanopdf_get_render_height: () => h,
-    _nanopdf_release_render_buffer: () => {},
-    HEAPU8: { buffer: heap },
-  };
-
-  assert.equal(renderPageIntoCanvas(Module, 0, w, h, 72, canvas).ok, true);
-  assert.equal(renderPageIntoCanvas(Module, 0, w, h, 72, canvas).ok, true);
-  assert.equal(calls.context, 1);
-  assert.equal(calls.paint, 2);
-  assert.deepEqual(contextOptions, { alpha: false, desynchronized: true });
+    };
+    const pixels = new Uint8Array(2 * 3 * 4).fill(0x7F).buffer;
+    const image = paintPixels(canvas, { pixels, w: 2, h: 3 });
+    paintPixels(canvas, { pixels, w: 2, h: 3 });
+    assert.deepEqual([image.width, image.height, image.data[0]], [2, 3, 0x7F]);
+    assert.deepEqual([canvas.width, canvas.height], [2, 3]);
+    assert.deepEqual(calls, { context: 1, paint: 2, resize: 1 });
+    assert.deepEqual(contextOptions, { alpha: false, desynchronized: true });
+  } finally {
+    if (hadImageData) globalThis.ImageData = hadImageData; else delete globalThis.ImageData;
+  }
 });
 
 test('assertOkOrThrow passes through success and throws on failure', () => {

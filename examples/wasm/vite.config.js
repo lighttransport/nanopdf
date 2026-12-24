@@ -22,6 +22,7 @@ export default defineConfig({
     // Emscripten glue code must not be pre-bundled
     exclude: ['nanopdf-wasm', 'nanopdf-c-wasm'],
   },
+  worker: { format: 'es' }, // the worker imports the module like the page does
   build: {
     target: 'es2020',
     outDir: 'dist',
