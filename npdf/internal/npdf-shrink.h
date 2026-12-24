@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-document.h"
 #include "npdf-safec.h"
 
 #ifdef __cplusplus
@@ -26,6 +27,9 @@ typedef struct {
   int remove_encryption; /* the output opens without a password */
   int allow_signed; /* take signed files too: the signatures stay in the output, but are
                      * only good for the input */
+  /* Encrypt the output as this file is, which must be open: the same passwords open
+   * both, with the same permissions. Has no effect if that is not encrypted. */
+  npdf_document *_Nullable _Unchecked encrypt_like;
 } npdf_shrink_options;
 
 typedef struct {
@@ -49,7 +53,7 @@ typedef struct {
  * file whose index had to be made anew is left out.
  *
  * An encrypted file stays encrypted, with the same passwords and permissions, unless
- * remove_encryption is set.
+ * remove_encryption or encrypt_like is set.
  *
  * Refuses, with a reason in `report`, files that need a password, signed files (a
  * signature would break; see allow_signed) and files with an object that cannot be read. `options` and

@@ -34,6 +34,7 @@ import {
   resolvePdfDeepLink,
   shouldRenderPageStatus,
   unlockPdf,
+  lockLikeOriginal,
   withWasmBytes,
   describeSignature,
   describeUnreadablePages,
@@ -1560,12 +1561,14 @@ async function printDocument() {
   const tmp = document.createElement('canvas');
   const failedPages = [];
   const lackingPages = [];
+  let filledId = -1;
   try {
+    filledId = openFilledDocument();
     for (const p of pageList) {
       const pw = Module._nanopdf_get_page_width(p) || 612;
       // ~150 DPI for crisp print output, bounded so huge pages stay reasonable.
       const maxW = Math.min(2200, Math.round(pw * (150 / 72)));
-      const { result: drawn, lacking } = await drawWithFonts(() => renderPageToCanvas(p, tmp, maxW));
+      const { result: drawn, lacking } = await drawWithFonts(() => renderPageToCanvas(p, tmp, maxW, filledId));
       if (!drawn) {
         failedPages.push(p);
         continue;
@@ -1606,7 +1609,11 @@ async function printDocument() {
     window.print();
     // Fallback cleanup for browsers that don't fire afterprint reliably.
     setTimeout(cleanup, 60000);
+  } catch (err) {
+    setStatus('Print error: ' + err.message, true);
+    console.error(err);
   } finally {
+    if (filledId >= 0) Module._nanopdf_doc_close(filledId);
     printing = false;
     if (printBtn) { printBtn.disabled = false; printBtn.textContent = 'Print'; }
     if (printScope && hasRendering && totalPages > 0) printScope.disabled = false;
@@ -1946,13 +1953,13 @@ let organizeModel = [];
 let organizeThumbCache = {};
 let organizeDragIndex = -1;
 
-function renderPageToCanvas(pageIdx, canvas, maxW) {
+function renderPageToCanvas(pageIdx, canvas, maxW, filledId = -1) {
   const pw = Module._nanopdf_get_page_width(pageIdx) || 612;
   const ph = Module._nanopdf_get_page_height(pageIdx) || 792;
   const scale = maxW / pw;
   const w = Math.max(1, Math.round(pw * scale));
   const h = Math.max(1, Math.round(ph * scale));
-  const result = renderRasterPageIntoImageData(pageIdx, w, h, 72 * (w / pw));
+  const result = renderFilledPage(filledId, pageIdx, w, h, 72 * (w / pw));
   if (!result.ok || !result.imageData) return false;
   const rw = result.w;
   const rh = result.h;
@@ -1960,6 +1967,25 @@ function renderPageToCanvas(pageIdx, canvas, maxW) {
   const ctx = canvas.getContext('2d');
   ctx.putImageData(result.imageData, 0, 0);
   return true;
+}
+
+// Pages with fields are drawn from the filled document. Returns its number, or -1; to be
+// closed with _nanopdf_doc_close.
+function openFilledDocument() {
+  if (!hasFillableFields()) return -1;
+  const docId = withWasmBytes(Module, filledPdfBytes(),
+    (ptr, size) => Module._nanopdf_doc_load(ptr, size), { label: 'filled PDF' });
+  if (docId < 0) throw new Error(wasmLastError() || 'Could not draw the filled form');
+  return docId;
+}
+
+function renderFilledPage(docId, pageIdx, w, h, dpi) {
+  if (docId < 0 || !formFieldsByPage[pageIdx]) return renderRasterPageIntoImageData(pageIdx, w, h, dpi);
+  const filled = Object.create(Module);
+  filled._nanopdf_render_page = (...args) => Module._nanopdf_doc_render_page(docId, ...args);
+  const result = renderPageIntoImageData(filled, pageIdx, w, h, dpi);
+  handleMissingFonts();
+  return result;
 }
 
 function organizeThumb(src) {
@@ -4425,6 +4451,60 @@ function renderFormFields() {
 }
 
 // Save filled form fields as a real editable PDF via incremental update.
+function formFieldChanged(f) {
+  return (f.kind === 'checkbox' ? f.checked : f.value) !== f.stored;
+}
+
+function formChanged() {
+  return Object.values(formFieldsByPage).some((fields) => fields.some(formFieldChanged));
+}
+
+// `source`, which is the document, with the changed values stored in its form.
+function fillForm(source, password = '') {
+  const alloced = [];
+  const text = (s) => {
+    const ptr = Module.stringToNewUTF8(s);
+    alloced.push(ptr);
+    return ptr;
+  };
+  try {
+    const passwordPtr = text(password);
+    const ok = withWasmBytes(Module, source,
+      (ptr, size) => Module._nanopdf_form_load(ptr, size, passwordPtr),
+      { label: 'form PDF source' });
+    if (ok !== 1) {
+      throw new Error(wasmLastError() || 'Failed to load form');
+    }
+    // A field can have several widgets: set each field once.
+    const done = new Set();
+    const missing = [];
+    for (const f of Object.values(formFieldsByPage).flat()) {
+      if (done.has(f.name) || !formFieldChanged(f)) continue;
+      done.add(f.name);
+      const name = text(f.name);
+      let set = 0;
+      if (f.kind === 'text') set = Module._nanopdf_form_set_text(name, text(f.value || ''));
+      else if (f.kind === 'checkbox') set = Module._nanopdf_form_set_checkbox(name, f.checked ? 1 : 0);
+      else if (f.kind === 'choice') set = Module._nanopdf_form_set_choice(name, text(f.value || ''));
+      if (!set) missing.push(f.name);
+    }
+    if (missing.length) throw new Error(`Cannot fill: ${missing.join(', ')}`);
+    if (Module._nanopdf_form_save() !== 1) {
+      throw new Error(wasmLastError() || 'Form save failed');
+    }
+    const bytes = copyWasmBuffer(Module._nanopdf_form_get_buffer, Module._nanopdf_form_get_size);
+    if (!bytes) throw new Error('Empty form output');
+    return { bytes, count: done.size };
+  } finally {
+    for (const ptr of alloced) if (ptr) Module._free(ptr);
+  }
+}
+
+// The document as it is to be drawn into saved pages: its fields hold what was typed.
+function filledPdfBytes() {
+  return formChanged() ? fillForm(currentPdfBytes).bytes : currentPdfBytes;
+}
+
 async function saveEditableForm() {
   if (!Module || !Module._nanopdf_form_load || !currentPdfBytes || !currentPdfBytes.length) {
     setStatus('Editable form save not available', true);
@@ -4432,56 +4512,17 @@ async function saveEditableForm() {
   }
   showLoading('Saving filled form...');
   await new Promise((r) => setTimeout(r, 30));
-  // Track every WASM allocation we make so a throw from any WASM call
-  // (e.g. form_save failing) still frees them in the finally block.
-  const alloced = [];
-  const freeAll = () => { for (const p of alloced) if (p) Module._free(p); };
   try {
-    const ok = withWasmBytes(Module, currentPdfBytes,
-      (ptr, size) => Module._nanopdf_form_load(ptr, size),
-      { label: 'form PDF source' });
-    if (ok !== 1) {
-      throw new Error(wasmLastError() || 'Failed to load form');
-    }
-    // Only what was changed. A field can have several widgets: set each field once.
-    const done = new Set();
-    let count = 0;
-    const missing = [];
-    for (const page in formFieldsByPage) {
-      for (const f of formFieldsByPage[page]) {
-        const key = f.kind + ':' + f.name;
-        if (done.has(key) || (f.kind === 'checkbox' ? f.checked : f.value) === f.stored) continue;
-        done.add(key);
-        const namePtr = Module.stringToNewUTF8(f.name);
-        alloced.push(namePtr);
-        const before = count;
-        if (f.kind === 'text') {
-          const vp = Module.stringToNewUTF8(f.value || '');
-          alloced.push(vp);
-          if (Module._nanopdf_form_set_text(namePtr, vp)) count++;
-        } else if (f.kind === 'checkbox') {
-          if (Module._nanopdf_form_set_checkbox(namePtr, f.checked ? 1 : 0)) count++;
-        } else if (f.kind === 'choice') {
-          const vp = Module.stringToNewUTF8(f.value || '');
-          alloced.push(vp);
-          if (Module._nanopdf_form_set_choice(namePtr, vp)) count++;
-        }
-        if (count === before) missing.push(f.name);
-      }
-    }
-    if (missing.length) throw new Error(`Cannot fill: ${missing.join(', ')}`);
-    if (Module._nanopdf_form_save() !== 1) {
-      throw new Error(wasmLastError() || 'Form save failed');
-    }
-    const out = copyWasmBuffer(Module._nanopdf_form_get_buffer, Module._nanopdf_form_get_size);
-    if (!out) throw new Error('Empty form output');
-    downloadNamedPdf(out, fileName.replace(/\.pdf$/i, '') + '_filled.pdf');
+    // Adding to the locked file keeps its password.
+    const { bytes, count } = lockedPdfBytes && protectExport.checked
+      ? fillForm(lockedPdfBytes, lockedPassword)
+      : fillForm(currentPdfBytes);
+    downloadNamedPdf(bytes, fileName.replace(/\.pdf$/i, '') + '_filled.pdf');
     setStatus(`Saved editable filled form (${count} changed field(s))`, 'success');
   } catch (err) {
     setStatus('Form save error: ' + err.message, true);
     console.error(err);
   } finally {
-    freeAll();
     hideLoading();
   }
 }
@@ -4496,7 +4537,7 @@ function hasFillableFields() {
 function hasAnyAnnotations() {
   for (const k in annotations) if (annotations[k] && annotations[k].length) return true;
   for (const k in formFieldsByPage) {
-    for (const f of formFieldsByPage[k]) if (formFieldBaked(f)) return true;
+    for (const f of formFieldsByPage[k]) if (formFieldBaked(f) || formFieldChanged(f)) return true;
   }
   return false;
 }
@@ -5882,10 +5923,10 @@ function buildPdf(pageImages) {
   const xrefOffset = offset;
   const totalObjs = nextObj;
   write(`xref\n0 ${totalObjs}\n`);
-  write('0000000000 65535 f \r\n');
+  write('0000000000 65535 f\r\n'); // exactly 20 bytes a line
   for (let i = 1; i < totalObjs; i++) {
     const off = offsets[i] || 0;
-    write(String(off).padStart(10, '0') + ' 00000 n \r\n');
+    write(String(off).padStart(10, '0') + ' 00000 n\r\n');
   }
 
   // Trailer
@@ -5909,7 +5950,13 @@ function downloadPdfBytes(pdfBytes, suffix, pages) {
 }
 
 // Download a PDF byte buffer under an explicit file name.
-function downloadNamedPdf(pdfBytes, filename) {
+// If the document came with a password, the file gets that too, unless "Protect" is off or
+// it is not a version of the document (`ofDocument`).
+function downloadNamedPdf(pdfBytes, filename, { ofDocument = true } = {}) {
+  const lock = lockedPdfBytes && ofDocument && protectExport.checked;
+  const locked = lock ? lockLikeOriginal(Module, pdfBytes, lockedPdfBytes, lockedPassword) : pdfBytes;
+  const rewritten = locked !== pdfBytes;
+  pdfBytes = locked;
   const blob = new Blob([pdfBytes], { type: 'application/pdf' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -5919,10 +5966,12 @@ function downloadNamedPdf(pdfBytes, filename) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  if (lockedPdfBytes && !mentionsEncryption(pdfBytes)) {
+  const plain = lockedPdfBytes && ofDocument && !mentionsEncryption(pdfBytes);
+  if (plain || rewritten) {
     // After what the caller has to say.
     setTimeout(() => setOperationStatus(
-      'Saved without a password, although the original has one' +
+      (plain ? 'Saved without a password, although the original has one'
+        : 'Saved with the password of the original') +
         (hasSignatures() ? '. Its signatures are no longer valid' : ''), 'info', 8000), 0);
   }
 }
@@ -6013,29 +6062,24 @@ function formFieldBaked(f) {
   return (f.value || '').trim();
 }
 
-function bakeFormFieldsForWorkPage(workIndex, pageIndex) {
-  const fields = formFieldsByPage[pageIndex];
-  if (!fields) return;
-  const black = { r: 0, g: 0, b: 0 };
-  for (const f of fields) {
-    const text = formFieldBaked(f);
-    if (!text) continue;
-    const fs = Math.max(8, Math.min(f.rect.height * 0.7, 12));
-    // Start the text near the top of the field box so multi-line content flows down.
-    bakeTextLines(workIndex, text, f.rect.x + 2, f.rect.y + f.rect.height - 2, fs, black, 1);
-  }
-}
-
 function pageHasBakeableContent(pageIndex) {
   // Links are viewer-only; they don't get baked into a flattened export.
   if (annotations[pageIndex] && annotations[pageIndex].some((a) => a.type !== 'link')) return true;
   const fields = formFieldsByPage[pageIndex];
-  return !!(fields && fields.some((f) => formFieldBaked(f)));
+  return !!(fields && fields.some((f) => formFieldBaked(f) || formFieldChanged(f)));
 }
 
 // Unified export through the C++ flatten path: rasterizes each page, draws
 // annotations + form-field text on top, optionally encrypts, and downloads.
+// "Protect" is on with the password that the document came with: then what is downloaded
+// gets the original's passwords and permissions anyway.
+function keepsOriginalPassword() {
+  return !!lockedPdfBytes && protectExport.checked && !exportOwnerPassword.value &&
+    (!exportPassword.value || exportPassword.value === lockedPassword);
+}
+
 async function exportViaWasm(pages, { protect, suffix }) {
+  if (keepsOriginalPassword()) protect = false;
   if (!currentPdfBytes || currentPdfBytes.length === 0) {
     setStatus('Export failed: no source PDF loaded', true);
     return false;
@@ -6064,7 +6108,7 @@ async function exportViaWasm(pages, { protect, suffix }) {
 
   let docId = -1;
   try {
-    docId = withWasmBytes(Module, currentPdfBytes,
+    docId = withWasmBytes(Module, filledPdfBytes(),
       (ptr, size) => Module._nanopdf_doc_load(ptr, size),
       { label: 'export PDF source' });
     if (docId < 0) {
@@ -6083,7 +6127,6 @@ async function exportViaWasm(pages, { protect, suffix }) {
       for (const a of (annotations[pageIdx] || [])) {
         bakeAnnotationForWorkPage(workIndex, a);
       }
-      bakeFormFieldsForWorkPage(workIndex, pageIdx);
     });
 
     if (protect) {
@@ -6263,7 +6306,8 @@ async function createComposedPdf() {
       if (ok !== 1) throw new Error(wasmLastError() || 'Could not reduce PDF size');
       output = copyWasmBuffer(Module._nanopdf_export_get_buffer, Module._nanopdf_export_get_size);
     }
-    downloadNamedPdf(output, 'created.pdf');
+    downloadNamedPdf(output, 'created.pdf',
+      { ofDocument: composeItems.some((item) => item.current) });
     const targetUnmet = target && output.length > target;
     setOperationStatus(`Created PDF (${formatFileSize(output.length)})` +
       (targetUnmet ? `; target ${formatFileSize(target)} could not be met` : ''),
@@ -6392,7 +6436,7 @@ async function saveAnnotatedPdf() {
     await saveFlattenedPdf(
       pages,
       'redacted',
-      protectExport.checked
+      protectExport.checked && !lockedPdfBytes
         ? `Saved redacted PDF without password protection (${pages.length} page(s))`
         : null,
     );
@@ -6428,7 +6472,7 @@ async function preloadStampImages() {
   return cache;
 }
 
-// Draw a page's annotations + form-field values onto a canvas. sc = px/pt.
+// Draw a page's annotations onto a canvas. sc = px/pt.
 function flattenAnnotationsToCanvas(ctx, pageIdx, sc, phPts, imgCache) {
   const PX = (x) => x * sc;
   const PY = (y) => (phPts - y) * sc;
@@ -6479,26 +6523,17 @@ function flattenAnnotationsToCanvas(ctx, pageIdx, sc, phPts, imgCache) {
     }
     ctx.restore();
   }
-  // Form-field values (text/checkbox/dropdown) flattened as text.
-  for (const f of (formFieldsByPage[pageIdx] || [])) {
-    const txt = formFieldBaked(f);
-    if (!txt) continue;
-    const fs = Math.max(8, Math.min(f.rect.height * 0.7, 12)) * sc;
-    ctx.fillStyle = '#000'; ctx.font = `${fs}px Helvetica, Arial, sans-serif`; ctx.textBaseline = 'top';
-    let ty = PY(f.rect.y + f.rect.height) + 1;
-    for (const ln of String(txt).split('\n')) { ctx.fillText(ln, PX(f.rect.x) + 2, ty); ty += fs * 1.25; }
-  }
 }
 
 // Render one page (with its annotations + redaction burned in) to a 1-page
 // image PDF (Uint8Array), or null on failure.
-function flattenOnePageToImagePdf(pageIdx, imgCache) {
+function flattenOnePageToImagePdf(pageIdx, imgCache, filledId) {
   const pw = Module._nanopdf_get_page_width(pageIdx);
   const ph = Module._nanopdf_get_page_height(pageIdx);
   const scale = 150 / 72;
   const { width, height } = computeRenderSize(pw, ph, scale, 4096);
   const dpi = 72 * (width / pw);
-  const result = renderRasterPageIntoImageData(pageIdx, width, height, dpi);
+  const result = renderFilledPage(filledId, pageIdx, width, height, dpi);
   if (!result.ok || !result.imageData) return null;
   const rw = result.w;
   const rh = result.h;
@@ -6527,6 +6562,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
   if (!Module || !hasRendering) return;
   showLoading(`Saving ${pages.length} page(s)...`);
   await new Promise((r) => setTimeout(r, 30));
+  let filledId = -1;
   try {
     const imgCache = await preloadStampImages();
     const parts = [];          // ordered PDF byte buffers
@@ -6540,13 +6576,14 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
       parts.push(b);
       vectorRun = [];
     };
+    filledId = openFilledDocument();
     for (let idx = 0; idx < pages.length; idx++) {
       const p = pages[idx];
       loadingText.textContent = `Processing page ${idx + 1} / ${pages.length}...`;
       if (pageHasBakeableContent(p)) {
         flushVector();
         const { result: img, lacking } = await drawWithFonts(
-          () => flattenOnePageToImagePdf(p, imgCache));
+          () => flattenOnePageToImagePdf(p, imgCache, filledId));
         if (lacking) lackingPages.push(p);
         if (!img) throw new Error(`Could not render page ${p + 1}`);
         parts.push(img);
@@ -6600,6 +6637,7 @@ async function saveFlattenedPdf(pages, suffix, successMessage = null) {
     console.error(err);
     return false;
   } finally {
+    if (filledId >= 0) Module._nanopdf_doc_close(filledId);
     Module._nanopdf_merge_clear?.();
     hideLoading();
     renderCurrentPage();
@@ -6622,7 +6660,7 @@ async function exportSelectedPages() {
   const hasBakeable = pages.some(pageHasBakeableContent);
   const route = chooseSelectedExportRoute({
     hasRedaction,
-    protect: protectExport.checked,
+    protect: protectExport.checked && !keepsOriginalPassword(),
     hasBakeable,
     canSplit: !!Module._nanopdf_split_pages,
   });
@@ -6632,7 +6670,7 @@ async function exportSelectedPages() {
     await saveFlattenedPdf(
       pages,
       'redacted',
-      protectExport.checked
+      protectExport.checked && !lockedPdfBytes
         ? `Exported redacted PDF without password protection (${pages.length} page(s))`
         : null,
     );

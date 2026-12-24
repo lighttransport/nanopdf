@@ -536,6 +536,30 @@ export function unlockPdf(module, bytes, password) {
   return { status, bytes: module.HEAPU8.slice(ptr, ptr + size) };
 }
 
+// Encrypt a PDF as the original is, with the same passwords. One that is encrypted
+// already comes back as it is. Throws on failure.
+export function lockLikeOriginal(module, bytes, original, password) {
+  const alloc = { malloc: module._nanopdf_malloc, free: module._nanopdf_free, label: 'PDF data' };
+  const passwordPtr = module.stringToNewUTF8(password);
+  let status;
+  try {
+    status = withWasmBytes(module, bytes, (ptr, size) =>
+      withWasmBytes(module, original, (originalPtr, originalSize) =>
+        module._nanopdf_lock_like(ptr, size, originalPtr, originalSize, passwordPtr), alloc), alloc);
+  } finally {
+    module._free(passwordPtr);
+  }
+  if (status === 2) return bytes;
+  if (status !== 1) {
+    throw new Error(`Not saved, because the password could not be kept: ${
+      readWasmString(module, module._nanopdf_get_last_error())}`);
+  }
+  const ptr = module._nanopdf_export_get_buffer();
+  const locked = module.HEAPU8.slice(ptr, ptr + module._nanopdf_export_get_size());
+  module._nanopdf_export_clear_buffer?.();
+  return locked;
+}
+
 // The layers to offer, in the author's order. Entries not meant for users are out.
 export function readLayers(module) {
   if (!module || !module._nanopdf_get_layer_count) return [];

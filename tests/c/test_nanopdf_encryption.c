@@ -238,6 +238,41 @@ static void check_removed(const char *__null_terminated name,
   free(_Take(out));
 }
 
+/* The plain original encrypted as another file is, with a password of that. */
+static void check_like(const char *__null_terminated name, const char *__null_terminated user,
+                       const char *__null_terminated owner, uint64_t want) {
+  buffer file = {0}, plain = {0};
+  CHECK(read_fixture(name, &file) && read_fixture("plain", &plain), name);
+  npdf_document_out like = {0};
+  if (file.data && plain.data)
+    npdf_document_open_password(npdf_bytes_view(file.data, file.size), file.size, user, &like);
+  npdf_document *_Owned _Nullable doc = _Take(like.doc);
+  CHECK(doc, name);
+  if (doc && plain.data) {
+    const uint32_t permissions = npdf_document_permissions(doc);
+    for (int round = 0; round < 2; ++round) {
+      npdf_shrink_options opt = {0};
+      opt.keep_streams = opt.keep_fonts = round;
+      opt.encrypt_like = doc;
+      npdf_shrink_report report = {0};
+      uint8_t *__single _Owned _Nullable out = NULL;
+      size_t size = 0;
+      CHECK(npdf_shrink(npdf_bytes_view(plain.data, plain.size), plain.size, &opt, &out, &size,
+                        &report) && out && !report.unchanged, name);
+      if (out) {
+        const uint8_t *__bidi_indexable v = npdf_bytes_view(out, size);
+        check_opens(name, v, size, user, want, permissions);
+        check_opens(name, v, size, owner, want, 0);
+        if (user[0]) check_opens(name, v, size, "", 0, 0);
+      }
+      free(_Take(out));
+    }
+  }
+  if (doc) npdf_document_close(doc);
+  free(_Take(file.data));
+  free(_Take(plain.data));
+}
+
 /* A smaller file stays encrypted, and opens with the same passwords only. */
 static void check_shrink(const char *__null_terminated name, const char *__null_terminated user,
                          const char *__null_terminated owner, uint64_t want) {
@@ -336,12 +371,14 @@ int main(void) {
       "aes-128-r4-objstm", "aes-128-r4-clear-metadata", "aes-256-r5", "aes-256-r6",
       "aes-256-r6-objstm", "aes-256-r6-clear-metadata"};
   for (int i = 0; i < 10; ++i) check_shrink(kOpen[i], "", "own", plain);
+  for (int i = 0; i < 10; ++i) check_like(kOpen[i], "", "own", plain);
   check_shrink("owner-r6", "usr", "", plain);
   static const char *const kLocked[] = {"locked-rc4-40-r2", "locked-rc4-128-r3",
                                         "locked-aes-128-r4", "locked-aes-256-r5", "locked-r6"};
   for (int i = 0; i < 5; ++i) {
     check_shrink(kLocked[i], "usr", "own", plain);
     check_locked(kLocked[i]);
+    check_like(kLocked[i], "usr", "own", plain);
   }
   check_shrink("accents-aes-128-r4", "caf\u00e9\u20ac", "own", plain);
   check_shrink("accents-r6", "caf\u00e9\u20ac", "own", plain);

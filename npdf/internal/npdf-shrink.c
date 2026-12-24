@@ -62,7 +62,8 @@ typedef struct {
   size_t searched, file_size;
   size_t scan_budget; /* bytes of content left to read */
   int scan_failed;
-  int encrypted; /* the result is, as the input was */
+  int encrypted; /* the result is, as `like` is */
+  npdf_document *_Nullable _Unchecked like; /* the input, or another file */
   int allow_signed;
   uint32_t encrypt_number; /* of the /Encrypt dictionary in the result */
   const char *_Nullable _Unchecked __null_terminated error;
@@ -94,7 +95,7 @@ __unsafe static void set_data(npdf_value *v, void *_Nullable _Unchecked data, si
 /* Stream data, decrypted or encrypted as object `number`. */
 __unsafe static int crypt_data(const shrink *s, npdf_value *v, uint32_t number,
                                uint16_t generation, int encrypting) {
-  const npdf_security *sec = npdf_document_security(s->doc);
+  const npdf_security *sec = npdf_document_security(encrypting ? s->like : s->doc);
   char filter[32];
   if (!npdf_security_stream_filter(sec, npdf_value_stream_dict_const(v), filter)) return 1;
   uint8_t *__single _Owned _Nullable out = NULL;
@@ -1379,10 +1380,10 @@ static int put_body(npdf_buffer *b, const npdf_value *v, const npdf_imap *number
 /* The dictionary that says how the file is encrypted, unchanged. */
 __unsafe static int put_encryption(const shrink *s, npdf_buffer *b, const npdf_imap *numbers) {
   npdf_resolved_object r = {0};
-  uint32_t number = npdf_document_encrypt_object(s->doc);
+  uint32_t number = npdf_document_encrypt_object(s->like);
   const npdf_value *d = NULL;
-  if (!number) d = npdf_value_dict_get_const(npdf_document_trailer(s->doc), "Encrypt");
-  else if (npdf_document_load_object(s->doc, number, 0, &r)) d = &r.value;
+  if (!number) d = npdf_value_dict_get_const(npdf_document_trailer(s->like), "Encrypt");
+  else if (npdf_document_load_object(s->like, number, 0, &r)) d = &r.value;
   put_number(b, "", s->encrypt_number, " 0 obj\n");
   int ok = d && d->kind == NPDF_VALUE_DICT && put_body(b, d, numbers);
   npdf_buffer_puts(b, "\nendobj\n");
@@ -1415,7 +1416,7 @@ __unsafe static int put_object_stream(shrink *s, npdf_buffer *b,
   if (ok && s->encrypted) {
     uint8_t *__single _Owned _Nullable secret = NULL;
     size_t n = 0;
-    ok = npdf_security_encrypt(npdf_document_security(s->doc), npdf_bytes_view(packed.data, packed.size),
+    ok = npdf_security_encrypt(npdf_document_security(s->like), npdf_bytes_view(packed.data, packed.size),
                                packed.size, number, 0, "", 0, &secret, &n) && secret;
     if (ok) {
       free(packed.data);
@@ -1457,7 +1458,8 @@ static int put_trailer(const shrink *s, npdf_buffer *b, uint32_t size,
     /* Up to revision 4 the first part takes part in the encryption. */
     uint8_t old[NPDF_SECURITY_MAX_ID];
     size_t n = 0;
-    const npdf_security *sec = npdf_document_security(doc);
+    const npdf_security *sec = NULL;
+    __unsafe { sec = npdf_document_security(s->like); }
     n = sec->file_id_len;
     npdf_memcpy_bytes(old, sec->file_id, sizeof(old));
     if (n) {
@@ -1495,6 +1497,9 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
   int major = npdf_document_version_major(s->doc), minor = npdf_document_version_minor(s->doc);
   if (major != 1 && major != 2) major = 1;
   if (minor < 0 || minor > 9) minor = 7;
+  if (s->encrypted && major == 1 && npdf_document_version_major(s->like) == 1 &&
+      npdf_document_version_minor(s->like) > minor && npdf_document_version_minor(s->like) < 9)
+    minor = npdf_document_version_minor(s->like);
   if (!classic && major == 1 && minor < 5) minor = 5;
   put_number(b, "%PDF-", (uint64_t)major, ".");
   put_number(b, "", (uint64_t)minor, "\n%\xE2\xE3\xCF\xD3\n");
@@ -1526,7 +1531,7 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
         x->packed.data = NULL;
         x->packed.size = 0;
       }
-      ok = npdf_security_encrypt_strings(npdf_document_security(s->doc), &x->value, x->number, 0) &&
+      ok = npdf_security_encrypt_strings(npdf_document_security(s->like), &x->value, x->number, 0) &&
            (!stream || crypt_data(s, &x->value, x->number, 0, 1));
       if (!ok) break;
     }
@@ -1680,15 +1685,24 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
   if (npdf_document_has_encryption(s->doc)) {
     const npdf_security *sec = npdf_document_security(s->doc);
     s->encrypted = !opt->remove_encryption;
+    s->like = s->doc;
     if (npdf_document_is_encrypted(s->doc)) {
       s->error = sec->algorithm == NPDF_ENC_NONE ? "the encryption is not supported"
                                                  : "the file needs a password";
       return 0;
     }
-    if (s->encrypted && !can_keep_encryption(s->doc)) {
-      s->error = "the encryption cannot be kept";
+  }
+  if (opt->encrypt_like && npdf_document_has_encryption(opt->encrypt_like)) {
+    s->encrypted = 1;
+    s->like = opt->encrypt_like;
+    if (npdf_document_is_encrypted(s->like)) {
+      s->error = "the file to encrypt like needs a password";
       return 0;
     }
+  }
+  if (s->encrypted && !can_keep_encryption(s->like)) {
+    s->error = "the encryption cannot be kept";
+    return 0;
   }
   uint32_t root = npdf_document_root_object(s->doc);
   if (!root || npdf_document_page_count(s->doc) == 0) {
@@ -1801,8 +1815,8 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
   } else {
     s.error = "the file cannot be opened";
   }
-  const int unlocked = s.doc && npdf_document_has_encryption(s.doc) && !s.encrypted;
-  if (ok && b.size >= size && !unlocked && !npdf_document_is_repaired(s.doc)) {
+  const int changed = s.doc && (s.encrypted ? s.like != s.doc : npdf_document_has_encryption(s.doc));
+  if (ok && b.size >= size && !changed && !npdf_document_is_repaired(s.doc)) {
     /* already as small as it gets */
     b.size = 0;
     ok = npdf_buffer_append(&b, data, size);
