@@ -61,42 +61,139 @@ typedef struct npdf_jbig2_page_info {
 } npdf_jbig2_page_info;
 
 typedef struct npdf_jbig2_bitstream {
-  const uint8_t* data;
+  const uint8_t* _Nullable _Unchecked __counted_by_or_null(size) data;
   size_t size;
   uint32_t byte_idx;
   uint32_t bit_idx;
   uint64_t key;
 } npdf_jbig2_bitstream;
 
+/* `__unsafe` only for following the borrow; bounds come from size. */
+static inline const uint8_t* _Nullable __bidi_indexable
+npdf_jbig2_bitstream_data(const npdf_jbig2_bitstream* stream) {
+  if (!stream) return NULL;
+#ifdef __SAFE_C__
+  __unsafe { return stream->data; }
+#else
+  return stream->data;
+#endif
+}
+
 typedef struct npdf_jbig2_image {
-  uint8_t* data;
+  uint8_t* _Nullable _Unchecked __counted_by_or_null(data_size) data;
+  size_t data_size;
   uint8_t owns_data;
   int32_t width;
   int32_t height;
   int32_t stride;
 } npdf_jbig2_image;
 
+/* `__unsafe` only for following the borrow; bounds come from data_size. */
+static inline uint8_t* _Nullable __bidi_indexable
+npdf_jbig2_image_data(const npdf_jbig2_image* image) {
+  if (!image) return NULL;
+#ifdef __SAFE_C__
+  __unsafe { return image->data; }
+#else
+  return image->data;
+#endif
+}
+
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+__unsafe static inline uint8_t *_Owned _Nullable __counted_by_or_null(*out_cap)
+npdf_jbig2_alloc_bytes(const npdf_codec_allocator *a, size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count) return NULL;
+  void *_Owned __single p = npdf_codec_alloc(a, count);
+  if (!p) return NULL;
+  *out_cap = count;
+  return (uint8_t *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(uint8_t *, p, count);
+}
+__unsafe static inline uint8_t *_Owned _Nullable __counted_by_or_null(*out_cap)
+npdf_jbig2_realloc_bytes(const npdf_codec_allocator *a,
+                         uint8_t *_Owned _Nullable old, size_t count,
+                         size_t *out_cap) {
+  *out_cap = 0;
+  if (!count) return NULL;
+  void *_Owned __single p = npdf_codec_realloc(a, old, count);
+  if (!p) return NULL;
+  *out_cap = count;
+  return (uint8_t *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(uint8_t *, p, count);
+}
+#else
+static inline uint8_t *npdf_jbig2_alloc_bytes(const npdf_codec_allocator *a,
+                                              size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  uint8_t *p = (uint8_t *)npdf_codec_alloc(a, count);
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+static inline uint8_t *npdf_jbig2_realloc_bytes(const npdf_codec_allocator *a,
+                                                uint8_t *old, size_t count,
+                                                size_t *out_cap) {
+  *out_cap = 0;
+  uint8_t *p = (uint8_t *)npdf_codec_realloc(a, old, count);
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+#endif
+
 typedef struct npdf_jbig2_symbol_dict {
-  npdf_jbig2_image* images;
+  npdf_jbig2_image *_Owned _Nullable __counted_by_or_null(capacity) images;
   size_t count;
   size_t capacity;
 } npdf_jbig2_symbol_dict;
 
 typedef struct npdf_jbig2_pattern_dict {
-  npdf_jbig2_image* patterns;
+  npdf_jbig2_image *_Owned _Nullable __counted_by_or_null(capacity) patterns;
   size_t count;
   size_t capacity;
   uint32_t width;
   uint32_t height;
 } npdf_jbig2_pattern_dict;
 
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+__unsafe static inline npdf_jbig2_image *_Owned _Nullable
+__counted_by_or_null(*out_cap)
+npdf_jbig2_realloc_images(const npdf_codec_allocator *a,
+                          npdf_jbig2_image *_Owned _Nullable old,
+                          size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(npdf_jbig2_image)) return NULL;
+  void *_Owned __single p = npdf_codec_realloc(a, old, count * sizeof(npdf_jbig2_image));
+  if (!p) return NULL;
+  *out_cap = count;
+  return (npdf_jbig2_image *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(npdf_jbig2_image *, p,
+                                    count * sizeof(npdf_jbig2_image));
+}
+#else
+static inline npdf_jbig2_image *npdf_jbig2_realloc_images(
+    const npdf_codec_allocator *a, npdf_jbig2_image *old,
+    size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(npdf_jbig2_image)) return NULL;
+  npdf_jbig2_image *p =
+      (npdf_jbig2_image *)npdf_codec_realloc(a, old, count * sizeof(npdf_jbig2_image));
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+#endif
+
+struct npdf_jbig2_huffman_table;
 typedef struct npdf_jbig2_segment {
   uint32_t number;
   uint8_t type;
   uint8_t page_association_size;
   uint8_t deferred_non_retain;
   int32_t referred_to_segment_count;
-  uint32_t* referred_to_segment_numbers;
+  uint32_t *_Owned _Nullable __counted_by_or_null(referred_to_segment_capacity)
+      referred_to_segment_numbers;
   size_t referred_to_segment_capacity;
   uint32_t page_association;
   uint32_t data_length;
@@ -105,11 +202,43 @@ typedef struct npdf_jbig2_segment {
   uint64_t key;
   npdf_jbig2_segment_state state;
   npdf_jbig2_result_type result_type;
-  npdf_jbig2_symbol_dict* symbol_dict;
-  npdf_jbig2_pattern_dict* pattern_dict;
-  npdf_jbig2_image* image;
-  void* huffman_table;
+  npdf_jbig2_symbol_dict *_Owned _Nullable symbol_dict;
+  npdf_jbig2_pattern_dict *_Owned _Nullable pattern_dict;
+  npdf_jbig2_image *_Owned _Nullable image;
+  struct npdf_jbig2_huffman_table *_Owned _Nullable huffman_table;
 } npdf_jbig2_segment;
+
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+/* Per-type audited boundary for the pluggable void* allocator: the returned
+ * element count and pointer are stated together, once. */
+__unsafe static inline npdf_jbig2_segment *_Owned _Nullable
+__counted_by_or_null(*out_cap)
+npdf_jbig2_realloc_segments(const npdf_codec_allocator *a,
+                            npdf_jbig2_segment *_Owned _Nullable old,
+                            size_t cap, size_t *out_cap) {
+  *out_cap = 0;
+  if (!cap || cap > SIZE_MAX / sizeof(npdf_jbig2_segment)) return NULL;
+  void *_Owned __single p =
+      npdf_codec_realloc(a, old, cap * sizeof(npdf_jbig2_segment));
+  if (!p) return NULL;
+  *out_cap = cap;
+  return (npdf_jbig2_segment *_Owned __counted_by(cap) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(npdf_jbig2_segment *, p,
+                                    cap * sizeof(npdf_jbig2_segment));
+}
+#else
+static inline npdf_jbig2_segment *npdf_jbig2_realloc_segments(
+    const npdf_codec_allocator *a, npdf_jbig2_segment *old, size_t cap,
+    size_t *out_cap) {
+  *out_cap = 0;
+  if (!cap || cap > SIZE_MAX / sizeof(npdf_jbig2_segment)) return NULL;
+  npdf_jbig2_segment *p =
+      (npdf_jbig2_segment *)npdf_codec_realloc(a, old, cap * sizeof(*p));
+  if (!p) return NULL;
+  *out_cap = cap;
+  return p;
+}
+#endif
 
 typedef struct npdf_jbig2_table_line {
   int16_t prefix_length;
@@ -121,12 +250,67 @@ typedef struct npdf_jbig2_huffman_table {
   uint8_t is_ok;
   uint8_t has_oob;
   size_t oob_index;
-  int* codes;
-  int* prefix_lengths;
-  int* range_lengths;
-  int* range_lows;
+  int* _Owned _Nullable __counted_by_or_null(count) codes;
+  int* _Owned _Nullable __counted_by_or_null(count) prefix_lengths;
+  int* _Owned _Nullable __counted_by_or_null(count) range_lengths;
+  int* _Owned _Nullable __counted_by_or_null(count) range_lows;
   size_t count;
 } npdf_jbig2_huffman_table;
+
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+__unsafe static inline npdf_jbig2_image *_Owned _Nullable
+npdf_jbig2_alloc_image(const npdf_codec_allocator *a) {
+  void *_Owned __single p = npdf_codec_alloc(a, sizeof(npdf_jbig2_image));
+  if (!p) return NULL;
+  return (npdf_jbig2_image *_Owned __counted_by(1) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(npdf_jbig2_image *, p, sizeof(npdf_jbig2_image));
+}
+#undef NPDF_JBIG2_ALLOC_ONE_FN
+__unsafe static inline uint32_t *_Owned _Nullable __counted_by_or_null(*out_cap)
+npdf_jbig2_alloc_u32(const npdf_codec_allocator *a, size_t count,
+                     size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(uint32_t)) return NULL;
+  void *_Owned __single p = npdf_codec_alloc(a, count * sizeof(uint32_t));
+  if (!p) return NULL;
+  *out_cap = count;
+  return (uint32_t *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(uint32_t *, p, count * sizeof(uint32_t));
+}
+__unsafe static inline int *_Owned _Nullable __counted_by_or_null(*out_cap)
+npdf_jbig2_alloc_ints(const npdf_codec_allocator *a, size_t count,
+                      size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(int)) return NULL;
+  void *_Owned __single p = npdf_codec_alloc(a, count * sizeof(int));
+  if (!p) return NULL;
+  *out_cap = count;
+  return (int *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(int *, p, count * sizeof(int));
+}
+#else
+static inline npdf_jbig2_image *npdf_jbig2_alloc_image(const npdf_codec_allocator *a) {
+  return (npdf_jbig2_image *)npdf_codec_alloc(a, sizeof(npdf_jbig2_image));
+}
+static inline uint32_t *npdf_jbig2_alloc_u32(const npdf_codec_allocator *a,
+                                             size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(uint32_t)) return NULL;
+  uint32_t *p = (uint32_t *)npdf_codec_alloc(a, count * sizeof(uint32_t));
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+static inline int *npdf_jbig2_alloc_ints(const npdf_codec_allocator *a,
+                                         size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(int)) return NULL;
+  int *p = (int *)npdf_codec_alloc(a, count * sizeof(int));
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+#endif
 
 extern const npdf_jbig2_table_line npdf_jbig2_huffman_table_b1[];
 extern const size_t npdf_jbig2_huffman_table_b1_size;
@@ -164,6 +348,33 @@ typedef struct npdf_jbig2_arith_ctx {
   uint8_t index;
 } npdf_jbig2_arith_ctx;
 
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+__unsafe static inline npdf_jbig2_arith_ctx *_Owned _Nullable
+__counted_by_or_null(*out_cap)
+npdf_jbig2_alloc_arith_ctxs(const npdf_codec_allocator *a, size_t count,
+                            size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(npdf_jbig2_arith_ctx)) return NULL;
+  void *_Owned __single p = npdf_codec_alloc(a, count * sizeof(npdf_jbig2_arith_ctx));
+  if (!p) return NULL;
+  *out_cap = count;
+  return (npdf_jbig2_arith_ctx *_Owned __counted_by(count) __bidi_indexable)
+      __unsafe_forge_bidi_indexable(npdf_jbig2_arith_ctx *, p,
+                                    count * sizeof(npdf_jbig2_arith_ctx));
+}
+#else
+static inline npdf_jbig2_arith_ctx *npdf_jbig2_alloc_arith_ctxs(
+    const npdf_codec_allocator *a, size_t count, size_t *out_cap) {
+  *out_cap = 0;
+  if (!count || count > SIZE_MAX / sizeof(npdf_jbig2_arith_ctx)) return NULL;
+  npdf_jbig2_arith_ctx *p =
+      (npdf_jbig2_arith_ctx *)npdf_codec_alloc(a, count * sizeof(npdf_jbig2_arith_ctx));
+  if (!p) return NULL;
+  *out_cap = count;
+  return p;
+}
+#endif
+
 typedef struct npdf_jbig2_arith_decoder {
   uint8_t complete;
   uint8_t b;
@@ -173,8 +384,14 @@ typedef struct npdf_jbig2_arith_decoder {
   /* Decisions decoded since the end-of-data marker was reached (0 = not
    * reached). Bounds work on truncated/hostile streams; see arith_decode. */
   uint32_t marker_decodes;
-  npdf_jbig2_bitstream* stream;
+  npdf_jbig2_bitstream* _Unchecked stream;
 } npdf_jbig2_arith_decoder;
+
+/* Borrowed stream accessor: `_Unchecked` field followed in one audited place. */
+static npdf_jbig2_bitstream* _Unchecked
+npdf_jbig2_arith_stream(const npdf_jbig2_arith_decoder* decoder) {
+  __unsafe { return decoder->stream; }
+}
 
 typedef struct npdf_jbig2_arith_int_decoder {
   npdf_jbig2_arith_ctx iax[512];
@@ -182,7 +399,7 @@ typedef struct npdf_jbig2_arith_int_decoder {
 
 typedef struct npdf_jbig2_arith_iaid_decoder {
   uint8_t symbol_code_len;
-  npdf_jbig2_arith_ctx* iaid;
+  npdf_jbig2_arith_ctx *_Owned _Nullable __counted_by_or_null(iaid_count) iaid;
   size_t iaid_count;
 } npdf_jbig2_arith_iaid_decoder;
 
@@ -193,7 +410,7 @@ typedef struct npdf_jbig2_grd_proc {
   uint8_t gb_template;
   uint32_t width;
   uint32_t height;
-  npdf_jbig2_image* skip;
+  npdf_jbig2_image *_Nullable _Unchecked skip;
   int8_t gbat[8];
 } npdf_jbig2_grd_proc;
 
@@ -303,7 +520,7 @@ void npdf_jbig2_bitstream_set_offset(npdf_jbig2_bitstream* stream, uint32_t offs
 void npdf_jbig2_bitstream_add_offset(npdf_jbig2_bitstream* stream, uint32_t delta);
 uint32_t npdf_jbig2_bitstream_bit_position(const npdf_jbig2_bitstream* stream);
 void npdf_jbig2_bitstream_set_bit_position(npdf_jbig2_bitstream* stream, uint32_t bit_pos);
-const uint8_t* npdf_jbig2_bitstream_pointer(const npdf_jbig2_bitstream* stream);
+const uint8_t* _Nullable npdf_jbig2_bitstream_pointer(const npdf_jbig2_bitstream* stream);
 uint32_t npdf_jbig2_bitstream_bytes_left(const npdf_jbig2_bitstream* stream);
 int npdf_jbig2_bitstream_in_bounds(const npdf_jbig2_bitstream* stream);
 
@@ -326,8 +543,8 @@ int npdf_jbig2_image_copy(
 int npdf_jbig2_image_valid_size(int32_t width, int32_t height);
 int npdf_jbig2_image_get_pixel(const npdf_jbig2_image* image, int32_t x, int32_t y);
 void npdf_jbig2_image_set_pixel(npdf_jbig2_image* image, int32_t x, int32_t y, int value);
-const uint8_t* npdf_jbig2_image_get_line_const(const npdf_jbig2_image* image, int32_t y);
-uint8_t* npdf_jbig2_image_get_line(npdf_jbig2_image* image, int32_t y);
+const uint8_t* _Nullable npdf_jbig2_image_get_line_const(const npdf_jbig2_image* image, int32_t y);
+uint8_t* _Nullable npdf_jbig2_image_get_line(npdf_jbig2_image* image, int32_t y);
 void npdf_jbig2_image_copy_line(npdf_jbig2_image* image, int32_t dest_y, int32_t src_y);
 void npdf_jbig2_image_fill(npdf_jbig2_image* image, int value);
 int npdf_jbig2_image_expand(
@@ -355,10 +572,10 @@ int npdf_jbig2_symbol_dict_deep_copy(
     npdf_jbig2_symbol_dict* out_dict,
     const npdf_jbig2_symbol_dict* source);
 size_t npdf_jbig2_symbol_dict_count(const npdf_jbig2_symbol_dict* dict);
-npdf_jbig2_image* npdf_jbig2_symbol_dict_get(
+npdf_jbig2_image* _Nullable npdf_jbig2_symbol_dict_get(
     npdf_jbig2_symbol_dict* dict,
     size_t index);
-const npdf_jbig2_image* npdf_jbig2_symbol_dict_get_const(
+const npdf_jbig2_image* _Nullable npdf_jbig2_symbol_dict_get_const(
     const npdf_jbig2_symbol_dict* dict,
     size_t index);
 
@@ -375,15 +592,16 @@ void npdf_jbig2_pattern_dict_set_dimensions(
     uint32_t width,
     uint32_t height);
 size_t npdf_jbig2_pattern_dict_count(const npdf_jbig2_pattern_dict* dict);
-npdf_jbig2_image* npdf_jbig2_pattern_dict_get(
+npdf_jbig2_image* _Nullable npdf_jbig2_pattern_dict_get(
     npdf_jbig2_pattern_dict* dict,
     size_t index);
-const npdf_jbig2_image* npdf_jbig2_pattern_dict_get_const(
+const npdf_jbig2_image* _Nullable npdf_jbig2_pattern_dict_get_const(
     const npdf_jbig2_pattern_dict* dict,
     size_t index);
 
 void npdf_jbig2_segment_init(npdf_jbig2_segment* segment);
-void npdf_jbig2_segment_destroy(npdf_codec_ctx* context, npdf_jbig2_segment* segment);
+void npdf_jbig2_segment_destroy(
+    npdf_codec_ctx* context, npdf_jbig2_segment *_Empties segment);
 int npdf_jbig2_segment_set_referred_count(
     npdf_codec_ctx* context,
     npdf_jbig2_segment* segment,
@@ -400,7 +618,7 @@ void npdf_jbig2_huffman_table_destroy(
 int npdf_jbig2_huffman_table_init_standard(
     npdf_codec_ctx* context,
     npdf_jbig2_huffman_table* table,
-    const npdf_jbig2_table_line* lines,
+    const npdf_jbig2_table_line* __counted_by(line_count) lines,
     size_t line_count,
     int has_oob);
 int npdf_jbig2_huffman_table_init_encoded(
@@ -442,7 +660,7 @@ int npdf_jbig2_grd_proc_decode_arith(
     npdf_codec_ctx* context,
     const npdf_jbig2_grd_proc* proc,
     npdf_jbig2_arith_decoder* arith_decoder,
-    npdf_jbig2_arith_ctx* gb_contexts,
+    npdf_jbig2_arith_ctx* __counted_by(gb_context_count) gb_contexts,
     size_t gb_context_count,
     npdf_jbig2_image* out_image);
 int npdf_jbig2_grd_proc_decode_mmr(
@@ -493,6 +711,28 @@ int npdf_jbig2_decode_page(
     const uint8_t* globals,
     size_t globals_size,
     npdf_jbig2_image* out_page);
+
+/* Typed audit boundary for single-object allocations of pointer-holding
+ * decoder structures through the pluggable void* allocator. */
+#if defined(__SAFE_C__) && !defined(NPDF_CODEC_EXTERNAL)
+#define NPDF_JBIG2_ALLOC_ONE_FN(name, T)                                   \
+__unsafe static inline T *_Owned _Nullable                                 \
+name(const npdf_codec_allocator *a) {                                      \
+  void *_Owned __single p = npdf_codec_alloc(a, sizeof(T));               \
+  if (!p) return NULL;                                                    \
+  return (T *_Owned __counted_by(1) __bidi_indexable)                     \
+      __unsafe_forge_bidi_indexable(T *, p, sizeof(T));                   \
+}
+#else
+#define NPDF_JBIG2_ALLOC_ONE_FN(name, T)                     \
+static inline T *name(const npdf_codec_allocator *a) {       \
+  return (T *)npdf_codec_alloc(a, sizeof(T));               \
+}
+#endif
+NPDF_JBIG2_ALLOC_ONE_FN(npdf_jbig2_alloc_symbol_dict, npdf_jbig2_symbol_dict)
+NPDF_JBIG2_ALLOC_ONE_FN(npdf_jbig2_alloc_pattern_dict, npdf_jbig2_pattern_dict)
+NPDF_JBIG2_ALLOC_ONE_FN(npdf_jbig2_alloc_huffman_table, npdf_jbig2_huffman_table)
+#undef NPDF_JBIG2_ALLOC_ONE_FN
 
 #ifdef __cplusplus
 }  /* extern "C" */

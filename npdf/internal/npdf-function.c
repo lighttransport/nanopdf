@@ -554,11 +554,10 @@ int npdf_function_output_count(const npdf_function *fn) {
 
 /* ---- sampled (type 0) bit reader ---- */
 
-__unsafe static uint32_t sample_bits(const uint8_t *data, size_t total_bits,
-                            size_t bitpos, int bits, int *ok) {
-  const uint8_t *__bidi_indexable data_v =
-      NPDF_VIEW(const uint8_t *, data,
-                                    total_bits ? (size_t)(total_bits / 8 + 1) : 1);
+static uint32_t sample_bits(
+    const uint8_t *__counted_by(data_size) data, size_t data_size,
+    size_t total_bits, size_t bitpos, int bits, int *ok) {
+  (void)data_size;
   uint32_t val = 0;
   *ok = 0;
   if (!data || bits <= 0 || bits > 32 || bitpos > total_bits ||
@@ -566,7 +565,7 @@ __unsafe static uint32_t sample_bits(const uint8_t *data, size_t total_bits,
   for (int i = 0; i < bits; ++i) {
     size_t bp = bitpos + (size_t)i;
     size_t byte = bp >> 3;
-    int bit = (data_v[byte] >> (7 - (bp & 7))) & 1;
+    int bit = (data[byte] >> (7 - (bp & 7))) & 1;
     val = (val << 1) | (uint32_t)bit;
   }
   *ok = 1;
@@ -579,7 +578,7 @@ static double sampled_lookup(const npdf_function *f, size_t lattice,
                              int out_comp) {
   size_t bitpos = ((size_t)lattice * f->n_out_dim + out_comp) * f->bits_per_sample;
   int ok = 0;
-  uint32_t raw = sample_bits(f->samples, f->sample_count * 8, bitpos,
+  uint32_t raw = sample_bits(f->samples, f->sample_count, f->sample_count * 8, bitpos,
                              f->bits_per_sample, &ok);
   if (!ok) return 0.0;
   double maxv = f->bits_per_sample == 32
@@ -601,12 +600,11 @@ static double sampled_lookup(const npdf_function *f, size_t lattice,
 
 /* Multi-dimensional linear interpolation. coords[] are fractional sample
  * positions per input dimension. */
-__unsafe static double sampled_interp(const npdf_function *f,
-                                      double *_Unchecked coords,
-                                      int out_comp) {
-  double *__bidi_indexable coords_v =
-      NPDF_VIEW(double *, coords,
-                                    (size_t)(f->n_in ? f->n_in : 1));
+static double sampled_interp(const npdf_function *f,
+                             double *__counted_by(n_in) coords,
+                             size_t n_in, int out_comp) {
+  (void)n_in;
+  __unsafe {
   int m = f->n_in;
   if (f->order == 3) {
     int combinations = 1 << (2 * m); /* four taps per dimension */
@@ -615,8 +613,8 @@ __unsafe static double sampled_interp(const npdf_function *f,
       double weight = 1.0;
       size_t idx = 0, stride = 1;
       for (int i = 0; i < m; ++i) {
-        int base = (int)floor(coords_v[i]);
-        double t = coords_v[i] - (double)base;
+        int base = (int)floor(coords[i]);
+        double t = coords[i] - (double)base;
         double t2 = t * t, t3 = t2 * t;
         double weights[4] = {
             -0.5 * t + t2 - 0.5 * t3,
@@ -645,14 +643,14 @@ __unsafe static double sampled_interp(const npdf_function *f,
     size_t stride = 1;
     for (int i = 0; i < m; ++i) {
       int dim_size = f->size[i] > 0 ? f->size[i] : 1;
-      int lo = (int)floor(coords_v[i]);
+      int lo = (int)floor(coords[i]);
       if (lo < 0) lo = 0;
       if (lo > dim_size - 1) lo = dim_size - 1;
       int hi = lo + 1;
       if (hi > dim_size - 1) hi = dim_size - 1;
       int pick = (c >> i) & 1;
       int coord = pick ? hi : lo;
-      double frac = coords_v[i] - (double)lo;
+      double frac = coords[i] - (double)lo;
       weight *= pick ? frac : (1.0 - frac);
       idx += (size_t)coord * stride;
       stride *= (size_t)dim_size;
@@ -660,21 +658,19 @@ __unsafe static double sampled_interp(const npdf_function *f,
     acc += weight * sampled_lookup(f, idx, out_comp);
   }
   return acc;
+  }
 }
 
-__unsafe static void eval_type0(const npdf_function *f,
-                                const double *_Unchecked in,
-                                double *_Unchecked out) {
-  const double *__bidi_indexable in_v =
-      NPDF_VIEW(const double *, in,
-                                    (size_t)(f->n_in ? f->n_in : 1));
-  double *__bidi_indexable out_v =
-      NPDF_VIEW(double *, out,
-                                    (size_t)(f->n_out ? f->n_out : 1));
+static void eval_type0(const npdf_function *f,
+                       const double *__counted_by(n_in) in, size_t n_in,
+                       double *__counted_by(n_out) out, size_t n_out) {
+  (void)n_in;
+  (void)n_out;
+  __unsafe {
   double coords[8];
   int m = f->n_in < 8 ? f->n_in : 8;
   for (int i = 0; i < m; ++i) {
-    double x = in_v[i];
+    double x = in[i];
     double dmin = f->domain[2 * i], dmax = f->domain[2 * i + 1];
     double decmin = f->encode[2 * i], decmax = f->encode[2 * i + 1];
     if (x < dmin) x = dmin;
@@ -687,21 +683,18 @@ __unsafe static void eval_type0(const npdf_function *f,
     coords[i] = e;
   }
   for (int j = 0; j < f->n_out; ++j) {
-    double v = sampled_interp(f, coords, j);
-    out_v[j] = clamp_range(f, j, v);
+    double v = sampled_interp(f, coords, n_in < 8 ? n_in : 8, j);
+    out[j] = clamp_range(f, j, v);
+  }
   }
 }
 
-__unsafe static void eval_type2(const npdf_function *f,
-                                const double *_Unchecked in,
-                                double *_Unchecked out) {
-  const double *__bidi_indexable in_v =
-      NPDF_VIEW(const double *, in,
-                                    (size_t)(f->n_in ? f->n_in : 1));
-  double *__bidi_indexable out_v =
-      NPDF_VIEW(double *, out,
-                                    (size_t)(f->n_out ? f->n_out : 1));
-  double x = in_v[0];
+static void eval_type2(const npdf_function *f,
+                       const double *__counted_by(n_in) in, size_t n_in,
+                       double *__counted_by(n_out) out, size_t n_out) {
+  (void)n_in;
+  (void)n_out;
+  double x = in[0];
   if (f->domain) {
     if (x < f->domain[0]) x = f->domain[0];
     if (x > f->domain[1]) x = f->domain[1];
@@ -710,17 +703,17 @@ __unsafe static void eval_type2(const npdf_function *f,
     double c0 = f->c0 ? f->c0[j < f->n_out && f->c0 ? j : 0] : 0.0;
     double c1 = f->c1 ? f->c1[j < f->n_out && f->c1 ? j : 0] : 1.0;
     double v = c0 + (c1 - c0) * pow(x, f->n_exp);
-    out_v[j] = clamp_range(f, j, v);
+    out[j] = clamp_range(f, j, v);
   }
 }
 
-__unsafe static void eval_type3(const npdf_function *f,
-                                const double *_Unchecked in,
-                                double *_Unchecked out) {
-  const double *__bidi_indexable in_v =
-      NPDF_VIEW(const double *, in,
-                                    (size_t)(f->n_in ? f->n_in : 1));
-  double x = in_v[0];
+static void eval_type3(const npdf_function *f,
+                       const double *__counted_by(n_in) in, size_t n_in,
+                       double *__counted_by(n_out) out, size_t n_out) {
+  (void)n_in;
+  (void)n_out;
+  __unsafe {
+  double x = in[0];
   if (f->domain) {
     if (x < f->domain[0]) x = f->domain[0];
     if (x > f->domain[1]) x = f->domain[1];
@@ -741,6 +734,7 @@ __unsafe static void eval_type3(const npdf_function *f,
     xn = e0 + xn * (e1 - e0);
   }
   if (f->subs[idx]) npdf_function_eval(f->subs[idx], &xn, out);
+  }
 }
 
 /* ---- PostScript calculator (type 4) ---- */
@@ -762,13 +756,11 @@ __unsafe static void ps_push(ps_stack *st, double v) {
       for (int i = 0; i < st->top && i < st->cap; ++i) ns[i] = st->s[i];
     }
     free(st->s);
-    st->s = ns;
     st->cap = nc;
+    st->s = ns;
   }
-  double *__bidi_indexable buf =
-      NPDF_VIEW(double *, st->s,
-                                    st->cap ? st->cap : 1);
-  buf[st->top++] = v;
+  if (!st->s) return;
+  st->s[st->top++] = v;
 }
 static double ps_pop(ps_stack *st) {
   if (st->top <= 0) return 0.0;
@@ -791,13 +783,10 @@ typedef struct {
 } ps_token;
 
 __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
-                                size_t src_len, ps_token *_Unchecked toks,
-                                int max) {
+                                size_t src_len,
+                                ps_token *__counted_by(max) toks, int max) {
   const char *__bidi_indexable src_v =
       NPDF_VIEW(const char *, src, src_len ? src_len : 1);
-  ps_token *__bidi_indexable toks_v =
-      NPDF_VIEW(ps_token *, toks,
-                                    (size_t)(max ? max : 1));
   int n = 0;
   const char *__bidi_indexable p = src_v;
   const char *__bidi_indexable end_src = src_v + src_len;
@@ -820,10 +809,10 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
         }
         q++;
       }
-      toks_v[n].text = (char *)(p + 1);
-      toks_v[n].len = (int)(q - p - 1);
-      toks_v[n].is_proc = 1;
-      toks_v[n].is_num = 0;
+      toks[n].text = (char *)(p + 1);
+      toks[n].len = (int)(q - p - 1);
+      toks[n].is_proc = 1;
+      toks[n].is_num = 0;
       n++;
       p = q < end_src ? q + 1 : q;
       continue;
@@ -855,7 +844,7 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
     if (len > 63) len = 63;
     npdf_memcpy_bytes(buf, NPDF_VIEW(const char *, start, (size_t)len ? (size_t)len : 1), (size_t)len);
     buf[len] = '\0';
-    ps_token *t = &toks_v[n];
+    ps_token *t = &toks[n];
     char *__single end = NULL;
     double d = strtod(buf, &end);
     if (end && *end == '\0' && len > 0 && (buf[0] == '.' || (buf[0] >= '0' && buf[0] <= '9') ||
@@ -876,31 +865,26 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
 /* Evaluate tokens [start, end) with the stack. Returns new index. */
 /* PS operator names are unchecked views into the program buffer. */
 __unsafe static int ps_name_is(const void *_Noescape _Unchecked name, int len,
-                               const void *_Noescape _Unchecked lit, int litlen) {
+                               const char *__counted_by(litlen) lit, int litlen) {
   if (!name || !lit || len != litlen) return 0;
   const char *__bidi_indexable a =
       NPDF_VIEW(const char *, name, (size_t)(len > 0 ? len : 1));
-  const char *__bidi_indexable b =
-      NPDF_VIEW(const char *, lit, (size_t)(litlen > 0 ? litlen : 1));
   for (int i = 0; i < len; i++)
-    if (a[i] != b[i]) return 0;
+    if (a[i] != lit[i]) return 0;
   return 1;
 }
 
-__unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
+__unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
                                   int start, ps_stack *st, int depth);
 
-__unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
+__unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
                                   int start, ps_stack *st, int depth) {
-  const ps_token *__bidi_indexable toks_v =
-      NPDF_VIEW(const ps_token *, toks,
-                                    (size_t)(count ? count : 1));
   if (depth > 32) return count;
   int i = start;
   ps_token tmp[256];
   int proc_true = -1, proc_false = -1;
   while (i < count) {
-    const ps_token *t = &toks_v[i];
+    const ps_token *t = &toks[i];
     if (t->is_num) {
       ps_push(st, t->num);
       i++;
@@ -918,7 +902,7 @@ __unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
     if (len == 2 && ps_name_is(name, len, "if", (int)sizeof("if") - 1)) {
       int cond = (int)ps_pop(st);
       if (cond != 0 && proc_false >= 0) {
-        ps_token body = toks_v[proc_false];
+        ps_token body = toks[proc_false];
         int nc = 0;
         if (body.len > 0)
           nc = ps_tokenize(
@@ -935,7 +919,7 @@ __unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
       int cond = (int)ps_pop(st);
       int chosen = cond != 0 ? proc_true : proc_false;
       if (chosen >= 0) {
-        ps_token body = toks_v[chosen];
+        ps_token body = toks[chosen];
         int nc =
             body.len > 0
                 ? ps_tokenize(
@@ -1090,14 +1074,10 @@ __unsafe static int ps_eval_block(const ps_token *_Unchecked toks, int count,
 }
 
 __unsafe static void eval_type4(const npdf_function *f,
-                                const double *_Unchecked in,
-                                double *_Unchecked out) {
-  const double *__bidi_indexable in_v =
-      NPDF_VIEW(const double *, in,
-                                    (size_t)(f->n_in ? f->n_in : 1));
-  double *__bidi_indexable out_v =
-      NPDF_VIEW(double *, out,
-                                    (size_t)(f->n_out ? f->n_out : 1));
+                                const double *__counted_by(n_in) in, size_t n_in,
+                                double *__counted_by(n_out) out, size_t n_out) {
+  (void)n_in;
+  (void)n_out;
   ps_token toks[512];
   int n = ps_tokenize(NPDF_VIEW(const char *, f->ps,
                                 f->ps_len ? f->ps_len : 1),
@@ -1107,7 +1087,7 @@ __unsafe static void eval_type4(const npdf_function *f,
   st.cap = 0;
   st.top = 0;
   for (int i = 0; i < f->n_in; ++i) {
-    double v = in_v[i];
+    double v = in[i];
     if (f->domain) {
       if (v < f->domain[2 * i]) v = f->domain[2 * i];
       if (v > f->domain[2 * i + 1]) v = f->domain[2 * i + 1];
@@ -1129,19 +1109,23 @@ __unsafe static void eval_type4(const npdf_function *f,
     int base = st.top >= f->n_out ? st.top - f->n_out : 0;
     double v = (base + j < st.top) ? sbuf[base + j]
                                    : (st.top > 0 ? sbuf[st.top - 1] : 0.0);
-    out_v[j] = clamp_range(f, j, v);
+    out[j] = clamp_range(f, j, v);
   }
   free(st.s);
 }
 
-void npdf_function_eval(const npdf_function *fn, const double *in,
-                        double *out) {
+__unsafe void npdf_function_eval(const npdf_function *fn, const double *in,
+                                 double *out) {
   if (!fn) return;
+  size_t ni = fn->n_in > 0 ? (size_t)fn->n_in : 1;
+  size_t no = fn->n_out > 0 ? (size_t)fn->n_out : 1;
+  const double *__bidi_indexable in_v = NPDF_VIEW(const double *, in, ni);
+  double *__bidi_indexable out_v = NPDF_VIEW(double *, out, no);
   switch (fn->type) {
-    case 0: eval_type0(fn, in, out); break;
-    case 2: eval_type2(fn, in, out); break;
-    case 3: eval_type3(fn, in, out); break;
-    case 4: eval_type4(fn, in, out); break;
+    case 0: eval_type0(fn, in_v, ni, out_v, no); break;
+    case 2: eval_type2(fn, in_v, ni, out_v, no); break;
+    case 3: eval_type3(fn, in_v, ni, out_v, no); break;
+    case 4: eval_type4(fn, in_v, ni, out_v, no); break;
     default: break;
   }
 }

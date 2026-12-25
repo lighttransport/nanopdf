@@ -38,7 +38,7 @@ typedef struct {
 } npdf_page_ref;
 
 struct npdf_document {
-  const uint8_t *_Unchecked data; /* borrowed from the caller */
+  const uint8_t *_Unchecked __counted_by_or_null(data_size) data; /* borrowed from the caller */
   size_t data_size;
 
   /* Current object-resolution depth (cycle guard). */

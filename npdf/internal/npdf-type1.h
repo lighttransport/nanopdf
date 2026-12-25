@@ -22,9 +22,9 @@ typedef struct {
 } npdf_t1_point;
 
 typedef struct {
-  npdf_t1_point* _Owned _Nullable pts;
+  npdf_t1_point* _Owned _Nullable __counted_by_or_null(num_pts) pts;
   int num_pts;
-  int* _Owned _Nullable contour_ends;
+  int* _Owned _Nullable __counted_by_or_null(num_contours) contour_ends;
   int num_contours;
   int advance; /* glyph advance width in font units (1000 em) */
 } npdf_t1_outline;

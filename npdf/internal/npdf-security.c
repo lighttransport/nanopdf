@@ -16,31 +16,37 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "npdf-ncrypto-legacy.h"
+#include "ncrypto/nc_aes.h"
+#include "ncrypto/nc_hash.h"
 #include "npdf-text-util.h"
 
-__unsafe static void npdf_sha256(const uint8_t* data, size_t len,
-                                 uint8_t out[NC_SHA256_LEN]) {
+static void npdf_sha256(
+    const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len,
+    uint8_t out[NC_SHA256_LEN]) {
   nc_sha256(data, len, out);
 }
-__unsafe static void npdf_sha384(const uint8_t* data, size_t len,
-                                 uint8_t out[NC_SHA384_LEN]) {
+static void npdf_sha384(
+    const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len,
+    uint8_t out[NC_SHA384_LEN]) {
   nc_sha384(data, len, out);
 }
-__unsafe static void npdf_sha512(const uint8_t* data, size_t len,
-                                 uint8_t out[NC_SHA512_LEN]) {
+static void npdf_sha512(
+    const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len,
+    uint8_t out[NC_SHA512_LEN]) {
   nc_sha512(data, len, out);
 }
-__unsafe static int npdf_aes_cbc_encrypt(const uint8_t* key, size_t keylen,
-                                         const uint8_t iv[16],
-                                         const uint8_t* in, size_t inlen,
-                                         uint8_t* out) {
+static int npdf_aes_cbc_encrypt(
+    const uint8_t *_Nullable __counted_by_or_null(keylen) key, size_t keylen,
+    const uint8_t iv[16],
+    const uint8_t *_Nullable __counted_by_or_null(inlen) in, size_t inlen,
+    uint8_t *__counted_by(inlen) out) {
   return nc_aes_cbc_encrypt(key, keylen, iv, in, inlen, out);
 }
-__unsafe static int npdf_aes_cbc_decrypt(const uint8_t* key, size_t keylen,
-                                         const uint8_t iv[16],
-                                         const uint8_t* in, size_t inlen,
-                                         uint8_t* out) {
+static int npdf_aes_cbc_decrypt(
+    const uint8_t *_Nullable __counted_by_or_null(keylen) key, size_t keylen,
+    const uint8_t iv[16],
+    const uint8_t *_Nullable __counted_by_or_null(inlen) in, size_t inlen,
+    uint8_t *__counted_by(inlen) out) {
   return nc_aes_cbc_decrypt(key, keylen, iv, in, inlen, out);
 }
 

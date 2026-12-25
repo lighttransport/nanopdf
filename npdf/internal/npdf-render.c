@@ -36,6 +36,20 @@ __unsafe static int npdf_stbtt_init_font(stbtt_fontinfo *info,
       info, __unsafe_forge_null_terminated(const unsigned char *, data),
       offset);
 }
+
+typedef struct _View {
+  int n;
+  stbtt_vertex* _Nullable __counted_by_or_null(n) vertices;
+} npdf_stbtt_shape;
+
+__unsafe static void npdf_stbtt_get_glyph_shape(
+    const stbtt_fontinfo* info, int glyph, npdf_stbtt_shape* out) {
+  stbtt_vertex* __single p = NULL;
+  int n = stbtt_GetGlyphShape(info, glyph, &p);
+  stbtt_vertex* _Nullable v = n > 0 ? NPDF_VIEW(stbtt_vertex*, p, (size_t)n) : NULL;
+  out->n = n;
+  out->vertices = v;
+}
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -831,7 +845,8 @@ typedef struct {
   /* A pattern painted over the whole page once, as RGBA, for the many small
    * shapes of image masks and Type 3 glyphs. */
   npdf_sheet_key sheet_key;
-  uint8_t* _Owned _Nullable sheet;
+  size_t sheet_size;
+  uint8_t* _Owned _Nullable __counted_by_or_null(sheet_size) sheet;
   int sheet_on; /* npdf_render_put takes the colors from it */
   int type3_only; /* 1: only draw glyphs that are shapes, 2: only others */
   /* Set when exporting: what would be painted is written there instead, and
@@ -909,21 +924,16 @@ __unsafe static void npdf_renderer_release(npdf_renderer* r) {
   r->tile = NULL;
   free(r->sheet);
   r->sheet = NULL;
+  r->sheet_size = 0;
 }
 
 /* Resolve components in the given space and store into the gstate fill/stroke
  * RGB (0..1). */
-__unsafe static const double *__bidi_indexable npdf_double_view(const double *p,
-                                                               size_t n) {
-  return NPDF_VIEW(const double *, p, n ? n : 1);
-}
 static void npdf_apply_color(npdf_renderer* r, int is_fill,
-                             const npdf_color_space* cs, const double* comps,
-                             int n) {
+                             const npdf_color_space* cs,
+                             const double* __counted_by(n) comps, int n) {
   double rr, gg, bb;
-  const double *__bidi_indexable cv =
-      npdf_double_view(comps, n > 0 ? (size_t)n : 1);
-  npdf_color_to_rgb(cs, cv, n, &rr, &gg, &bb);
+  npdf_color_to_rgb(cs, comps, n, &rr, &gg, &bb);
   if (is_fill) {
     r->gs.fill_r = rr;
     r->gs.fill_g = gg;
@@ -1218,7 +1228,7 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
 }
 
 __unsafe int npdf_render_context_region(npdf_render_context* c, uint32_t index,
-                               const double* _Nullable crop, double scale,
+                               const double* _Nullable __counted_by_or_null(4) crop, double scale,
                                uint32_t max_dimension, npdf_pixel_format format,
                                uint8_t *_Owned _Nullable *out, uint32_t* width, uint32_t* height,
                                size_t* size) {
@@ -1237,11 +1247,7 @@ __unsafe int npdf_render_context_region(npdf_render_context* c, uint32_t index,
     }
     double cr[4] = {0, 0, 0, 0};
     if (crop) {
-      __unsafe {
-        const double* _Unchecked cv =
-            NPDF_VIEW(const double*, crop, 4);
-        for (int j = 0; j < 4; j++) cr[j] = cv[j];
-      }
+      for (int j = 0; j < 4; j++) cr[j] = crop[j];
     }
     double r[4];
     for (int j = 0; j < 4; j++) {
@@ -1436,19 +1442,13 @@ static uint32_t npdf_image_sample(const uint8_t* __counted_by(size) d,
  * _Unchecked storage; the Safe-C checker rejects direct memcmp with a
  * terminated literal. */
 __unsafe static int npdf_tok_op_eq(const npdf_content_token* t,
-                                   const void* _Noescape _Unchecked lit,
+                                   const char* _Noescape __counted_by(litlen) lit,
                                    size_t litlen) {
-  __unsafe {
-    if (!t || !t->op || (size_t)t->op_len != litlen) return 0;
-    const char* _Unchecked a =
-        NPDF_VIEW(const char*, t->op, litlen);
-    const char* _Unchecked b =
-        NPDF_VIEW(const char*, lit, litlen);
-    for (size_t i = 0; i < litlen; i++)
-      if (a[i] != b[i]) return 0;
-    return 1;
-  }
-  return 0;
+  if (!t || !t->op || (size_t)t->op_len != litlen) return 0;
+  const char* _Unchecked a = NPDF_VIEW(const char*, t->op, litlen);
+  for (size_t i = 0; i < litlen; i++)
+    if (a[i] != lit[i]) return 0;
+  return 1;
 }
 #define NPDF_IMAGE_DECODE_CACHE_MAX_SOURCE (256u * 1024u)
 #define NPDF_IMAGE_DECODE_CACHE_MAX_OUTPUT (2u * 1024u * 1024u)
@@ -1606,14 +1606,11 @@ static double npdf_render_veil(const npdf_renderer* r, size_t pixel) {
   return npdf_mask_level(r->clip_mask, pixel) * npdf_mask_level(r->soft_mask, pixel);
 }
 
-/* `__unsafe` only for the size, which goes with the key. */
-__unsafe static double npdf_render_sheet_color(const npdf_renderer* r, size_t pixel,
-                                               uint8_t rgb[3]) {
-  const size_t size = (size_t)r->sheet_key.w * r->sheet_key.h * 4;
-  if (!r->sheet || pixel >= size / 4) return 0;
-  const uint8_t* __bidi_indexable c = NPDF_VIEW(const uint8_t*, r->sheet, size);
-  for (size_t k = 0; k < 3; ++k) rgb[k] = c[pixel * 4 + k];
-  return c[pixel * 4 + 3] / 255.0;
+static double npdf_render_sheet_color(const npdf_renderer* r, size_t pixel,
+                                      uint8_t rgb[3]) {
+  if (!r->sheet || pixel >= r->sheet_size / 4) return 0;
+  for (size_t k = 0; k < 3; ++k) rgb[k] = r->sheet[pixel * 4 + k];
+  return r->sheet[pixel * 4 + 3] / 255.0;
 }
 
 /* Paint one framebuffer pixel, honoring blend mode, opacity, clip and
@@ -2239,7 +2236,7 @@ static int npdf_vec_gradient(npdf_renderer* r,
                                       const npdf_color_space* cs,
                                       npdf_function* fn, const double t[2],
                                       int ext0, int ext1,
-                                      const double* _Nullable box) {
+                                      const double* _Nullable __counted_by_or_null(4) box) {
   double c[6];
   for (int i = 0; i < 6; ++i) {
     c[i] = axis[i];
@@ -2268,8 +2265,8 @@ static int npdf_vec_gradient(npdf_renderer* r,
   }
   npdf_vector_paint paint = npdf_vec_paint(r, r->gs.fill_opacity);
   if (box) {
-    const double* __bidi_indexable b = npdf_double_view(box, 4);
-    const npdf_pt corners[4] = {{b[0], b[1]}, {b[2], b[1]}, {b[2], b[3]}, {b[0], b[3]}};
+    const npdf_pt corners[4] = {{box[0], box[1]}, {box[2], box[1]},
+                                {box[2], box[3]}, {box[0], box[3]}};
     npdf_buffer d = {0};
     npdf_vector_path(&d, corners, 4, 1, m, 3);
     paint.clip = npdf_vector_clip(npdf_vec_of(r), &d, 0, paint.clip);
@@ -2572,6 +2569,7 @@ __unsafe static void npdf_render_sheet_begin(npdf_renderer* r) {
   if (!same) {
     free(r->sheet);
     r->sheet = NULL;
+    r->sheet_size = 0;
     r->sheet_key.pattern.valid = 0;
     uint8_t* white = NULL;
     uint8_t* black = NULL;
@@ -2603,6 +2601,7 @@ __unsafe static void npdf_render_sheet_begin(npdf_renderer* r) {
       r->gs = gs;
       r->clip_mask = clip;
       r->soft_mask = soft;
+      r->sheet_size = pixels * 4;
       r->sheet = rgba;
       r->sheet_key = (npdf_sheet_key){*p, r->fb.w, r->fb.h, r->view.x0, r->view.y1,
                                       r->view.scale};
@@ -3270,16 +3269,22 @@ typedef struct {
 } npdf_mesh_vertex;
 
 typedef struct {
-  const uint8_t* _Unchecked data;
+  const uint8_t* _Unchecked __counted_by_or_null(size) data;
   size_t size;
   size_t bit; /* next bit, MSB first */
 } npdf_mesh_bits;
 
-__unsafe static int npdf_mesh_read(npdf_mesh_bits* b, int nbits, uint32_t* out) {
+/* `__unsafe` only for following the borrow; bounds come from size. */
+static inline const uint8_t *_Nullable __bidi_indexable
+npdf_mesh_bits_data(const npdf_mesh_bits *b) {
+  __unsafe { return b->data; }
+}
+
+static int npdf_mesh_read(npdf_mesh_bits* b, int nbits, uint32_t* out) {
   uint64_t v = 0;
-  if (nbits <= 0 || nbits > 32) return 0;
+  const uint8_t *_Nullable __bidi_indexable d = npdf_mesh_bits_data(b);
+  if (nbits <= 0 || nbits > 32 || !d) return 0;
   if (b->bit + (size_t)nbits > b->size * 8u) return 0;
-  const uint8_t* __bidi_indexable d = NPDF_VIEW(const uint8_t*, b->data, b->size);
   for (int i = 0; i < nbits; i++) {
     size_t byte = b->bit >> 3;
     int shift = 7 - (int)(b->bit & 7u);
@@ -3564,7 +3569,10 @@ __unsafe static void npdf_render_draw_mesh(npdf_renderer* r, const npdf_value* s
   npdf_document_decode_stream(r->doc, shading, shading->object_number, shading->generation,
                               &dec);
   if (dec.success && dec.data && dec.size > 0) {
-    npdf_mesh_bits bits = {dec.data, dec.size, 0};
+    npdf_mesh_bits bits = {0};
+    bits.bit = 0;
+    bits.size = dec.size;
+    bits.data = dec.data;
     if (type == 4) {
       npdf_mesh_vertex tri[3];
       int have = 0; /* vertices of the current triangle */
@@ -5080,14 +5088,15 @@ __unsafe static void npdf_render_apply_type1_encoding(npdf_renderer* r,
 __unsafe static void npdf_render_load_cff_names(npdf_renderer* r, const npdf_value* font_dict,
                                                 const uint8_t* __counted_by(size) cff,
                                                 size_t size) {
-  npdf_glyph_name* names = (npdf_glyph_name*)calloc(256, sizeof(npdf_glyph_name));
+  npdf_glyph_name* _Owned __counted_by(256) names =
+      (npdf_glyph_name*)calloc(256, sizeof(npdf_glyph_name));
   uint8_t* map = (uint8_t*)malloc(512);
   npdf_value enc, list;
   npdf_value_init(&enc);
   npdf_value_init(&list);
   int own = 1;
   if (names && npdf_resolve_copy(r->doc, npdf_value_dict_get_const(font_dict, "Encoding"), &enc)) {
-    npdf_glyph_name* __bidi_indexable to = NPDF_VIEW(npdf_glyph_name*, names, 256);
+    npdf_glyph_name* __bidi_indexable to = names;
     if (enc.kind == NPDF_VALUE_NAME) own = 0;
     if (enc.kind == NPDF_VALUE_DICT) {
       own = npdf_value_dict_get_const(&enc, "BaseEncoding") == NULL;
@@ -5107,7 +5116,7 @@ __unsafe static void npdf_render_load_cff_names(npdf_renderer* r, const npdf_val
     }
   }
   if (names && map &&
-      npdf_font_map_codes(cff, size, NPDF_VIEW(npdf_glyph_name*, names, 256), own,
+      npdf_font_map_codes(cff, size, names, own,
                           npdf_mut_bytes_view(map, 512))) {
     uint8_t* __bidi_indexable view = npdf_mut_bytes_view(map, 512);
     free(r->cid_to_gid);
@@ -5826,23 +5835,18 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
       if (i == 1 && !npdf_vec_shape_begin(r, &shape)) break;
       r->type3_only = 1;
       for (size_t at = 0; at < len;) {
-        uint32_t code = 0;
-        const char* unicode;
         char scratch[64];
-        int unmapped;
-        size_t text_len = 0;
         const uint8_t* __bidi_indexable s = str;
-        size_t used = npdf_font_decode(semantic, s + at, len - at, &code, &unicode, scratch,
-                                       &unmapped, &text_len);
-        if (!used) break;
-        at += used;
+        npdf_decoded_char d = npdf_font_decode_view(semantic, s + at, len - at, scratch);
+        if (!d.used) break;
+        at += d.used;
         if (i == 0) {
-          const npdf_type3_glyph* g = npdf_type3_decoded(r, t, code);
+          const npdf_type3_glyph* g = npdf_type3_decoded(r, t, d.code);
           if (g && npdf_type3_is_shape(g)) shapes = 1;
           continue;
         }
-        npdf_render_type3_glyph(r, t, code, x, y);
-        const double advance = npdf_type3_advance(r, semantic, code, used);
+        npdf_render_type3_glyph(r, t, d.code, x, y);
+        const double advance = npdf_type3_advance(r, semantic, d.code, d.used);
         x += r->text_matrix[0] * advance;
         y += r->text_matrix[1] * advance;
       }
@@ -5852,23 +5856,18 @@ __unsafe static void npdf_render_show_type3(npdf_renderer* r,
     if (shapes) others = 2;
   }
   for (size_t i = 0; i < len;) {
-    uint32_t code;
-    const char* unicode;
     char scratch[64];
-    int unmapped;
-    size_t text_len = 0;
     const uint8_t* __bidi_indexable s = str;
-    size_t used = npdf_font_decode(semantic, s + i, len - i, &code, &unicode,
-                                   scratch, &unmapped, &text_len);
-    if (!used) break;
-    i += used;
+    npdf_decoded_char d = npdf_font_decode_view(semantic, s + i, len - i, scratch);
+    if (!d.used) break;
+    i += d.used;
     r->type3_only = others;
-    if (visible) npdf_render_type3_glyph(r, t, code, *pen_x, *pen_y);
+    if (visible) npdf_render_type3_glyph(r, t, d.code, *pen_x, *pen_y);
     r->type3_only = 0;
-    if (r->vec && !r->in_type3 && !unmapped && unicode && text_len)
-      npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y,
-                    npdf_font_width(semantic, code) / 1000 * r->gs.font_size);
-    double advance = npdf_type3_advance(r, semantic, code, used);
+    if (r->vec && !r->in_type3 && !d.unmapped && d.text && d.text_len)
+      npdf_vec_text(r, npdf_bytes_view(d.text, d.text_len), d.text_len, *pen_x, *pen_y,
+                    npdf_font_width(semantic, d.code) / 1000 * r->gs.font_size);
+    double advance = npdf_type3_advance(r, semantic, d.code, d.used);
     *pen_x += r->text_matrix[0] * advance;
     *pen_y += r->text_matrix[1] * advance;
   }
@@ -5931,10 +5930,8 @@ __unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
     if (npdf_type1_glyph_outline_for_code(r->type1, code, &g) != 0) return;
     int start = 0;
     for (int c = 0; g.pts && g.contour_ends && c < g.num_contours; ++c) {
-      const npdf_t1_point* __bidi_indexable pts =
-          NPDF_VIEW(const npdf_t1_point*, g.pts, (size_t)g.num_pts);
-      const int* __bidi_indexable ends =
-          NPDF_VIEW(const int*, g.contour_ends, (size_t)g.num_contours);
+      const npdf_t1_point* __bidi_indexable pts = g.pts;
+      const int* __bidi_indexable ends = g.contour_ends;
       int end = ends[c];
       if (end >= g.num_pts) break;
       if (end > start && npdf_path_new_subpath(out)) {
@@ -5966,12 +5963,14 @@ __unsafe static void npdf_render_glyph_path(npdf_renderer* r, npdf_path* out,
   if (!npdf_sfnt_glyph_ok(npdf_bytes_view(r->font_data, r->font_data_size),
                           r->font_data_size, glyph))
     return;
-  stbtt_vertex* __single shape = NULL;
-  int n = stbtt_GetGlyphShape(&r->font_info, glyph, &shape);
+  npdf_stbtt_shape sh = {0, NULL};
+  npdf_stbtt_get_glyph_shape(&r->font_info, glyph, &sh);
+  int n = sh.n;
+  stbtt_vertex* __counted_by_or_null(n) shape = sh.vertices;
   npdf_subpath* sp = NULL;
   npdf_pt last = {0, 0};
   for (int i = 0; shape && i < n; ++i) {
-    const stbtt_vertex v = NPDF_VIEW(const stbtt_vertex*, shape, (size_t)n)[i];
+    const stbtt_vertex v = shape[i];
     npdf_pt p = npdf_glyph_point(m, v.x, v.y);
     npdf_pt q = npdf_glyph_point(m, v.cx, v.cy);
     if (v.type == STBTT_vmove) {
@@ -6077,25 +6076,17 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
   npdf_path_init(&run);
   npdf_vector_run vrun = {0};
   for (size_t i = 0; i < len;) {
-    uint32_t code;
-    const char* unicode;
     char scratch[64];
-    int unmapped;
-    size_t text_len = 0;
     const uint8_t* __bidi_indexable sw = str;
-    size_t consumed =
-        npdf_font_decode(r->semantic, sw + i, len - i, &code,
-                                       &unicode, scratch, &unmapped, &text_len);
-    if (!consumed) break;
-    i += consumed;
-    int glyph = (int)code;
+    npdf_decoded_char d = npdf_font_decode_view(r->semantic, sw + i, len - i, scratch);
+    if (!d.used) break;
+    i += d.used;
+    int glyph = (int)d.code;
     if (!r->font_is_type1) {
       if (r->font_is_fallback) {
-        if (!unicode) text_len = 0;
         uint32_t cp = npdf_fallback_codepoint(
-            r->semantic, code,
-            NPDF_VIEW(const uint8_t*, unicode, text_len ? text_len : 1),
-            text_len, unmapped);
+            r->semantic, d.code, npdf_bytes_view(d.text, d.text_len),
+            d.text_len, d.unmapped);
         glyph = cp ? npdf_render_glyph_index(r, (uint32_t)cp) : 0;
         /* Heavy check marks and crosses of forms: the bundled symbol font has
          * only the light check mark and the multiplication sign. */
@@ -6104,14 +6095,14 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         if (!glyph && cp >= 0x2715 && cp <= 0x2718)
           glyph = npdf_render_glyph_index(r, 0xd7);
       } else if (r->font_is_cid) {
-        size_t off = (size_t)code * 2;
+        size_t off = (size_t)d.code * 2;
         if (r->cid_to_gid && r->font_is_cid == 2) glyph = 0;
         if (r->cid_to_gid && off + 1 < r->cid_to_gid_size)
           glyph = ((int)r->cid_to_gid[off] << 8) | r->cid_to_gid[off + 1];
       } else {
-        uint32_t cp = r->semantic->encoding[code & 255];
-        int raw = NPDF_SFNT_RAW_CODE_BASE + (int)(code & 255);
-        size_t off = (size_t)(code & 255) * 2;
+        uint32_t cp = r->semantic->encoding[d.code & 255];
+        int raw = NPDF_SFNT_RAW_CODE_BASE + (int)(d.code & 255);
+        size_t off = (size_t)(d.code & 255) * 2;
         glyph = r->font_raw_codes == 2
                     ? npdf_render_glyph_index(r, (uint32_t)raw)
                     : 0;
@@ -6122,7 +6113,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         if (!glyph) glyph = named & ~NPDF_GLYPH_UNSURE;
         if (!glyph && r->font_raw_codes)
           glyph = npdf_render_glyph_index(r, (uint32_t)raw);
-        if (!glyph) glyph = npdf_render_glyph_index(r, (uint32_t)code);
+        if (!glyph) glyph = npdf_render_glyph_index(r, d.code);
       }
       if (glyph < 0 || glyph >= r->font_info.numGlyphs) glyph = 0;
     }
@@ -6135,7 +6126,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
       int gx1 = 0, gy1 = 0;
       if (r->font_is_type1) {
         npdf_t1_outline outline;
-        if (npdf_type1_glyph_outline_for_code(r->type1, (int)code,
+        if (npdf_type1_glyph_outline_for_code(r->type1, (int)d.code,
                                               &outline) == 0) {
           npdf_t1_rasterize(&outline, scale, &cg->gx0, &cg->gy0, &gx1, &gy1,
                             NULL, 0, 0, 0);
@@ -6184,7 +6175,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     double down = 0; /* how far vertical text goes on */
     if (r->semantic->vertical) {
       double vx, vy;
-      npdf_font_vertical_metrics(r->semantic, code, &vx, &vy, &down);
+      npdf_font_vertical_metrics(r->semantic, d.code, &vx, &vy, &down);
       vx *= r->gs.font_size * r->gs.text_hscale / 1000;
       vy *= r->gs.font_size / 1000;
       ux -= r->text_matrix[0] * vx + r->text_matrix[2] * vy;
@@ -6195,7 +6186,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     npdf_view_map(&r->view, tx, ty, &dx, &dy);
     double a = turn * ctm[0] * r->gs.text_hscale / norm,
            b = -turn * ctm[1] * r->gs.text_hscale / norm,
-           c = -turn * ctm[2] / norm, d = turn * ctm[3] / norm, det = a * d - b * c;
+           c = -turn * ctm[2] / norm, dm = turn * ctm[3] / norm, det = a * dm - b * c;
     const uint8_t* _Nullable __bidi_indexable gpix = cg->pixels;
     /* A substitute's .notdef box would only be noise. */
     const int blank = mode == 3 || (r->font_is_fallback && glyph == 0);
@@ -6203,7 +6194,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     if (r->font_is_fallback && !r->semantic->composite &&
         r->semantic->has_widths && cg->advance > 0) {
       /* Squeeze a substitute that is wider than the font it stands in for. */
-      double fit = npdf_font_width(r->semantic, code) * upem /
+      double fit = npdf_font_width(r->semantic, d.code) * upem /
                    (1000.0 * cg->advance);
       if (fit > 0 && fit < 0.98) {
         if (fit < 0.5) fit = 0.5;
@@ -6214,13 +6205,13 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
     }
     if (r->vec && !outlined) {
       if (!blank && !r->hidden_from && fabs(det) > 1e-12 && cg->w > 0 && cg->h > 0) {
-        const double place[6] = {a * scale, b * scale, -c * scale, -d * scale, dx, dy};
-        npdf_vec_glyph(r, &vrun, cg, (int)code, place);
+        const double place[6] = {a * scale, b * scale, -c * scale, -dm * scale, dx, dy};
+        npdf_vec_glyph(r, &vrun, cg, (int)d.code, place);
       }
     } else if (!blank && fabs(det) > 1e-12 &&
         (outlined || (!cg->pixels && cg->w > 0 && cg->h > 0))) {
-      const double place[6] = {a * scale, b * scale, -c * scale, -d * scale, dx, dy};
-      npdf_render_glyph_path(r, &run, glyph, (int)code, place);
+        const double place[6] = {a * scale, b * scale, -c * scale, -dm * scale, dx, dy};
+        npdf_render_glyph_path(r, &run, glyph, (int)d.code, place);
     }
     if (gpix && fabs(det) > 1e-12) {
       double minx = INFINITY, miny = INFINITY, maxx = -INFINITY,
@@ -6228,7 +6219,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
       for (int j = 0; j < 4; j++) {
         double x = cg->gx0 + (j & 1 ? cg->w : 0),
                y = cg->gy0 + (j & 2 ? cg->h : 0), px = dx + a * x + c * y,
-               py = dy + b * x + d * y;
+               py = dy + b * x + dm * y;
         minx = fmin(minx, px);
         maxx = fmax(maxx, px);
         miny = fmin(miny, py);
@@ -6243,7 +6234,7 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
         for (int y = y0; y < y1; y++)
           for (int x = x0; x < x1; x++) {
             double ox = x + .5 - dx, oy = y + .5 - dy;
-            double gx = (d * ox - c * oy) / det - cg->gx0 - .5,
+            double gx = (dm * ox - c * oy) / det - cg->gx0 - .5,
                    gy = (-b * ox + a * oy) / det - cg->gy0 - .5;
             if (gx < -1 || gy < -1 || gx >= cg->w || gy >= cg->h) continue;
             int ix = (int)floor(gx), iy = (int)floor(gy);
@@ -6278,14 +6269,14 @@ __unsafe static void npdf_render_show_text(npdf_renderer* r, const uint8_t* __co
           }
       }
     }
-    const int space = consumed == 1 && sw[i - 1] == 32;
-    double width = npdf_font_width(r->semantic, code) / 1000 * r->gs.font_size;
+    const int space = d.used == 1 && sw[i - 1] == 32;
+    double width = npdf_font_width(r->semantic, d.code) / 1000 * r->gs.font_size;
     if (!r->semantic->has_widths && !r->semantic->composite)
       width = cg->advance / upem * r->gs.font_size;
     if (r->semantic->no_metrics && r->font_is_fallback && glyph)
       width = cg->advance / upem * r->gs.font_size;
-    if (r->vec && !unmapped && unicode && text_len)
-      npdf_vec_text(r, NPDF_VIEW(const uint8_t*, unicode, text_len), text_len, *pen_x, *pen_y, width);
+    if (r->vec && !d.unmapped && d.text && d.text_len)
+      npdf_vec_text(r, npdf_bytes_view(d.text, d.text_len), d.text_len, *pen_x, *pen_y, width);
     double advance = (width + r->gs.text_spacing +
                       (space ? r->gs.text_word : 0)) *
                      r->gs.text_hscale;
@@ -6824,17 +6815,15 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
       } else if ((ol == 2 && npdf_tok_op_eq(&tok, "Td", 2)) ||
                  (ol == 2 && npdf_tok_op_eq(&tok, "TD", 2))) {
         if (arg_count >= 2) {
-          __unsafe {
-          const char* _Unchecked opp =
-              NPDF_VIEW(const char*, tok.op, tok.op_len);
-          if (opp[1] == 'D') r->gs.text_leading = -args[arg_count - 1];
+          if (npdf_tok_op_eq(&tok, "TD", 2)) {
+            r->gs.text_leading = -args[arg_count - 1];
+          }
           pen_x = tlm_x + r->text_matrix[0] * args[arg_count - 2] +
                   r->text_matrix[2] * args[arg_count - 1];
           pen_y = tlm_y + r->text_matrix[1] * args[arg_count - 2] +
                   r->text_matrix[3] * args[arg_count - 1];
           tlm_x = pen_x;
           tlm_y = pen_y;
-          }
         }
       } else if (ol == 2 && npdf_tok_op_eq(&tok, "Tm", 2)) {
         if (arg_count >= 6) {
@@ -7122,13 +7111,8 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
                    npdf_tok_op_eq(&tok, "scn", 3) || npdf_tok_op_eq(&tok, "SCN", 3)) {
           /* Set color components in the *current* color space, or a pattern,
            * with components if it has no color of its own. */
-          int is_fill;
-          __unsafe {
-            const char* _Unchecked opv =
-                NPDF_VIEW(const char*, tok.op, tok.op_len);
-            is_fill = (opv[0] == 's' && opv[1] == 'c') ||
-                      (opv[0] == 's' && opv[1] == 'n');
-          }
+          int is_fill = npdf_tok_op_eq(&tok, "sc", 2) ||
+                        npdf_tok_op_eq(&tok, "scn", 3);
           const npdf_color_space* cs =
               is_fill ? r->gs.fill_cs : r->gs.stroke_cs;
           const int in_pattern = cs && cs->kind == NPDF_CS_PATTERN;

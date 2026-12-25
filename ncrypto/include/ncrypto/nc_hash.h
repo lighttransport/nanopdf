@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ncrypto/nc_safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,24 +39,36 @@ typedef struct {
 } nc_sha512_ctx;        /* also used for SHA-384 (different IV, truncated) */
 
 void nc_sha1_init(nc_sha1_ctx* c);
-void nc_sha1_update(nc_sha1_ctx* c, const uint8_t* data, size_t len);
+void nc_sha1_update(nc_sha1_ctx* c,
+                    const uint8_t *_Nullable __counted_by_or_null(len) data,
+                    size_t len);
 void nc_sha1_final(nc_sha1_ctx* c, uint8_t out[NC_SHA1_LEN]);
-void nc_sha1(const uint8_t* data, size_t len, uint8_t out[NC_SHA1_LEN]);
+void nc_sha1(const uint8_t *_Nullable __counted_by_or_null(len) data,
+             size_t len, uint8_t out[NC_SHA1_LEN]);
 
 void nc_sha256_init(nc_sha256_ctx* c);
-void nc_sha256_update(nc_sha256_ctx* c, const uint8_t* data, size_t len);
+void nc_sha256_update(nc_sha256_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len);
 void nc_sha256_final(nc_sha256_ctx* c, uint8_t out[NC_SHA256_LEN]);
-void nc_sha256(const uint8_t* data, size_t len, uint8_t out[NC_SHA256_LEN]);
+void nc_sha256(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA256_LEN]);
 
 void nc_sha384_init(nc_sha512_ctx* c);
-void nc_sha384_update(nc_sha512_ctx* c, const uint8_t* data, size_t len);
+void nc_sha384_update(nc_sha512_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len);
 void nc_sha384_final(nc_sha512_ctx* c, uint8_t out[NC_SHA384_LEN]);
-void nc_sha384(const uint8_t* data, size_t len, uint8_t out[NC_SHA384_LEN]);
+void nc_sha384(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA384_LEN]);
 
 void nc_sha512_init(nc_sha512_ctx* c);
-void nc_sha512_update(nc_sha512_ctx* c, const uint8_t* data, size_t len);
+void nc_sha512_update(nc_sha512_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len);
 void nc_sha512_final(nc_sha512_ctx* c, uint8_t out[NC_SHA512_LEN]);
-void nc_sha512(const uint8_t* data, size_t len, uint8_t out[NC_SHA512_LEN]);
+void nc_sha512(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA512_LEN]);
 
 #ifdef __cplusplus
 }

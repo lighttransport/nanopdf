@@ -593,10 +593,11 @@ done:
   if (!ok) npdf_font_destroy(f);
   return ok;
 }
-__unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by(n) s, size_t n,
-                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
-                        int* unmapped, size_t *_Nullable text_len) {
-  if (!n) return 0;
+__unsafe npdf_decoded_char npdf_font_decode_view(const npdf_font* f,
+                                                 const uint8_t* __counted_by(n) s, size_t n,
+                                                 char scratch[64]) {
+  npdf_decoded_char out = {0, 0, 0, NULL, 0};
+  if (!n) return out;
   unsigned len = f->composite && n >= 2 ? 2 : 1;
   uint32_t raw = 0, cid = 0;
   if (f->has_cmap) len = (unsigned)npdf_cmap_next(&f->cmap, s, n, &raw, &cid);
@@ -613,11 +614,13 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
                            sizeof(*f->map), cmp_map)
                      : NULL;
     if (e) {
-      *code = f->has_cmap ? cid : v;
-      *text = e->text;
-      if (text_len) *text_len = e->text ? strlen(e->text) : 0;
-      *unmapped = 0;
-      return j;
+      size_t z = e->text ? strlen(e->text) : 0;
+      const char* _Nullable t = z ? NPDF_VIEW(const char*, e->text, z) : NULL;
+      out.code = f->has_cmap ? cid : v;
+      out.text = t;
+      out.text_len = z;
+      out.used = j;
+      return out;
     }
     if (valid) {
       len = j;
@@ -625,7 +628,7 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
     }
   }
   if (!f->has_cmap) raw = cid = be(s, len);
-  *code = cid;
+  out.code = cid;
   uint32_t cp = f->composite ? 0xfffd : f->encoding[cid & 255];
   if (f->map_count && (f->composite || !f->encoding_known[cid & 255])) cp = 0xfffd;
   if (f->code_is_unicode) {
@@ -637,18 +640,32 @@ __unsafe size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by
   if (cp == 0xfffd && f->composite) {
     const size_t z = npdf_collection_get(&f->characters, cid, scratch);
     if (z) {
-      *text = scratch;
-      if (text_len) *text_len = z;
-      *unmapped = 0;
-      return len;
+      const char* t = NPDF_VIEW(const char*, scratch, z);
+      out.text = t;
+      out.text_len = z;
+      out.used = len;
+      return out;
     }
   }
-  *unmapped = cp == 0xfffd || cp == 0;
+  out.unmapped = cp == 0xfffd || cp == 0;
   size_t z = npdf_utf8_encode(cp ? cp : 0xfffd, scratch);
   scratch[z] = 0;
-  *text = scratch;
-  if (text_len) *text_len = z;
-  return len;
+  const char* t = NPDF_VIEW(const char*, scratch, z);
+  out.text = t;
+  out.text_len = z;
+  out.used = len;
+  return out;
+}
+
+size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by(n) s, size_t n,
+                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
+                        int* unmapped, size_t *_Nullable text_len) {
+  npdf_decoded_char d = npdf_font_decode_view(f, s, n, scratch);
+  *code = d.code;
+  __unsafe { *text = d.text; }
+  *unmapped = d.unmapped;
+  if (text_len) *text_len = d.text_len;
+  return d.used;
 }
 __unsafe double npdf_font_width(const npdf_font* f, uint32_t code) {
   if (!f->composite)

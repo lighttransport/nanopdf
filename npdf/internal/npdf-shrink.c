@@ -22,7 +22,8 @@
 #include "npdf-forms.h"
 #include "npdf-imap.h"
 #include "npdf-jpeg-write.h"
-#include "npdf-ncrypto-legacy.h"
+#include "ncrypto/nc_aes.h"
+#include "ncrypto/nc_hash.h"
 #include "npdf-security.h"
 #include "npdf-text-util.h"
 #include "npdf-xmp.h"
@@ -216,7 +217,7 @@ static int set_null(npdf_value *dict, const char *__null_terminated _Noescape ke
 }
 
 /* Everything reachable, breadth first. */
-__unsafe static int collect(shrink *s, uint64_t root, uint64_t info) {
+static int collect(shrink *s, uint64_t root, uint64_t info) {
   if (!add_object(s, root)) return 0;
   if (s->count == 0) { /* everything else hangs on it */
     s->error = "an object cannot be read";
@@ -272,15 +273,17 @@ static size_t find_same(const shrink *s, size_t i) {
 }
 
 /* A digest over the object with its references mapped by `index`. */
-__unsafe static int object_digest(const shrink *s, const shrink_object *o, npdf_buffer *b,
-                                  uint8_t out[NC_SHA256_LEN]) {
+static int object_digest(const shrink *s, const shrink_object *o, npdf_buffer *b,
+                         uint8_t out[NC_SHA256_LEN]) {
   int stream = o->value.kind == NPDF_VALUE_STREAM;
   b->size = 0;
   npdf_buffer_puts(b, stream ? "S" : "V");
   if (stream) npdf_buffer_append(b, o->digest, sizeof(o->digest));
   const npdf_value *v = stream ? npdf_value_stream_dict_const(&o->value) : &o->value;
   if (!v || !npdf_value_serialize_renumbered(v, &s->index, b)) return 0;
-  nc_sha256(npdf_bytes_view(b->data, b->size), b->size, out);
+  __unsafe {
+    nc_sha256(npdf_bytes_view(b->data, b->size), b->size, out);
+  }
   return 1;
 }
 
@@ -488,10 +491,10 @@ static void multiply(const double a[6], const double b[6], double out[6]) {
   for (int i = 0; i < 6; ++i) out[i] = m[i];
 }
 
-__unsafe static int is_op(const npdf_content_token *t, const char *__null_terminated _Noescape name) {
-  size_t n = strlen(name);
+__unsafe static int is_op(const npdf_content_token *t,
+                          const char *__counted_by(n) _Noescape name, size_t n) {
   return t->op && t->op_len == n &&
-         memcmp(NPDF_VIEW(const char *, t->op, n), NPDF_VIEW(const char *, name, n), n) == 0;
+         memcmp(NPDF_VIEW(const char *, t->op, n), name, n) == 0;
 }
 
 static void scan_content(shrink *s, const uint8_t *__counted_by(size) data, size_t size,
@@ -570,22 +573,22 @@ static void scan_content(shrink *s, const uint8_t *__counted_by(size) data, size
         if (t.name) snprintf(name, sizeof(name), "%s", t.name);
       }
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
-      if (is_op(&t, "q")) {
+      if (is_op(&t, "q", 1)) {
         if (states == SCAN_STATES)
           s->scan_failed = 1;
         else
           for (int i = 0; i < 6; ++i) saved[states][i] = ctm[i];
         if (!s->scan_failed) ++states;
-      } else if (is_op(&t, "Q")) {
+      } else if (is_op(&t, "Q", 1)) {
         if (states > 0) {
           --states;
           for (int i = 0; i < 6; ++i) ctm[i] = saved[states][i];
         }
-      } else if (is_op(&t, "cm")) {
+      } else if (is_op(&t, "cm", 2)) {
         multiply(args, ctm, ctm);
-      } else if (is_op(&t, "Do")) {
+      } else if (is_op(&t, "Do", 2)) {
         scan_xobject(s, name, resources, ctm, known, depth);
-      } else if (is_op(&t, "BI")) {
+      } else if (is_op(&t, "BI", 2)) {
         npdf_value skipped;
         npdf_value_init(&skipped);
         npdf_content_inline_image(&p, &skipped);
@@ -965,21 +968,21 @@ __unsafe static void scan_text(shrink *s, font_scan *f, const uint8_t *__counted
       for (size_t i = 0; i < t.elem_count; ++i)
         if (e[i].kind == NPDF_CTOK_STRING) note_text(f, font, e[i].str, e[i].str_len);
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
-      if (is_op(&t, "q")) {
+      if (is_op(&t, "q", 1)) {
         if (states == SCAN_STATES)
           f->failed = 1;
         else
           saved[states++] = font;
-      } else if (is_op(&t, "Q")) {
+      } else if (is_op(&t, "Q", 1)) {
         if (states > 0) font = saved[--states];
-      } else if (is_op(&t, "Tf")) {
+      } else if (is_op(&t, "Tf", 2)) {
         font = set_font(s, f, resources, name);
-      } else if (is_op(&t, "gs")) {
+      } else if (is_op(&t, "gs", 2)) {
         /* can set a font as well */
         if (!resources ||
             entry(s, entry(s, entry(s, resources, "ExtGState", NULL), name, NULL), "Font", NULL))
           f->failed = 1;
-      } else if (is_op(&t, "BI")) {
+      } else if (is_op(&t, "BI", 2)) {
         npdf_value skipped;
         npdf_value_init(&skipped);
         if (!npdf_content_inline_image(&p, &skipped)) f->failed = 1;

@@ -2,9 +2,66 @@
 #define NPDF_JPX_H_
 
 #include "npdf-codec.h"
+#include "npdf-safec.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+/* Safe-C has no ownership rule for pointer-to-pointer parameters; out-parameters
+ * that transfer pointers are passed through small _View structs instead. */
+typedef struct {
+  const uint8_t* _Unchecked __counted_by(n) p;
+  size_t n;
+} jpx_const_bytes;
+typedef struct {
+  uint8_t* _Owned _Nullable __counted_by_or_null(n) p;
+  size_t n;
+} jpx_out_bytes;
+typedef struct {
+  const char* _Unchecked _Nullable __null_terminated s;
+} jpx_out_cstr;
+typedef struct {
+  int32_t* _Unchecked _Nullable __counted_by_or_null(n) p;
+  size_t n;
+} jpx_i32_span;
+typedef struct {
+  const int32_t* _Unchecked _Nullable __counted_by_or_null(n) p;
+  size_t n;
+} jpx_const_i32_span;
+/* Typed allocation/zeroing/free helpers for the Safe-C port. They keep void*
+ * casts and pointer-holding struct zeroing inside small audited functions. */
+#define NPDF_JPX_ALLOC_FN(name, T)                                        \
+__unsafe static inline T *_Owned _Nullable __counted_by_or_null(*out_count) \
+name(const npdf_codec_allocator *a, size_t count, size_t *out_count) {     \
+  void *_Owned __single p = npdf_codec_alloc(a, count * sizeof(T));        \
+  *out_count = p ? count : 0;                                              \
+  return (T *_Owned __counted_by_or_null(*out_count) __bidi_indexable)     \
+      __unsafe_forge_bidi_indexable(T *, p, count * sizeof(T));            \
+}
+#define NPDF_JPX_ALLOC_N_FN(name, T)                                      \
+__unsafe static inline T *_Owned _Nullable __counted_by(n)                 \
+name(const npdf_codec_allocator *a, size_t n) {                            \
+  void *_Owned __single p = npdf_codec_alloc(a, n * sizeof(T));            \
+  return (T *_Owned __counted_by(n) __bidi_indexable)                      \
+      __unsafe_forge_bidi_indexable(T *, p, n * sizeof(T));                 \
+}
+#define NPDF_JPX_REALLOC_EXACT_FN(name, T)                                \
+__unsafe static inline T *_Owned _Nullable __counted_by(n)                 \
+name(const npdf_codec_allocator *a, T *_Owned _Nullable p, size_t n) {     \
+  void *_Owned __single q = npdf_codec_realloc(a, p, n * sizeof(T));       \
+  return (T *_Owned __counted_by(n) __bidi_indexable)                      \
+      __unsafe_forge_bidi_indexable(T *, q, n * sizeof(T));                 \
+}
+#define NPDF_JPX_REALLOC_FN(name, T)                                      \
+__unsafe static inline T *_Owned _Nullable __counted_by_or_null(*out_count) \
+name(const npdf_codec_allocator *a, T *_Owned _Nullable p, size_t count,  \
+     size_t *out_count) {                                                 \
+  void *_Owned __single q =                                               \
+      npdf_codec_realloc(a, p, count * sizeof(T));                        \
+  *out_count = q ? count : 0;                                             \
+  return (T *_Owned __counted_by_or_null(*out_count) __bidi_indexable)     \
+      __unsafe_forge_bidi_indexable(T *, q, count * sizeof(T));            \
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,7 +104,7 @@ typedef enum npdf_jpx_wavelet_type {
 } npdf_jpx_wavelet_type;
 
 typedef struct npdf_jpx_bit_reader {
-  const uint8_t* data;
+  const uint8_t* _Unchecked __counted_by_or_null(size) data;
   size_t size;
   size_t pos;
   int bit_pos;
@@ -71,7 +128,7 @@ typedef struct npdf_jpx_siz_params {
   uint32_t tile_x_offset;
   uint32_t tile_y_offset;
   uint16_t num_components;
-  npdf_jpx_component* components;
+  npdf_jpx_component* _Owned _Nullable __counted_by_or_null(num_components) components;
 } npdf_jpx_siz_params;
 
 typedef struct npdf_jpx_cod_params {
@@ -85,7 +142,7 @@ typedef struct npdf_jpx_cod_params {
   uint8_t codeblock_height;
   uint8_t codeblock_style;
   npdf_jpx_wavelet_type wavelet;
-  uint8_t* precinct_sizes;
+  uint8_t* _Owned _Nullable __counted_by_or_null(precinct_size_count) precinct_sizes;
   size_t precinct_size_count;
 } npdf_jpx_cod_params;
 
@@ -97,7 +154,7 @@ typedef struct npdf_jpx_qcd_step_size {
 typedef struct npdf_jpx_qcd_params {
   uint8_t quant_style;
   uint8_t num_guard_bits;
-  npdf_jpx_qcd_step_size* step_sizes;
+  npdf_jpx_qcd_step_size* _Owned _Nullable __counted_by_or_null(step_size_count) step_sizes;
   size_t step_size_count;
 } npdf_jpx_qcd_params;
 
@@ -122,29 +179,37 @@ typedef struct npdf_jpx_crg_offset {
 
 typedef struct npdf_jpx_comment {
   uint16_t registration;
-  uint8_t* data;
+  uint8_t* _Owned _Nullable __counted_by_or_null(size) data;
   size_t size;
 } npdf_jpx_comment;
 
 typedef struct npdf_jpx_indexed_data {
   uint8_t index;
-  uint8_t* data;
+  uint8_t* _Owned _Nullable __counted_by_or_null(size) data;
   size_t size;
 } npdf_jpx_indexed_data;
 
 typedef struct npdf_jpx_packet_length_marker {
   uint8_t index;
-  uint32_t* lengths;
+  uint32_t* _Owned _Nullable __counted_by_or_null(length_count) lengths;
   size_t length_count;
 } npdf_jpx_packet_length_marker;
 
 typedef struct npdf_jpx_tlm_marker {
   uint8_t index;
   uint8_t style;
-  uint8_t* data;
+  uint8_t* _Owned _Nullable __counted_by_or_null(size) data;
   size_t size;
 } npdf_jpx_tlm_marker;
 
+typedef struct {
+  npdf_jpx_indexed_data* _Owned _Nullable p;
+  size_t n;
+} jpx_out_indexed;
+typedef struct {
+  npdf_jpx_packet_length_marker* _Owned _Nullable p;
+  size_t n;
+} jpx_out_plm;
 typedef struct npdf_jpx_tile_part_header {
   uint16_t tile_index;
   uint8_t tile_part_index;
@@ -156,33 +221,33 @@ typedef struct npdf_jpx_header {
   npdf_jpx_siz_params siz;
   npdf_jpx_cod_params cod;
   npdf_jpx_qcd_params qcd;
-  npdf_jpx_cod_params* component_cod;
-  uint8_t* has_component_cod;
-  npdf_jpx_qcd_params* component_qcd;
-  uint8_t* has_component_qcd;
-  npdf_jpx_rgn_params* component_rgn;
-  uint8_t* has_component_rgn;
-  npdf_jpx_poc_entry* poc_entries;
+  npdf_jpx_cod_params* _Owned _Nullable component_cod;
+  uint8_t* _Owned _Nullable has_component_cod;
+  npdf_jpx_qcd_params* _Owned _Nullable component_qcd;
+  uint8_t* _Owned _Nullable has_component_qcd;
+  npdf_jpx_rgn_params* _Owned _Nullable component_rgn;
+  uint8_t* _Owned _Nullable has_component_rgn;
+  npdf_jpx_poc_entry* _Owned _Nullable poc_entries;
   size_t poc_entry_count;
-  npdf_jpx_crg_offset* crg_offsets;
+  npdf_jpx_crg_offset* _Owned _Nullable __counted_by_or_null(crg_offset_count) crg_offsets;
   size_t crg_offset_count;
-  npdf_jpx_comment* comments;
+  npdf_jpx_comment* _Owned _Nullable comments;
   size_t comment_count;
-  npdf_jpx_tlm_marker* tlm_markers;
+  npdf_jpx_tlm_marker* _Owned _Nullable tlm_markers;
   size_t tlm_marker_count;
-  npdf_jpx_packet_length_marker* plm_markers;
+  npdf_jpx_packet_length_marker* _Owned _Nullable plm_markers;
   size_t plm_marker_count;
-  npdf_jpx_packet_length_marker* plt_markers;
+  npdf_jpx_packet_length_marker* _Owned _Nullable plt_markers;
   size_t plt_marker_count;
-  npdf_jpx_indexed_data* ppm_markers;
+  npdf_jpx_indexed_data* _Owned _Nullable ppm_markers;
   size_t ppm_marker_count;
-  npdf_jpx_indexed_data* ppt_markers;
+  npdf_jpx_indexed_data* _Owned _Nullable ppt_markers;
   size_t ppt_marker_count;
   size_t first_tile_part_offset;
 } npdf_jpx_header;
 
 typedef struct npdf_jpx_mq_decoder {
-  const uint8_t* data;
+  const uint8_t* _Unchecked __counted_by_or_null(size) data;
   size_t size;
   size_t pos;
   uint32_t c;
@@ -216,14 +281,15 @@ typedef struct npdf_jpx_tag_tree_node {
 typedef struct npdf_jpx_tag_tree_level {
   int width;
   int height;
-  npdf_jpx_tag_tree_node* nodes;
+  size_t node_count;
+  npdf_jpx_tag_tree_node* _Owned _Nullable __counted_by_or_null(node_count) nodes;
 } npdf_jpx_tag_tree_level;
 
 typedef struct npdf_jpx_tag_tree {
   int width;
   int height;
   size_t level_count;
-  npdf_jpx_tag_tree_level* levels;
+  npdf_jpx_tag_tree_level* _Owned _Nullable __counted_by_or_null(level_count) levels;
 } npdf_jpx_tag_tree;
 
 typedef struct npdf_jpx_codeblock {
@@ -235,18 +301,18 @@ typedef struct npdf_jpx_codeblock {
   int zero_bit_planes;
   int num_len_bits;
   uint8_t included;
-  const uint8_t* data;
+  const uint8_t* _Nullable _Unchecked data;
   size_t data_size;
-  int* pass_lengths;            /* one entry per codeword piece (header length) */
+  int* _Owned _Nullable pass_lengths;
   size_t pass_length_count;
   size_t pass_length_capacity;
-  int* piece_segments;          /* coding segment of each piece (styles 1/4) */
+  int* _Owned _Nullable piece_segments;
   uint8_t style;                /* code-block style (COD/COC SPcod, Table A.19) */
   uint8_t packet_included;
   size_t packet_pass_length_start;
-  uint8_t* owned_data;
+  uint8_t* _Owned _Nullable owned_data;
   size_t owned_data_size;
-  int32_t* coeffs;
+  int32_t* _Owned _Nullable __counted_by_or_null(coeff_count) coeffs;
   size_t coeff_count;
 } npdf_jpx_codeblock;
 
@@ -267,15 +333,15 @@ typedef struct npdf_jpx_subband {
   int band_index;
   int num_xcb;
   int num_ycb;
-  npdf_jpx_codeblock* codeblocks;
+  npdf_jpx_codeblock* _Owned _Nullable __counted_by_or_null(codeblock_count) codeblocks;
   size_t codeblock_count;
   /* Precinct partition (T.800 B.6/B.7): code-blocks per precinct along x/y
    * and one inclusion + one zero-bit-plane tag tree per precinct of the
    * resolution (trees of precincts this subband does not reach are empty). */
   int prec_xcb;
   int prec_ycb;
-  npdf_jpx_tag_tree* incl_trees;
-  npdf_jpx_tag_tree* zbp_trees;
+  npdf_jpx_tag_tree* _Owned _Nullable __counted_by_or_null(prec_tree_count) incl_trees;
+  npdf_jpx_tag_tree* _Owned _Nullable __counted_by_or_null(prec_tree_count) zbp_trees;
   size_t prec_tree_count;
 } npdf_jpx_subband;
 
@@ -289,7 +355,7 @@ typedef struct npdf_jpx_res_level {
   int precinct_height;
   int num_precincts_x;
   int num_precincts_y;
-  npdf_jpx_subband* subbands;
+  npdf_jpx_subband* _Owned _Nullable __counted_by_or_null(subband_count) subbands;
   size_t subband_count;
 } npdf_jpx_res_level;
 
@@ -298,9 +364,9 @@ typedef struct npdf_jpx_tile_component {
   int y0;
   int width;
   int height;
-  npdf_jpx_res_level* res_levels;
+  npdf_jpx_res_level* _Owned _Nullable __counted_by_or_null(res_level_count) res_levels;
   size_t res_level_count;
-  int32_t* coeffs;
+  int32_t* _Owned _Nullable __counted_by_or_null(coeff_count) coeffs;
   size_t coeff_count;
 } npdf_jpx_tile_component;
 
@@ -316,19 +382,18 @@ size_t npdf_jpx_bit_reader_position(const npdf_jpx_bit_reader* reader);
 void npdf_jpx_bit_reader_seek(npdf_jpx_bit_reader* reader, size_t pos);
 
 void npdf_jpx_header_init(npdf_jpx_header* header);
-void npdf_jpx_header_destroy(npdf_codec_ctx* context, npdf_jpx_header* header);
+void npdf_jpx_header_destroy(npdf_codec_ctx* context, npdf_jpx_header* _Empties header);
 int npdf_jpx_extract_codestream(
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
-    const uint8_t** out_data,
-    size_t* out_size);
+    jpx_const_bytes* out);
 int npdf_jpx_parse_header(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     npdf_jpx_header* header);
 int npdf_jpx_get_info(
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     uint32_t* out_width,
     uint32_t* out_height,
@@ -367,50 +432,50 @@ int npdf_jpx_tag_tree_decode(
 int npdf_jpx_tag_tree_value(const npdf_jpx_tag_tree* tree, int x, int y);
 
 int npdf_jpx_get_significance_context(
-    const uint8_t* state,
+    const uint8_t* __counted_by(width * height) state,
     int x,
     int y,
     int width,
     int height,
     int subband_type);
 int npdf_jpx_get_sign_context(
-    const uint8_t* state,
-    const int32_t* coeffs,
+    const uint8_t* __counted_by(width * height) state,
+    const int32_t* __counted_by(width * height) coeffs,
     int x,
     int y,
     int width,
     int height,
     int* out_sign_flip);
 int npdf_jpx_get_magnitude_refinement_context(
-    const uint8_t* state,
+    const uint8_t* __counted_by(width * height) state,
     int x,
     int y,
     int width,
     int height);
 int npdf_jpx_inverse_dwt_53(
     npdf_codec_ctx* context,
-    int32_t* data,
+    int32_t* __counted_by(width * height) data,
     int width,
     int height,
     int levels);
 int npdf_jpx_inverse_dwt_97(
     npdf_codec_ctx* context,
-    float* data,
+    float* __counted_by(width * height) data,
     int width,
     int height,
     int levels);
 void npdf_jpx_apply_inverse_mct(
-    int32_t** components,
+    jpx_i32_span* __counted_by(num_components) components,
     size_t num_components,
     size_t num_pixels,
     npdf_jpx_wavelet_type wavelet);
 void npdf_jpx_coeffs_to_pixels(
-    const int32_t* const* components,
+    jpx_const_i32_span* __counted_by(num_components) components,
     size_t num_components,
-    const uint8_t* bit_depths,
+    const uint8_t* __counted_by(num_components) bit_depths,
     uint32_t width,
     uint32_t height,
-    uint8_t* pixels);
+    uint8_t* __counted_by(num_components * width * height) pixels);
 void npdf_jpx_codeblock_init(npdf_jpx_codeblock* codeblock);
 void npdf_jpx_codeblock_destroy(npdf_codec_ctx* context, npdf_jpx_codeblock* codeblock);
 int npdf_jpx_decode_codeblock(
@@ -446,11 +511,11 @@ int npdf_jpx_parse_tile_part_markers(
     npdf_jpx_header* header);
 int npdf_jpx_parse_packet_simple(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     size_t* offset,
     const npdf_jpx_cod_params* cod,
-    npdf_jpx_subband* subbands,
+    npdf_jpx_subband* __counted_by(subband_count) subbands,
     size_t subband_count);
 int npdf_jpx_place_codeblock_coeffs(
     npdf_jpx_tile_component* tile_component,
@@ -465,27 +530,26 @@ void npdf_jpx_dequantize_subband(
     uint8_t num_decomp_levels);
 int npdf_jpx_decode_tile_data_simple(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* _Nullable data,
     size_t size,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count);
 int npdf_jpx_decode_tile_data_with_packet_headers(
     npdf_codec_ctx* context,
-    const uint8_t* packet_headers,
+    const uint8_t* _Nullable packet_headers,
     size_t packet_header_size,
-    const uint8_t* packet_bodies,
+    const uint8_t* _Nullable packet_bodies,
     size_t packet_body_size,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count);
 int npdf_jpx_reconstruct_pixels(
     npdf_codec_ctx* context,
-    const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_header* header,
+    npdf_jpx_tile_component* __counted_by(tile_component_count) tile_components,
     size_t tile_component_count,
-    uint8_t** out_pixels,
-    size_t* out_size);
+    jpx_out_bytes* out);
 
 
 /* Status codes of npdf_jpx_decode (mapped to nanopdf_status by the C API). */
@@ -499,9 +563,9 @@ int npdf_jpx_reconstruct_pixels(
  * interleaved samples (width * height * components bytes, allocated with the
  * context allocator). *out_error receives a static message on failure. */
 int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
-                    size_t input_size, uint8_t** out_data, size_t* out_size,
+                    size_t input_size, jpx_out_bytes* out,
                     uint32_t* out_width, uint32_t* out_height,
-                    uint32_t* out_components, const char** out_error);
+                    uint32_t* out_components, jpx_out_cstr* out_error);
 
 #ifdef __cplusplus
 }  /* extern "C" */

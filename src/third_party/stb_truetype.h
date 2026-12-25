@@ -515,9 +515,11 @@ extern "C" {
 // private structure
 typedef struct
 {
-   /* No __counted_by(size) here: with it, Safe C 0.5.25 aborts in CIRGen
-    * (getOrCreateOpaqueRValueMapping) when compiling this legacy header. */
+#ifdef __SAFE_C__
+   unsigned char *__counted_by(size) data;
+#else
    unsigned char *data;
+#endif
    int cursor;
    int size;
 } stbtt__buf;

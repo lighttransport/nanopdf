@@ -148,9 +148,9 @@ struct npdf_type1 {
    * non-owning slices into this buffer. */
   uint8_t* _Owned _Nullable program;
   size_t program_capacity;
-  t1_cs* _Owned _Nullable cs;
+  t1_cs* _Owned _Nullable __counted_by_or_null(capcs) cs;
   size_t ncs, capcs;
-  t1_subr* _Owned _Nullable subrs;
+  t1_subr* _Owned _Nullable __counted_by_or_null(capsubrs) subrs;
   size_t nsubrs, capsubrs;
   char* _Unchecked encoding[256]; /* borrowed: standard literals or enc_alloc */
   char* _Owned _Nullable _Unchecked enc_alloc[256];
@@ -160,6 +160,16 @@ struct npdf_type1 {
   int lenIV;
 };
 
+__unsafe static void t1_set_cs(npdf_type1* t1, t1_cs* _Owned _Nullable p, size_t cap) {
+  t1_cs* __bidi_indexable v = cap ? NPDF_VIEW(t1_cs*, p, cap) : NULL;
+  t1->capcs = cap;
+  t1->cs = v;
+}
+__unsafe static void t1_set_subrs(npdf_type1* t1, t1_subr* _Owned _Nullable p, size_t cap) {
+  t1_subr* __bidi_indexable v = cap ? NPDF_VIEW(t1_subr*, p, cap) : NULL;
+  t1->capsubrs = cap;
+  t1->subrs = v;
+}
 __unsafe static int push_cs(npdf_type1* t1, char* _Unchecked name,
                             uint8_t* _Unchecked data, size_t len) {
   if (t1->ncs >= t1->capcs) {
@@ -169,16 +179,12 @@ __unsafe static int push_cs(npdf_type1* t1, char* _Unchecked name,
     t1_cs* _Unchecked n = (t1_cs*)calloc(nc, sizeof(t1_cs));
     if (!n) return 0;
     if (t1->ncs && t1->cs) {
-      t1_cs *__bidi_indexable old =
-          NPDF_VIEW(t1_cs *, t1->cs, t1->capcs ? t1->capcs : 1);
-      for (size_t i = 0; i < t1->ncs && i < t1->capcs; ++i) n[i] = old[i];
+      for (size_t i = 0; i < t1->ncs && i < t1->capcs; ++i) n[i] = t1->cs[i];
     }
-    free(t1->cs);
-    t1->cs = n;
-    t1->capcs = nc;
+    free(_Take(t1->cs));
+    t1_set_cs(t1, n, nc);
   }
-  t1_cs *__bidi_indexable arr =
-      NPDF_VIEW(t1_cs *, t1->cs, t1->capcs ? t1->capcs : 1);
+  t1_cs *__bidi_indexable arr = t1->cs;
   arr[t1->ncs].name = name;
   arr[t1->ncs].data = data;
   arr[t1->ncs].len = len;
@@ -188,8 +194,7 @@ __unsafe static int push_cs(npdf_type1* t1, char* _Unchecked name,
 
 __unsafe static int find_cs(const npdf_type1* t1, const char* _Nullable _Unchecked name) {
   if (!t1->ncs || !t1->cs || !name) return -1;
-  t1_cs *__bidi_indexable arr =
-      NPDF_VIEW(t1_cs *, t1->cs, t1->capcs ? t1->capcs : t1->ncs);
+  t1_cs *__bidi_indexable arr = t1->cs;
   const char *__bidi_indexable nm =
       __unsafe_null_terminated_to_indexable(
           __unsafe_forge_null_terminated(const char *, name));
@@ -215,19 +220,15 @@ __unsafe static int ensure_subr(npdf_type1* t1, size_t index) {
     t1_subr* _Unchecked grown = (t1_subr*)calloc(capacity, sizeof(t1_subr));
     if (!grown) return 0;
     if (t1->nsubrs && t1->subrs) {
-      t1_subr *__bidi_indexable old =
-          NPDF_VIEW(t1_subr *, t1->subrs, t1->capsubrs ? t1->capsubrs : 1);
       for (size_t i = 0; i < t1->nsubrs && i < t1->capsubrs; ++i)
-        grown[i] = old[i];
+        grown[i] = t1->subrs[i];
     }
-    free(t1->subrs);
-    t1->subrs = grown;
-    t1->capsubrs = capacity;
+    free(_Take(t1->subrs));
+    t1_set_subrs(t1, grown, capacity);
   }
   if (index >= t1->nsubrs) {
     size_t added = index + 1 - t1->nsubrs;
-    t1_subr *__bidi_indexable arr =
-        NPDF_VIEW(t1_subr *, t1->subrs, t1->capsubrs ? t1->capsubrs : 1);
+    t1_subr *__bidi_indexable arr = t1->subrs;
     for (size_t i = 0; i < added; i++)
       arr[t1->nsubrs + i] = (t1_subr){NULL, 0};
     t1->nsubrs = index + 1;
@@ -348,9 +349,9 @@ static long parse_real(const char *__bidi_indexable s, size_t len, double* out) 
 /* Charstring interpreter                                              */
 /* ------------------------------------------------------------------ */
 typedef struct {
-  npdf_t1_point* _Owned _Nullable pts;
+  npdf_t1_point* _Owned _Nullable __counted_by_or_null(cap_pts) pts;
   int num_pts, cap_pts;
-  int* _Owned _Nullable ends;
+  int* _Owned _Nullable __counted_by_or_null(cap_contours) ends;
   int num_contours, cap_contours;
   double stack[kCSStackLimit];
   int sp;
@@ -375,21 +376,15 @@ __unsafe static int ob_add(t1_interp* ti, double x, double y, int on) {
         (npdf_t1_point*)calloc((size_t)nc, sizeof(npdf_t1_point));
     if (!n) return -1;
     if (ti->num_pts > 0 && ti->pts) {
-      npdf_t1_point *__bidi_indexable old =
-          NPDF_VIEW(npdf_t1_point *, ti->pts,
-                    ti->cap_pts ? (size_t)ti->cap_pts : 1);
-      for (int i = 0; i < ti->num_pts && i < ti->cap_pts; ++i) n[i] = old[i];
+      for (int i = 0; i < ti->num_pts && i < ti->cap_pts; ++i) n[i] = ti->pts[i];
     }
     free(ti->pts);
-    ti->pts = n;
     ti->cap_pts = nc;
+    ti->pts = n;
   }
-  npdf_t1_point *__bidi_indexable pts =
-      NPDF_VIEW(npdf_t1_point *, ti->pts,
-                ti->cap_pts ? (size_t)ti->cap_pts : 1);
-  pts[ti->num_pts].x = (int16_t)x;
-  pts[ti->num_pts].y = (int16_t)y;
-  pts[ti->num_pts].on_curve = on;
+  ti->pts[ti->num_pts].x = (int16_t)x;
+  ti->pts[ti->num_pts].y = (int16_t)y;
+  ti->pts[ti->num_pts].on_curve = on;
   ti->num_pts++;
   return 0;
 }
@@ -400,20 +395,14 @@ __unsafe static int ob_end(t1_interp* ti) {
     int* _Unchecked n = (int*)calloc((size_t)nc, sizeof(int));
     if (!n) return -1;
     if (ti->num_contours > 0 && ti->ends) {
-      int *__bidi_indexable old =
-          NPDF_VIEW(int *, ti->ends,
-                    ti->cap_contours ? (size_t)ti->cap_contours : 1);
       for (int i = 0; i < ti->num_contours && i < ti->cap_contours; ++i)
-        n[i] = old[i];
+        n[i] = ti->ends[i];
     }
     free(ti->ends);
-    ti->ends = n;
     ti->cap_contours = nc;
+    ti->ends = n;
   }
-  int *__bidi_indexable ends =
-      NPDF_VIEW(int *, ti->ends,
-                ti->cap_contours ? (size_t)ti->cap_contours : 1);
-  ends[ti->num_contours++] = ti->num_pts - 1;
+  ti->ends[ti->num_contours++] = ti->num_pts - 1;
   return 0;
 }
 static void close_contour(t1_interp* ti) {
@@ -997,9 +986,7 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
               od = od_slot[0];
               if (od) {
                 npdf_memmove_bytes(packed, od, ol);
-                t1_subr *__bidi_indexable subs =
-                    NPDF_VIEW(t1_subr *, t1->subrs,
-                              t1->capsubrs ? t1->capsubrs : 1);
+                t1_subr *__bidi_indexable subs = t1->subrs;
                 subs[idx].data = packed;
                 subs[idx].len = ol;
                 packed += ol;
@@ -1077,10 +1064,8 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
     uintptr_t old_base = (uintptr_t)binary;
     uint8_t* smaller = (uint8_t*)realloc(binary, packed_size);
     if (smaller) {
-      t1_cs *__bidi_indexable cs_arr =
-          NPDF_VIEW(t1_cs *, t1->cs, t1->ncs ? t1->ncs : 1);
-      t1_subr *__bidi_indexable sub_arr =
-          NPDF_VIEW(t1_subr *, t1->subrs, t1->nsubrs ? t1->nsubrs : 1);
+      t1_cs *__bidi_indexable cs_arr = t1->cs;
+      t1_subr *__bidi_indexable sub_arr = t1->subrs;
       for (size_t i = 0; i < t1->ncs; ++i) {
         size_t offset = (size_t)((uintptr_t)cs_arr[i].data - old_base);
         cs_arr[i].data = smaller + offset;
@@ -1179,8 +1164,7 @@ __unsafe int npdf_type1_glyph_outline(const npdf_type1* t1,
   if (!t1 || !name) return -1;
   int idx = find_cs(t1, name);
   if (idx < 0) return -1;
-  t1_cs *__bidi_indexable cs_arr =
-      NPDF_VIEW(t1_cs *, t1->cs, t1->capcs ? t1->capcs : t1->ncs);
+  t1_cs *__bidi_indexable cs_arr = t1->cs;
   const uint8_t* _Unchecked cs = cs_arr[idx].data;
   size_t len = cs_arr[idx].len;
   if (len == 0) return -1;
@@ -1203,10 +1187,10 @@ __unsafe int npdf_type1_glyph_outline(const npdf_type1* t1,
     return -1;
   }
 
-  out->pts = ti.pts;
   out->num_pts = ti.num_pts;
-  out->contour_ends = ti.ends;
+  out->pts = ti.pts;
   out->num_contours = ti.num_contours;
+  out->contour_ends = ti.ends;
   out->advance = ti.width;
   return 0;
 }
@@ -1288,11 +1272,9 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
                                 uint8_t* _Nullable __counted_by_or_null(buf_size) buf,
                                 size_t buf_size, int bw, int bh) {
   if (!out || out->num_pts == 0 || !gx0 || !gy0 || !gx1 || !gy1) return;
-  npdf_t1_point *__bidi_indexable opts =
-      NPDF_VIEW(npdf_t1_point *, out->pts, (size_t)out->num_pts);
-  int *__bidi_indexable oends =
-      NPDF_VIEW(int *, out->contour_ends,
-                out->num_contours > 0 ? (size_t)out->num_contours : 1);
+  const npdf_t1_point *_Nullable __bidi_indexable opts = out->pts;
+  const int *_Nullable __bidi_indexable oends = out->contour_ends;
+  if (!opts || !oends) return;
   double* sx = (double*)malloc((size_t)out->num_pts * sizeof(double));
   double* sy = (double*)malloc((size_t)out->num_pts * sizeof(double));
   if (!sx || !sy) {

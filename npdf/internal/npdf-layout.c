@@ -46,31 +46,27 @@ __unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
                                        b->capacity ? b->capacity : 1);
 }
 
-__unsafe static npdf_value *__bidi_indexable npdf_array_items(npdf_value *v) {
-  return NPDF_VIEW(npdf_value *, v->array.items,
-                                       v->array.capacity ? v->array.capacity : 1);
-}
 
 __unsafe static uint32_t *__bidi_indexable npdf_ids(line *l) {
   return NPDF_VIEW(uint32_t *, l->ids,
                                        l->count ? l->count : 1);
 }
 
+_Thread_local static char npdf_layout_empty_bytes[256];
+__unsafe static void *__bidi_indexable npdf_layout_empty_view(size_t size) {
+  return NPDF_VIEW(char *, npdf_layout_empty_bytes, size ? size : 1);
+}
 __unsafe static npdf_layout_span *__bidi_indexable npdf_spans(const npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_layout_span *, p->spans,
-                                       p->span_count ? p->span_count : 1);
+  return p->spans ? p->spans : (npdf_layout_span *)npdf_layout_empty_view(sizeof(npdf_layout_span));
 }
 __unsafe static npdf_layout_block *__bidi_indexable npdf_blocks(npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_layout_block *, p->blocks,
-                                       p->block_count ? p->block_count : 1);
+  return p->blocks ? p->blocks : (npdf_layout_block *)npdf_layout_empty_view(sizeof(npdf_layout_block));
 }
 __unsafe static npdf_table *__bidi_indexable npdf_tables(npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_table *, p->tables,
-                                       p->table_count ? p->table_count : 1);
+  return p->tables ? p->tables : (npdf_table *)npdf_layout_empty_view(sizeof(npdf_table));
 }
 __unsafe static npdf_table_cell *__bidi_indexable npdf_cells(npdf_table *t) {
-  return NPDF_VIEW(npdf_table_cell *, t->cells,
-                                       t->cell_count ? t->cell_count : 1);
+  return t->cells ? t->cells : (npdf_table_cell *)npdf_layout_empty_view(sizeof(npdf_table_cell));
 }
 
 static npdf_rect empty_rect(void) {
@@ -181,7 +177,7 @@ __unsafe static void view_matrix(const npdf_value* page, double m[6], double* w,
   double r[4] = {0, 0, 612, 792};
   if (box && box->kind == NPDF_VALUE_ARRAY && box->array.count >= 4)
     for (int i = 0; i < 4; i++)
-      r[i] = npdf_value_as_real(&npdf_array_items((npdf_value *)box)[i]);
+      r[i] = npdf_value_as_real(&((npdf_value *)box)->array.items[i]);
   double u = npdf_dict_number(page, "UserUnit", 1);
   if (u <= 0 || u > 75000) u = 1;
   int rot = (int)fmod(npdf_dict_number(page, "Rotate", 0), 360);

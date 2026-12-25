@@ -6,7 +6,8 @@
  * load_object, load_object_from_stream, decode_stream). Single-threaded.
  */
 #include "npdf-document.h"
-#include "npdf-ncrypto-legacy.h"
+#include "ncrypto/nc_aes.h"
+#include "ncrypto/nc_hash.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,8 +25,9 @@
 #include "npdf-text-util.h"
 #include "npdf-document-impl.h"
 
-__unsafe static void npdf_doc_sha256(const uint8_t* data, size_t len,
-                                     uint8_t out[NC_SHA256_LEN]) {
+static void npdf_doc_sha256(
+    const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len,
+    uint8_t out[NC_SHA256_LEN]) {
   nc_sha256(data, len, out);
 }
 
@@ -42,8 +44,8 @@ __unsafe static void npdf_doc_sha256(const uint8_t* data, size_t len,
 #define NPDF_MAX_RESOLVE_DEPTH 32
 
 
-__unsafe static const uint8_t *__bidi_indexable npdf_doc_data(const npdf_document *doc) {
-  return NPDF_VIEW(const uint8_t *, doc->data, doc->data_size);
+static const uint8_t *__bidi_indexable npdf_doc_data(const npdf_document *doc) {
+  __unsafe { return doc->data; }
 }
 
 static const char *__null_terminated npdf_name_cstr(const npdf_value *v) {
@@ -56,6 +58,11 @@ __unsafe static const uint8_t *__bidi_indexable npdf_stream_bytes(
 
 __unsafe static const char *__null_terminated npdf_filter_name_cstr(
     char *_Unchecked buf);
+
+_Thread_local static char npdf_doc_empty_bytes[256];
+__unsafe static void *__bidi_indexable npdf_doc_empty_view(size_t size) {
+  return NPDF_VIEW(char *, npdf_doc_empty_bytes, size ? size : 1);
+}
 
 __unsafe static void npdf_store_string(char *_Nullable _Unchecked dst,
                                        const uint8_t *_Nullable _Unchecked src,
@@ -218,7 +225,7 @@ static int npdf_should_cache_resolved_object(const npdf_value *value) {
 
 /* FIFO queue of uint64 offsets. */
 typedef struct {
-  uint64_t *_Nullable _Owned items;
+  uint64_t *_Nullable _Owned __counted_by_or_null(cap) items;
   size_t head;
   size_t tail;
   size_t cap;
@@ -231,7 +238,7 @@ static void npdf_q64_init(npdf_q64 *q) {
 }
 
 __unsafe static uint64_t *__bidi_indexable npdf_q64_items(npdf_q64 *q) {
-  return NPDF_VIEW(uint64_t *, q->items, q->cap ? q->cap : 1);
+  return q->items ? q->items : (uint64_t *)npdf_doc_empty_view(sizeof(uint64_t));
 }
 
 __unsafe static int npdf_q64_push(npdf_q64 *q, uint64_t v) {
@@ -249,13 +256,14 @@ __unsafe static int npdf_q64_push(npdf_q64 *q, uint64_t v) {
     q->items = tmp;
     q->cap = new_cap;
   }
-  uint64_t *items = npdf_q64_items(q);
+  uint64_t *items = q->items;
   items[q->tail++] = v;
   return 1;
 }
 
 static uint64_t npdf_q64_pop(npdf_q64 *q) {
-  uint64_t *items = npdf_q64_items(q);
+  uint64_t *items = q->items;
+  if (!items) return 0;
   return items[q->head++];
 }
 
@@ -1563,7 +1571,8 @@ __unsafe static int npdf_put_object(npdf_document *doc, uint64_t key, const npdf
     npdf_value copy;
     npdf_value_init(&copy);
     if (!npdf_value_copy(&copy, value)) return 0;
-    npdf_value *__bidi_indexable all = NPDF_VIEW(npdf_value *, doc->cached_values, doc->cached_cap);
+    npdf_value *_Nullable __bidi_indexable all = doc->cached_values;
+    if (!all || known->v0 >= doc->cached_cap) return 0;
     npdf_value_destroy(&all[known->v0]);
     npdf_value_init(&all[known->v0]);
     npdf_value_move(&all[known->v0], &copy);
@@ -1576,16 +1585,15 @@ __unsafe static int npdf_put_object(npdf_document *doc, uint64_t key, const npdf
       return 0;
     }
     if (doc->cached_values && doc->cached_count > 0) {
-      npdf_value *__bidi_indexable old = NPDF_VIEW(npdf_value *, doc->cached_values, doc->cached_count);
-      for (size_t i = 0; i < doc->cached_count; ++i) tmp[i] = old[i];
+      for (size_t i = 0; i < doc->cached_count; ++i) tmp[i] = doc->cached_values[i];
     }
     free(doc->cached_values);
-    doc->cached_values = tmp;
     doc->cached_cap = new_cap;
+    doc->cached_values = tmp;
   }
   size_t index = doc->cached_count;
-  npdf_value *__bidi_indexable cv = NPDF_VIEW(npdf_value *, doc->cached_values, doc->cached_cap);
-  npdf_value *slot = &cv[index];
+  if (!doc->cached_values || index >= doc->cached_cap) return 0;
+  npdf_value *slot = &doc->cached_values[index];
   npdf_value_init(slot);
   if (!npdf_value_copy(slot, value)) {
     npdf_value_destroy(slot);
@@ -2113,8 +2121,8 @@ static int npdf_open_parse_header(const uint8_t *__counted_by(size) addr, size_t
     }
   }
 
-  { doc->data = addr + pdf_offset; }
   doc->data_size = size - pdf_offset;
+  doc->data = addr + pdf_offset;
   doc->version_major = (int)(npdf_doc_data(doc)[5] - '0');
   doc->version_minor = (int)(npdf_doc_data(doc)[7] - '0');
   return 1;

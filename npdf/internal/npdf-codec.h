@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "npdf-safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,10 +21,11 @@ extern "C" {
  * the codec sources; nothing below is declared in that mode. */
 #ifndef NPDF_CODEC_EXTERNAL
 typedef struct npdf_codec_allocator {
-  void *user_data;
-  void *(*alloc)(void *user_data, size_t size);
-  void *(*realloc)(void *user_data, void *ptr, size_t size);
-  void (*free)(void *user_data, void *ptr);
+  void *_Unchecked _Nullable user_data; /* opaque, owned by the caller of the decoder */
+  void *_Owned _Nullable (*_Nullable alloc)(void *_Unchecked _Nullable user_data, size_t size);
+  void *_Owned _Nullable (*_Nullable realloc)(void *_Unchecked _Nullable user_data,
+                                              void *_Owned _Nullable ptr, size_t size);
+  void (*_Nullable free)(void *_Unchecked _Nullable user_data, void *_Owned ptr);
 } npdf_codec_allocator;
 
 typedef struct npdf_codec_ctx {
@@ -30,9 +33,10 @@ typedef struct npdf_codec_ctx {
 } npdf_codec_ctx;
 
 void npdf_codec_ctx_init(npdf_codec_ctx *ctx);
-void *npdf_codec_alloc(const npdf_codec_allocator *a, size_t size);
-void *npdf_codec_realloc(const npdf_codec_allocator *a, void *ptr, size_t size);
-void npdf_codec_free(const npdf_codec_allocator *a, void *ptr);
+void *_Owned _Nullable npdf_codec_alloc(const npdf_codec_allocator *a, size_t size);
+void *_Owned _Nullable npdf_codec_realloc(const npdf_codec_allocator *a,
+                                          void *_Owned _Nullable ptr, size_t size);
+void npdf_codec_free(const npdf_codec_allocator *a, void *_Owned _Nullable ptr);
 #endif /* NPDF_CODEC_EXTERNAL */
 
 #ifdef __cplusplus

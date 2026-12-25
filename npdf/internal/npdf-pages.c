@@ -17,7 +17,8 @@
 #include "npdf-forms.h"
 #include "npdf-imap.h"
 #include "npdf-layers.h"
-#include "npdf-ncrypto-legacy.h"
+#include "ncrypto/nc_aes.h"
+#include "ncrypto/nc_hash.h"
 #include "npdf-security.h"
 #include "npdf-shrink.h"
 #include "npdf-text-util.h"
@@ -1856,8 +1857,10 @@ static int write_catalog(copier *c, npdf_value *catalog, uint32_t *info) {
   return ok && write_object(c, 1, catalog);
 }
 
-__unsafe static void digest_buffer(const npdf_buffer *b, uint8_t digest[NC_SHA256_LEN]) {
-  nc_sha256(npdf_bytes_view(b->data, b->size), b->size, digest);
+static void digest_buffer(const npdf_buffer *b, uint8_t digest[NC_SHA256_LEN]) {
+  __unsafe {
+    nc_sha256(npdf_bytes_view(b->data, b->size), b->size, digest);
+  }
 }
 
 static int write_trailer(copier *c, uint32_t info) {

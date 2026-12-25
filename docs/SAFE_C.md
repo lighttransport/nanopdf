@@ -10,7 +10,7 @@ Scope: the C library, its C tests, `examples/npdf-extract-text`, and
 `npdf/wasm/npdf-wasm-api.c`. The C++ core and the `src/c/*.cc` bridge are not
 part of it.
 
-Tested toolchain: Safe C 0.5.25 (clang 24), Linux x86_64.
+Tested toolchain: Safe C 0.5.26 (clang 24), Linux x86_64.
 
 ## Build
 
@@ -53,10 +53,13 @@ into the `npdf-vendored-objects` object library.
 
 | Vendored (host cc) | Why |
 | --- | --- |
-| `ncrypto/src/nc_aes.c`, `nc_hash.c` | third-party-style crypto, not ported |
 | `src/third_party/miniz.c` | third-party |
 | `src/third_party/ttf_parse.c`, `rasterize.c` | third-party |
-| `npdf/internal/npdf-codec.c`, `npdf-jbig2.c` | pending port: PDFium-derived JBIG2 decoder in plain C, shared with the C API (`src/c/nanopdf_jbig2.c` builds it under `nanopdf_*` names). Owned code reaches it through the legacy-pragma declaration in `npdf-jbig2-api.h` and an `__unsafe` ownership wrapper in `npdf-document.c` |
+
+`ncrypto/src/nc_aes.c` and `nc_hash.c` are Safe-C-owned; their public headers
+include `ncrypto/nc_safec.h`, which turns the annotations into no-ops for plain
+C11/C++ builds. The signing/certificate crypto TUs (`nc_rsa.c`, `nc_cms.c`, …)
+are still built as plain C by `npdf_add_plain_c_library` in Safe-C builds.
 
 Everything else under `npdf/` compiles with safecc, including
 `npdf-truetype.c` (the stb_truetype instantiation), the npdf code that calls
@@ -115,10 +118,10 @@ are wrapped in `#pragma clang safe_c legacy` (guarded by `#ifdef __SAFE_C__`).
   pointer type"). Use a one-element array slot (`T *slot[1]`) or a
   `T *_Unchecked *` parameter. Declare the slot `_Nullable` if it can still
   hold NULL when read: reading NULL out of a non-null slot traps at run time.
-- Do not put `__counted_by` on struct fields inside a `safe_c legacy` header:
-  Safe C 0.5.25 can abort in CIR code generation (`getOrCreateOpaqueRValueMapping`
-  assertion). Seen with stb_truetype's `stbtt__buf::data`; local bug draft in
-  `issues/safe-c/001-*` (untracked).
+- `__counted_by` on struct fields inside a `safe_c legacy` header works in
+  Safe C 0.5.26 (upstream fixes for the CIRGen assertion and last-function
+  header checks; see `issues/safe-c/README.md`). Annotate them like any other
+  struct field.
 - Self-recursive checked functions degrade their own return summary to
   "borrow"; mark them `__unsafe` or break the cycle.
 - Grow arrays of structs that contain pointers with calloc + copy + free, not

@@ -13,8 +13,8 @@
 
 #include "npdf-safec.h"
 
-/* Defined in a host-compiled TU: declare as legacy so checked callers do not
- * reference Safe-C cross-TU type-tag symbols (see npdf-ncrypto-legacy.h). */
+/* Entry point shared with the codec shims; keep the legacy declarations so
+ * plain-C callers do not need Safe-C type-tag symbols. */
 #if defined(__SAFE_C__)
 #pragma clang safe_c legacy
 #endif

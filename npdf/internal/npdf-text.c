@@ -190,24 +190,19 @@ static void next_line(text_context* c, double tx, double ty) {
 __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size_t n) {
   if (!c->gs.font) return 1;
   for (size_t i = 0; i < n;) {
-    uint32_t code = 0;
     char scratch[64];
-    const char* _Nullable _Unchecked text = NULL;
-    int unmapped = 0;
-    size_t text_len = 0;
-    size_t consumed = npdf_font_decode(c->gs.font, s + i, n - i, &code, &text,
-                                       scratch, &unmapped, &text_len);
-    if (!consumed) return 0;
-    i += consumed;
-    const int space = consumed == 1 && s[i - 1] == 32;
-    double width = npdf_font_width(c->gs.font, code) / 1000 * c->gs.size;
+    npdf_decoded_char d = npdf_font_decode_view(c->gs.font, s + i, n - i, scratch);
+    if (!d.used) return 0;
+    i += d.used;
+    const int space = d.used == 1 && s[i - 1] == 32;
+    double width = npdf_font_width(c->gs.font, d.code) / 1000 * c->gs.size;
     double advance = (width + c->gs.spacing +
                       (space ? c->gs.word : 0)) *
                      c->gs.hscale;
     double down_x = 0, down_y = 0; /* from the pen to the origin of a glyph in a column */
     if (c->gs.font->vertical) {
       double vx, vy, w1;
-      npdf_font_vertical_metrics(c->gs.font, code, &vx, &vy, &w1);
+      npdf_font_vertical_metrics(c->gs.font, d.code, &vx, &vy, &w1);
       down_x = -vx / 1000 * c->gs.size * c->gs.hscale;
       down_y = -vy / 1000 * c->gs.size;
       advance = w1 / 1000 * c->gs.size + c->gs.spacing +
@@ -224,11 +219,14 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
       return 0;
     npdf_text_glyph* g = &npdf_glyphs(c->out)[c->out->count];
     npdf_memset_bytes(g, 0, sizeof(*g));
-    size_t z = text_len;
+    size_t z = d.text_len;
     g->text = malloc(z + 1);
     if (!g->text) return 0;
-    npdf_memcpy_bytes(NPDF_VIEW(char *, g->text, z + 1),
-                      NPDF_VIEW(const char *, text, z + 1), z + 1);
+    char* _Unchecked text_buf = NPDF_VIEW(char *, g->text, z + 1);
+    if (z) {
+      npdf_memcpy_bytes(text_buf, npdf_bytes_view(d.text, z), z);
+    }
+    text_buf[z] = 0;
     double m[6];
     npdf_memcpy_bytes(m, c->gs.ctm, sizeof(m));
     npdf_matrix_concat(m, c->tm);
@@ -248,10 +246,10 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
     g->font_id = c->gs.font->object_number;
     g->source_index = (uint32_t)c->out->count;
     g->vertical = c->gs.font->vertical;
-    g->unmapped = unmapped;
+    g->unmapped = d.unmapped;
     g->advance_x = advance * (g->vertical ? m[2] : m[0]);
     g->advance_y = advance * (g->vertical ? m[3] : m[1]);
-    c->out->unmapped += (uint32_t)unmapped;
+    c->out->unmapped += (uint32_t)d.unmapped;
     c->out->count++;
     shift_text(c, advance);
   }

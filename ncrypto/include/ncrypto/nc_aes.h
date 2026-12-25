@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ncrypto/nc_safec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,7 +18,9 @@ typedef struct {
 } nc_aes_ctx;
 
 /* keylen must be 16, 24 or 32. Returns 0 on success. */
-int nc_aes_init(nc_aes_ctx* c, const uint8_t* key, size_t keylen);
+int nc_aes_init(nc_aes_ctx* c,
+                const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                size_t keylen);
 void nc_aes_encrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
                           uint8_t out[16]);
 void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
@@ -27,19 +31,31 @@ void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
  * open: decrypts ctlen bytes ct -> pt; returns 1 if the tag verifies, else 0
  *       (and pt must not be used).
  * ct may alias pt. aad may be NULL when aadlen == 0. */
-void nc_aes_gcm_seal(const uint8_t* key, size_t keylen, const uint8_t iv[12],
-                     const uint8_t* aad, size_t aadlen, const uint8_t* pt,
-                     size_t ptlen, uint8_t* ct, uint8_t tag[16]);
-int nc_aes_gcm_open(const uint8_t* key, size_t keylen, const uint8_t iv[12],
-                    const uint8_t* aad, size_t aadlen, const uint8_t* ct,
-                    size_t ctlen, const uint8_t tag[16], uint8_t* pt);
+void nc_aes_gcm_seal(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                     size_t keylen, const uint8_t iv[12],
+                     const uint8_t *_Nullable __counted_by_or_null(aadlen) aad,
+                     size_t aadlen,
+                     const uint8_t *_Nullable __counted_by_or_null(ptlen) pt,
+                     size_t ptlen, uint8_t *__counted_by(ptlen) ct,
+                     uint8_t tag[16]);
+int nc_aes_gcm_open(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                    size_t keylen, const uint8_t iv[12],
+                    const uint8_t *_Nullable __counted_by_or_null(aadlen) aad,
+                    size_t aadlen,
+                    const uint8_t *_Nullable __counted_by_or_null(ctlen) ct,
+                    size_t ctlen, const uint8_t tag[16],
+                    uint8_t *__counted_by(ctlen) pt);
 
 /* AES-CBC with a 16-byte IV; @inlen must be a multiple of 16. No padding is
  * applied/removed. Returns 0 on success. out may alias in. */
-int nc_aes_cbc_encrypt(const uint8_t* key, size_t keylen, const uint8_t iv[16],
-                       const uint8_t* in, size_t inlen, uint8_t* out);
-int nc_aes_cbc_decrypt(const uint8_t* key, size_t keylen, const uint8_t iv[16],
-                       const uint8_t* in, size_t inlen, uint8_t* out);
+int nc_aes_cbc_encrypt(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                       size_t keylen, const uint8_t iv[16],
+                       const uint8_t *_Nullable __counted_by_or_null(inlen) in,
+                       size_t inlen, uint8_t *__counted_by(inlen) out);
+int nc_aes_cbc_decrypt(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                       size_t keylen, const uint8_t iv[16],
+                       const uint8_t *_Nullable __counted_by_or_null(inlen) in,
+                       size_t inlen, uint8_t *__counted_by(inlen) out);
 
 #ifdef __cplusplus
 }

@@ -12,6 +12,328 @@
 
 #include <string.h>
 
+/* Typed zero/free dispatch: Safe-C rejects zeroing or freeing a struct that
+ * holds pointers through void*, so each pointer-holding type gets its own
+ * small audited helper. Plain C uses the same helpers. */
+#define NPDF_JPX_ZERO_FN(name, T)                                         \
+__unsafe static inline void name(T *p, int val, size_t n) {                 \
+  memset(NPDF_VIEW(char *, p, n), val, n);                                 \
+}
+#define NPDF_JPX_FREE_FN(name, T)                                         \
+__unsafe static inline void name(const npdf_codec_allocator *a,            \
+                                 T *_Owned _Nullable p) {                  \
+  npdf_codec_free(a, p);                                                   \
+}
+
+NPDF_JPX_ZERO_FN(jpx_zero_header, npdf_jpx_header)
+NPDF_JPX_ZERO_FN(jpx_zero_cod, npdf_jpx_cod_params)
+NPDF_JPX_ZERO_FN(jpx_zero_qcd, npdf_jpx_qcd_params)
+NPDF_JPX_ZERO_FN(jpx_zero_comment, npdf_jpx_comment)
+NPDF_JPX_ZERO_FN(jpx_zero_tlm, npdf_jpx_tlm_marker)
+NPDF_JPX_ZERO_FN(jpx_zero_plm, npdf_jpx_packet_length_marker)
+NPDF_JPX_ZERO_FN(jpx_zero_indexed, npdf_jpx_indexed_data)
+NPDF_JPX_ZERO_FN(jpx_zero_tag_tree, npdf_jpx_tag_tree)
+NPDF_JPX_ZERO_FN(jpx_zero_tag_tree_level, npdf_jpx_tag_tree_level)
+NPDF_JPX_ZERO_FN(jpx_zero_tile_component, npdf_jpx_tile_component)
+NPDF_JPX_ZERO_FN(jpx_zero_subband, npdf_jpx_subband)
+NPDF_JPX_ZERO_FN(jpx_zero_res_level, npdf_jpx_res_level)
+NPDF_JPX_ZERO_FN(jpx_zero_codeblock, npdf_jpx_codeblock)
+NPDF_JPX_ZERO_FN(jpx_zero_mq_decoder, npdf_jpx_mq_decoder)
+
+NPDF_JPX_FREE_FN(jpx_free_header, npdf_jpx_header)
+NPDF_JPX_FREE_FN(jpx_free_cod, npdf_jpx_cod_params)
+NPDF_JPX_FREE_FN(jpx_free_qcd, npdf_jpx_qcd_params)
+NPDF_JPX_FREE_FN(jpx_free_comment, npdf_jpx_comment)
+NPDF_JPX_FREE_FN(jpx_free_tlm, npdf_jpx_tlm_marker)
+NPDF_JPX_FREE_FN(jpx_free_plm, npdf_jpx_packet_length_marker)
+NPDF_JPX_FREE_FN(jpx_free_indexed, npdf_jpx_indexed_data)
+NPDF_JPX_FREE_FN(jpx_free_tag_tree, npdf_jpx_tag_tree)
+NPDF_JPX_FREE_FN(jpx_free_tag_tree_level, npdf_jpx_tag_tree_level)
+NPDF_JPX_FREE_FN(jpx_free_tile_component, npdf_jpx_tile_component)
+NPDF_JPX_FREE_FN(jpx_free_subband, npdf_jpx_subband)
+NPDF_JPX_FREE_FN(jpx_free_res_level, npdf_jpx_res_level)
+NPDF_JPX_FREE_FN(jpx_free_codeblock, npdf_jpx_codeblock)
+NPDF_JPX_FREE_FN(jpx_free_mq_decoder, npdf_jpx_mq_decoder)
+
+#define jpx_memset(p, v, n)                                               \
+  _Generic((p),                                                           \
+    npdf_jpx_header *: jpx_zero_header,                                   \
+    npdf_jpx_cod_params *: jpx_zero_cod,                                  \
+    npdf_jpx_qcd_params *: jpx_zero_qcd,                                  \
+    npdf_jpx_comment *: jpx_zero_comment,                                 \
+    npdf_jpx_tlm_marker *: jpx_zero_tlm,                                  \
+    npdf_jpx_packet_length_marker *: jpx_zero_plm,                        \
+    npdf_jpx_indexed_data *: jpx_zero_indexed,                            \
+    npdf_jpx_tag_tree *: jpx_zero_tag_tree,                               \
+    npdf_jpx_tag_tree_level *: jpx_zero_tag_tree_level,                   \
+    npdf_jpx_tile_component *: jpx_zero_tile_component,                  \
+    npdf_jpx_subband *: jpx_zero_subband,                                 \
+    npdf_jpx_res_level *: jpx_zero_res_level,                             \
+    npdf_jpx_codeblock *: jpx_zero_codeblock,                             \
+    npdf_jpx_mq_decoder *: jpx_zero_mq_decoder,                           \
+    default: jpx_zero_bytes)((p), (v), (n))
+__unsafe static inline void jpx_zero_bytes(void *p, int v, size_t n) {
+  memset(NPDF_VIEW(char *, p, n), v, n);
+}
+
+#define jpx_free(a, p)                                                    \
+  _Generic((p),                                                           \
+    npdf_jpx_header *: jpx_free_header,                                   \
+    npdf_jpx_cod_params *: jpx_free_cod,                                  \
+    npdf_jpx_qcd_params *: jpx_free_qcd,                                  \
+    npdf_jpx_comment *: jpx_free_comment,                                 \
+    npdf_jpx_tlm_marker *: jpx_free_tlm,                                  \
+    npdf_jpx_packet_length_marker *: jpx_free_plm,                        \
+    npdf_jpx_indexed_data *: jpx_free_indexed,                            \
+    npdf_jpx_tag_tree *: jpx_free_tag_tree,                               \
+    npdf_jpx_tag_tree_level *: jpx_free_tag_tree_level,                   \
+    npdf_jpx_tile_component *: jpx_free_tile_component,                  \
+    npdf_jpx_subband *: jpx_free_subband,                                 \
+    npdf_jpx_res_level *: jpx_free_res_level,                             \
+    npdf_jpx_codeblock *: jpx_free_codeblock,                             \
+    npdf_jpx_mq_decoder *: jpx_free_mq_decoder,                           \
+    default: jpx_free_bytes)((a), (p))
+static inline void jpx_free_bytes(const npdf_codec_allocator *a,
+                                           void *_Owned _Nullable p) {
+  npdf_codec_free(a, p);
+}
+
+NPDF_JPX_ALLOC_FN(jpx_alloc_component, npdf_jpx_component)
+NPDF_JPX_ALLOC_FN(jpx_alloc_cod, npdf_jpx_cod_params)
+NPDF_JPX_ALLOC_FN(jpx_alloc_qcd, npdf_jpx_qcd_params)
+NPDF_JPX_ALLOC_FN(jpx_alloc_rgn, npdf_jpx_rgn_params)
+NPDF_JPX_ALLOC_FN(jpx_alloc_u8, uint8_t)
+NPDF_JPX_ALLOC_FN(jpx_alloc_qcd_step, npdf_jpx_qcd_step_size)
+NPDF_JPX_ALLOC_FN(jpx_alloc_crg, npdf_jpx_crg_offset)
+NPDF_JPX_ALLOC_FN(jpx_alloc_tag_tree, npdf_jpx_tag_tree)
+NPDF_JPX_ALLOC_FN(jpx_alloc_tag_tree_level, npdf_jpx_tag_tree_level)
+NPDF_JPX_ALLOC_FN(jpx_alloc_tag_tree_node, npdf_jpx_tag_tree_node)
+NPDF_JPX_ALLOC_FN(jpx_alloc_codeblock, npdf_jpx_codeblock)
+NPDF_JPX_ALLOC_FN(jpx_alloc_subband, npdf_jpx_subband)
+NPDF_JPX_ALLOC_FN(jpx_alloc_res_level, npdf_jpx_res_level)
+NPDF_JPX_ALLOC_FN(jpx_alloc_tile_component, npdf_jpx_tile_component)
+NPDF_JPX_ALLOC_N_FN(jpx_alloc_n_i32, int32_t)
+NPDF_JPX_ALLOC_N_FN(jpx_alloc_n_float, float)
+NPDF_JPX_ALLOC_N_FN(jpx_alloc_n_u8, uint8_t)
+NPDF_JPX_ALLOC_N_FN(jpx_alloc_n_size, size_t)
+NPDF_JPX_REALLOC_EXACT_FN(jpx_realloc_exact_u8, uint8_t)
+
+typedef struct {
+  size_t n;
+  int32_t* _Nullable _Owned __counted_by_or_null(n) p;
+} jpx_scratch_i32;
+typedef struct {
+  size_t n;
+  float* _Nullable _Owned __counted_by_or_null(n) p;
+} jpx_scratch_float;
+__unsafe static void jpx_scratch_i32_init(jpx_scratch_i32* s,
+                                          const npdf_codec_allocator* a, size_t n) {
+  int32_t* p = (int32_t*)npdf_codec_alloc(a, n * sizeof(int32_t));
+  int32_t* __bidi_indexable v = NPDF_VIEW(int32_t*, p, n);
+  size_t cnt = p ? n : 0;
+  int32_t* __bidi_indexable pv = p ? v : NULL;
+  s->n = cnt;
+  s->p = pv;
+}
+__unsafe static void jpx_scratch_float_init(jpx_scratch_float* s,
+                                            const npdf_codec_allocator* a, size_t n) {
+  float* p = (float*)npdf_codec_alloc(a, n * sizeof(float));
+  float* __bidi_indexable v = NPDF_VIEW(float*, p, n);
+  size_t cnt = p ? n : 0;
+  float* __bidi_indexable pv = p ? v : NULL;
+  s->n = cnt;
+  s->p = pv;
+}
+
+NPDF_JPX_REALLOC_FN(jpx_realloc_poc, npdf_jpx_poc_entry)
+NPDF_JPX_REALLOC_FN(jpx_realloc_comment, npdf_jpx_comment)
+NPDF_JPX_REALLOC_FN(jpx_realloc_indexed, npdf_jpx_indexed_data)
+NPDF_JPX_REALLOC_FN(jpx_realloc_plm, npdf_jpx_packet_length_marker)
+NPDF_JPX_REALLOC_FN(jpx_realloc_u32, uint32_t)
+NPDF_JPX_REALLOC_FN(jpx_realloc_tlm, npdf_jpx_tlm_marker)
+NPDF_JPX_REALLOC_FN(jpx_realloc_int, int)
+NPDF_JPX_REALLOC_FN(jpx_realloc_u8, uint8_t)
+
+__unsafe static void jpx_set_components(npdf_jpx_header* h,
+                                        npdf_jpx_component* _Owned _Nullable p, size_t n) {
+  npdf_jpx_component* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_component*, p, n) : NULL;
+  h->siz.num_components = (uint16_t)n;
+  h->siz.components = v;
+}
+__unsafe static void jpx_set_cod_precincts(npdf_jpx_cod_params* cod,
+                                          uint8_t* _Owned _Nullable p, size_t n) {
+  uint8_t* __bidi_indexable v = n ? NPDF_VIEW(uint8_t*, p, n) : NULL;
+  cod->precinct_size_count = n;
+  cod->precinct_sizes = v;
+}
+__unsafe static void jpx_set_qcd_steps(npdf_jpx_qcd_params* qcd,
+                                      npdf_jpx_qcd_step_size* _Owned _Nullable p, size_t n) {
+  npdf_jpx_qcd_step_size* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_qcd_step_size*, p, n) : NULL;
+  qcd->step_size_count = n;
+  qcd->step_sizes = v;
+}
+
+#define NPDF_JPX_VIEW_FN(name, T)                                         \
+__unsafe static T* __bidi_indexable name(T* _Nullable p, size_t n) {       \
+  return NPDF_VIEW(T*, p, n ? n : 1);                                     \
+}
+NPDF_JPX_VIEW_FN(jpx_view_cod, npdf_jpx_cod_params)
+NPDF_JPX_VIEW_FN(jpx_view_qcd, npdf_jpx_qcd_params)
+/* __unsafe is required for NPDF_VIEW's forge, while the body's ownership
+ * checks pass; silence only -Wunused-unsafe for these two trivial views. */
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static npdf_jpx_rgn_params* __bidi_indexable jpx_view_rgn(
+    npdf_jpx_rgn_params* _Nullable p, size_t n) {
+  return NPDF_VIEW(npdf_jpx_rgn_params*, p, n ? n : 1);
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+NPDF_JPX_VIEW_FN(jpx_view_u8, uint8_t)
+NPDF_JPX_VIEW_FN(jpx_view_comment, npdf_jpx_comment)
+NPDF_JPX_VIEW_FN(jpx_view_poc, npdf_jpx_poc_entry)
+NPDF_JPX_VIEW_FN(jpx_view_indexed, npdf_jpx_indexed_data)
+NPDF_JPX_VIEW_FN(jpx_view_plm, npdf_jpx_packet_length_marker)
+NPDF_JPX_VIEW_FN(jpx_view_tlm, npdf_jpx_tlm_marker)
+
+__unsafe static void jpx_set_levels(npdf_jpx_tag_tree* tree,
+                                    npdf_jpx_tag_tree_level* _Owned _Nullable levels, size_t n) {
+  npdf_jpx_tag_tree_level* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_tag_tree_level*, levels, n) : NULL;
+  tree->level_count = n;
+  tree->levels = v;
+}
+__unsafe static void jpx_set_level_nodes(npdf_jpx_tag_tree_level* lv,
+                                         npdf_jpx_tag_tree_node* _Owned _Nullable nodes, size_t n) {
+  npdf_jpx_tag_tree_node* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_tag_tree_node*, nodes, n) : NULL;
+  lv->node_count = n;
+  lv->nodes = v;
+}
+/* explicit setters for the counted tile-component fields */
+__unsafe static void jpx_set_tc_coeffs(npdf_jpx_tile_component* tc,
+                                       int32_t* _Owned _Nullable p, size_t n) {
+  int32_t* __bidi_indexable v = n ? NPDF_VIEW(int32_t*, p, n) : NULL;
+  tc->coeff_count = n;
+  tc->coeffs = v;
+}
+__unsafe static void jpx_set_tc_res_levels(npdf_jpx_tile_component* tc,
+                                           npdf_jpx_res_level* _Owned _Nullable p, size_t n) {
+  npdf_jpx_res_level* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_res_level*, p, n) : NULL;
+  tc->res_level_count = n;
+  tc->res_levels = v;
+}
+__unsafe static void jpx_set_res_subbands(npdf_jpx_res_level* res,
+                                          npdf_jpx_subband* _Owned _Nullable p, size_t n) {
+  npdf_jpx_subband* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_subband*, p, n) : NULL;
+  res->subband_count = n;
+  res->subbands = v;
+}
+__unsafe static const uint8_t* __bidi_indexable jpx_reader_data(const npdf_jpx_bit_reader* r) {
+  return NPDF_VIEW(const uint8_t*, r->data, r->size ? r->size : 1);
+}
+__unsafe static const uint8_t* __bidi_indexable jpx_mq_data(const npdf_jpx_mq_decoder* d) {
+  return NPDF_VIEW(const uint8_t*, d->data, d->size ? d->size : 1);
+}
+__unsafe static const uint8_t* __bidi_indexable jpx_cb_data(const npdf_jpx_codeblock* cb) {
+  return NPDF_VIEW(const uint8_t*, cb->data, cb->data_size ? cb->data_size : 1);
+}
+__unsafe static const uint8_t* __bidi_indexable jpx_cbytes_view(const jpx_const_bytes* b) {
+  return NPDF_VIEW(const uint8_t*, b->p, b->n ? b->n : 1);
+}
+__unsafe static int32_t* __bidi_indexable jpx_span_view(const jpx_i32_span* s, size_t n) {
+  return NPDF_VIEW(int32_t*, s->p, n);
+}
+__unsafe static const int32_t* __bidi_indexable jpx_cspan_view(const jpx_const_i32_span* s,
+                                                              size_t n) {
+  return NPDF_VIEW(const int32_t*, s->p, n);
+}
+__unsafe static uint8_t* _Owned _Nullable jpx_out_take(jpx_out_bytes* _Empties b) {
+  uint8_t* _Owned _Nullable p = _Take(b->p);
+  b->n = 0;
+  b->p = b->p;
+  return p;
+}
+__unsafe static void jpx_out_reset(jpx_out_bytes* _Empties b) {
+  free(_Take(b->p));
+  b->n = 0;
+  b->p = b->p;
+}
+__unsafe static void jpx_out_indexed_init(jpx_out_indexed* b,
+                                          npdf_jpx_indexed_data* _Owned _Nullable p,
+                                          size_t n) {
+  b->n = n;
+  b->p = p;
+}
+__unsafe static void jpx_out_plm_init(jpx_out_plm* b,
+                                      npdf_jpx_packet_length_marker* _Owned _Nullable p,
+                                      size_t n) {
+  b->n = n;
+  b->p = p;
+}
+__unsafe static void jpx_set_out_bytes(jpx_out_bytes* b, uint8_t* _Owned _Nullable p, size_t n) {
+  uint8_t* __bidi_indexable v = p ? NPDF_VIEW(uint8_t*, p, n) : NULL;
+  b->n = n;
+  b->p = v;
+}
+__unsafe static void jpx_set_span(jpx_i32_span* s, int32_t* _Nullable p, size_t n) {
+  int32_t* __bidi_indexable v = p ? NPDF_VIEW(int32_t*, p, n) : NULL;
+  s->n = n;
+  s->p = v;
+}
+__unsafe static void jpx_set_codeblock_data_view(npdf_jpx_codeblock* cb) {
+  const uint8_t* __bidi_indexable v =
+      NPDF_VIEW(const uint8_t *, cb->owned_data,
+                cb->owned_data_size ? cb->owned_data_size : 1);
+  cb->data_size = cb->owned_data_size;
+  cb->data = v;
+}
+__unsafe static void jpx_set_codeblock_coeffs(npdf_jpx_codeblock* cb,
+                                              int32_t* _Owned _Nullable p, size_t n) {
+  int32_t* __bidi_indexable v = n ? NPDF_VIEW(int32_t*, p, n) : NULL;
+  cb->coeff_count = n;
+  cb->coeffs = v;
+}
+__unsafe static void jpx_set_subband_codeblocks(npdf_jpx_subband* sb,
+                                                npdf_jpx_codeblock* _Owned _Nullable p, size_t n) {
+  npdf_jpx_codeblock* __bidi_indexable v =
+      n ? NPDF_VIEW(npdf_jpx_codeblock*, p, n) : NULL;
+  sb->codeblock_count = n;
+  sb->codeblocks = v;
+}
+__unsafe static void jpx_set_subband_trees(npdf_jpx_subband* sb,
+                                           npdf_jpx_tag_tree* _Owned _Nullable incl,
+                                           npdf_jpx_tag_tree* _Owned _Nullable zbp, size_t n) {
+  npdf_jpx_tag_tree* __bidi_indexable iv = n ? NPDF_VIEW(npdf_jpx_tag_tree*, incl, n) : NULL;
+  npdf_jpx_tag_tree* __bidi_indexable zv = n ? NPDF_VIEW(npdf_jpx_tag_tree*, zbp, n) : NULL;
+  sb->prec_tree_count = n;
+  sb->incl_trees = iv;
+  sb->zbp_trees = zv;
+}
+
+#define NPDF_JPX_SET_DATA_FN(name, T)                                     \
+__unsafe static void name(T* obj, uint8_t* _Owned _Nullable p, size_t n) { \
+  uint8_t* __bidi_indexable v = n ? NPDF_VIEW(uint8_t*, p, n) : NULL;      \
+  obj->size = n;                                                           \
+  obj->data = v;                                                           \
+}
+NPDF_JPX_SET_DATA_FN(jpx_set_comment_data, npdf_jpx_comment)
+NPDF_JPX_SET_DATA_FN(jpx_set_indexed_data, npdf_jpx_indexed_data)
+NPDF_JPX_SET_DATA_FN(jpx_set_tlm_data, npdf_jpx_tlm_marker)
+__unsafe static void jpx_set_lengths(npdf_jpx_packet_length_marker* m,
+                                     uint32_t* _Owned _Nullable p, size_t n) {
+  uint32_t* __bidi_indexable v = n ? NPDF_VIEW(uint32_t*, p, n) : NULL;
+  m->length_count = n;
+  m->lengths = v;
+}
+
 static const uint16_t k_jpx_qe_table[] = {
     0x5601, 0x3401, 0x1801, 0x0ac1, 0x0521, 0x0221, 0x5601, 0x5401,
     0x4801, 0x3801, 0x3001, 0x2401, 0x1c01, 0x1601, 0x5601, 0x5401,
@@ -41,11 +363,11 @@ static const float k_jpx_lift_97_gamma = 0.882911075f;
 static const float k_jpx_lift_97_delta = 0.443506852f;
 static const float k_jpx_lift_97_k = 1.230174105f;
 
-static uint16_t npdf_jpx_read_be16_at(const uint8_t* data) {
+static uint16_t npdf_jpx_read_be16_at(const uint8_t* __counted_by(2) data) {
   return (uint16_t)(((uint16_t)data[0] << 8) | (uint16_t)data[1]);
 }
 
-static uint32_t npdf_jpx_read_be32_at(const uint8_t* data) {
+static uint32_t npdf_jpx_read_be32_at(const uint8_t* __counted_by(4) data) {
   return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
          ((uint32_t)data[2] << 8) | (uint32_t)data[3];
 }
@@ -58,7 +380,7 @@ static int npdf_jpx_ceildiv_i32(int a, int b) {
 }
 
 typedef struct npdf_jpx_packet_header_reader {
-  const uint8_t* data;
+  const uint8_t* _Unchecked __counted_by_or_null(size) data;
   size_t size;
   size_t pos;
   size_t start;
@@ -67,6 +389,11 @@ typedef struct npdf_jpx_packet_header_reader {
   int max_bits;
   int overflow;
 } npdf_jpx_packet_header_reader;
+
+__unsafe static const uint8_t* __bidi_indexable jpx_hdr_reader_data(
+    const npdf_jpx_packet_header_reader* r) {
+  return NPDF_VIEW(const uint8_t*, r->data, r->size ? r->size : 1);
+}
 
 static int jpx_floor_log2(int value) {
   int bits = 0;
@@ -77,13 +404,19 @@ static int jpx_floor_log2(int value) {
   return bits;
 }
 
+__unsafe static void jpx_packet_header_set_data(
+    npdf_jpx_packet_header_reader* reader, const uint8_t* data, size_t size) {
+  const uint8_t* __bidi_indexable v = NPDF_VIEW(const uint8_t*, data, size ? size : 1);
+  reader->size = size;
+  reader->data = v;
+}
+
 static void jpx_packet_header_reader_init(
     npdf_jpx_packet_header_reader* reader,
     const uint8_t* data,
     size_t size,
     size_t offset) {
-  reader->data = data;
-  reader->size = size;
+  jpx_packet_header_set_data(reader, data, size);
   reader->pos = offset;
   reader->start = offset;
   reader->bit_pos = 8;
@@ -105,7 +438,7 @@ static int jpx_packet_header_read_bit(npdf_jpx_packet_header_reader* reader) {
     }
     int after_ff = reader->bit_pos == reader->max_bits && reader->current_byte == 0xffu &&
                    reader->pos > reader->start;
-    reader->current_byte = reader->data[reader->pos++];
+    reader->current_byte = jpx_hdr_reader_data(reader)[reader->pos++];
     reader->bit_pos = 0;
     reader->max_bits = after_ff ? 7 : 8;
   }
@@ -142,6 +475,13 @@ static void jpx_packet_header_align(npdf_jpx_packet_header_reader* reader) {
   }
 }
 
+__unsafe static void jpx_bit_reader_set_data(
+    npdf_jpx_bit_reader* reader, const uint8_t* data, size_t size) {
+  const uint8_t* __bidi_indexable v = NPDF_VIEW(const uint8_t*, data, size ? size : 1);
+  reader->size = size;
+  reader->data = v;
+}
+
 void npdf_jpx_bit_reader_init(
     npdf_jpx_bit_reader* reader,
     const uint8_t* data,
@@ -149,8 +489,7 @@ void npdf_jpx_bit_reader_init(
   if (!reader) {
     return;
   }
-  reader->data = data;
-  reader->size = size;
+  jpx_bit_reader_set_data(reader, data, size);
   reader->pos = 0;
   reader->bit_pos = 0;
 }
@@ -169,16 +508,17 @@ uint32_t npdf_jpx_bit_reader_read_bits(npdf_jpx_bit_reader* reader, int bits) {
 
 int npdf_jpx_bit_reader_read_bit(npdf_jpx_bit_reader* reader) {
   int bit;
-  if (!reader || reader->pos >= reader->size) {
+  if (!reader || !reader->data || reader->pos >= reader->size) {
     return 0;
   }
-  bit = (reader->data[reader->pos] >> (7 - reader->bit_pos)) & 1;
+  const uint8_t* __bidi_indexable d = jpx_reader_data(reader);
+  bit = (d[reader->pos] >> (7 - reader->bit_pos)) & 1;
   reader->bit_pos++;
   if (reader->bit_pos >= 8) {
     reader->bit_pos = 0;
     reader->pos++;
-    if (reader->pos > 0 && reader->data[reader->pos - 1] == 0xff &&
-        reader->pos < reader->size && (reader->data[reader->pos] & 0x80) == 0) {
+    if (reader->pos > 0 && d[reader->pos - 1] == 0xff &&
+        reader->pos < reader->size && (d[reader->pos] & 0x80) == 0) {
       reader->bit_pos = 1;
     }
   }
@@ -215,7 +555,7 @@ void npdf_jpx_header_init(npdf_jpx_header* header) {
   if (!header) {
     return;
   }
-  npdf_memset_bytes(header, 0, sizeof(*header));
+  jpx_memset(header, 0, sizeof(*header));
   header->cod.progression_order = NPDF_JPX_PROGRESSION_LRCP;
   header->cod.num_layers = 1;
   header->cod.num_decomp_levels = 5;
@@ -228,113 +568,117 @@ static void jpx_cod_params_destroy(npdf_codec_ctx* context, npdf_jpx_cod_params*
   if (!context || !cod) {
     return;
   }
-  npdf_codec_free(&context->allocator, cod->precinct_sizes);
-  npdf_memset_bytes(cod, 0, sizeof(*cod));
+  jpx_free(&context->allocator, _Take(cod->precinct_sizes));
+  jpx_memset(cod, 0, sizeof(*cod));
 }
 
 static void jpx_qcd_params_destroy(npdf_codec_ctx* context, npdf_jpx_qcd_params* qcd) {
   if (!context || !qcd) {
     return;
   }
-  npdf_codec_free(&context->allocator, qcd->step_sizes);
-  npdf_memset_bytes(qcd, 0, sizeof(*qcd));
+  jpx_free(&context->allocator, _Take(qcd->step_sizes));
+  jpx_memset(qcd, 0, sizeof(*qcd));
 }
 
-static void jpx_indexed_data_array_destroy(
+__unsafe static void jpx_indexed_data_array_destroy(
     npdf_codec_ctx* context,
-    npdf_jpx_indexed_data* values,
+    npdf_jpx_indexed_data* _Nullable _Unchecked values,
     size_t count) {
   size_t i;
+  npdf_jpx_indexed_data* __bidi_indexable vs = NPDF_VIEW(npdf_jpx_indexed_data*, values, count);
   if (!context || !values) {
     return;
   }
   for (i = 0; i < count; ++i) {
-    npdf_codec_free(&context->allocator, values[i].data);
+    jpx_free(&context->allocator, _Take(vs[i].data));
   }
 }
 
-static void jpx_packet_length_array_destroy(
+__unsafe static void jpx_packet_length_array_destroy(
     npdf_codec_ctx* context,
-    npdf_jpx_packet_length_marker* values,
+    npdf_jpx_packet_length_marker* _Nullable _Unchecked values,
     size_t count) {
   size_t i;
+  npdf_jpx_packet_length_marker* __bidi_indexable vs =
+      NPDF_VIEW(npdf_jpx_packet_length_marker*, values, count);
   if (!context || !values) {
     return;
   }
   for (i = 0; i < count; ++i) {
-    npdf_codec_free(&context->allocator, values[i].lengths);
+    jpx_free(&context->allocator, _Take(vs[i].lengths));
   }
 }
 
-static void jpx_tlm_array_destroy(
+__unsafe static void jpx_tlm_array_destroy(
     npdf_codec_ctx* context,
-    npdf_jpx_tlm_marker* values,
+    npdf_jpx_tlm_marker* _Nullable _Unchecked values,
     size_t count) {
   size_t i;
+  npdf_jpx_tlm_marker* __bidi_indexable vs = NPDF_VIEW(npdf_jpx_tlm_marker*, values, count);
   if (!context || !values) {
     return;
   }
   for (i = 0; i < count; ++i) {
-    npdf_codec_free(&context->allocator, values[i].data);
+    jpx_free(&context->allocator, _Take(vs[i].data));
   }
 }
 
-void npdf_jpx_header_destroy(npdf_codec_ctx* context, npdf_jpx_header* header) {
+__unsafe void npdf_jpx_header_destroy(npdf_codec_ctx* context, npdf_jpx_header* _Empties header) {
   size_t i;
   if (!header) {
     return;
   }
-  npdf_codec_free(&context->allocator, header->siz.components);
+  jpx_free(&context->allocator, _Take(header->siz.components));
   jpx_cod_params_destroy(context, &header->cod);
   jpx_qcd_params_destroy(context, &header->qcd);
   if (header->component_cod) {
     for (i = 0; i < header->siz.num_components; ++i) {
-      jpx_cod_params_destroy(context, &header->component_cod[i]);
+      jpx_cod_params_destroy(context, &jpx_view_cod(header->component_cod, header->siz.num_components)[i]);
     }
   }
   if (header->component_qcd) {
     for (i = 0; i < header->siz.num_components; ++i) {
-      jpx_qcd_params_destroy(context, &header->component_qcd[i]);
+      jpx_qcd_params_destroy(context, &jpx_view_qcd(header->component_qcd, header->siz.num_components)[i]);
     }
   }
-  npdf_codec_free(&context->allocator, header->component_cod);
-  npdf_codec_free(&context->allocator, header->has_component_cod);
-  npdf_codec_free(&context->allocator, header->component_qcd);
-  npdf_codec_free(&context->allocator, header->has_component_qcd);
-  npdf_codec_free(&context->allocator, header->component_rgn);
-  npdf_codec_free(&context->allocator, header->has_component_rgn);
-  npdf_codec_free(&context->allocator, header->poc_entries);
-  npdf_codec_free(&context->allocator, header->crg_offsets);
+  jpx_free(&context->allocator, _Take(header->component_cod));
+  jpx_free(&context->allocator, _Take(header->has_component_cod));
+  jpx_free(&context->allocator, _Take(header->component_qcd));
+  jpx_free(&context->allocator, _Take(header->has_component_qcd));
+  jpx_free(&context->allocator, _Take(header->component_rgn));
+  jpx_free(&context->allocator, _Take(header->has_component_rgn));
+  jpx_free(&context->allocator, _Take(header->poc_entries));
+  jpx_free(&context->allocator, _Take(header->crg_offsets));
   if (header->comments) {
     for (i = 0; i < header->comment_count; ++i) {
-      npdf_codec_free(&context->allocator, header->comments[i].data);
+      jpx_free(&context->allocator,
+               _Take(jpx_view_comment(header->comments, header->comment_count)[i].data));
     }
   }
-  npdf_codec_free(&context->allocator, header->comments);
+  jpx_free(&context->allocator, _Take(header->comments));
   jpx_tlm_array_destroy(context, header->tlm_markers, header->tlm_marker_count);
-  npdf_codec_free(&context->allocator, header->tlm_markers);
+  jpx_free(&context->allocator, _Take(header->tlm_markers));
   jpx_packet_length_array_destroy(context, header->plm_markers, header->plm_marker_count);
-  npdf_codec_free(&context->allocator, header->plm_markers);
+  jpx_free(&context->allocator, _Take(header->plm_markers));
   jpx_packet_length_array_destroy(context, header->plt_markers, header->plt_marker_count);
-  npdf_codec_free(&context->allocator, header->plt_markers);
+  jpx_free(&context->allocator, _Take(header->plt_markers));
   jpx_indexed_data_array_destroy(context, header->ppm_markers, header->ppm_marker_count);
-  npdf_codec_free(&context->allocator, header->ppm_markers);
+  jpx_free(&context->allocator, _Take(header->ppm_markers));
   jpx_indexed_data_array_destroy(context, header->ppt_markers, header->ppt_marker_count);
-  npdf_codec_free(&context->allocator, header->ppt_markers);
+  jpx_free(&context->allocator, _Take(header->ppt_markers));
   npdf_jpx_header_init(header);
 }
 
 int npdf_jpx_extract_codestream(
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
-    const uint8_t** out_data,
-    size_t* out_size) {
+    jpx_const_bytes* out) {
   size_t pos = 0;
-  if (!data || !out_data || !out_size || size < 2) {
+  if (!data || !out || size < 2) {
     return 0;
   }
-  *out_data = data;
-  *out_size = size;
+  out->p = data;
+  out->n = size;
 
   if (size >= 4 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00) {
     while (pos + 8 <= size) {
@@ -358,8 +702,8 @@ int npdf_jpx_extract_codestream(
         return 0;
       }
       if (box_type == 0x6a703263u) {
-        *out_data = data + pos + header_size;
-        *out_size = (size_t)(actual_len - header_size);
+        out->p = data + pos + header_size;
+        out->n = (size_t)(actual_len - header_size);
         return 1;
       }
       pos += (size_t)actual_len;
@@ -434,7 +778,7 @@ uint32_t npdf_jpx_component_height(
   return component_end > component_start ? component_end - component_start : 0u;
 }
 
-static int npdf_jpx_parse_siz(
+__unsafe static int npdf_jpx_parse_siz(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
@@ -457,36 +801,31 @@ static int npdf_jpx_parse_siz(
   if (component_count == 0 || length != (uint16_t)(38u + 3u * component_count)) {
     return 0;
   }
-  npdf_codec_free(&context->allocator, header->siz.components);
-  header->siz.components = NULL;
-  header->siz.num_components = 0;
-  header->siz.components = (npdf_jpx_component*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_component) * component_count);
-  header->component_cod = (npdf_jpx_cod_params*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_cod_params) * component_count);
-  header->has_component_cod =
-      (uint8_t*)npdf_codec_alloc(&context->allocator, component_count);
-  header->component_qcd = (npdf_jpx_qcd_params*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_qcd_params) * component_count);
-  header->has_component_qcd =
-      (uint8_t*)npdf_codec_alloc(&context->allocator, component_count);
-  header->component_rgn = (npdf_jpx_rgn_params*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_rgn_params) * component_count);
-  header->has_component_rgn =
-      (uint8_t*)npdf_codec_alloc(&context->allocator, component_count);
-  if (!header->siz.components || !header->component_cod || !header->has_component_cod ||
+  size_t alloc_count = 0;
+  jpx_free(&context->allocator, _Take(header->siz.components));
+  jpx_set_components(header, NULL, 0);
+  npdf_jpx_component* components =
+      jpx_alloc_component(&context->allocator, component_count, &alloc_count);
+  header->component_cod = jpx_alloc_cod(&context->allocator, component_count, &alloc_count);
+  header->has_component_cod = jpx_alloc_u8(&context->allocator, component_count, &alloc_count);
+  header->component_qcd = jpx_alloc_qcd(&context->allocator, component_count, &alloc_count);
+  header->has_component_qcd = jpx_alloc_u8(&context->allocator, component_count, &alloc_count);
+  header->component_rgn = jpx_alloc_rgn(&context->allocator, component_count, &alloc_count);
+  header->has_component_rgn = jpx_alloc_u8(&context->allocator, component_count, &alloc_count);
+  if (!components || !header->component_cod || !header->has_component_cod ||
       !header->component_qcd || !header->has_component_qcd ||
       !header->component_rgn || !header->has_component_rgn) {
+    jpx_free(&context->allocator, components);
     return 0;
   }
-  npdf_memset_bytes(header->siz.components, 0, sizeof(npdf_jpx_component) * component_count);
-  npdf_memset_bytes(header->component_cod, 0, sizeof(npdf_jpx_cod_params) * component_count);
-  npdf_memset_bytes(header->has_component_cod, 0, component_count);
-  npdf_memset_bytes(header->component_qcd, 0, sizeof(npdf_jpx_qcd_params) * component_count);
-  npdf_memset_bytes(header->has_component_qcd, 0, component_count);
-  npdf_memset_bytes(header->component_rgn, 0, sizeof(npdf_jpx_rgn_params) * component_count);
-  npdf_memset_bytes(header->has_component_rgn, 0, component_count);
-  header->siz.num_components = component_count;
+  jpx_set_components(header, components, alloc_count);
+  jpx_memset(header->siz.components, 0, sizeof(npdf_jpx_component) * component_count);
+  jpx_memset(header->component_cod, 0, sizeof(npdf_jpx_cod_params) * component_count);
+  jpx_memset(header->has_component_cod, 0, component_count);
+  jpx_memset(header->component_qcd, 0, sizeof(npdf_jpx_qcd_params) * component_count);
+  jpx_memset(header->has_component_qcd, 0, component_count);
+  jpx_memset(header->component_rgn, 0, sizeof(npdf_jpx_rgn_params) * component_count);
+  jpx_memset(header->has_component_rgn, 0, component_count);
   for (i = 0; i < component_count; ++i) {
     uint8_t ssiz = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     header->siz.components[i].is_signed = (uint8_t)((ssiz & 0x80u) != 0u);
@@ -507,7 +846,7 @@ static int npdf_jpx_parse_siz(
          header->siz.height > header->siz.y_offset;
 }
 
-static int npdf_jpx_parse_cod(
+__unsafe static int npdf_jpx_parse_cod(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
@@ -534,7 +873,7 @@ static int npdf_jpx_parse_cod(
           ? NPDF_JPX_WAVELET_REVERSIBLE_5_3
           : NPDF_JPX_WAVELET_IRREVERSIBLE_9_7;
 
-  npdf_codec_free(&context->allocator, header->cod.precinct_sizes);
+  jpx_free(&context->allocator, header->cod.precinct_sizes);
   header->cod.precinct_sizes = NULL;
   header->cod.precinct_size_count = 0;
 
@@ -543,12 +882,12 @@ static int npdf_jpx_parse_cod(
     if (length != (uint16_t)(12u + precinct_count)) {
       return 0;
     }
-    header->cod.precinct_sizes = (uint8_t*)npdf_codec_alloc(
-        &context->allocator, precinct_count);
-    if (!header->cod.precinct_sizes) {
+    size_t count = 0;
+    uint8_t* sizes = jpx_alloc_u8(&context->allocator, precinct_count, &count);
+    if (!sizes) {
       return 0;
     }
-    header->cod.precinct_size_count = precinct_count;
+    jpx_set_cod_precincts(&header->cod, sizes, count);
     for (i = 0; i < precinct_count; ++i) {
       header->cod.precinct_sizes[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     }
@@ -559,7 +898,7 @@ static int npdf_jpx_parse_cod(
   return header->cod.num_layers > 0;
 }
 
-static int npdf_jpx_parse_coc(
+__unsafe static int npdf_jpx_parse_coc(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
@@ -584,7 +923,7 @@ static int npdf_jpx_parse_coc(
       !header->has_component_cod) {
     return 0;
   }
-  cod = &header->component_cod[component_index];
+  cod = &jpx_view_cod(header->component_cod, header->siz.num_components)[component_index];
   jpx_cod_params_destroy(context, cod);
   *cod = header->cod;
   cod->precinct_sizes = NULL;
@@ -605,13 +944,13 @@ static int npdf_jpx_parse_coc(
       jpx_cod_params_destroy(context, cod);
       return 0;
     }
-    cod->precinct_sizes = (uint8_t*)npdf_codec_alloc(
-        &context->allocator, precinct_count);
-    if (!cod->precinct_sizes) {
+    size_t count = 0;
+    uint8_t* sizes = jpx_alloc_u8(&context->allocator, precinct_count, &count);
+    if (!sizes) {
       jpx_cod_params_destroy(context, cod);
       return 0;
     }
-    cod->precinct_size_count = precinct_count;
+    jpx_set_cod_precincts(cod, sizes, count);
     for (i = 0; i < precinct_count; ++i) {
       cod->precinct_sizes[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     }
@@ -619,11 +958,11 @@ static int npdf_jpx_parse_coc(
     jpx_cod_params_destroy(context, cod);
     return 0;
   }
-  header->has_component_cod[component_index] = 1u;
+  jpx_view_u8(header->has_component_cod, header->siz.num_components)[component_index] = 1u;
   return 1;
 }
 
-static int jpx_parse_qcd_payload(
+__unsafe static int jpx_parse_qcd_payload(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t payload_length,
@@ -640,18 +979,18 @@ static int jpx_parse_qcd_payload(
   qcd->num_guard_bits = (uint8_t)((sqcd >> 5) & 0x07u);
   remaining = (int)payload_length - 1;
 
-  npdf_codec_free(&context->allocator, qcd->step_sizes);
-  qcd->step_sizes = NULL;
-  qcd->step_size_count = 0;
+  jpx_free(&context->allocator, qcd->step_sizes);
+  jpx_set_qcd_steps(qcd, NULL, 0);
 
   if (qcd->quant_style == 0) {
+    size_t count = 0;
     step_count = (size_t)remaining;
-    qcd->step_sizes = (npdf_jpx_qcd_step_size*)npdf_codec_alloc(
-        &context->allocator, sizeof(npdf_jpx_qcd_step_size) * step_count);
-    if (step_count > 0 && !qcd->step_sizes) {
+    npdf_jpx_qcd_step_size* steps =
+        jpx_alloc_qcd_step(&context->allocator, step_count, &count);
+    if (step_count > 0 && !steps) {
       return 0;
     }
-    qcd->step_size_count = step_count;
+    jpx_set_qcd_steps(qcd, steps, count);
     for (i = 0; i < step_count; ++i) {
       uint8_t value = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
       qcd->step_sizes[i].exponent = (uint8_t)(value >> 3);
@@ -665,12 +1004,13 @@ static int jpx_parse_qcd_payload(
     if (remaining == 0) {
       return 0;
     }
-    qcd->step_sizes = (npdf_jpx_qcd_step_size*)npdf_codec_alloc(
-        &context->allocator, sizeof(npdf_jpx_qcd_step_size) * step_count);
-    if (!qcd->step_sizes) {
+    size_t count = 0;
+    npdf_jpx_qcd_step_size* steps =
+        jpx_alloc_qcd_step(&context->allocator, step_count, &count);
+    if (!steps) {
       return 0;
     }
-    qcd->step_size_count = step_count;
+    jpx_set_qcd_steps(qcd, steps, count);
     for (i = 0; i < step_count; ++i) {
       uint16_t value = (uint16_t)npdf_jpx_bit_reader_read_bits(reader, 16);
       qcd->step_sizes[i].exponent = (uint8_t)((value >> 11) & 0x1fu);
@@ -719,10 +1059,10 @@ static int npdf_jpx_parse_qcc(
           context,
           reader,
           (uint16_t)(length - 2u - component_index_size),
-          &header->component_qcd[component_index])) {
+          &jpx_view_qcd(header->component_qcd, header->siz.num_components)[component_index])) {
     return 0;
   }
-  header->has_component_qcd[component_index] = 1u;
+  jpx_view_u8(header->has_component_qcd, header->siz.num_components)[component_index] = 1u;
   return 1;
 }
 
@@ -746,15 +1086,15 @@ static int npdf_jpx_parse_rgn(
       !header->has_component_rgn) {
     return 0;
   }
-  header->component_rgn[component_index].style =
+  jpx_view_rgn(header->component_rgn, header->siz.num_components)[component_index].style =
       (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
-  header->component_rgn[component_index].shift =
+  jpx_view_rgn(header->component_rgn, header->siz.num_components)[component_index].shift =
       (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
-  header->has_component_rgn[component_index] = 1u;
+  jpx_view_u8(header->has_component_rgn, header->siz.num_components)[component_index] = 1u;
   return 1;
 }
 
-static int npdf_jpx_parse_poc(
+__unsafe static int npdf_jpx_parse_poc(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
@@ -774,21 +1114,23 @@ static int npdf_jpx_parse_poc(
   if (record_size == 0u || payload_size == 0u || (payload_size % record_size) != 0u) {
     return 0;
   }
+  size_t entry_cap = 0;
   entry_count = payload_size / record_size;
-  entries = (npdf_jpx_poc_entry*)npdf_codec_realloc(
-      &context->allocator,
-      header->poc_entries,
-      sizeof(npdf_jpx_poc_entry) * (header->poc_entry_count + entry_count));
+  entries = jpx_realloc_poc(&context->allocator, header->poc_entries,
+                            header->poc_entry_count + entry_count, &entry_cap);
   if (!entries) {
     return 0;
   }
-  header->poc_entries = entries;
-  npdf_memset_bytes(
-      header->poc_entries + header->poc_entry_count,
+  header->poc_entries = jpx_view_poc(entries, entry_cap);
+  jpx_memset(
+      jpx_view_poc(header->poc_entries, header->poc_entry_count + entry_count) +
+          header->poc_entry_count,
       0,
       sizeof(npdf_jpx_poc_entry) * entry_count);
   for (i = 0; i < entry_count; ++i) {
-    npdf_jpx_poc_entry* entry = &header->poc_entries[header->poc_entry_count + i];
+    npdf_jpx_poc_entry* entry =
+        &jpx_view_poc(header->poc_entries, header->poc_entry_count + entry_count)[
+            header->poc_entry_count + i];
     entry->resolution_start = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     entry->component_start =
         component_index_size == 1u ? npdf_jpx_bit_reader_read_bits(reader, 8)
@@ -826,14 +1168,15 @@ static int npdf_jpx_parse_crg(
   if ((size_t)length != expected_length) {
     return 0;
   }
-  npdf_codec_free(&context->allocator, header->crg_offsets);
-  header->crg_offsets = (npdf_jpx_crg_offset*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_crg_offset) * header->siz.num_components);
-  if (!header->crg_offsets) {
-    header->crg_offset_count = 0;
+  size_t count = 0;
+  npdf_jpx_crg_offset* offsets =
+      jpx_alloc_crg(&context->allocator, header->siz.num_components, &count);
+  jpx_free(&context->allocator, _Take(header->crg_offsets));
+  if (!offsets) {
     return 0;
   }
-  header->crg_offset_count = header->siz.num_components;
+  header->crg_offsets = offsets;
+  header->crg_offset_count = count;
   for (i = 0; i < header->crg_offset_count; ++i) {
     header->crg_offsets[i].x = (uint16_t)npdf_jpx_bit_reader_read_bits(reader, 16);
     header->crg_offsets[i].y = (uint16_t)npdf_jpx_bit_reader_read_bits(reader, 16);
@@ -846,33 +1189,35 @@ static int npdf_jpx_parse_com(
     npdf_jpx_bit_reader* reader,
     uint16_t length,
     npdf_jpx_header* header) {
-  npdf_jpx_comment* comments;
+  npdf_jpx_comment* _Owned _Nullable comments;
   npdf_jpx_comment* comment;
   size_t payload_size;
   size_t i;
   if (!context || !reader || !header || length < 4u) {
     return 0;
   }
-  comments = (npdf_jpx_comment*)npdf_codec_realloc(
-      &context->allocator,
-      header->comments,
-      sizeof(npdf_jpx_comment) * (header->comment_count + 1u));
+  size_t cap = 0;
+  comments = jpx_realloc_comment(&context->allocator, _Take(header->comments),
+                                 header->comment_count + 1u, &cap);
   if (!comments) {
     return 0;
   }
   header->comments = comments;
-  comment = &header->comments[header->comment_count];
-  npdf_memset_bytes(comment, 0, sizeof(*comment));
+  comment = &jpx_view_comment(header->comments, cap)[header->comment_count];
+  jpx_zero_comment(comment, 0, sizeof(*comment));
   comment->registration = (uint16_t)npdf_jpx_bit_reader_read_bits(reader, 16);
   payload_size = (size_t)length - 4u;
   if (payload_size > 0u) {
-    comment->data = (uint8_t*)npdf_codec_alloc(&context->allocator, payload_size);
-    if (!comment->data) {
+    size_t data_n = 0;
+    uint8_t* _Owned _Nullable data = jpx_alloc_u8(&context->allocator, payload_size, &data_n);
+    if (!data) {
       return 0;
     }
-    comment->size = payload_size;
+    jpx_set_comment_data(comment, _Take(data), data_n);
+    uint8_t* __bidi_indexable d = comment->data;
+    if (!d) return 0;
     for (i = 0; i < payload_size; ++i) {
-      comment->data[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
+      d[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     }
   }
   header->comment_count++;
@@ -883,64 +1228,85 @@ static int npdf_jpx_parse_indexed_data(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
-    npdf_jpx_indexed_data** out_values,
-    size_t* out_count) {
-  npdf_jpx_indexed_data* values;
+    jpx_out_indexed* out) {
   npdf_jpx_indexed_data* value;
   size_t payload_size;
   size_t i;
-  if (!context || !reader || !out_values || !out_count || length < 3u) {
+  if (!context || !reader || !out || length < 3u) {
     return 0;
   }
-  values = (npdf_jpx_indexed_data*)npdf_codec_realloc(
-      &context->allocator,
-      *out_values,
-      sizeof(npdf_jpx_indexed_data) * (*out_count + 1u));
+  size_t cap = 0;
+  npdf_jpx_indexed_data* values =
+      jpx_realloc_indexed(&context->allocator, _Take(out->p), out->n + 1u, &cap);
   if (!values) {
     return 0;
   }
-  *out_values = values;
-  value = &(*out_values)[*out_count];
-  npdf_memset_bytes(value, 0, sizeof(*value));
+  out->p = values;
+  out->n = cap;
+  value = &jpx_view_indexed(out->p, cap)[cap - 1];
+  jpx_zero_indexed(value, 0, sizeof(*value));
   value->index = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 3u;
   if (payload_size > 0u) {
-    value->data = (uint8_t*)npdf_codec_alloc(&context->allocator, payload_size);
-    if (!value->data) {
+    size_t data_n = 0;
+    uint8_t* _Owned _Nullable data = jpx_alloc_u8(&context->allocator, payload_size, &data_n);
+    if (!data) {
       return 0;
     }
-    value->size = payload_size;
+    jpx_set_indexed_data(value, _Take(data), data_n);
+    uint8_t* __bidi_indexable d = value->data;
+    if (!d) return 0;
     for (i = 0; i < payload_size; ++i) {
-      value->data[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
+      d[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     }
   }
-  (*out_count)++;
   return 1;
 }
+
+#define JPX_PARSE_PLM(ctx, rdr, len, FIELD, COUNT)                         \
+  do {                                                                     \
+    jpx_out_plm o_;                                                        \
+    jpx_out_plm_init(&o_, _Take(FIELD), (COUNT));                           \
+    if (!npdf_jpx_parse_packet_lengths((ctx), (rdr), (len), &o_)) {        \
+      jpx_free_plm(&(ctx)->allocator, _Take(o_.p));                        \
+      return 0;                                                            \
+    }                                                                      \
+    (FIELD) = _Take(o_.p);                                                 \
+    (COUNT) = o_.n;                                                        \
+  } while (0)
+#define JPX_PARSE_INDEXED(ctx, rdr, len, FIELD, COUNT)                     \
+  do {                                                                     \
+    jpx_out_indexed o_;                                                    \
+    jpx_out_indexed_init(&o_, _Take(FIELD), (COUNT));                       \
+    if (!npdf_jpx_parse_indexed_data((ctx), (rdr), (len), &o_)) {           \
+      jpx_free_indexed(&(ctx)->allocator, _Take(o_.p));                    \
+      return 0;                                                            \
+    }                                                                      \
+    (FIELD) = _Take(o_.p);                                                 \
+    (COUNT) = o_.n;                                                        \
+  } while (0)
 
 static int npdf_jpx_parse_packet_lengths(
     npdf_codec_ctx* context,
     npdf_jpx_bit_reader* reader,
     uint16_t length,
-    npdf_jpx_packet_length_marker** out_values,
-    size_t* out_count) {
-  npdf_jpx_packet_length_marker* values;
+    jpx_out_plm* out) {
   npdf_jpx_packet_length_marker* marker;
   size_t payload_size;
   size_t consumed = 0;
-  if (!context || !reader || !out_values || !out_count || length < 3u) {
+  if (!context || !reader || !out || length < 3u) {
     return 0;
   }
-  values = (npdf_jpx_packet_length_marker*)npdf_codec_realloc(
-      &context->allocator,
-      *out_values,
-      sizeof(npdf_jpx_packet_length_marker) * (*out_count + 1u));
+  size_t cap = 0;
+  npdf_jpx_packet_length_marker* values =
+      jpx_realloc_plm(&context->allocator, _Take(out->p), out->n + 1u, &cap);
   if (!values) {
     return 0;
   }
-  *out_values = values;
-  marker = &(*out_values)[*out_count];
-  npdf_memset_bytes(marker, 0, sizeof(*marker));
+  out->p = values;
+  out->n = cap;
+  marker = &jpx_view_plm(out->p, cap)[cap - 1];
+  jpx_zero_plm(marker, 0, sizeof(*marker));
   marker->index = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 3u;
   while (consumed < payload_size) {
@@ -960,24 +1326,23 @@ static int npdf_jpx_parse_packet_lengths(
       complete = (byte_value & 0x80u) == 0u;
     } while (!complete);
     {
-      uint32_t* lengths = (uint32_t*)npdf_codec_realloc(
-          &context->allocator,
-          marker->lengths,
-          sizeof(uint32_t) * (marker->length_count + 1u));
+      size_t len_cap = 0;
+      uint32_t* lengths = jpx_realloc_u32(&context->allocator, _Take(marker->lengths),
+                                          marker->length_count + 1u, &len_cap);
       if (!lengths) {
         goto fail;
       }
-      marker->lengths = lengths;
-      marker->lengths[marker->length_count] = value;
-      marker->length_count++;
+      jpx_set_lengths(marker, lengths, len_cap);
+      uint32_t* __bidi_indexable ls = marker->lengths;
+      if (!ls) goto fail;
+      ls[marker->length_count - 1] = value;
     }
   }
-  (*out_count)++;
   return 1;
 
 fail:
-  npdf_codec_free(&context->allocator, marker->lengths);
-  npdf_memset_bytes(marker, 0, sizeof(*marker));
+  jpx_free(&context->allocator, _Take(marker->lengths));
+  jpx_zero_plm(marker, 0, sizeof(*marker));
   return 0;
 }
 
@@ -986,34 +1351,36 @@ static int npdf_jpx_parse_tlm(
     npdf_jpx_bit_reader* reader,
     uint16_t length,
     npdf_jpx_header* header) {
-  npdf_jpx_tlm_marker* values;
+  npdf_jpx_tlm_marker* _Owned _Nullable values;
   npdf_jpx_tlm_marker* marker;
   size_t payload_size;
   size_t i;
   if (!context || !reader || !header || length < 4u) {
     return 0;
   }
-  values = (npdf_jpx_tlm_marker*)npdf_codec_realloc(
-      &context->allocator,
-      header->tlm_markers,
-      sizeof(npdf_jpx_tlm_marker) * (header->tlm_marker_count + 1u));
+  size_t cap = 0;
+  values = jpx_realloc_tlm(&context->allocator, _Take(header->tlm_markers),
+                           header->tlm_marker_count + 1u, &cap);
   if (!values) {
     return 0;
   }
   header->tlm_markers = values;
-  marker = &header->tlm_markers[header->tlm_marker_count];
-  npdf_memset_bytes(marker, 0, sizeof(*marker));
+  marker = &jpx_view_tlm(header->tlm_markers, cap)[header->tlm_marker_count];
+  jpx_zero_tlm(marker, 0, sizeof(*marker));
   marker->index = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
   marker->style = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
   payload_size = (size_t)length - 4u;
   if (payload_size > 0u) {
-    marker->data = (uint8_t*)npdf_codec_alloc(&context->allocator, payload_size);
-    if (!marker->data) {
+    size_t data_n = 0;
+    uint8_t* _Owned _Nullable data = jpx_alloc_u8(&context->allocator, payload_size, &data_n);
+    if (!data) {
       return 0;
     }
-    marker->size = payload_size;
+    jpx_set_tlm_data(marker, _Take(data), data_n);
+    uint8_t* __bidi_indexable d = marker->data;
+    if (!d) return 0;
     for (i = 0; i < payload_size; ++i) {
-      marker->data[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
+      d[i] = (uint8_t)npdf_jpx_bit_reader_read_bits(reader, 8);
     }
   }
   header->tlm_marker_count++;
@@ -1022,11 +1389,10 @@ static int npdf_jpx_parse_tlm(
 
 int npdf_jpx_parse_header(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     npdf_jpx_header* header) {
-  const uint8_t* codestream = NULL;
-  size_t codestream_size = 0;
+  jpx_const_bytes cs_out = {NULL, 0};
   npdf_jpx_bit_reader reader;
   size_t pos;
   int saw_siz = 0;
@@ -1036,12 +1402,17 @@ int npdf_jpx_parse_header(
   }
   npdf_jpx_header_destroy(context, header);
 
-  if (!npdf_jpx_extract_codestream(data, size, &codestream, &codestream_size) ||
-      codestream_size < 2 || codestream[0] != 0xff || codestream[1] != 0x4f) {
+  if (!npdf_jpx_extract_codestream(data, size, &cs_out) ||
+      !cs_out.p || cs_out.n < 2 ||
+      jpx_cbytes_view(&cs_out)[0] != 0xff ||
+      jpx_cbytes_view(&cs_out)[1] != 0x4f) {
     return 0;
   }
+  size_t codestream_size = cs_out.n;
+  const uint8_t* __bidi_indexable codestream = jpx_cbytes_view(&cs_out);
+  const uint8_t* __bidi_indexable cs = npdf_bytes_view(codestream, codestream_size);
 
-  if (npdf_jpx_read_be16_at(codestream) != NPDF_JPX_SOC) {
+  if (npdf_jpx_read_be16_at(cs) != NPDF_JPX_SOC) {
     return 0;
   }
 
@@ -1053,7 +1424,7 @@ int npdf_jpx_parse_header(
     size_t payload_start;
     size_t next_marker_pos;
 
-    marker = npdf_jpx_read_be16_at(codestream + pos);
+    marker = npdf_jpx_read_be16_at(cs + pos);
     pos += 2u;
     if (marker == NPDF_JPX_SOT) {
       header->first_tile_part_offset = marker_pos;
@@ -1065,7 +1436,7 @@ int npdf_jpx_parse_header(
     if (pos + 2u > codestream_size) {
       return 0;
     }
-    length = npdf_jpx_read_be16_at(codestream + pos);
+    length = npdf_jpx_read_be16_at(cs + pos);
     pos += 2u;
     if (length < 2) {
       return 0;
@@ -1075,7 +1446,7 @@ int npdf_jpx_parse_header(
     if (next_marker_pos > codestream_size) {
       return 0;
     }
-    npdf_jpx_bit_reader_init(&reader, codestream + payload_start, (size_t)length - 2u);
+    npdf_jpx_bit_reader_init(&reader, cs + payload_start, (size_t)length - 2u);
 
     switch (marker) {
       case NPDF_JPX_SIZ:
@@ -1132,22 +1503,13 @@ int npdf_jpx_parse_header(
         }
         break;
       case NPDF_JPX_PLM:
-        if (!npdf_jpx_parse_packet_lengths(
-                context, &reader, length, &header->plm_markers, &header->plm_marker_count)) {
-          return 0;
-        }
+        JPX_PARSE_PLM(context, &reader, length, header->plm_markers, header->plm_marker_count);
         break;
       case NPDF_JPX_PLT:
-        if (!npdf_jpx_parse_packet_lengths(
-                context, &reader, length, &header->plt_markers, &header->plt_marker_count)) {
-          return 0;
-        }
+        JPX_PARSE_PLM(context, &reader, length, header->plt_markers, header->plt_marker_count);
         break;
       case NPDF_JPX_PPM:
-        if (!npdf_jpx_parse_indexed_data(
-                context, &reader, length, &header->ppm_markers, &header->ppm_marker_count)) {
-          return 0;
-        }
+        JPX_PARSE_INDEXED(context, &reader, length, header->ppm_markers, header->ppm_marker_count);
         break;
       default:
         break;
@@ -1159,56 +1521,60 @@ int npdf_jpx_parse_header(
 }
 
 int npdf_jpx_get_info(
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     uint32_t* out_width,
     uint32_t* out_height,
     uint16_t* out_num_components,
     uint8_t* out_bit_depth) {
-  const uint8_t* codestream = NULL;
-  size_t codestream_size = 0;
+  jpx_const_bytes cs_out = {NULL, 0};
   size_t pos;
 
   if (!data || !out_width || !out_height || !out_num_components || !out_bit_depth) {
     return 0;
   }
-  if (!npdf_jpx_extract_codestream(data, size, &codestream, &codestream_size) ||
-      codestream_size < 40u || codestream[0] != 0xff || codestream[1] != 0x4f) {
+  if (!npdf_jpx_extract_codestream(data, size, &cs_out) ||
+      !cs_out.p || cs_out.n < 40u ||
+      jpx_cbytes_view(&cs_out)[0] != 0xff ||
+      jpx_cbytes_view(&cs_out)[1] != 0x4f) {
     return 0;
   }
+  size_t codestream_size = cs_out.n;
+  const uint8_t* __bidi_indexable codestream = jpx_cbytes_view(&cs_out);
+  const uint8_t* __bidi_indexable cs = npdf_bytes_view(codestream, codestream_size);
   pos = 2;
   while (pos + 4u <= codestream_size) {
-    uint16_t marker = npdf_jpx_read_be16_at(codestream + pos);
+    uint16_t marker = npdf_jpx_read_be16_at(cs + pos);
     uint16_t length;
     if (marker == NPDF_JPX_SIZ) {
       if (pos + 40u > codestream_size) {
         return 0;
       }
-      length = npdf_jpx_read_be16_at(codestream + pos + 2u);
+      length = npdf_jpx_read_be16_at(cs + pos + 2u);
       if (length < 43u || pos + 2u + (size_t)length > codestream_size) {
         return 0;
       }
-      uint32_t xsiz = npdf_jpx_read_be32_at(codestream + pos + 6u);
-      uint32_t ysiz = npdf_jpx_read_be32_at(codestream + pos + 10u);
-      uint32_t xosiz = npdf_jpx_read_be32_at(codestream + pos + 14u);
-      uint32_t yosiz = npdf_jpx_read_be32_at(codestream + pos + 18u);
+      uint32_t xsiz = npdf_jpx_read_be32_at(cs + pos + 6u);
+      uint32_t ysiz = npdf_jpx_read_be32_at(cs + pos + 10u);
+      uint32_t xosiz = npdf_jpx_read_be32_at(cs + pos + 14u);
+      uint32_t yosiz = npdf_jpx_read_be32_at(cs + pos + 18u);
       if (xsiz <= xosiz || ysiz <= yosiz) {
         return 0;
       }
       *out_width = xsiz - xosiz;
       *out_height = ysiz - yosiz;
-      *out_num_components = npdf_jpx_read_be16_at(codestream + pos + 38u);
+      *out_num_components = npdf_jpx_read_be16_at(cs + pos + 38u);
       if (*out_num_components == 0 ||
           length != (uint16_t)(38u + 3u * *out_num_components)) {
         return 0;
       }
-      *out_bit_depth = (uint8_t)((codestream[pos + 40u] & 0x7fu) + 1u);
+      *out_bit_depth = (uint8_t)((cs[pos + 40u] & 0x7fu) + 1u);
       return *out_width > 0 && *out_height > 0;
     }
     if ((marker & 0xff00u) != 0xff00u || !npdf_jpx_marker_has_segment_length(marker)) {
       return 0;
     }
-    length = npdf_jpx_read_be16_at(codestream + pos + 2u);
+    length = npdf_jpx_read_be16_at(cs + pos + 2u);
     if (length < 2u || pos + 2u + (size_t)length > codestream_size) {
       return 0;
     }
@@ -1221,8 +1587,8 @@ void npdf_jpx_mq_decoder_reset(npdf_jpx_mq_decoder* decoder) {
   if (!decoder) {
     return;
   }
-  npdf_memset_bytes(decoder->cx_states, 0, sizeof(decoder->cx_states));
-  npdf_memset_bytes(decoder->cx_mps, 0, sizeof(decoder->cx_mps));
+  jpx_memset(decoder->cx_states, 0, sizeof(decoder->cx_states));
+  jpx_memset(decoder->cx_mps, 0, sizeof(decoder->cx_mps));
   /* T.800 Table D.7: all-zero-neighbourhood significance, run-length and
    * uniform contexts start in states 4, 3 and 46; the rest in state 0. */
   decoder->cx_states[0] = 4;
@@ -1232,7 +1598,7 @@ void npdf_jpx_mq_decoder_reset(npdf_jpx_mq_decoder* decoder) {
 
 static uint8_t npdf_jpx_mq_byte_at(const npdf_jpx_mq_decoder* decoder, size_t pos) {
   /* Past the end the stream reads as 0xFF (the decoder then feeds 1-bits). */
-  return pos < decoder->size ? decoder->data[pos] : 0xffu;
+  return pos < decoder->size ? jpx_mq_data(decoder)[pos] : 0xffu;
 }
 
 /* BYTEIN (T.800 Figure C.18); decoder->pos indexes the current byte B. */
@@ -1254,11 +1620,18 @@ static void npdf_jpx_mq_bytein(npdf_jpx_mq_decoder* decoder) {
   }
 }
 
+__unsafe static void jpx_mq_set_data(npdf_jpx_mq_decoder* decoder,
+                                     const uint8_t* data, size_t size) {
+  size_t n = data ? size : 0u;
+  const uint8_t* __bidi_indexable v = n ? NPDF_VIEW(const uint8_t*, data, n) : NULL;
+  decoder->size = n;
+  decoder->data = v;
+}
+
 /* INITDEC (T.800 Figure C.20) on a new codeword segment; context states
  * are kept (they only reset at the code-block start or with RESET). */
-static void jpx_mq_start(npdf_jpx_mq_decoder* decoder, const uint8_t* data, size_t size) {
-  decoder->data = data;
-  decoder->size = data ? size : 0u;
+static void jpx_mq_start(npdf_jpx_mq_decoder* decoder, const uint8_t* _Nullable data, size_t size) {
+  jpx_mq_set_data(decoder, data, size);
   decoder->pos = 0u;
   decoder->c = (uint32_t)npdf_jpx_mq_byte_at(decoder, 0u) << 16;
   npdf_jpx_mq_bytein(decoder);
@@ -1269,9 +1642,8 @@ static void jpx_mq_start(npdf_jpx_mq_decoder* decoder, const uint8_t* data, size
 
 /* Raw (bypass) segment: bits MSB-first with 0xFF bit-stuffing (D.6). The
  * MQ decoder's data/pos/c/ct fields are reused for the bit reader. */
-static void jpx_raw_start(npdf_jpx_mq_decoder* decoder, const uint8_t* data, size_t size) {
-  decoder->data = data;
-  decoder->size = data ? size : 0u;
+static void jpx_raw_start(npdf_jpx_mq_decoder* decoder, const uint8_t* _Nullable data, size_t size) {
+  jpx_mq_set_data(decoder, data, size);
   decoder->pos = 0u;
   decoder->c = 0u;
   decoder->ct = 0;
@@ -1306,7 +1678,7 @@ void npdf_jpx_mq_decoder_init(
   if (!decoder) {
     return;
   }
-  npdf_memset_bytes(decoder, 0, sizeof(*decoder));
+  jpx_memset(decoder, 0, sizeof(*decoder));
   npdf_jpx_mq_decoder_reset(decoder);
   jpx_mq_start(decoder, data, size);
 }
@@ -1381,7 +1753,7 @@ void npdf_jpx_tag_tree_init(npdf_jpx_tag_tree* tree) {
   if (!tree) {
     return;
   }
-  npdf_memset_bytes(tree, 0, sizeof(*tree));
+  jpx_memset(tree, 0, sizeof(*tree));
 }
 
 void npdf_jpx_tag_tree_destroy(npdf_codec_ctx* context, npdf_jpx_tag_tree* tree) {
@@ -1389,10 +1761,13 @@ void npdf_jpx_tag_tree_destroy(npdf_codec_ctx* context, npdf_jpx_tag_tree* tree)
   if (!context || !tree) {
     return;
   }
-  for (i = 0; i < tree->level_count; ++i) {
-    npdf_codec_free(&context->allocator, tree->levels[i].nodes);
+  npdf_jpx_tag_tree_level* __bidi_indexable lv = tree->levels;
+  if (lv) {
+    for (i = 0; i < tree->level_count; ++i) {
+      jpx_free(&context->allocator, _Take(lv[i].nodes));
+    }
+    jpx_free_tag_tree_level(&context->allocator, _Take(tree->levels));
   }
-  npdf_codec_free(&context->allocator, tree->levels);
   npdf_jpx_tag_tree_init(tree);
 }
 
@@ -1422,31 +1797,35 @@ int npdf_jpx_tag_tree_build(
     level_height = npdf_jpx_ceildiv_i32(level_height, 2);
   }
 
-  tree->levels = (npdf_jpx_tag_tree_level*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_tag_tree_level) * level_count);
-  if (!tree->levels) {
+  size_t alloc_count = 0;
+  npdf_jpx_tag_tree_level* _Owned _Nullable levels =
+      jpx_alloc_tag_tree_level(&context->allocator, level_count, &alloc_count);
+  if (!levels) {
     return 0;
   }
-  npdf_memset_bytes(tree->levels, 0, sizeof(npdf_jpx_tag_tree_level) * level_count);
+  jpx_set_levels(tree, _Take(levels), alloc_count);
+  npdf_jpx_tag_tree_level* __bidi_indexable lv = tree->levels;
+  if (!lv) return 0;
+  jpx_zero_tag_tree_level(lv, 0, sizeof(npdf_jpx_tag_tree_level) * level_count);
   tree->width = width;
   tree->height = height;
-  tree->level_count = level_count;
 
   level_width = width;
   level_height = height;
   for (level_index = 0; level_index < level_count; ++level_index) {
     size_t node_count = (size_t)level_width * (size_t)level_height;
-    tree->levels[level_index].width = level_width;
-    tree->levels[level_index].height = level_height;
-    tree->levels[level_index].nodes =
-        (npdf_jpx_tag_tree_node*)npdf_codec_alloc(
-            &context->allocator, sizeof(npdf_jpx_tag_tree_node) * node_count);
-    if (!tree->levels[level_index].nodes) {
+    size_t alloc_n = 0;
+    npdf_jpx_tag_tree_node* nodes =
+        jpx_alloc_tag_tree_node(&context->allocator, node_count, &alloc_n);
+    lv[level_index].width = level_width;
+    lv[level_index].height = level_height;
+    jpx_set_level_nodes(&lv[level_index], nodes, alloc_n);
+    if (!lv[level_index].nodes) {
       npdf_jpx_tag_tree_destroy(context, tree);
       return 0;
     }
-    npdf_memset_bytes(tree->levels[level_index].nodes, 0,
-           sizeof(npdf_jpx_tag_tree_node) * node_count);
+    jpx_memset(lv[level_index].nodes, 0,
+               sizeof(npdf_jpx_tag_tree_node) * alloc_n);
     if (level_width == 1 && level_height == 1) {
       break;
     }
@@ -1467,10 +1846,11 @@ int npdf_jpx_tag_tree_decode(
   size_t level_index;
 
   if (!tree || !mq || x < 0 || y < 0 || x >= tree->width || y >= tree->height ||
-      tree->level_count == 0) {
+      tree->level_count == 0 || !tree->levels || !tree->levels[0].nodes) {
     return 0;
   }
 
+  npdf_jpx_tag_tree_level* __bidi_indexable lv = tree->levels;
   level_index = tree->level_count;
   while (level_index > 0) {
     npdf_jpx_tag_tree_level* level;
@@ -1480,11 +1860,11 @@ int npdf_jpx_tag_tree_decode(
     size_t node_index;
 
     level_index--;
-    level = &tree->levels[level_index];
+    level = &lv[level_index];
     level_x = x >> (int)level_index;
     level_y = y >> (int)level_index;
     if (level_x < 0 || level_y < 0 || level_x >= level->width ||
-        level_y >= level->height) {
+        level_y >= level->height || !level->nodes) {
       return 0;
     }
     node_index = (size_t)level_y * (size_t)level->width + (size_t)level_x;
@@ -1517,17 +1897,21 @@ int npdf_jpx_tag_tree_decode(
     min_value = node->value;
   }
 
-  return tree->levels[0].nodes[(size_t)y * (size_t)tree->width + (size_t)x].known &&
-         tree->levels[0].nodes[(size_t)y * (size_t)tree->width + (size_t)x].value <=
-             threshold;
+  size_t leaf = (size_t)y * (size_t)tree->width + (size_t)x;
+  const npdf_jpx_tag_tree_node* __bidi_indexable ln = lv[0].nodes;
+  if (!ln) return 0;
+  return ln[leaf].known && ln[leaf].value <= threshold;
 }
 
 int npdf_jpx_tag_tree_value(const npdf_jpx_tag_tree* tree, int x, int y) {
   if (!tree || tree->level_count == 0 || x < 0 || y < 0 || x >= tree->width ||
-      y >= tree->height) {
+      y >= tree->height || !tree->levels || !tree->levels[0].nodes) {
     return 0;
   }
-  return tree->levels[0].nodes[(size_t)y * (size_t)tree->width + (size_t)x].value;
+  const npdf_jpx_tag_tree_level* __bidi_indexable lv = tree->levels;
+  const npdf_jpx_tag_tree_node* __bidi_indexable ln = lv[0].nodes;
+  if (!ln) return 0;
+  return ln[(size_t)y * (size_t)tree->width + (size_t)x].value;
 }
 
 /* With vertically causal contexts (VSC), samples in the next stripe are
@@ -1538,7 +1922,7 @@ static int jpx_vsc_height(int y, int height, int vsc) {
 }
 
 int npdf_jpx_get_significance_context(
-    const uint8_t* state,
+    const uint8_t* __counted_by(width * height) state,
     int x,
     int y,
     int width,
@@ -1655,8 +2039,8 @@ int npdf_jpx_get_significance_context(
 }
 
 int npdf_jpx_get_sign_context(
-    const uint8_t* state,
-    const int32_t* coeffs,
+    const uint8_t* __counted_by(width * height) state,
+    const int32_t* __counted_by(width * height) coeffs,
     int x,
     int y,
     int width,
@@ -1724,7 +2108,7 @@ int npdf_jpx_get_sign_context(
 }
 
 int npdf_jpx_get_magnitude_refinement_context(
-    const uint8_t* state,
+    const uint8_t* __counted_by(width * height) state,
     int x,
     int y,
     int width,
@@ -1761,13 +2145,12 @@ int npdf_jpx_get_magnitude_refinement_context(
 
 int npdf_jpx_inverse_dwt_53(
     npdf_codec_ctx* context,
-    int32_t* data,
+    int32_t* __counted_by(width * height) data,
     int width,
     int height,
     int levels) {
-  int32_t* temp = NULL;
-  int32_t* interleaved = NULL;
-  int max_dim;
+  size_t max_dim = 0;
+  jpx_scratch_i32 temp_s = {0, NULL}, inter_s = {0, NULL};
   int level;
 
   if (!context || !data || width <= 0 || height <= 0) {
@@ -1776,13 +2159,14 @@ int npdf_jpx_inverse_dwt_53(
   if (levels <= 0 || width <= 1 || height <= 1) {
     return 1;
   }
-  max_dim = width > height ? width : height;
-  temp = (int32_t*)npdf_codec_alloc(&context->allocator, sizeof(int32_t) * (size_t)max_dim);
-  interleaved =
-      (int32_t*)npdf_codec_alloc(&context->allocator, sizeof(int32_t) * (size_t)max_dim);
+  max_dim = (size_t)(width > height ? width : height);
+  jpx_scratch_i32_init(&temp_s, &context->allocator, max_dim);
+  jpx_scratch_i32_init(&inter_s, &context->allocator, max_dim);
+  int32_t* __bidi_indexable temp = temp_s.p;
+  int32_t* __bidi_indexable interleaved = inter_s.p;
   if (!temp || !interleaved) {
-    npdf_codec_free(&context->allocator, temp);
-    npdf_codec_free(&context->allocator, interleaved);
+    jpx_free(&context->allocator, _Take(temp_s.p));
+    jpx_free(&context->allocator, _Take(inter_s.p));
     return 0;
   }
 
@@ -1864,20 +2248,19 @@ int npdf_jpx_inverse_dwt_53(
     }
   }
 
-  npdf_codec_free(&context->allocator, temp);
-  npdf_codec_free(&context->allocator, interleaved);
+  jpx_free(&context->allocator, _Take(temp_s.p));
+  jpx_free(&context->allocator, _Take(inter_s.p));
   return 1;
 }
 
 int npdf_jpx_inverse_dwt_97(
     npdf_codec_ctx* context,
-    float* data,
+    float* __counted_by(width * height) data,
     int width,
     int height,
     int levels) {
-  float* temp = NULL;
-  float* interleaved = NULL;
-  int max_dim;
+  size_t max_dim = 0;
+  jpx_scratch_float temp_s = {0, NULL}, inter_s = {0, NULL};
   int level;
 
   if (!context || !data || width <= 0 || height <= 0) {
@@ -1886,12 +2269,14 @@ int npdf_jpx_inverse_dwt_97(
   if (levels <= 0 || width <= 1 || height <= 1) {
     return 1;
   }
-  max_dim = width > height ? width : height;
-  temp = (float*)npdf_codec_alloc(&context->allocator, sizeof(float) * (size_t)max_dim);
-  interleaved = (float*)npdf_codec_alloc(&context->allocator, sizeof(float) * (size_t)max_dim);
+  max_dim = (size_t)(width > height ? width : height);
+  jpx_scratch_float_init(&temp_s, &context->allocator, max_dim);
+  jpx_scratch_float_init(&inter_s, &context->allocator, max_dim);
+  float* __bidi_indexable temp = temp_s.p;
+  float* __bidi_indexable interleaved = inter_s.p;
   if (!temp || !interleaved) {
-    npdf_codec_free(&context->allocator, temp);
-    npdf_codec_free(&context->allocator, interleaved);
+    jpx_free(&context->allocator, _Take(temp_s.p));
+    jpx_free(&context->allocator, _Take(inter_s.p));
     return 0;
   }
 
@@ -1996,30 +2381,61 @@ int npdf_jpx_inverse_dwt_97(
     }
   }
 
-  npdf_codec_free(&context->allocator, temp);
-  npdf_codec_free(&context->allocator, interleaved);
+  jpx_free(&context->allocator, _Take(temp_s.p));
+  jpx_free(&context->allocator, _Take(inter_s.p));
   return 1;
 }
 
+__unsafe static int32_t* __bidi_indexable jpx_i32_view(int32_t* _Nullable p, size_t n) {
+  return NPDF_VIEW(int32_t*, p, n);
+}
+__unsafe static uint8_t* __bidi_indexable jpx_u8_view(uint8_t* _Nullable p, size_t n) {
+  return NPDF_VIEW(uint8_t*, p, n);
+}
+__unsafe static size_t* __bidi_indexable jpx_size_view(size_t* _Nullable p, size_t n) {
+  return NPDF_VIEW(size_t*, p, n);
+}
+NPDF_JPX_VIEW_FN(jpx_view_res_level, npdf_jpx_res_level)
+NPDF_JPX_VIEW_FN(jpx_view_subband, npdf_jpx_subband)
+NPDF_JPX_VIEW_FN(jpx_view_codeblock, npdf_jpx_codeblock)
+NPDF_JPX_VIEW_FN(jpx_view_tag_tree, npdf_jpx_tag_tree)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-unsafe"
+#endif
+__unsafe static npdf_jpx_component* __bidi_indexable jpx_view_component(
+    npdf_jpx_component* _Nullable p, size_t n) {
+  return NPDF_VIEW(npdf_jpx_component*, p, n ? n : 1);
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+NPDF_JPX_VIEW_FN(jpx_view_qcd_step, npdf_jpx_qcd_step_size)
+NPDF_JPX_VIEW_FN(jpx_view_tag_tree_node, npdf_jpx_tag_tree_node)
+NPDF_JPX_VIEW_FN(jpx_view_tag_tree_level, npdf_jpx_tag_tree_level)
+
 void npdf_jpx_apply_inverse_mct(
-    int32_t** components,
+    jpx_i32_span* __counted_by(num_components) components,
     size_t num_components,
     size_t num_pixels,
     npdf_jpx_wavelet_type wavelet) {
   size_t i;
-  if (!components || num_components < 3 || !components[0] || !components[1] ||
-      !components[2]) {
+  if (!components || num_components < 3 || !components[0].p || !components[1].p ||
+      !components[2].p) {
     return;
   }
+  int32_t* __bidi_indexable c0 = jpx_span_view(&components[0], num_pixels);
+  int32_t* __bidi_indexable c1 = jpx_span_view(&components[1], num_pixels);
+  int32_t* __bidi_indexable c2 = jpx_span_view(&components[2], num_pixels);
   for (i = 0; i < num_pixels; ++i) {
-    int32_t y = components[0][i];
-    int32_t cb = components[1][i];
-    int32_t cr = components[2][i];
+    int32_t y = c0[i];
+    int32_t cb = c1[i];
+    int32_t cr = c2[i];
     if (wavelet == NPDF_JPX_WAVELET_REVERSIBLE_5_3) {
       int32_t g = y - ((cb + cr) >> 2);
-      components[0][i] = cr + g;
-      components[1][i] = g;
-      components[2][i] = cb + g;
+      c0[i] = cr + g;
+      c1[i] = g;
+      c2[i] = cb + g;
     } else {
       float yf = (float)y;
       float cbf = (float)cb;
@@ -2027,20 +2443,20 @@ void npdf_jpx_apply_inverse_mct(
       float r = yf + 1.402f * crf;
       float g = yf - 0.34413f * cbf - 0.71414f * crf;
       float b = yf + 1.772f * cbf;
-      components[0][i] = (int32_t)(r >= 0.0f ? r + 0.5f : r - 0.5f);
-      components[1][i] = (int32_t)(g >= 0.0f ? g + 0.5f : g - 0.5f);
-      components[2][i] = (int32_t)(b >= 0.0f ? b + 0.5f : b - 0.5f);
+      c0[i] = (int32_t)(r >= 0.0f ? r + 0.5f : r - 0.5f);
+      c1[i] = (int32_t)(g >= 0.0f ? g + 0.5f : g - 0.5f);
+      c2[i] = (int32_t)(b >= 0.0f ? b + 0.5f : b - 0.5f);
     }
   }
 }
 
 void npdf_jpx_coeffs_to_pixels(
-    const int32_t* const* components,
+    jpx_const_i32_span* __counted_by(num_components) components,
     size_t num_components,
-    const uint8_t* bit_depths,
+    const uint8_t* __counted_by(num_components) bit_depths,
     uint32_t width,
     uint32_t height,
-    uint8_t* pixels) {
+    uint8_t* __counted_by(num_components * width * height) pixels) {
   size_t num_pixels;
   size_t i;
   size_t c;
@@ -2050,7 +2466,8 @@ void npdf_jpx_coeffs_to_pixels(
   num_pixels = (size_t)width * (size_t)height;
   for (i = 0; i < num_pixels; ++i) {
     for (c = 0; c < num_components; ++c) {
-      int32_t value = components[c] ? components[c][i] : 0;
+      int32_t value = components[c].p ?
+          jpx_cspan_view(&components[c], num_pixels)[i] : 0;
       uint8_t bit_depth = bit_depths ? bit_depths[c] : 8u;
       if (bit_depth > 31u) {
         value = 0;
@@ -2089,12 +2506,16 @@ static uint8_t jpx_coeff_to_u8(int32_t value, uint8_t bit_depth) {
 
 static void jpx_sampled_components_to_pixels(
     const npdf_jpx_header* header,
-    const npdf_jpx_tile_component* tile_components,
+    const npdf_jpx_tile_component* __counted_by(tile_component_count) tile_components,
     size_t tile_component_count,
-    const uint8_t* bit_depths,
-    uint8_t* pixels) {
+    const uint8_t* __counted_by(tile_component_count) bit_depths,
+    uint8_t* __counted_by(pixel_count) pixels,
+    size_t pixel_count) {
+  (void)pixel_count;
   size_t width = npdf_jpx_image_width(header);
   size_t height = npdf_jpx_image_height(header);
+  const npdf_jpx_component* __bidi_indexable comps =
+      jpx_view_component(header->siz.components, header->siz.num_components);
   size_t y;
   for (y = 0; y < height; ++y) {
     size_t x;
@@ -2107,9 +2528,9 @@ static void jpx_sampled_components_to_pixels(
         size_t src_x;
         size_t src_y;
         int32_t value = 0;
-        if (c < header->siz.num_components) {
-          x_sep = header->siz.components[c].x_separation;
-          y_sep = header->siz.components[c].y_separation;
+        if (comps && c < header->siz.num_components) {
+          x_sep = comps[c].x_separation;
+          y_sep = comps[c].y_separation;
         }
         if (x_sep == 0u) {
           x_sep = 1u;
@@ -2137,7 +2558,7 @@ static void jpx_sampled_components_to_pixels(
           uint8_t depth = bit_depths ? bit_depths[c] : 8u;
           /* DC level shift (T.800 G.1), after the inverse component transform. */
           if (depth >= 1u && depth <= 31u &&
-              (c >= header->siz.num_components || !header->siz.components[c].is_signed)) {
+              (c >= header->siz.num_components || !comps || !comps[c].is_signed)) {
             value += (int32_t)1 << (depth - 1u);
           }
           pixels[(y * width + x) * tile_component_count + c] = jpx_coeff_to_u8(value, depth);
@@ -2151,7 +2572,7 @@ void npdf_jpx_codeblock_init(npdf_jpx_codeblock* codeblock) {
   if (!codeblock) {
     return;
   }
-  npdf_memset_bytes(codeblock, 0, sizeof(*codeblock));
+  jpx_memset(codeblock, 0, sizeof(*codeblock));
   codeblock->num_len_bits = 3;
 }
 
@@ -2159,10 +2580,10 @@ void npdf_jpx_codeblock_destroy(npdf_codec_ctx* context, npdf_jpx_codeblock* cod
   if (!context || !codeblock) {
     return;
   }
-  npdf_codec_free(&context->allocator, codeblock->pass_lengths);
-  npdf_codec_free(&context->allocator, codeblock->piece_segments);
-  npdf_codec_free(&context->allocator, codeblock->owned_data);
-  npdf_codec_free(&context->allocator, codeblock->coeffs);
+  jpx_free(&context->allocator, _Take(codeblock->pass_lengths));
+  jpx_free(&context->allocator, _Take(codeblock->piece_segments));
+  jpx_free(&context->allocator, _Take(codeblock->owned_data));
+  jpx_free(&context->allocator, _Take(codeblock->coeffs));
   npdf_jpx_codeblock_init(codeblock);
 }
 
@@ -2171,7 +2592,7 @@ static int jpx_codeblock_add_pass_length(
     npdf_jpx_codeblock* codeblock,
     int pass_length,
     int segment) {
-  int* lengths;
+  int* _Owned _Nullable lengths;
   size_t new_capacity;
   if (!context || !codeblock || pass_length < 0) {
     return 0;
@@ -2182,22 +2603,27 @@ static int jpx_codeblock_add_pass_length(
         new_capacity > SIZE_MAX / sizeof(int)) {
       return 0;
     }
-    lengths = (int*)npdf_codec_realloc(
-        &context->allocator, codeblock->pass_lengths, sizeof(int) * new_capacity);
+    size_t cap = 0;
+    lengths = jpx_realloc_int(&context->allocator, _Take(codeblock->pass_lengths),
+                              new_capacity, &cap);
     if (!lengths) {
       return 0;
     }
     codeblock->pass_lengths = lengths;
-    lengths = (int*)npdf_codec_realloc(
-        &context->allocator, codeblock->piece_segments, sizeof(int) * new_capacity);
-    if (!lengths) {
+    size_t seg_cap = 0;
+    int* segments = jpx_realloc_int(&context->allocator, _Take(codeblock->piece_segments),
+                                    new_capacity, &seg_cap);
+    if (!segments) {
       return 0;
     }
-    codeblock->piece_segments = lengths;
+    codeblock->piece_segments = segments;
     codeblock->pass_length_capacity = new_capacity;
   }
-  codeblock->piece_segments[codeblock->pass_length_count] = segment;
-  codeblock->pass_lengths[codeblock->pass_length_count++] = pass_length;
+  size_t cap_now = codeblock->pass_length_capacity;
+  int* __bidi_indexable lens = jpx_i32_view(codeblock->pass_lengths, cap_now);
+  int* __bidi_indexable segs = jpx_i32_view(codeblock->piece_segments, cap_now);
+  segs[codeblock->pass_length_count] = segment;
+  lens[codeblock->pass_length_count++] = pass_length;
   return 1;
 }
 
@@ -2206,7 +2632,6 @@ static int jpx_codeblock_append_data(
     npdf_jpx_codeblock* codeblock,
     const uint8_t* data,
     size_t data_size) {
-  uint8_t* storage;
   if (!context || !codeblock || (!data && data_size > 0u)) {
     return 0;
   }
@@ -2219,18 +2644,18 @@ static int jpx_codeblock_append_data(
   if (codeblock->owned_data_size > SIZE_MAX - data_size) {
     return 0;
   }
-  storage = (uint8_t*)npdf_codec_realloc(
-      &context->allocator,
-      codeblock->owned_data,
-      codeblock->owned_data_size + data_size);
+  size_t new_size = codeblock->owned_data_size + data_size;
+  size_t cap = 0;
+  uint8_t* storage = jpx_realloc_u8(&context->allocator, _Take(codeblock->owned_data),
+                                    new_size, &cap);
   if (!storage) {
     return 0;
   }
-  npdf_memcpy_bytes(storage + codeblock->owned_data_size, data, data_size);
+  uint8_t* __bidi_indexable st = jpx_u8_view(storage, new_size);
+  npdf_memcpy_bytes(st + codeblock->owned_data_size, data, data_size);
   codeblock->owned_data = storage;
   codeblock->owned_data_size += data_size;
-  codeblock->data = codeblock->owned_data;
-  codeblock->data_size = codeblock->owned_data_size;
+  jpx_set_codeblock_data_view(codeblock);
   return 1;
 }
 
@@ -2240,7 +2665,8 @@ static int jpx_codeblock_append_data(
  * each refinement in plane q moves it by +/- 2^q (doubled units). Fully
  * decoded reversible data is then value >> 1 exactly; truncated or
  * irreversible data gets the T.800 E.1.1.2 midpoint (r = 1/2) for free. */
-#define JPX_SIG_MAGNITUDE(p) ((int32_t)3 << (p))
+#define JPX_SIG_MAGNITUDE(p) \
+  ((int32_t)((p) < 0 ? 0u : ((p) >= 31 ? 0x80000000u : (3u << (p)))))
 
 #define NPDF_JPX_FIXED_FRAC 8
 
@@ -2250,7 +2676,9 @@ static int jpx_t1_bit(npdf_jpx_mq_decoder* mq, int raw, int ctx) {
   return raw ? jpx_raw_decode(mq) : npdf_jpx_mq_decode(mq, ctx);
 }
 
-static void jpx_t1_set_significant(npdf_jpx_mq_decoder* mq, int32_t* coeffs, uint8_t* state,
+static void jpx_t1_set_significant(npdf_jpx_mq_decoder* mq,
+                                   int32_t* __counted_by(width * height) coeffs,
+                                   uint8_t* __counted_by(width * height) state,
                                    int x, int y, int width, int height, int bit_plane,
                                    int raw, int vsc) {
   size_t idx = (size_t)y * (size_t)width + (size_t)x;
@@ -2271,7 +2699,9 @@ static void jpx_t1_set_significant(npdf_jpx_mq_decoder* mq, int32_t* coeffs, uin
 /* Coding passes (T.800 D.3). Samples are scanned in stripes of four rows:
  * stripe by stripe, column by column, then down the column. */
 static void jpx_significance_propagation_pass(
-    npdf_jpx_mq_decoder* mq, int32_t* coeffs, uint8_t* state, int width, int height,
+    npdf_jpx_mq_decoder* mq,
+    int32_t* __counted_by(width * height) coeffs,
+    uint8_t* __counted_by(width * height) state, int width, int height,
     int bit_plane, int subband_type, int raw, int vsc) {
   int y0;
   for (y0 = 0; y0 < height; y0 += 4) {
@@ -2301,7 +2731,9 @@ static void jpx_significance_propagation_pass(
 }
 
 static void jpx_magnitude_refinement_pass(
-    npdf_jpx_mq_decoder* mq, int32_t* coeffs, uint8_t* state, int width, int height,
+    npdf_jpx_mq_decoder* mq,
+    int32_t* __counted_by(width * height) coeffs,
+    uint8_t* __counted_by(width * height) state, int width, int height,
     int bit_plane, int raw, int vsc) {
   int y0;
   for (y0 = 0; y0 < height; y0 += 4) {
@@ -2324,7 +2756,9 @@ static void jpx_magnitude_refinement_pass(
                                    state, x, y, width, jpx_vsc_height(y, height, vsc)));
         abs_value = coeffs[idx] < 0 ? -coeffs[idx] : coeffs[idx];
         /* Move to the midpoint of the chosen half of the interval. */
-        abs_value += bit ? ((int32_t)1 << bit_plane) : -((int32_t)1 << bit_plane);
+        uint32_t step = bit_plane < 0 ? 0u
+                      : (bit_plane >= 31 ? 0x80000000u : (1u << bit_plane));
+        abs_value += bit ? (int32_t)step : -(int32_t)step;
         coeffs[idx] = coeffs[idx] < 0 ? -abs_value : abs_value;
         state[idx] |= NPDF_JPX_CODEBLOCK_STATE_REFINED;
       }
@@ -2333,7 +2767,9 @@ static void jpx_magnitude_refinement_pass(
 }
 
 static void jpx_cleanup_pass(
-    npdf_jpx_mq_decoder* mq, int32_t* coeffs, uint8_t* state, int width, int height,
+    npdf_jpx_mq_decoder* mq,
+    int32_t* __counted_by(width * height) coeffs,
+    uint8_t* __counted_by(width * height) state, int width, int height,
     int bit_plane, int subband_type, int vsc) {
   int y0;
   for (y0 = 0; y0 < height; y0 += 4) {
@@ -2403,9 +2839,9 @@ int npdf_jpx_decode_codeblock(
     uint8_t bit_depth,
     uint8_t num_guard_bits,
     int subband_type) {
-  uint8_t* state = NULL;
-  size_t* seg_off = NULL;
-  size_t* seg_len = NULL;
+  uint8_t* _Owned _Nullable state = NULL;
+  size_t* _Owned _Nullable seg_off = NULL;
+  size_t* _Owned _Nullable seg_len = NULL;
   npdf_jpx_mq_decoder mq;
   int style;
   int vsc;
@@ -2425,10 +2861,10 @@ int npdf_jpx_decode_codeblock(
     return 1;
   }
   coeff_count = (size_t)codeblock->width * (size_t)codeblock->height;
-  npdf_codec_free(&context->allocator, codeblock->coeffs);
-  codeblock->coeffs =
-      (int32_t*)npdf_codec_alloc(&context->allocator, sizeof(int32_t) * coeff_count);
-  state = (uint8_t*)npdf_codec_alloc(&context->allocator, coeff_count);
+  int32_t* _Nullable cb_coeffs = jpx_alloc_n_i32(&context->allocator, coeff_count);
+  size_t cb_alloc_n = cb_coeffs ? coeff_count : 0;
+  jpx_set_codeblock_coeffs(codeblock, _Take(cb_coeffs), cb_alloc_n);
+  state = jpx_alloc_n_u8(&context->allocator, coeff_count);
   style = codeblock->style;
   vsc = (style & NPDF_JPX_CBLK_VSC) != 0;
   segmented = (style & (NPDF_JPX_CBLK_BYPASS | NPDF_JPX_CBLK_TERMALL)) != 0 &&
@@ -2436,22 +2872,24 @@ int npdf_jpx_decode_codeblock(
   if (segmented) {
     seg_count = jpx_pass_segment(style, codeblock->num_passes - 1) + 1;
   }
-  seg_off = (size_t*)npdf_codec_alloc(&context->allocator, sizeof(size_t) * (size_t)seg_count);
-  seg_len = (size_t*)npdf_codec_alloc(&context->allocator, sizeof(size_t) * (size_t)seg_count);
+  seg_off = jpx_alloc_n_size(&context->allocator, (size_t)seg_count);
+  seg_len = jpx_alloc_n_size(&context->allocator, (size_t)seg_count);
   if (!codeblock->coeffs || !state || !seg_off || !seg_len) {
-    npdf_codec_free(&context->allocator, state);
-    npdf_codec_free(&context->allocator, seg_off);
-    npdf_codec_free(&context->allocator, seg_len);
-    npdf_codec_free(&context->allocator, codeblock->coeffs);
-    codeblock->coeffs = NULL;
-    codeblock->coeff_count = 0;
+    jpx_free(&context->allocator, state);
+    jpx_free(&context->allocator, seg_off);
+    jpx_free(&context->allocator, seg_len);
+    jpx_free(&context->allocator, _Take(codeblock->coeffs));
+    jpx_set_codeblock_coeffs(codeblock, NULL, 0);
     return 0;
   }
-  npdf_memset_bytes(codeblock->coeffs, 0, sizeof(int32_t) * coeff_count);
-  npdf_memset_bytes(state, 0, coeff_count);
-  npdf_memset_bytes(seg_off, 0, sizeof(size_t) * (size_t)seg_count);
-  npdf_memset_bytes(seg_len, 0, sizeof(size_t) * (size_t)seg_count);
-  codeblock->coeff_count = coeff_count;
+  int32_t* __bidi_indexable coeffs = jpx_i32_view(codeblock->coeffs, coeff_count);
+  uint8_t* __bidi_indexable st = jpx_u8_view(state, coeff_count);
+  size_t* __bidi_indexable offs = jpx_size_view(seg_off, (size_t)seg_count);
+  size_t* __bidi_indexable lens = jpx_size_view(seg_len, (size_t)seg_count);
+  jpx_memset(coeffs, 0, sizeof(int32_t) * coeff_count);
+  jpx_memset(st, 0, coeff_count);
+  jpx_memset(offs, 0, sizeof(size_t) * (size_t)seg_count);
+  jpx_memset(lens, 0, sizeof(size_t) * (size_t)seg_count);
 
   /* Segment byte ranges: pieces are appended in pass order, so each
    * segment's pieces are contiguous in the code-block data. */
@@ -2459,23 +2897,27 @@ int npdf_jpx_decode_codeblock(
     size_t off = 0;
     size_t i;
     int last = -1;
+    int* __bidi_indexable segs =
+        jpx_i32_view(codeblock->piece_segments, codeblock->pass_length_capacity);
+    int* __bidi_indexable plens =
+        jpx_i32_view(codeblock->pass_lengths, codeblock->pass_length_capacity);
     for (i = 0; i < codeblock->pass_length_count; ++i) {
-      int seg = codeblock->piece_segments[i];
-      size_t len = codeblock->pass_lengths[i] > 0 ? (size_t)codeblock->pass_lengths[i] : 0u;
+      int seg = segs[i];
+      size_t len = plens[i] > 0 ? (size_t)plens[i] : 0u;
       if (seg >= 0 && seg < seg_count) {
         if (seg != last) {
-          seg_off[seg] = off;
+          offs[seg] = off;
           last = seg;
         }
-        seg_len[seg] += len;
+        lens[seg] += len;
       }
       off += len;
     }
   } else {
-    seg_len[0] = codeblock->data_size;
+    lens[0] = codeblock->data_size;
   }
 
-  npdf_memset_bytes(&mq, 0, sizeof(mq));
+  jpx_zero_mq_decoder(&mq, 0, sizeof(mq));
   npdf_jpx_mq_decoder_reset(&mq);
   /* Planes run Mb-1 .. 0 (Mb = G + eps_b - 1); the first coded plane is
    * Mb - 1 - zero_bit_planes. */
@@ -2487,10 +2929,10 @@ int npdf_jpx_decode_codeblock(
     if (seg != cur_seg) {
       const uint8_t* seg_data = NULL;
       size_t seg_size = 0;
-      if (seg < seg_count && seg_off[seg] <= codeblock->data_size &&
-          seg_len[seg] <= codeblock->data_size - seg_off[seg]) {
-        seg_data = codeblock->data + seg_off[seg];
-        seg_size = seg_len[seg];
+      if (seg < seg_count && offs[seg] <= codeblock->data_size &&
+          lens[seg] <= codeblock->data_size - offs[seg]) {
+        seg_data = jpx_cb_data(codeblock) + offs[seg];
+        seg_size = lens[seg];
       }
       if (raw) {
         jpx_raw_start(&mq, seg_data, seg_size);
@@ -2500,14 +2942,14 @@ int npdf_jpx_decode_codeblock(
       cur_seg = seg;
     }
     if (pass_type == 0) {
-      jpx_significance_propagation_pass(&mq, codeblock->coeffs, state, codeblock->width,
+      jpx_significance_propagation_pass(&mq, coeffs, st, codeblock->width,
                                         codeblock->height, current_bit_plane, subband_type,
                                         raw, vsc);
     } else if (pass_type == 1) {
-      jpx_magnitude_refinement_pass(&mq, codeblock->coeffs, state, codeblock->width,
+      jpx_magnitude_refinement_pass(&mq, coeffs, st, codeblock->width,
                                     codeblock->height, current_bit_plane, raw, vsc);
     } else {
-      jpx_cleanup_pass(&mq, codeblock->coeffs, state, codeblock->width, codeblock->height,
+      jpx_cleanup_pass(&mq, coeffs, st, codeblock->width, codeblock->height,
                        current_bit_plane, subband_type, vsc);
       if (style & NPDF_JPX_CBLK_SEGSYM) {
         /* Segmentation symbol 1010 in the uniform context (D.5). */
@@ -2526,9 +2968,9 @@ int npdf_jpx_decode_codeblock(
     }
   }
 
-  npdf_codec_free(&context->allocator, state);
-  npdf_codec_free(&context->allocator, seg_off);
-  npdf_codec_free(&context->allocator, seg_len);
+  jpx_free(&context->allocator, state);
+  jpx_free(&context->allocator, seg_off);
+  jpx_free(&context->allocator, seg_len);
   return 1;
 }
 
@@ -2536,7 +2978,7 @@ void npdf_jpx_tile_component_init(npdf_jpx_tile_component* tile_component) {
   if (!tile_component) {
     return;
   }
-  npdf_memset_bytes(tile_component, 0, sizeof(*tile_component));
+  jpx_memset(tile_component, 0, sizeof(*tile_component));
 }
 
 void npdf_jpx_tile_component_destroy(
@@ -2546,27 +2988,37 @@ void npdf_jpx_tile_component_destroy(
   if (!context || !tile_component) {
     return;
   }
+  npdf_jpx_res_level* __bidi_indexable rls =
+      jpx_view_res_level(tile_component->res_levels, tile_component->res_level_count);
   for (r = 0; r < tile_component->res_level_count; ++r) {
     size_t s;
-    npdf_jpx_res_level* res = &tile_component->res_levels[r];
+    npdf_jpx_res_level* res = &rls[r];
+    npdf_jpx_subband* __bidi_indexable sbs =
+        jpx_view_subband(res->subbands, res->subband_count);
     for (s = 0; s < res->subband_count; ++s) {
       size_t c;
-      npdf_jpx_subband* subband = &res->subbands[s];
+      npdf_jpx_subband* subband = &sbs[s];
+      npdf_jpx_codeblock* __bidi_indexable cbs =
+          jpx_view_codeblock(subband->codeblocks, subband->codeblock_count);
       for (c = 0; c < subband->codeblock_count; ++c) {
-        npdf_jpx_codeblock_destroy(context, &subband->codeblocks[c]);
+        npdf_jpx_codeblock_destroy(context, &cbs[c]);
       }
-      npdf_codec_free(&context->allocator, subband->codeblocks);
+      jpx_free_codeblock(&context->allocator, _Take(subband->codeblocks));
+      npdf_jpx_tag_tree* __bidi_indexable incl =
+          jpx_view_tag_tree(subband->incl_trees, subband->prec_tree_count);
+      npdf_jpx_tag_tree* __bidi_indexable zbp =
+          jpx_view_tag_tree(subband->zbp_trees, subband->prec_tree_count);
       for (c = 0; c < subband->prec_tree_count; ++c) {
-        if (subband->incl_trees) npdf_jpx_tag_tree_destroy(context, &subband->incl_trees[c]);
-        if (subband->zbp_trees) npdf_jpx_tag_tree_destroy(context, &subband->zbp_trees[c]);
+        if (subband->incl_trees) npdf_jpx_tag_tree_destroy(context, &incl[c]);
+        if (subband->zbp_trees) npdf_jpx_tag_tree_destroy(context, &zbp[c]);
       }
-      npdf_codec_free(&context->allocator, subband->incl_trees);
-      npdf_codec_free(&context->allocator, subband->zbp_trees);
+      jpx_free_tag_tree(&context->allocator, _Take(subband->incl_trees));
+      jpx_free_tag_tree(&context->allocator, _Take(subband->zbp_trees));
     }
-    npdf_codec_free(&context->allocator, res->subbands);
+    jpx_free_subband(&context->allocator, _Take(res->subbands));
   }
-  npdf_codec_free(&context->allocator, tile_component->res_levels);
-  npdf_codec_free(&context->allocator, tile_component->coeffs);
+  jpx_free_res_level(&context->allocator, _Take(tile_component->res_levels));
+  jpx_free(&context->allocator, _Take(tile_component->coeffs));
   npdf_jpx_tile_component_init(tile_component);
 }
 
@@ -2582,18 +3034,21 @@ static int jpx_subband_alloc_codeblocks(
   }
   subband->num_xcb = npdf_jpx_ceildiv_i32(subband->width, codeblock_width);
   subband->num_ycb = npdf_jpx_ceildiv_i32(subband->height, codeblock_height);
-  subband->codeblock_count = (size_t)subband->num_xcb * (size_t)subband->num_ycb;
-  subband->codeblocks = (npdf_jpx_codeblock*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_codeblock) * subband->codeblock_count);
+  size_t cb_count = (size_t)subband->num_xcb * (size_t)subband->num_ycb;
+  size_t cb_cap = 0;
+  npdf_jpx_codeblock* _Nullable blocks =
+      jpx_alloc_codeblock(&context->allocator, cb_count, &cb_cap);
+  jpx_set_subband_codeblocks(subband, _Take(blocks), cb_cap);
   if (!subband->codeblocks) {
-    subband->codeblock_count = 0;
     return 0;
   }
+  npdf_jpx_codeblock* __bidi_indexable cbs =
+      jpx_view_codeblock(subband->codeblocks, cb_count);
   for (cby = 0; cby < subband->num_ycb; ++cby) {
     int cbx;
     for (cbx = 0; cbx < subband->num_xcb; ++cbx) {
       npdf_jpx_codeblock* block =
-          &subband->codeblocks[(size_t)cby * (size_t)subband->num_xcb + (size_t)cbx];
+          &cbs[(size_t)cby * (size_t)subband->num_xcb + (size_t)cbx];
       npdf_jpx_codeblock_init(block);
       block->x0 = cbx * codeblock_width;
       block->y0 = cby * codeblock_height;
@@ -2644,14 +3099,15 @@ static int jpx_subband_setup(
     return 1;
   }
   prec_count = (size_t)res->num_precincts_x * (size_t)res->num_precincts_y;
-  subband->incl_trees = (npdf_jpx_tag_tree*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_tag_tree) * prec_count);
-  subband->zbp_trees = (npdf_jpx_tag_tree*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_tag_tree) * prec_count);
+  size_t incl_cap = 0, zbp_cap = 0;
+  npdf_jpx_tag_tree* _Nullable incl =
+      jpx_alloc_tag_tree(&context->allocator, prec_count, &incl_cap);
+  npdf_jpx_tag_tree* _Nullable zbp =
+      jpx_alloc_tag_tree(&context->allocator, prec_count, &zbp_cap);
+  jpx_set_subband_trees(subband, _Take(incl), _Take(zbp), incl_cap);
   if (!subband->incl_trees || !subband->zbp_trees) {
     return 0;
   }
-  subband->prec_tree_count = prec_count;
   for (p = 0; p < prec_count; ++p) {
     int px = (int)(p % (size_t)res->num_precincts_x);
     int py = (int)(p / (size_t)res->num_precincts_x);
@@ -2672,7 +3128,7 @@ static int jpx_subband_setup(
   return 1;
 }
 
-int npdf_jpx_build_tile_component(
+__unsafe int npdf_jpx_build_tile_component(
     npdf_codec_ctx* context,
     npdf_jpx_tile_component* tile_component,
     const npdf_jpx_cod_params* cod,
@@ -2696,22 +3152,21 @@ int npdf_jpx_build_tile_component(
   tile_component->y0 = tile_y0;
   tile_component->width = tile_x1 - tile_x0;
   tile_component->height = tile_y1 - tile_y0;
-  tile_component->coeff_count =
-      (size_t)tile_component->width * (size_t)tile_component->height;
-  tile_component->coeffs = (int32_t*)npdf_codec_alloc(
-      &context->allocator, sizeof(int32_t) * tile_component->coeff_count);
-  tile_component->res_level_count = (size_t)num_levels + 1u;
-  tile_component->res_levels = (npdf_jpx_res_level*)npdf_codec_alloc(
-      &context->allocator, sizeof(npdf_jpx_res_level) * tile_component->res_level_count);
+  size_t coeff_count = (size_t)tile_component->width * (size_t)tile_component->height;
+  size_t rl_cap = 0;
+  int32_t* _Nullable coeffs = jpx_alloc_n_i32(&context->allocator, coeff_count);
+  size_t tc_alloc_n = coeffs ? coeff_count : 0;
+  jpx_set_tc_coeffs(tile_component, _Take(coeffs), tc_alloc_n);
+  npdf_jpx_res_level* rls = jpx_alloc_res_level(
+      &context->allocator, (size_t)num_levels + 1u, &rl_cap);
+  jpx_set_tc_res_levels(tile_component, rls, rl_cap);
   if (!tile_component->coeffs || !tile_component->res_levels) {
     npdf_jpx_tile_component_destroy(context, tile_component);
     return 0;
   }
-  npdf_memset_bytes(tile_component->coeffs, 0, sizeof(int32_t) * tile_component->coeff_count);
-  npdf_memset_bytes(
-      tile_component->res_levels,
-      0,
-      sizeof(npdf_jpx_res_level) * tile_component->res_level_count);
+  jpx_memset(tile_component->coeffs, 0, sizeof(int32_t) * tile_component->coeff_count);
+  jpx_zero_res_level(tile_component->res_levels, 0,
+                     sizeof(npdf_jpx_res_level) * tile_component->res_level_count);
 
   for (r = 0; r <= num_levels; ++r) {
     int div = 1 << (num_levels - r);
@@ -2733,14 +3188,14 @@ int npdf_jpx_build_tile_component(
       res->num_precincts_x = npdf_jpx_ceildiv_i32(res->width, res->precinct_width);
       res->num_precincts_y = npdf_jpx_ceildiv_i32(res->height, res->precinct_height);
     }
-    res->subband_count = r == 0 ? 1u : 3u;
-    res->subbands = (npdf_jpx_subband*)npdf_codec_alloc(
-        &context->allocator, sizeof(npdf_jpx_subband) * res->subband_count);
+    size_t sb_cap = 0;
+    npdf_jpx_subband* sbs = jpx_alloc_subband(&context->allocator, r == 0 ? 1u : 3u, &sb_cap);
+    jpx_set_res_subbands(res, sbs, sb_cap);
     if (!res->subbands) {
       npdf_jpx_tile_component_destroy(context, tile_component);
       return 0;
     }
-    npdf_memset_bytes(res->subbands, 0, sizeof(npdf_jpx_subband) * res->subband_count);
+    jpx_zero_subband(res->subbands, 0, sizeof(npdf_jpx_subband) * res->subband_count);
     if (r == 0) {
       npdf_jpx_subband* sb = &res->subbands[0];
       sb->type = NPDF_JPX_SUBBAND_LL;
@@ -2807,24 +3262,25 @@ int npdf_jpx_parse_tile_part_header(
   if (!codestream || !out_header || offset + 12u > codestream_size) {
     return 0;
   }
-  marker = npdf_jpx_read_be16_at(codestream + offset);
+  const uint8_t* __bidi_indexable cs = npdf_bytes_view(codestream, codestream_size);
+  marker = npdf_jpx_read_be16_at(cs + offset);
   if (marker != NPDF_JPX_SOT) {
     return 0;
   }
-  lsot = npdf_jpx_read_be16_at(codestream + offset + 2u);
+  lsot = npdf_jpx_read_be16_at(cs + offset + 2u);
   if (lsot < 10u || offset + 2u + (size_t)lsot > codestream_size) {
     return 0;
   }
-  psot = npdf_jpx_read_be32_at(codestream + offset + 6u);
-  npdf_memset_bytes(out_header, 0, sizeof(*out_header));
-  out_header->tile_index = npdf_jpx_read_be16_at(codestream + offset + 4u);
+  psot = npdf_jpx_read_be32_at(cs + offset + 6u);
+  jpx_memset(out_header, 0, sizeof(*out_header));
+  out_header->tile_index = npdf_jpx_read_be16_at(cs + offset + 4u);
   out_header->tile_part_length = psot;
-  out_header->tile_part_index = codestream[offset + 10u];
-  out_header->num_tile_parts = codestream[offset + 11u];
+  out_header->tile_part_index = cs[offset + 10u];
+  out_header->num_tile_parts = cs[offset + 11u];
   data_offset = offset + 2u + (size_t)lsot;
   marker_offset = data_offset;
   while (marker_offset + 2u <= codestream_size) {
-    uint16_t marker_value = npdf_jpx_read_be16_at(codestream + marker_offset);
+    uint16_t marker_value = npdf_jpx_read_be16_at(cs + marker_offset);
     if (marker_value == NPDF_JPX_SOD) {
       data_offset = marker_offset + 2u;
       break;
@@ -2842,7 +3298,7 @@ int npdf_jpx_parse_tile_part_header(
       return 0;
     }
     {
-      uint16_t marker_length = npdf_jpx_read_be16_at(codestream + marker_offset + 2u);
+      uint16_t marker_length = npdf_jpx_read_be16_at(cs + marker_offset + 2u);
       if (marker_length < 2u ||
           marker_offset + 2u + (size_t)marker_length > codestream_size) {
         return 0;
@@ -2855,7 +3311,7 @@ int npdf_jpx_parse_tile_part_header(
     {
       size_t scan = data_offset;
       while (scan + 1u < codestream_size) {
-        uint16_t scan_marker = npdf_jpx_read_be16_at(codestream + scan);
+        uint16_t scan_marker = npdf_jpx_read_be16_at(cs + scan);
         if (scan_marker == NPDF_JPX_EOC || scan_marker == NPDF_JPX_SOT) {
           data_size = scan - data_offset;
           break;
@@ -2890,17 +3346,18 @@ int npdf_jpx_parse_tile_part_markers(
   if (!context || !codestream || !header || offset + 12u > codestream_size) {
     return 0;
   }
-  marker = npdf_jpx_read_be16_at(codestream + offset);
+  const uint8_t* __bidi_indexable cs = npdf_bytes_view(codestream, codestream_size);
+  marker = npdf_jpx_read_be16_at(cs + offset);
   if (marker != NPDF_JPX_SOT) {
     return 0;
   }
-  lsot = npdf_jpx_read_be16_at(codestream + offset + 2u);
+  lsot = npdf_jpx_read_be16_at(cs + offset + 2u);
   if (lsot < 10u || offset + 2u + (size_t)lsot > codestream_size) {
     return 0;
   }
   marker_offset = offset + 2u + (size_t)lsot;
   while (marker_offset + 2u <= codestream_size) {
-    uint16_t marker_value = npdf_jpx_read_be16_at(codestream + marker_offset);
+    uint16_t marker_value = npdf_jpx_read_be16_at(cs + marker_offset);
     uint16_t marker_length;
     npdf_jpx_bit_reader reader;
     if (marker_value == NPDF_JPX_SOD) {
@@ -2916,13 +3373,13 @@ int npdf_jpx_parse_tile_part_markers(
         marker_offset + 4u > codestream_size) {
       return 0;
     }
-    marker_length = npdf_jpx_read_be16_at(codestream + marker_offset + 2u);
+    marker_length = npdf_jpx_read_be16_at(cs + marker_offset + 2u);
     if (marker_length < 2u ||
         marker_offset + 2u + (size_t)marker_length > codestream_size) {
       return 0;
     }
     npdf_jpx_bit_reader_init(
-        &reader, codestream + marker_offset + 4u, (size_t)marker_length - 2u);
+        &reader, cs + marker_offset + 4u, (size_t)marker_length - 2u);
     switch (marker_value) {
       case NPDF_JPX_COD:
         if (!npdf_jpx_parse_cod(context, &reader, marker_length, header)) {
@@ -2960,18 +3417,12 @@ int npdf_jpx_parse_tile_part_markers(
         }
         break;
       case NPDF_JPX_PPT:
-        if (!npdf_jpx_parse_indexed_data(
-                context, &reader, marker_length, &header->ppt_markers,
-                &header->ppt_marker_count)) {
-          return 0;
-        }
+        JPX_PARSE_INDEXED(context, &reader, marker_length, header->ppt_markers,
+                          header->ppt_marker_count);
         break;
       case NPDF_JPX_PLT:
-        if (!npdf_jpx_parse_packet_lengths(
-                context, &reader, marker_length, &header->plt_markers,
-                &header->plt_marker_count)) {
-          return 0;
-        }
+        JPX_PARSE_PLM(context, &reader, marker_length, header->plt_markers,
+                      header->plt_marker_count);
         break;
       default:
         break;
@@ -2983,11 +3434,11 @@ int npdf_jpx_parse_tile_part_markers(
 
 int npdf_jpx_parse_packet_simple(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* __counted_by(size) data,
     size_t size,
     size_t* offset,
     const npdf_jpx_cod_params* cod,
-    npdf_jpx_subband* subbands,
+    npdf_jpx_subband* __counted_by(subband_count) subbands,
     size_t subband_count) {
   npdf_jpx_packet_header_reader reader;
   size_t si;
@@ -2996,9 +3447,12 @@ int npdf_jpx_parse_packet_simple(
   }
   for (si = 0; si < subband_count; ++si) {
     npdf_jpx_subband* subband = &subbands[si];
+    npdf_jpx_codeblock* __bidi_indexable cbs =
+        jpx_view_codeblock(subband->codeblocks, subband->codeblock_count);
+    if (!cbs) return 0;
     size_t cbi;
     for (cbi = 0; cbi < subband->codeblock_count; ++cbi) {
-      npdf_jpx_codeblock* block = &subband->codeblocks[cbi];
+      npdf_jpx_codeblock* block = &cbs[cbi];
       block->packet_included = 0u;
       block->packet_pass_length_start = block->pass_length_count;
     }
@@ -3024,9 +3478,12 @@ int npdf_jpx_parse_packet_simple(
 
   for (si = 0; si < subband_count; ++si) {
     npdf_jpx_subband* subband = &subbands[si];
+    npdf_jpx_codeblock* __bidi_indexable cbs =
+        jpx_view_codeblock(subband->codeblocks, subband->codeblock_count);
+    if (!cbs) return 0;
     size_t cbi;
     for (cbi = 0; cbi < subband->codeblock_count; ++cbi) {
-      npdf_jpx_codeblock* block = &subband->codeblocks[cbi];
+      npdf_jpx_codeblock* block = &cbs[cbi];
       int include_bit;
       int num_new_passes = 0;
       int first_bit;
@@ -3101,18 +3558,24 @@ int npdf_jpx_parse_packet_simple(
 
   for (si = 0; si < subband_count; ++si) {
     npdf_jpx_subband* subband = &subbands[si];
+    npdf_jpx_codeblock* __bidi_indexable cbs =
+        jpx_view_codeblock(subband->codeblocks, subband->codeblock_count);
+    if (!cbs) return 0;
     size_t cbi;
     for (cbi = 0; cbi < subband->codeblock_count; ++cbi) {
-      npdf_jpx_codeblock* block = &subband->codeblocks[cbi];
+      npdf_jpx_codeblock* block = &cbs[cbi];
       size_t length_index;
       if (!block->packet_included ||
           block->packet_pass_length_start >= block->pass_length_count) {
         continue;
       }
+      int* __bidi_indexable plens =
+          jpx_i32_view(block->pass_lengths, block->pass_length_capacity);
+      if (!plens) return 0;
       for (length_index = block->packet_pass_length_start;
            length_index < block->pass_length_count;
            ++length_index) {
-        int length = block->pass_lengths[length_index];
+        int length = plens[length_index];
         if (length <= 0) {
           continue;
         }
@@ -3126,6 +3589,7 @@ int npdf_jpx_parse_packet_simple(
           return 0;
         }
         *offset += (size_t)length;
+        plens = jpx_i32_view(block->pass_lengths, block->pass_length_capacity);
       }
     }
   }
@@ -3214,19 +3678,22 @@ static int jpx_band_exponent(const npdf_jpx_qcd_params* qcd,
                              uint8_t num_decomp_levels, int* out_mantissa) {
   if (out_mantissa) *out_mantissa = 0;
   if (!qcd || !subband || qcd->step_size_count == 0) return -1;
+  const npdf_jpx_qcd_step_size* __bidi_indexable steps =
+      jpx_view_qcd_step(qcd->step_sizes, qcd->step_size_count);
+  if (!steps) return -1;
   if (qcd->quant_style == 1) {
     int n_b = subband->res_level == 0
                   ? (int)num_decomp_levels
                   : (int)num_decomp_levels - subband->res_level + 1;
-    if (out_mantissa) *out_mantissa = qcd->step_sizes[0].mantissa;
-    return (int)qcd->step_sizes[0].exponent - (int)num_decomp_levels + n_b;
+    if (out_mantissa) *out_mantissa = steps[0].mantissa;
+    return (int)steps[0].exponent - (int)num_decomp_levels + n_b;
   }
   if (subband->band_index < 0 ||
       (size_t)subband->band_index >= qcd->step_size_count) {
     return -1;
   }
-  if (out_mantissa) *out_mantissa = qcd->step_sizes[subband->band_index].mantissa;
-  return qcd->step_sizes[subband->band_index].exponent;
+  if (out_mantissa) *out_mantissa = steps[subband->band_index].mantissa;
+  return steps[subband->band_index].exponent;
 }
 
 static int jpx_band_gain(const npdf_jpx_subband* subband) {
@@ -3290,7 +3757,7 @@ static int jpx_subband_decode_type(const npdf_jpx_subband* subband) {
   return 2;
 }
 
-static int jpx_decode_tile_component_codeblocks(
+__unsafe static int jpx_decode_tile_component_codeblocks(
     npdf_codec_ctx* context,
     const npdf_jpx_header* header,
     npdf_jpx_tile_component* tile_component,
@@ -3304,19 +3771,28 @@ static int jpx_decode_tile_component_codeblocks(
   }
   if (header->has_component_cod && header->component_cod &&
       component_index < header->siz.num_components &&
-      header->has_component_cod[component_index]) {
-    cod = &header->component_cod[component_index];
+      jpx_view_u8(header->has_component_cod, header->siz.num_components)[component_index]) {
+    cod = &jpx_view_cod(header->component_cod, header->siz.num_components)[component_index];
   }
   if (header->has_component_qcd && header->component_qcd &&
       component_index < header->siz.num_components &&
-      header->has_component_qcd[component_index]) {
-    qcd = &header->component_qcd[component_index];
+      jpx_view_u8(header->has_component_qcd, header->siz.num_components)[component_index]) {
+    qcd = &jpx_view_qcd(header->component_qcd, header->siz.num_components)[component_index];
   }
+  npdf_jpx_res_level* __bidi_indexable rls =
+      jpx_view_res_level(tile_component->res_levels, tile_component->res_level_count);
+  if (!rls) return 0;
   for (ri = 0; ri < tile_component->res_level_count; ++ri) {
-    npdf_jpx_res_level* res = &tile_component->res_levels[ri];
+    npdf_jpx_res_level* res = &rls[ri];
+    npdf_jpx_subband* __bidi_indexable sbs =
+        jpx_view_subband(res->subbands, res->subband_count);
+    if (!sbs) return 0;
     size_t si;
     for (si = 0; si < res->subband_count; ++si) {
-      npdf_jpx_subband* subband = &res->subbands[si];
+      npdf_jpx_subband* subband = &sbs[si];
+      npdf_jpx_codeblock* __bidi_indexable cbs =
+          jpx_view_codeblock(subband->codeblocks, subband->codeblock_count);
+      if (!cbs) return 0;
       size_t cbi;
       int subband_type = jpx_subband_decode_type(subband);
       int band_exponent = jpx_band_exponent(qcd, subband, cod->num_decomp_levels, NULL);
@@ -3324,7 +3800,7 @@ static int jpx_decode_tile_component_codeblocks(
       uint8_t magnitude_base =
           band_exponent >= 0 && band_exponent < 64 ? (uint8_t)band_exponent : bit_depth;
       for (cbi = 0; cbi < subband->codeblock_count; ++cbi) {
-        npdf_jpx_codeblock* block = &subband->codeblocks[cbi];
+        npdf_jpx_codeblock* block = &cbs[cbi];
         if (!block->included || !block->data || block->data_size == 0) {
           continue;
         }
@@ -3333,10 +3809,13 @@ static int jpx_decode_tile_component_codeblocks(
           return 0;
         }
         if (cod->wavelet == NPDF_JPX_WAVELET_REVERSIBLE_5_3 || qcd->quant_style == 0) {
+          int32_t* __bidi_indexable bcoeffs =
+              jpx_i32_view(block->coeffs, block->coeff_count);
+          if (!bcoeffs) return 0;
           size_t k;
           for (k = 0; k < block->coeff_count; ++k) {
-            int32_t v = block->coeffs[k];
-            block->coeffs[k] = v < 0 ? -((-v) >> 1) : v >> 1;
+            int32_t v = bcoeffs[k];
+            bcoeffs[k] = v < 0 ? -((-v) >> 1) : v >> 1;
           }
         }
         if (!npdf_jpx_place_codeblock_coeffs(
@@ -3363,12 +3842,17 @@ static int jpx_tag_tree_decode_raw(npdf_jpx_tag_tree* tree,
   if (tree->level_count == 0 || x < 0 || y < 0 || x >= tree->width || y >= tree->height) {
     return 0;
   }
+  npdf_jpx_tag_tree_level* __bidi_indexable lv = jpx_view_tag_tree_level(tree->levels, tree->level_count);
+  if (!lv) return 0;
   while (level_index > 0) {
     npdf_jpx_tag_tree_level* level;
     level_index--;
-    level = &tree->levels[level_index];
-    node = &level->nodes[(size_t)(y >> (int)level_index) * (size_t)level->width +
-                         (size_t)(x >> (int)level_index)];
+    level = &lv[level_index];
+    npdf_jpx_tag_tree_node* __bidi_indexable ns =
+        jpx_view_tag_tree_node(level->nodes, level->node_count);
+    if (!ns) return 0;
+    node = &ns[(size_t)(y >> (int)level_index) * (size_t)level->width +
+               (size_t)(x >> (int)level_index)];
     if (node->known) {
       if (node->value > low) low = node->value;
       continue;
@@ -3410,21 +3894,27 @@ static int jpx_read_num_passes(npdf_jpx_packet_header_reader* reader) {
 #define JPX_FOR_PRECINCT_BLOCKS(res, precinct, SB, TREE_X, TREE_Y, BLOCK, BODY)           \
   do {                                                                                     \
     size_t si_;                                                                            \
+    npdf_jpx_subband* __bidi_indexable sbs_ =                                              \
+        jpx_view_subband((res)->subbands, (res)->subband_count);                           \
+    if (!sbs_) break;                                                                      \
     for (si_ = 0; si_ < (res)->subband_count; ++si_) {                                     \
-      npdf_jpx_subband* SB = &(res)->subbands[si_];                                        \
+      npdf_jpx_subband* SB = &sbs_[si_];                                                   \
+      npdf_jpx_codeblock* __bidi_indexable cbs_ =                                          \
+          jpx_view_codeblock(SB->codeblocks, SB->codeblock_count);                         \
+      if (!SB->incl_trees || !cbs_) continue;                                              \
       int px_, py_, tx_, ty_;                                                              \
-      if ((precinct) >= SB->prec_tree_count || !SB->incl_trees ||                          \
-          SB->incl_trees[(precinct)].level_count == 0) {                                   \
+      if ((precinct) >= SB->prec_tree_count ||                                            \
+          jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].level_count == 0) { \
         continue;                                                                          \
       }                                                                                    \
       px_ = (int)((precinct) % (size_t)(res)->num_precincts_x);                            \
       py_ = (int)((precinct) / (size_t)(res)->num_precincts_x);                            \
-      for (ty_ = 0; ty_ < SB->incl_trees[(precinct)].height; ++ty_) {                      \
-        for (tx_ = 0; tx_ < SB->incl_trees[(precinct)].width; ++tx_) {                     \
+      for (ty_ = 0; ty_ < jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].height; ++ty_) { \
+        for (tx_ = 0; tx_ < jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].width; ++tx_) { \
           int TREE_X = tx_, TREE_Y = ty_;                                                  \
           npdf_jpx_codeblock* BLOCK =                                                      \
-              &SB->codeblocks[(size_t)(py_ * SB->prec_ycb + ty_) * (size_t)SB->num_xcb +   \
-                              (size_t)(px_ * SB->prec_xcb + tx_)];                         \
+              &cbs_[(size_t)(py_ * SB->prec_ycb + ty_) * (size_t)SB->num_xcb +             \
+                    (size_t)(px_ * SB->prec_xcb + tx_)];                                   \
           (void)TREE_X; (void)TREE_Y;                                                      \
           BODY                                                                             \
         }                                                                                  \
@@ -3434,16 +3924,16 @@ static int jpx_read_num_passes(npdf_jpx_packet_header_reader* reader) {
 
 /* One packet (layer, resolution, component, precinct), T.800 B.10. With
  * in-band headers hdr == body and hdr_off == body_off. */
-static int jpx_parse_packet(
+__unsafe static int jpx_parse_packet(
     npdf_codec_ctx* context,
     const npdf_jpx_cod_params* cod,
     npdf_jpx_res_level* res,
     int layer,
     size_t precinct,
-    const uint8_t* hdr,
+    const uint8_t* _Unchecked hdr,
     size_t hdr_size,
     size_t* hdr_off,
-    const uint8_t* body,
+    const uint8_t* _Unchecked body,
     size_t body_size,
     size_t* body_off) {
   npdf_jpx_packet_header_reader reader;
@@ -3451,15 +3941,19 @@ static int jpx_parse_packet(
   if (!hdr || !body || !hdr_off || !body_off || *hdr_off > hdr_size) {
     return 0;
   }
-  if (cod->use_sop && *body_off + 6u <= body_size && body[*body_off] == 0xffu &&
-      body[*body_off + 1u] == 0x91u) {
+  const uint8_t* __bidi_indexable hd =
+      NPDF_VIEW(const uint8_t *, hdr, hdr_size ? hdr_size : 1);
+  const uint8_t* __bidi_indexable bd =
+      NPDF_VIEW(const uint8_t *, body, body_size ? body_size : 1);
+  if (cod->use_sop && *body_off + 6u <= body_size && bd[*body_off] == 0xffu &&
+      bd[*body_off + 1u] == 0x91u) {
     *body_off += 6u;  /* in-band: hdr_off aliases body_off */
   }
   JPX_FOR_PRECINCT_BLOCKS(res, precinct, sb, tx, ty, block, {
     block->packet_included = 0u;
     block->packet_pass_length_start = block->pass_length_count;
   });
-  jpx_packet_header_reader_init(&reader, hdr, hdr_size, *hdr_off);
+  jpx_packet_header_reader_init(&reader, hd, hdr_size, *hdr_off);
   if (jpx_packet_header_read_bit(&reader)) {
     JPX_FOR_PRECINCT_BLOCKS(res, precinct, sb, tx, ty, block, {
       int included;
@@ -3467,11 +3961,16 @@ static int jpx_parse_packet(
       int delta = 0;
       if (failed) break;
       if (!block->included) {
-        included = jpx_tag_tree_decode_raw(&sb->incl_trees[precinct], &reader, tx, ty,
+        npdf_jpx_tag_tree* __bidi_indexable incl =
+            jpx_view_tag_tree(sb->incl_trees, sb->prec_tree_count);
+        npdf_jpx_tag_tree* __bidi_indexable zbp =
+            jpx_view_tag_tree(sb->zbp_trees, sb->prec_tree_count);
+        if (!incl || !zbp) { failed = 1; break; }
+        included = jpx_tag_tree_decode_raw(&incl[precinct], &reader, tx, ty,
                                            layer + 1);
         if (included) {
           int threshold = 1;
-          while (!jpx_tag_tree_decode_raw(&sb->zbp_trees[precinct], &reader, tx, ty,
+          while (!jpx_tag_tree_decode_raw(&zbp[precinct], &reader, tx, ty,
                                           threshold)) {
             if (reader.overflow || ++threshold > 64) {
               failed = 1;
@@ -3479,7 +3978,7 @@ static int jpx_parse_packet(
             }
           }
           if (failed) break;
-          block->zero_bit_planes = npdf_jpx_tag_tree_value(&sb->zbp_trees[precinct], tx, ty);
+          block->zero_bit_planes = npdf_jpx_tag_tree_value(&zbp[precinct], tx, ty);
           block->included = 1;
         }
       } else {
@@ -3529,34 +4028,38 @@ static int jpx_parse_packet(
   }
   jpx_packet_header_align(&reader);
   *hdr_off = reader.pos;
-  if (cod->use_eph && *hdr_off + 2u <= hdr_size && hdr[*hdr_off] == 0xffu &&
-      hdr[*hdr_off + 1u] == 0x92u) {
+  if (cod->use_eph && *hdr_off + 2u <= hdr_size && hd[*hdr_off] == 0xffu &&
+      hd[*hdr_off + 1u] == 0x92u) {
     *hdr_off += 2u;
   }
   JPX_FOR_PRECINCT_BLOCKS(res, precinct, sb, tx, ty, block, {
     size_t li;
     if (failed) break;
     if (!block->packet_included) continue;
+    int* __bidi_indexable plens =
+        jpx_i32_view(block->pass_lengths, block->pass_length_capacity);
     for (li = block->packet_pass_length_start; li < block->pass_length_count; ++li) {
-      int length = block->pass_lengths[li];
+      int length = plens[li];
       if (length <= 0) continue;
       if (*body_off > body_size || (size_t)length > body_size - *body_off ||
-          !jpx_codeblock_append_data(context, block, body + *body_off, (size_t)length)) {
+          !jpx_codeblock_append_data(context, block, bd + *body_off, (size_t)length)) {
         failed = 1;
         break;
       }
       *body_off += (size_t)length;
+      plens = jpx_i32_view(block->pass_lengths, block->pass_length_capacity);
     }
   });
   return !failed;
 }
 
-static const npdf_jpx_cod_params* jpx_component_cod(const npdf_jpx_header* header,
-                                                     size_t component_index) {
+__unsafe static const npdf_jpx_cod_params* jpx_component_cod(const npdf_jpx_header* header,
+                                                             size_t component_index) {
+  npdf_jpx_header* mut_header = (npdf_jpx_header*)header;
   if (header->has_component_cod && header->component_cod &&
       component_index < header->siz.num_components &&
-      header->has_component_cod[component_index]) {
-    return &header->component_cod[component_index];
+      jpx_view_u8(header->has_component_cod, header->siz.num_components)[component_index]) {
+    return &jpx_view_cod(mut_header->component_cod, header->siz.num_components)[component_index];
   }
   return &header->cod;
 }
@@ -3582,9 +4085,13 @@ typedef struct jpx_packet_slot {
   uint32_t precinct;
 } jpx_packet_slot;
 
-static int jpx_packet_slot_cmp(const void* a, const void* b) {
-  const jpx_packet_slot* x = (const jpx_packet_slot*)a;
-  const jpx_packet_slot* y = (const jpx_packet_slot*)b;
+NPDF_JPX_ALLOC_N_FN(jpx_alloc_n_slot, jpx_packet_slot)
+
+__unsafe static int jpx_packet_slot_cmp(const void* a, const void* b) {
+  const jpx_packet_slot* x = __unsafe_forge_bidi_indexable(
+      const jpx_packet_slot*, a, sizeof(jpx_packet_slot));
+  const jpx_packet_slot* y = __unsafe_forge_bidi_indexable(
+      const jpx_packet_slot*, b, sizeof(jpx_packet_slot));
   int i;
   for (i = 0; i < 4; ++i) {
     if (x->key[i] != y->key[i]) return x->key[i] < y->key[i] ? -1 : 1;
@@ -3594,19 +4101,19 @@ static int jpx_packet_slot_cmp(const void* a, const void* b) {
 
 #define JPX_MAX_PACKET_SLOTS (1u << 20)
 
-static int jpx_parse_packet_progression_range(
+__unsafe static int jpx_parse_packet_progression_range(
     npdf_codec_ctx* context,
     const uint8_t* data,
     size_t size,
     size_t* offset,
-    const uint8_t* packet_headers,
+    const uint8_t* _Nullable packet_headers,
     size_t packet_header_size,
     size_t* packet_header_offset,
-    const uint8_t* packet_bodies,
+    const uint8_t* _Nullable packet_bodies,
     size_t packet_body_size,
     size_t* packet_body_offset,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count,
     npdf_jpx_progression_order progression_order,
     int layer_start,
@@ -3616,6 +4123,9 @@ static int jpx_parse_packet_progression_range(
     size_t component_start,
     size_t component_end,
     int separate_headers) {
+  npdf_jpx_tile_component* __bidi_indexable tcs_ =
+      NPDF_VIEW(npdf_jpx_tile_component*, tile_components,
+                tile_component_count ? tile_component_count : 1);
   const uint8_t* hdr = separate_headers ? packet_headers : data;
   size_t hdr_size = separate_headers ? packet_header_size : size;
   size_t* hdr_off = separate_headers ? packet_header_offset : offset;
@@ -3640,10 +4150,13 @@ static int jpx_parse_packet_progression_range(
                              packet_header_size)
 #define JPX_PACKET(L, C, R, P)                                                        \
   do {                                                                                \
-    npdf_jpx_tile_component* tc_ = &tile_components[(C)];                             \
+    npdf_jpx_tile_component* tc_ = &tcs_[(C)];                                        \
+    npdf_jpx_res_level* __bidi_indexable rls_ =                                        \
+        jpx_view_res_level(tc_->res_levels, tc_->res_level_count);                     \
+    if (!rls_) { ok = 0; break; }                                                      \
     if ((size_t)(R) < tc_->res_level_count && JPX_SOURCE_MORE() &&                    \
         !jpx_parse_packet(context, jpx_component_cod(header, (C)),                    \
-                          &tc_->res_levels[(R)], (L), (P), hdr, hdr_size, hdr_off,    \
+                          &rls_[(R)], (L), (P), hdr, hdr_size, hdr_off,               \
                           body, body_size, body_off)) {                               \
       ok = 0;                                                                         \
     }                                                                                 \
@@ -3660,11 +4173,12 @@ static int jpx_parse_packet_progression_range(
         int layer = progression_order == NPDF_JPX_PROGRESSION_LRCP ? outer : inner;
         int r = progression_order == NPDF_JPX_PROGRESSION_LRCP ? inner : outer;
         for (c = component_start; ok && c < component_end; ++c) {
-          npdf_jpx_tile_component* tc = &tile_components[c];
+          npdf_jpx_tile_component* tc = &tcs_[c];
           size_t p, np;
-          if ((size_t)r >= tc->res_level_count) continue;
-          np = (size_t)tc->res_levels[r].num_precincts_x *
-               (size_t)tc->res_levels[r].num_precincts_y;
+          npdf_jpx_res_level* __bidi_indexable rls =
+              jpx_view_res_level(tc->res_levels, tc->res_level_count);
+          if (!rls || (size_t)r >= tc->res_level_count) continue;
+          np = (size_t)rls[r].num_precincts_x * (size_t)rls[r].num_precincts_y;
           for (p = 0; ok && p < np; ++p) JPX_PACKET(layer, c, r, p);
         }
       }
@@ -3675,21 +4189,22 @@ static int jpx_parse_packet_progression_range(
   /* RPCL / PCRL / CPRL: order precincts by their position on the reference
    * grid (relative to the tile, which is what the tile components use). */
   for (c = component_start; c < component_end; ++c) {
-    npdf_jpx_tile_component* tc = &tile_components[c];
+    npdf_jpx_tile_component* tc = &tcs_[c];
     int r;
+    npdf_jpx_res_level* __bidi_indexable rls =
+        jpx_view_res_level(tc->res_levels, tc->res_level_count);
+    if (!rls) return 0;
     for (r = res_start; r < res_end && (size_t)r < tc->res_level_count; ++r) {
-      slot_count += (size_t)tc->res_levels[r].num_precincts_x *
-                    (size_t)tc->res_levels[r].num_precincts_y;
+      slot_count += (size_t)rls[r].num_precincts_x * (size_t)rls[r].num_precincts_y;
     }
   }
   if (slot_count == 0) return 1;
   if (slot_count > JPX_MAX_PACKET_SLOTS) return 0;
-  slots = (jpx_packet_slot*)npdf_codec_alloc(&context->allocator,
-                                             sizeof(jpx_packet_slot) * slot_count);
+  slots = jpx_alloc_n_slot(&context->allocator, slot_count);
   if (!slots) return 0;
   slot_count = 0;
   for (c = component_start; c < component_end; ++c) {
-    npdf_jpx_tile_component* tc = &tile_components[c];
+    npdf_jpx_tile_component* tc = &tcs_[c];
     uint32_t xsep = 1u, ysep = 1u;
     int nl = (int)tc->res_level_count - 1;
     int r;
@@ -3697,8 +4212,11 @@ static int jpx_parse_packet_progression_range(
       xsep = header->siz.components[c].x_separation ? header->siz.components[c].x_separation : 1u;
       ysep = header->siz.components[c].y_separation ? header->siz.components[c].y_separation : 1u;
     }
+    npdf_jpx_res_level* __bidi_indexable rls =
+        jpx_view_res_level(tc->res_levels, tc->res_level_count);
+    if (!rls) return 0;
     for (r = res_start; r < res_end && (size_t)r < tc->res_level_count; ++r) {
-      npdf_jpx_res_level* res = &tc->res_levels[r];
+      npdf_jpx_res_level* res = &rls[r];
       size_t p, np = (size_t)res->num_precincts_x * (size_t)res->num_precincts_y;
       for (p = 0; p < np; ++p) {
         jpx_packet_slot* slot = &slots[slot_count++];
@@ -3734,23 +4252,23 @@ static int jpx_parse_packet_progression_range(
       }
     }
   }
-  npdf_codec_free(&context->allocator, slots);
+  jpx_free(&context->allocator, slots);
   return ok;
 #undef JPX_PACKET
 #undef JPX_SOURCE_MORE
 }
 
-static int jpx_decode_tile_data_common(
+__unsafe static int jpx_decode_tile_data_common(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* _Nullable data,
     size_t size,
-    const uint8_t* packet_headers,
+    const uint8_t* _Nullable packet_headers,
     size_t packet_header_size,
-    const uint8_t* packet_bodies,
+    const uint8_t* _Nullable packet_bodies,
     size_t packet_body_size,
     int separate_headers,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count) {
   size_t offset = 0;
   size_t packet_header_offset = 0;
@@ -3775,7 +4293,8 @@ static int jpx_decode_tile_data_common(
                  &packet_header_offset,
                  packet_header_size);
          ++i) {
-      const npdf_jpx_poc_entry* entry = &header->poc_entries[i];
+      const npdf_jpx_poc_entry* entry =
+          &jpx_view_poc(header->poc_entries, header->poc_entry_count)[i];
       int layer_end = entry->layer_end < (uint16_t)layers ? entry->layer_end : layers;
       int res_end = entry->resolution_end < (uint8_t)res_count
                         ? entry->resolution_end
@@ -3841,8 +4360,11 @@ static int jpx_decode_tile_data_common(
   {
     size_t component_index;
     for (component_index = 0; component_index < tile_component_count; ++component_index) {
+      npdf_jpx_tile_component* __bidi_indexable tcs =
+          NPDF_VIEW(npdf_jpx_tile_component*, tile_components,
+                    tile_component_count ? tile_component_count : 1);
       if (!jpx_decode_tile_component_codeblocks(
-              context, header, &tile_components[component_index], component_index)) {
+              context, header, &tcs[component_index], component_index)) {
         return 0;
       }
     }
@@ -3852,10 +4374,10 @@ static int jpx_decode_tile_data_common(
 
 int npdf_jpx_decode_tile_data_simple(
     npdf_codec_ctx* context,
-    const uint8_t* data,
+    const uint8_t* _Nullable data,
     size_t size,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count) {
   return jpx_decode_tile_data_common(
       context,
@@ -3873,12 +4395,12 @@ int npdf_jpx_decode_tile_data_simple(
 
 int npdf_jpx_decode_tile_data_with_packet_headers(
     npdf_codec_ctx* context,
-    const uint8_t* packet_headers,
+    const uint8_t* _Nullable packet_headers,
     size_t packet_header_size,
-    const uint8_t* packet_bodies,
+    const uint8_t* _Nullable packet_bodies,
     size_t packet_body_size,
     const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_tile_component* _Unchecked tile_components,
     size_t tile_component_count) {
   return jpx_decode_tile_data_common(
       context,
@@ -3908,28 +4430,23 @@ static int32_t jpx_fixed_round(int32_t v) {
 
 int npdf_jpx_reconstruct_pixels(
     npdf_codec_ctx* context,
-    const npdf_jpx_header* header,
-    npdf_jpx_tile_component* tile_components,
+    npdf_jpx_header* header,
+    npdf_jpx_tile_component* __counted_by(tile_component_count) tile_components,
     size_t tile_component_count,
-    uint8_t** out_pixels,
-    size_t* out_size) {
-  int32_t** component_ptrs = NULL;
-  uint8_t* bit_depths = NULL;
-  uint8_t* pixels = NULL;
+    jpx_out_bytes* out) {
+  jpx_i32_span* _Owned _Nullable component_ptrs = NULL;
+  uint8_t* _Owned _Nullable bit_depths = NULL;
   size_t width;
   size_t height;
   size_t num_pixels;
   size_t output_size;
   size_t i;
 
-  if (out_pixels) {
-    *out_pixels = NULL;
-  }
-  if (out_size) {
-    *out_size = 0;
+  if (out) {
+    jpx_out_reset(out);
   }
   if (!context || !header || !tile_components || tile_component_count == 0 ||
-      !out_pixels || !out_size || npdf_jpx_image_width(header) == 0 ||
+      !out || npdf_jpx_image_width(header) == 0 ||
       npdf_jpx_image_height(header) == 0) {
     return 0;
   }
@@ -3943,16 +4460,15 @@ int npdf_jpx_reconstruct_pixels(
     return 0;
   }
   output_size = num_pixels * tile_component_count;
+  uint8_t* _Owned _Nullable pixels = NULL;
 
-  component_ptrs = (int32_t**)npdf_codec_alloc(
-      &context->allocator, tile_component_count * sizeof(component_ptrs[0]));
-  bit_depths = (uint8_t*)npdf_codec_alloc(
-      &context->allocator, tile_component_count * sizeof(bit_depths[0]));
-  pixels = (uint8_t*)npdf_codec_alloc(&context->allocator, output_size);
+  component_ptrs = (jpx_i32_span*)calloc(tile_component_count, sizeof(jpx_i32_span));
+  bit_depths = jpx_alloc_n_u8(&context->allocator, tile_component_count);
+  pixels = jpx_alloc_n_u8(&context->allocator, output_size);
   if (!component_ptrs || !bit_depths || !pixels) {
-    npdf_codec_free(&context->allocator, component_ptrs);
-    npdf_codec_free(&context->allocator, bit_depths);
-    npdf_codec_free(&context->allocator, pixels);
+    free(_Take(component_ptrs));
+    jpx_free(&context->allocator, bit_depths);
+    jpx_free(&context->allocator, pixels);
     return 0;
   }
 
@@ -3966,21 +4482,22 @@ int npdf_jpx_reconstruct_pixels(
     size_t component_pixels;
     if (component_width == 0 || component_height == 0 ||
         component_width > SIZE_MAX / component_height) {
-      npdf_codec_free(&context->allocator, component_ptrs);
-      npdf_codec_free(&context->allocator, bit_depths);
-      npdf_codec_free(&context->allocator, pixels);
+      free(_Take(component_ptrs));
+      jpx_free(&context->allocator, bit_depths);
+      jpx_free(&context->allocator, pixels);
       return 0;
     }
     component_pixels = component_width * component_height;
     if (!component->coeffs || component->coeff_count < component_pixels) {
-      npdf_codec_free(&context->allocator, component_ptrs);
-      npdf_codec_free(&context->allocator, bit_depths);
-      npdf_codec_free(&context->allocator, pixels);
+      free(_Take(component_ptrs));
+      jpx_free(&context->allocator, bit_depths);
+      jpx_free(&context->allocator, pixels);
       return 0;
     }
     if (header->has_component_cod && header->component_cod &&
-        i < header->siz.num_components && header->has_component_cod[i]) {
-      cod = &header->component_cod[i];
+        i < header->siz.num_components &&
+        jpx_view_u8(header->has_component_cod, header->siz.num_components)[i]) {
+      cod = &jpx_view_cod(header->component_cod, header->siz.num_components)[i];
     }
     if (cod->num_decomp_levels > 0 || cod->wavelet != NPDF_JPX_WAVELET_REVERSIBLE_5_3) {
       if (cod->wavelet == NPDF_JPX_WAVELET_REVERSIBLE_5_3) {
@@ -3990,19 +4507,18 @@ int npdf_jpx_reconstruct_pixels(
                 (int)component_width,
                 (int)component_height,
                 cod->num_decomp_levels)) {
-          npdf_codec_free(&context->allocator, component_ptrs);
-          npdf_codec_free(&context->allocator, bit_depths);
-          npdf_codec_free(&context->allocator, pixels);
+          free(_Take(component_ptrs));
+          jpx_free(&context->allocator, bit_depths);
+          jpx_free(&context->allocator, pixels);
           return 0;
         }
       } else {
-        float* float_coeffs = (float*)npdf_codec_alloc(
-            &context->allocator, component_pixels * sizeof(float_coeffs[0]));
+        float* float_coeffs = jpx_alloc_n_float(&context->allocator, component_pixels);
         size_t j;
         if (!float_coeffs) {
-          npdf_codec_free(&context->allocator, component_ptrs);
-          npdf_codec_free(&context->allocator, bit_depths);
-          npdf_codec_free(&context->allocator, pixels);
+          free(_Take(component_ptrs));
+          jpx_free(&context->allocator, bit_depths);
+          jpx_free(&context->allocator, pixels);
           return 0;
         }
         for (j = 0; j < component_pixels; ++j) {
@@ -4015,10 +4531,10 @@ int npdf_jpx_reconstruct_pixels(
                 (int)component_width,
                 (int)component_height,
                 cod->num_decomp_levels)) {
-          npdf_codec_free(&context->allocator, float_coeffs);
-          npdf_codec_free(&context->allocator, component_ptrs);
-          npdf_codec_free(&context->allocator, bit_depths);
-          npdf_codec_free(&context->allocator, pixels);
+          jpx_free(&context->allocator, float_coeffs);
+          free(_Take(component_ptrs));
+          jpx_free(&context->allocator, bit_depths);
+          jpx_free(&context->allocator, pixels);
           return 0;
         }
         /* Stay in fixed point until after the colour transform, so the ICT
@@ -4027,21 +4543,23 @@ int npdf_jpx_reconstruct_pixels(
           float v = float_coeffs[j] * (float)(1 << NPDF_JPX_FIXED_FRAC);
           component->coeffs[j] = (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
         }
-        npdf_codec_free(&context->allocator, float_coeffs);
+        jpx_free(&context->allocator, float_coeffs);
       }
     }
-    component_ptrs[i] = component->coeffs;
-    bit_depths[i] = i < header->siz.num_components ?
-        header->siz.components[i].bit_depth : 8u;
+    jpx_set_span(&component_ptrs[i], component->coeffs, component->coeff_count);
+    const npdf_jpx_component* __bidi_indexable comps =
+        jpx_view_component(header->siz.components, header->siz.num_components);
+    bit_depths[i] = comps && i < header->siz.num_components ?
+        comps[i].bit_depth : 8u;
   }
 
   if (header->cod.mct && tile_component_count >= 3) {
     for (i = 0; i < 3u; ++i) {
       if ((tile_components[i].width > 0 && (size_t)tile_components[i].width != width) ||
           (tile_components[i].height > 0 && (size_t)tile_components[i].height != height)) {
-        npdf_codec_free(&context->allocator, component_ptrs);
-        npdf_codec_free(&context->allocator, bit_depths);
-        npdf_codec_free(&context->allocator, pixels);
+        free(_Take(component_ptrs));
+        jpx_free(&context->allocator, bit_depths);
+        jpx_free(&context->allocator, pixels);
         return 0;
       }
     }
@@ -4052,27 +4570,31 @@ int npdf_jpx_reconstruct_pixels(
       /* ICT (T.800 G.3) on the fixed-point samples, rounding once. */
       const float scale = 1.0f / (float)(1 << NPDF_JPX_FIXED_FRAC);
       size_t k;
+      int32_t* __bidi_indexable p0 = jpx_span_view(&component_ptrs[0], num_pixels);
+      int32_t* __bidi_indexable p1 = jpx_span_view(&component_ptrs[1], num_pixels);
+      int32_t* __bidi_indexable p2 = jpx_span_view(&component_ptrs[2], num_pixels);
       for (k = 0; k < num_pixels; ++k) {
-        float yf = (float)component_ptrs[0][k] * scale;
-        float cbf = (float)component_ptrs[1][k] * scale;
-        float crf = (float)component_ptrs[2][k] * scale;
+        float yf = (float)p0[k] * scale;
+        float cbf = (float)p1[k] * scale;
+        float crf = (float)p2[k] * scale;
         float rgb[3];
         int c3;
         rgb[0] = yf + 1.402f * crf;
         rgb[1] = yf - 0.34413f * cbf - 0.71414f * crf;
         rgb[2] = yf + 1.772f * cbf;
         for (c3 = 0; c3 < 3; ++c3) {
-          component_ptrs[c3][k] = (int32_t)lrintf(rgb[c3]);
+          int32_t* __bidi_indexable pc = jpx_span_view(&component_ptrs[c3], num_pixels);
+          pc[k] = (int32_t)lrintf(rgb[c3]);
         }
       }
       for (i = 3; i < tile_component_count; ++i) {
         size_t k2;
         const npdf_jpx_cod_params* ccod = jpx_component_cod(header, i);
         if (ccod->wavelet == NPDF_JPX_WAVELET_REVERSIBLE_5_3) continue;
+        int32_t* __bidi_indexable co =
+            jpx_i32_view(tile_components[i].coeffs, tile_components[i].coeff_count);
         for (k2 = 0; k2 < tile_components[i].coeff_count; ++k2) {
-          int32_t v = tile_components[i].coeffs[k2];
-          tile_components[i].coeffs[k2] =
-              jpx_fixed_round(v);
+          co[k2] = jpx_fixed_round(co[k2]);
         }
       }
     }
@@ -4091,12 +4613,11 @@ int npdf_jpx_reconstruct_pixels(
     }
   }
   jpx_sampled_components_to_pixels(
-      header, tile_components, tile_component_count, bit_depths, pixels);
+      header, tile_components, tile_component_count, bit_depths, pixels, output_size);
 
-  npdf_codec_free(&context->allocator, component_ptrs);
-  npdf_codec_free(&context->allocator, bit_depths);
-  *out_pixels = pixels;
-  *out_size = output_size;
+  free(_Take(component_ptrs));
+  jpx_free(&context->allocator, bit_depths);
+  jpx_set_out_bytes(out, _Take(pixels), output_size);
   return 1;
 }
 
@@ -4104,12 +4625,16 @@ int npdf_jpx_reconstruct_pixels(
 #include <limits.h>
 
 static int jpx_indexed_data_total_size(
-    const npdf_jpx_indexed_data* markers,
+    const npdf_jpx_indexed_data* _Nullable __counted_by(marker_count) markers,
     size_t marker_count,
     size_t* total_size) {
   size_t i;
   if (!total_size) {
     return 0;
+  }
+  if (!markers) {
+    *total_size = 0;
+    return 1;
   }
   for (i = 0; i < marker_count; ++i) {
     if (markers[i].size > SIZE_MAX - *total_size) {
@@ -4120,63 +4645,65 @@ static int jpx_indexed_data_total_size(
   return 1;
 }
 
-static void jpx_append_indexed_data_sorted(
-    uint8_t* dest,
+__unsafe static void jpx_append_indexed_data_sorted(
+    uint8_t* __counted_by(dest_size) dest,
+    size_t dest_size,
     size_t* offset,
-    const npdf_jpx_indexed_data* markers,
+    const npdf_jpx_indexed_data* _Unchecked markers,
     size_t marker_count) {
+  (void)dest_size;
   uint16_t marker_index;
+  const npdf_jpx_indexed_data* __bidi_indexable ms =
+      NPDF_VIEW(const npdf_jpx_indexed_data*, markers, marker_count);
   if (!dest || !offset || !markers) {
     return;
   }
   for (marker_index = 0; marker_index <= 255u; ++marker_index) {
     size_t i;
     for (i = 0; i < marker_count; ++i) {
-      if (markers[i].index == (uint8_t)marker_index && markers[i].size > 0u) {
-        memcpy(dest + *offset, markers[i].data, markers[i].size);
-        *offset += markers[i].size;
+      if (ms[i].index == (uint8_t)marker_index && ms[i].size > 0u) {
+        memcpy(jpx_u8_view(dest, dest_size) + *offset,
+               npdf_bytes_view(ms[i].data, ms[i].size), ms[i].size);
+        *offset += ms[i].size;
       }
     }
   }
 }
 
-static int jpx_append_bytes(
+__unsafe static int jpx_append_bytes(
     npdf_codec_ctx* context,
-    uint8_t** buffer,
-    size_t* size,
+    jpx_out_bytes* buf,
     const uint8_t* data,
     size_t data_size) {
-  uint8_t* resized;
-  if (!context || !buffer || !size || (!data && data_size > 0u)) {
+  if (!context || !buf || (!data && data_size > 0u)) {
     return 0;
   }
   if (data_size == 0u) {
     return 1;
   }
-  if (*size > SIZE_MAX - data_size) {
+  if (buf->n > SIZE_MAX - data_size) {
     return 0;
   }
-  resized = (uint8_t*)npdf_codec_realloc(
-      &context->allocator, *buffer, *size + data_size);
+  size_t new_buf_size = buf->n + data_size;
+  uint8_t* resized = jpx_realloc_exact_u8(&context->allocator, _Take(buf->p), new_buf_size);
   if (!resized) {
     return 0;
   }
-  memcpy(resized + *size, data, data_size);
-  *buffer = resized;
-  *size += data_size;
+  memcpy(jpx_u8_view(resized, new_buf_size) + buf->n,
+         NPDF_VIEW(const uint8_t *, data, data_size), data_size);
+  buf->p = resized;
+  buf->n = new_buf_size;
   return 1;
 }
 
 static int jpx_append_indexed_data_to_buffer(
     npdf_codec_ctx* context,
-    uint8_t** buffer,
-    size_t* size,
-    const npdf_jpx_indexed_data* markers,
+    jpx_out_bytes* buf,
+    const npdf_jpx_indexed_data* __counted_by(marker_count) markers,
     size_t marker_count) {
   size_t marker_data_size = 0;
   size_t offset;
-  uint8_t* resized;
-  if (!context || !buffer || !size) {
+  if (!context || !buf) {
     return 0;
   }
   if (!jpx_indexed_data_total_size(markers, marker_count, &marker_data_size)) {
@@ -4185,102 +4712,99 @@ static int jpx_append_indexed_data_to_buffer(
   if (marker_data_size == 0u) {
     return 1;
   }
-  if (*size > SIZE_MAX - marker_data_size) {
+  if (buf->n > SIZE_MAX - marker_data_size) {
     return 0;
   }
-  resized = (uint8_t*)npdf_codec_realloc(
-      &context->allocator, *buffer, *size + marker_data_size);
+  size_t new_buf_size = buf->n + marker_data_size;
+  uint8_t* resized = jpx_realloc_exact_u8(&context->allocator, _Take(buf->p), new_buf_size);
   if (!resized) {
     return 0;
   }
-  *buffer = resized;
-  offset = *size;
+  offset = buf->n;
+  jpx_set_out_bytes(buf, resized, new_buf_size);
+  uint8_t* _Owned _Nullable cur = jpx_out_take(buf);
   jpx_append_indexed_data_sorted(
-      *buffer, &offset, markers, marker_count);
-  *size = offset;
+      jpx_u8_view(cur, new_buf_size), new_buf_size, &offset, markers, marker_count);
+  jpx_set_out_bytes(buf, cur, offset);
   return 1;
 }
 
-static uint32_t jpx_read_be32(const uint8_t* data) {
+static uint32_t jpx_read_be32(const uint8_t* __counted_by(4) data) {
   return ((uint32_t)data[0] << 24u) | ((uint32_t)data[1] << 16u) |
          ((uint32_t)data[2] << 8u) | (uint32_t)data[3];
 }
 
-static int jpx_build_sorted_indexed_data(
+__unsafe static int jpx_build_sorted_indexed_data(
     npdf_codec_ctx* context,
-    const npdf_jpx_indexed_data* markers,
+    const npdf_jpx_indexed_data* _Nullable _Unchecked markers,
     size_t marker_count,
-    uint8_t** out_data,
-    size_t* out_size) {
+    jpx_out_bytes* out) {
   size_t total_size = 0;
   size_t offset = 0;
-  uint8_t* data = NULL;
-  if (!context || !out_data || !out_size) {
+  if (!context || !out) {
     return 0;
   }
-  *out_data = NULL;
-  *out_size = 0;
-  if (!jpx_indexed_data_total_size(markers, marker_count, &total_size)) {
+  jpx_out_reset(out);
+  if (!jpx_indexed_data_total_size(
+          NPDF_VIEW(const npdf_jpx_indexed_data *, markers, marker_count), marker_count,
+          &total_size)) {
     return 0;
   }
   if (total_size == 0u) {
     return 1;
   }
-  data = (uint8_t*)npdf_codec_alloc(&context->allocator, total_size);
+  uint8_t* data = jpx_alloc_n_u8(&context->allocator, total_size);
   if (!data) {
     return 0;
   }
-  jpx_append_indexed_data_sorted(data, &offset, markers, marker_count);
-  *out_data = data;
-  *out_size = offset;
+  jpx_append_indexed_data_sorted(data, total_size, &offset, markers, marker_count);
+  jpx_set_out_bytes(out, data, offset);
   return 1;
 }
 
 static int jpx_append_ppm_tile_part_headers(
     npdf_codec_ctx* context,
-    uint8_t** buffer,
-    size_t* size,
-    const npdf_jpx_indexed_data* markers,
+    jpx_out_bytes* buf,
+    const npdf_jpx_indexed_data* _Nullable _Unchecked markers,
     size_t marker_count,
     size_t wanted_tile_part_sequence,
     int* fallback_appended) {
-  uint8_t* ppm_data = NULL;
-  size_t ppm_size = 0;
+  jpx_out_bytes ppm = {NULL, 0};
   size_t offset = 0;
   size_t block_index = 0;
   int structured_ppm = 0;
   int selected_block = 0;
   int result = 1;
-  if (!context || !buffer || !size || !fallback_appended) {
+  if (!context || !buf || !fallback_appended) {
     return 0;
   }
-  if (!jpx_build_sorted_indexed_data(
-          context, markers, marker_count, &ppm_data, &ppm_size)) {
+  if (!jpx_build_sorted_indexed_data(context, markers, marker_count, &ppm)) {
+    jpx_out_reset(&ppm);
     return 0;
   }
-  while (offset + 4u <= ppm_size) {
+  const uint8_t* __bidi_indexable ppm_data = npdf_bytes_view(ppm.p, ppm.n);
+  while (offset + 4u <= ppm.n) {
     uint32_t block_size = jpx_read_be32(ppm_data + offset);
     offset += 4u;
-    if ((size_t)block_size > ppm_size - offset) {
+    if ((size_t)block_size > ppm.n - offset) {
       structured_ppm = 0;
       break;
     }
     structured_ppm = 1;
     if (block_index == wanted_tile_part_sequence) {
-      result = jpx_append_bytes(
-          context, buffer, size, ppm_data + offset, (size_t)block_size);
+      result = jpx_append_bytes(context, buf, ppm_data + offset, (size_t)block_size);
       selected_block = 1;
       break;
     }
     offset += (size_t)block_size;
     block_index++;
   }
-  if (result && !selected_block && (!structured_ppm || offset != ppm_size) &&
+  if (result && !selected_block && (!structured_ppm || offset != ppm.n) &&
       !*fallback_appended) {
-    result = jpx_append_bytes(context, buffer, size, ppm_data, ppm_size);
+    result = jpx_append_bytes(context, buf, ppm_data, ppm.n);
     *fallback_appended = result ? 1 : 0;
   }
-  npdf_codec_free(&context->allocator, ppm_data);
+  jpx_free(&context->allocator, jpx_out_take(&ppm));
   return result;
 }
 
@@ -4398,21 +4922,17 @@ static int jpx_collect_tile_packet_stream(
     size_t first_tile_part_offset,
     npdf_jpx_header* header,
     uint32_t wanted_tile_index,
-    uint8_t** out_packet_headers,
-    size_t* out_packet_header_size,
-    uint8_t** out_packet_bodies,
-    size_t* out_packet_body_size) {
+    jpx_out_bytes* headers,
+    jpx_out_bytes* bodies) {
   size_t offset = first_tile_part_offset;
   size_t tile_part_sequence = 0;
   int ppm_fallback_appended = 0;
-  if (!context || !codestream || !header || !out_packet_headers ||
-      !out_packet_header_size || !out_packet_bodies || !out_packet_body_size) {
+  const uint8_t* __bidi_indexable cs = npdf_bytes_view(codestream, codestream_size);
+  if (!context || !codestream || !header || !headers || !bodies) {
     return 0;
   }
-  *out_packet_headers = NULL;
-  *out_packet_header_size = 0;
-  *out_packet_bodies = NULL;
-  *out_packet_body_size = 0;
+  jpx_out_reset(headers);
+  jpx_out_reset(bodies);
   while (offset + 12u <= codestream_size) {
     npdf_jpx_tile_part_header tile_part;
     size_t tile_data_offset = 0;
@@ -4432,17 +4952,16 @@ static int jpx_collect_tile_packet_stream(
       if (header->ppt_marker_count > old_ppt_marker_count) {
         if (!jpx_append_indexed_data_to_buffer(
                 context,
-                out_packet_headers,
-                out_packet_header_size,
-                header->ppt_markers + old_ppt_marker_count,
+                headers,
+                jpx_view_indexed(header->ppt_markers, header->ppt_marker_count) +
+                    old_ppt_marker_count,
                 header->ppt_marker_count - old_ppt_marker_count)) {
           return 0;
         }
       } else if (header->ppt_marker_count == 0u && header->ppm_marker_count > 0u) {
         if (!jpx_append_ppm_tile_part_headers(
                 context,
-                out_packet_headers,
-                out_packet_header_size,
+                headers,
                 header->ppm_markers,
                 header->ppm_marker_count,
                 tile_part_sequence,
@@ -4451,11 +4970,7 @@ static int jpx_collect_tile_packet_stream(
         }
       }
       if (!jpx_append_bytes(
-              context,
-              out_packet_bodies,
-              out_packet_body_size,
-              codestream + tile_data_offset,
-              tile_data_size)) {
+              context, bodies, cs + tile_data_offset, tile_data_size)) {
         return 0;
       }
     }
@@ -4465,30 +4980,28 @@ static int jpx_collect_tile_packet_stream(
       next_offset = tile_data_offset + tile_data_size;
     }
     if (next_offset <= offset || next_offset + 2u > codestream_size ||
-        codestream[next_offset] != 0xffu || codestream[next_offset + 1u] != 0x90u) {
+        cs[next_offset] != 0xffu || cs[next_offset + 1u] != 0x90u) {
       break;
     }
     tile_part_sequence++;
     offset = next_offset;
   }
-  return *out_packet_body_size > 0u ||
-         (*out_packet_header_size > 0u && header->ppm_marker_count > 0u);
+  return bodies->n > 0u || (headers->n > 0u && header->ppm_marker_count > 0u);
 }
 
 
 
 
 int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
-                    size_t input_size, uint8_t** out_data, size_t* out_size,
+                    size_t input_size, jpx_out_bytes* out,
                     uint32_t* out_width, uint32_t* out_height,
-                    uint32_t* out_components, const char** out_error) {
+                    uint32_t* out_components, jpx_out_cstr* out_error) {
   npdf_jpx_header header;
-  npdf_jpx_tile_component* tile_components = NULL;
-  const uint8_t* codestream = NULL;
-  size_t codestream_size = 0;
+  npdf_jpx_tile_component* _Owned _Nullable tile_components = NULL;
+  jpx_const_bytes cs_out = {NULL, 0};
   size_t tile_component_count = 0;
   size_t i;
-  uint8_t* pixels = NULL;
+  uint8_t* _Owned _Nullable pixels = NULL;
   size_t output_size = 0;
   uint32_t image_width = 0;
   uint32_t image_height = 0;
@@ -4497,22 +5010,25 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
   uint32_t tile_count = 0;
   uint32_t tile_index;
 
-  if (out_data) {
-    *out_data = NULL;
+  if (out) {
+    jpx_out_reset(out);
   }
-  if (out_size) {
-    *out_size = 0;
-  }
-  if (!context || !input || input_size == 0 || !out_data || !out_size) {
-    if (out_error) *out_error = "invalid JPXDecode arguments";
+  if (!context || !input || input_size == 0 || !out) {
+    if (out_error) out_error->s = "invalid JPXDecode arguments";
     return NPDF_JPX_STATUS_INVALID_ARGUMENT;
   }
 
   npdf_jpx_header_init(&header);
-  if (!npdf_jpx_extract_codestream(input, input_size, &codestream, &codestream_size) ||
-      !npdf_jpx_parse_header(context, codestream, codestream_size, &header)) {
+  if (!npdf_jpx_extract_codestream(npdf_bytes_view(input, input_size), input_size, &cs_out)) {
     npdf_jpx_header_destroy(context, &header);
-    if (out_error) *out_error = "JPXDecode malformed header";
+    if (out_error) out_error->s = "JPXDecode malformed header";
+    return NPDF_JPX_STATUS_MALFORMED;
+  }
+  size_t codestream_size = cs_out.n;
+  const uint8_t* __bidi_indexable codestream = jpx_cbytes_view(&cs_out);
+  if (!npdf_jpx_parse_header(context, codestream, codestream_size, &header)) {
+    npdf_jpx_header_destroy(context, &header);
+    if (out_error) out_error->s = "JPXDecode malformed header";
     return NPDF_JPX_STATUS_MALFORMED;
   }
   image_width = npdf_jpx_image_width(&header);
@@ -4530,25 +5046,22 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
         (size_t)image_width * (size_t)image_height * tile_component_count >
             (size_t)NPDF_JPX_MAX_SAMPLES) {
       npdf_jpx_header_destroy(context, &header);
-      if (out_error) *out_error = "JPXDecode output too large";
+      if (out_error) out_error->s = "JPXDecode output too large";
       return NPDF_JPX_STATUS_OUT_OF_MEMORY;
     }
     output_size = (size_t)image_width * (size_t)image_height * tile_component_count;
-    pixels = (uint8_t*)npdf_codec_alloc(&context->allocator, output_size);
+    pixels = jpx_alloc_n_u8(&context->allocator, output_size);
     if (!pixels) {
       npdf_jpx_header_destroy(context, &header);
-      if (out_error) *out_error = "JPXDecode output allocation failed";
+      if (out_error) out_error->s = "JPXDecode output allocation failed";
       return NPDF_JPX_STATUS_OUT_OF_MEMORY;
     }
     memset(pixels, 0, output_size);
     for (tile_index = 0; tile_index < tile_count; ++tile_index) {
       npdf_jpx_header tile_header;
-      uint8_t* packet_headers = NULL;
-      size_t packet_header_size = 0;
-      uint8_t* packet_bodies = NULL;
-      size_t packet_body_size = 0;
-      uint8_t* tile_pixels = NULL;
-      size_t tile_pixels_size = 0;
+      jpx_out_bytes headers_out = {NULL, 0};
+      jpx_out_bytes bodies_out = {NULL, 0};
+      jpx_out_bytes tile_out = {NULL, 0};
       uint32_t tile_x0 = 0;
       uint32_t tile_y0 = 0;
       uint32_t tile_x1 = 0;
@@ -4563,10 +5076,10 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
         continue;
       }
       if (!npdf_jpx_parse_header(context, codestream, codestream_size, &tile_header)) {
-        npdf_codec_free(&context->allocator, pixels);
+        jpx_free(&context->allocator, pixels);
         npdf_jpx_header_destroy(context, &tile_header);
         npdf_jpx_header_destroy(context, &header);
-        if (out_error) *out_error = "JPXDecode malformed header";
+        if (out_error) out_error->s = "JPXDecode malformed header";
         return NPDF_JPX_STATUS_MALFORMED;
       }
       if (!jpx_collect_tile_packet_stream(
@@ -4576,16 +5089,14 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
               tile_header.first_tile_part_offset,
               &tile_header,
               tile_index,
-              &packet_headers,
-              &packet_header_size,
-              &packet_bodies,
-              &packet_body_size)) {
-        npdf_codec_free(&context->allocator, packet_headers);
-        npdf_codec_free(&context->allocator, packet_bodies);
-        npdf_codec_free(&context->allocator, pixels);
+              &headers_out,
+              &bodies_out)) {
+        jpx_free(&context->allocator, jpx_out_take(&headers_out));
+        jpx_free(&context->allocator, jpx_out_take(&bodies_out));
+        jpx_free(&context->allocator, pixels);
         npdf_jpx_header_destroy(context, &tile_header);
         npdf_jpx_header_destroy(context, &header);
-        if (out_error) *out_error = "JPXDecode missing tile data";
+        if (out_error) out_error->s = "JPXDecode missing tile data";
         return NPDF_JPX_STATUS_UNSUPPORTED;
       }
       tile_width = tile_x1 - tile_x0;
@@ -4599,23 +5110,24 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
       tile_header.siz.tile_x_offset = tile_x0;
       tile_header.siz.tile_y_offset = tile_y0;
       if (tile_component_count > SIZE_MAX / sizeof(tile_components[0])) {
-        npdf_codec_free(&context->allocator, packet_headers);
-        npdf_codec_free(&context->allocator, packet_bodies);
-        npdf_codec_free(&context->allocator, pixels);
+        jpx_free(&context->allocator, jpx_out_take(&headers_out));
+        jpx_free(&context->allocator, jpx_out_take(&bodies_out));
+        jpx_free(&context->allocator, pixels);
         npdf_jpx_header_destroy(context, &tile_header);
         npdf_jpx_header_destroy(context, &header);
-        if (out_error) *out_error = "JPXDecode tile component allocation failed";
+        if (out_error) out_error->s = "JPXDecode tile component allocation failed";
         return NPDF_JPX_STATUS_OUT_OF_MEMORY;
       }
-      tile_components = (npdf_jpx_tile_component*)npdf_codec_alloc(
-          &context->allocator, tile_component_count * sizeof(tile_components[0]));
+      size_t tc_cap = 0;
+      tile_components = jpx_alloc_tile_component(
+          &context->allocator, tile_component_count, &tc_cap);
       if (!tile_components) {
-        npdf_codec_free(&context->allocator, packet_headers);
-        npdf_codec_free(&context->allocator, packet_bodies);
-        npdf_codec_free(&context->allocator, pixels);
+        jpx_free(&context->allocator, jpx_out_take(&headers_out));
+        jpx_free(&context->allocator, jpx_out_take(&bodies_out));
+        jpx_free(&context->allocator, pixels);
         npdf_jpx_header_destroy(context, &tile_header);
         npdf_jpx_header_destroy(context, &header);
-        if (out_error) *out_error = "JPXDecode tile component allocation failed";
+        if (out_error) out_error->s = "JPXDecode tile component allocation failed";
         return NPDF_JPX_STATUS_OUT_OF_MEMORY;
       }
       for (i = 0; i < tile_component_count; ++i) {
@@ -4626,8 +5138,10 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
         uint32_t component_width;
         uint32_t component_height;
         if (tile_header.has_component_cod && tile_header.component_cod &&
-            tile_header.has_component_cod[i]) {
-          component_cod = &tile_header.component_cod[i];
+            jpx_view_u8(tile_header.has_component_cod,
+                        tile_header.siz.num_components)[i]) {
+          component_cod = &jpx_view_cod(tile_header.component_cod,
+                                        tile_header.siz.num_components)[i];
         }
         component_width =
             jpx_component_extent(&tile_header, i, tile_x0, tile_x1, 1);
@@ -4647,20 +5161,20 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
         }
       }
       if (built_all &&
-          (packet_header_size > 0u
+          (headers_out.n > 0u
                ? npdf_jpx_decode_tile_data_with_packet_headers(
                      context,
-                     packet_headers,
-                     packet_header_size,
-                     packet_bodies,
-                     packet_body_size,
+                     headers_out.p,
+                     headers_out.n,
+                     bodies_out.p,
+                     bodies_out.n,
                      &tile_header,
                      tile_components,
                      tile_component_count)
                : npdf_jpx_decode_tile_data_simple(
                      context,
-                     packet_bodies,
-                     packet_body_size,
+                     bodies_out.p,
+                     bodies_out.n,
                      &tile_header,
                      tile_components,
                      tile_component_count)) &&
@@ -4669,8 +5183,7 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
               &tile_header,
               tile_components,
               tile_component_count,
-              &tile_pixels,
-              &tile_pixels_size)) {
+              &tile_out)) {
         uint32_t y;
         for (y = 0; y < tile_height; ++y) {
           size_t dst = ((size_t)(tile_y0 - header.siz.y_offset + y) *
@@ -4679,8 +5192,9 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
                        tile_component_count;
           size_t src = (size_t)y * (size_t)tile_width * tile_component_count;
           size_t row_size = (size_t)tile_width * tile_component_count;
-          if (src + row_size <= tile_pixels_size && dst + row_size <= output_size) {
-            memcpy(pixels + dst, tile_pixels + src, row_size);
+          if (src + row_size <= tile_out.n && dst + row_size <= output_size) {
+            memcpy(pixels + dst,
+                   jpx_u8_view(tile_out.p, tile_out.n) + src, row_size);
           }
         }
       } else {
@@ -4689,16 +5203,16 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
       for (i = 0; i < tile_component_count; ++i) {
         npdf_jpx_tile_component_destroy(context, &tile_components[i]);
       }
-      npdf_codec_free(&context->allocator, tile_components);
-      npdf_codec_free(&context->allocator, packet_headers);
-      npdf_codec_free(&context->allocator, packet_bodies);
-      npdf_codec_free(&context->allocator, tile_pixels);
+      jpx_free_tile_component(&context->allocator, tile_components);
+      jpx_free(&context->allocator, jpx_out_take(&headers_out));
+      jpx_free(&context->allocator, jpx_out_take(&bodies_out));
+      jpx_free(&context->allocator, jpx_out_take(&tile_out));
       npdf_jpx_header_destroy(context, &tile_header);
       tile_components = NULL;
       if (!built_all) {
-        npdf_codec_free(&context->allocator, pixels);
+        jpx_free(&context->allocator, pixels);
         npdf_jpx_header_destroy(context, &header);
-        if (out_error) *out_error = "JPXDecode native C pixel reconstruction incomplete";
+        if (out_error) out_error->s = "JPXDecode native C pixel reconstruction incomplete";
         return NPDF_JPX_STATUS_UNSUPPORTED;
       }
     }
@@ -4706,26 +5220,27 @@ int npdf_jpx_decode(npdf_codec_ctx* context, const uint8_t* input,
     if (out_width) *out_width = image_width;
     if (out_height) *out_height = image_height;
     if (out_components) *out_components = (uint32_t)tile_component_count;
-    *out_data = pixels;
-    *out_size = output_size;
-    if (out_error) *out_error = NULL;
+    jpx_out_reset(out);
+    jpx_set_out_bytes(out, _Take(pixels), output_size);
+    if (out_error) out_error->s = NULL;
     return NPDF_JPX_STATUS_OK;
   }
   npdf_jpx_header_destroy(context, &header);
-  if (out_error) *out_error = "JPXDecode native C pixel reconstruction incomplete";
+  if (out_error) out_error->s = "JPXDecode native C pixel reconstruction incomplete";
   return NPDF_JPX_STATUS_UNSUPPORTED;
 }
 
 #ifndef NPDF_CODEC_EXTERNAL
 #include "npdf-jpx-api.h"
 
-uint8_t *npdf_jpx_decode_pdf(const uint8_t *data, size_t size, size_t *out_size,
-                             int *out_width, int *out_height, int *out_channels) {
+__unsafe uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_jpx_decode_pdf(const uint8_t *__counted_by(size) data, size_t size, size_t *out_size,
+                    int *_Nullable out_width, int *_Nullable out_height,
+                    int *_Nullable out_channels) {
   npdf_codec_ctx ctx;
-  uint8_t *pixels = NULL;
-  size_t pixels_size = 0;
+  jpx_out_bytes out = {NULL, 0};
+  jpx_out_cstr error = {NULL};
   uint32_t w = 0, h = 0, n = 0;
-  const char *error = NULL;
   if (out_size) *out_size = 0;
   if (out_width) *out_width = 0;
   if (out_height) *out_height = 0;
@@ -4734,17 +5249,19 @@ uint8_t *npdf_jpx_decode_pdf(const uint8_t *data, size_t size, size_t *out_size,
     return NULL;
   }
   npdf_codec_ctx_init(&ctx);
-  if (npdf_jpx_decode(&ctx, data, size, &pixels, &pixels_size, &w, &h, &n, &error) !=
+  if (npdf_jpx_decode(&ctx, data, size, &out, &w, &h, &n, &error) !=
           NPDF_JPX_STATUS_OK ||
-      !pixels || w == 0 || h == 0 || n == 0 || w > INT32_MAX || h > INT32_MAX ||
+      !out.p || w == 0 || h == 0 || n == 0 || w > INT32_MAX || h > INT32_MAX ||
       n > 255u) {
-    npdf_codec_free(&ctx.allocator, pixels);
+    npdf_codec_free(&ctx.allocator, jpx_out_take(&out));
     return NULL;
   }
-  *out_size = pixels_size;
+  size_t result_n = out.n;
+  *out_size = result_n;
   if (out_width) *out_width = (int)w;
   if (out_height) *out_height = (int)h;
   if (out_channels) *out_channels = (int)n;
-  return pixels;
+  return __unsafe_forge_bidi_indexable(uint8_t *, jpx_out_take(&out),
+                                       result_n ? result_n : 1);
 }
 #endif /* NPDF_CODEC_EXTERNAL */

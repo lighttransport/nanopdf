@@ -31,8 +31,19 @@ typedef struct {
 int npdf_font_load(npdf_document* doc, const npdf_value* resources,
                    const char* __null_terminated name, npdf_font* font);
 void npdf_font_destroy(npdf_font *_Empties font);
-/* Returns consumed source bytes; text is borrowed or placed in scratch. `code` is what the
- * font numbers its widths and glyphs with: the CID of a composite font. */
+/* Decoded character: `text` is borrowed or placed in `scratch`, counted by `text_len`.
+ * `code` is what the font numbers its widths and glyphs with: the CID of a composite font. */
+typedef struct _View {
+  uint32_t code;
+  size_t used;
+  size_t text_len;
+  const char* _Nullable __counted_by_or_null(text_len) text;
+  int unmapped;
+} npdf_decoded_char;
+npdf_decoded_char npdf_font_decode_view(const npdf_font* font,
+                                        const uint8_t *__counted_by(n) s, size_t n,
+                                        char scratch[64]);
+/* Returns consumed source bytes; text is borrowed or placed in scratch. */
 size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s, size_t n,
                         uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
                         int* unmapped, size_t *_Nullable text_len);

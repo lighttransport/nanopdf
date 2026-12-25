@@ -3,39 +3,45 @@
 
 #include "npdf-safec.h"
 
+static const char npdf_empty_bytes[256];
+_Thread_local static char npdf_empty_mut_bytes[256];
+__unsafe static const void *__bidi_indexable npdf_empty_view(size_t size) {
+  return NPDF_VIEW(const char *, npdf_empty_bytes, size ? size : 1);
+}
+__unsafe static void *__bidi_indexable npdf_empty_mut_view(size_t size) {
+  return NPDF_VIEW(char *, npdf_empty_mut_bytes, size ? size : 1);
+}
+
 __unsafe static const npdf_outline_item *__bidi_indexable npdf_meta_outline(
     const npdf_metadata *m) {
-  return NPDF_VIEW(const npdf_outline_item *, m->outline,
-                                       m->outline_count ? m->outline_count : 1);
+  return m->outline ? m->outline
+                    : (const npdf_outline_item *)npdf_empty_view(sizeof(npdf_outline_item));
 }
-__unsafe static npdf_outline_item *__bidi_indexable npdf_meta_outline_mut(
+static npdf_outline_item *__bidi_indexable _Nullable npdf_meta_outline_mut(
     npdf_metadata *m) {
-  return NPDF_VIEW(npdf_outline_item *, m->outline,
-                                       m->outline_count ? m->outline_count : 1);
+  return m->outline;
 }
-__unsafe static npdf_page_label *__bidi_indexable npdf_meta_labels_mut(npdf_metadata *m) {
-  return NPDF_VIEW(npdf_page_label *, m->page_labels,
-                   m->page_label_count ? m->page_label_count : 1);
+static npdf_page_label *__bidi_indexable _Nullable npdf_meta_labels_mut(npdf_metadata *m) {
+  return m->page_labels;
 }
 __unsafe static const npdf_page_label *__bidi_indexable npdf_meta_labels(
     const npdf_metadata *m) {
-  return NPDF_VIEW(npdf_page_label *, m->page_labels,
-                                       m->page_label_count ? m->page_label_count : 1);
+  return m->page_labels ? m->page_labels
+                        : (const npdf_page_label *)npdf_empty_view(sizeof(npdf_page_label));
 }
 
 __unsafe static const npdf_layout_span *__bidi_indexable npdf_rag_spans_const(
     const npdf_page_layout *p) {
-  return NPDF_VIEW(const npdf_layout_span *, p->spans,
-                                       p->span_count ? p->span_count : 1);
+  return p->spans ? p->spans
+                  : (const npdf_layout_span *)npdf_empty_view(sizeof(npdf_layout_span));
 }
-__unsafe static npdf_layout_block *__bidi_indexable npdf_rag_blocks(const npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_layout_block *, p->blocks,
-                                       p->block_count ? p->block_count : 1);
+static npdf_layout_block *__bidi_indexable _Nullable npdf_rag_blocks(const npdf_page_layout *p) {
+  return p->blocks;
 }
 __unsafe static const npdf_layout_block *__bidi_indexable npdf_rag_blocks_const(
     const npdf_page_layout *p) {
-  return NPDF_VIEW(const npdf_layout_block *, p->blocks,
-                                       p->block_count ? p->block_count : 1);
+  return p->blocks ? p->blocks
+                   : (const npdf_layout_block *)npdf_empty_view(sizeof(npdf_layout_block));
 }
 __unsafe static const uint32_t *__bidi_indexable npdf_rag_span_indices_const(
     const npdf_layout_block *v) {
@@ -45,21 +51,20 @@ __unsafe static const uint32_t *__bidi_indexable npdf_rag_span_indices_const(
 
 __unsafe static const npdf_table *__bidi_indexable npdf_rag_tables_const(
     const npdf_page_layout *p) {
-  return NPDF_VIEW(const npdf_table *, p->tables,
-                                       p->table_count ? p->table_count : 1);
+  return p->tables ? p->tables
+                   : (const npdf_table *)npdf_empty_view(sizeof(npdf_table));
 }
-__unsafe static npdf_table *__bidi_indexable npdf_rag_tables(const npdf_page_layout *p) {
-  return NPDF_VIEW(npdf_table *, p->tables,
-                                       p->table_count ? p->table_count : 1);
+static npdf_table *__bidi_indexable _Nullable npdf_rag_tables(const npdf_page_layout *p) {
+  return p->tables;
 }
 __unsafe static const npdf_table_cell *__bidi_indexable npdf_rag_cells_const(
     const npdf_table *t) {
-  return NPDF_VIEW(const npdf_table_cell *, t->cells,
-                                       t->cell_count ? t->cell_count : 1);
+  return t->cells ? t->cells
+                  : (const npdf_table_cell *)npdf_empty_view(sizeof(npdf_table_cell));
 }
 __unsafe static npdf_table_cell *__bidi_indexable npdf_rag_cells(const npdf_table *t) {
-  return NPDF_VIEW(npdf_table_cell *, t->cells,
-                                       t->cell_count ? t->cell_count : 1);
+  return t->cells ? t->cells
+                  : (npdf_table_cell *)npdf_empty_mut_view(sizeof(npdf_table_cell));
 }
 
 #include <ctype.h>

@@ -86,7 +86,9 @@ static uint32_t rot_word(uint32_t w) {
   return (w << 8) | (w >> 24);
 }
 
-int nc_aes_init(nc_aes_ctx* c, const uint8_t* key, size_t keylen) {
+int nc_aes_init(nc_aes_ctx* c,
+                const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                size_t keylen) {
   if (!c || !key) return -1;
   int nk;
   if (keylen == 16) {
@@ -119,9 +121,9 @@ int nc_aes_init(nc_aes_ctx* c, const uint8_t* key, size_t keylen) {
 }
 
 /* state stored as 16 bytes, column-major (AES standard). */
-static void add_round_key(uint8_t* s, const uint32_t* rk) {
+static void add_round_key(uint8_t s[16], const nc_aes_ctx* c, int round) {
   for (int col = 0; col < 4; col++) {
-    uint32_t k = rk[col];
+    uint32_t k = c->rk[4 * round + col];
     s[4 * col + 0] ^= (uint8_t)(k >> 24);
     s[4 * col + 1] ^= (uint8_t)(k >> 16);
     s[4 * col + 2] ^= (uint8_t)(k >> 8);
@@ -133,7 +135,7 @@ void nc_aes_encrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
                           uint8_t out[16]) {
   uint8_t s[16];
   memcpy(s, in, 16);
-  add_round_key(s, &c->rk[0]);
+  add_round_key(s, c, 0);
   for (int round = 1; round < c->rounds; round++) {
     /* SubBytes */
     for (int i = 0; i < 16; i++) s[i] = kSbox[s[i]];
@@ -153,7 +155,7 @@ void nc_aes_encrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
       s[4 * col + 2] = (uint8_t)(a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3));
       s[4 * col + 3] = (uint8_t)((xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3));
     }
-    add_round_key(s, &c->rk[4 * round]);
+    add_round_key(s, c, round);
   }
   /* final round (no MixColumns) */
   for (int i = 0; i < 16; i++) s[i] = kSbox[s[i]];
@@ -166,7 +168,7 @@ void nc_aes_encrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
     }
     memcpy(s, t, 16);
   }
-  add_round_key(s, &c->rk[4 * c->rounds]);
+  add_round_key(s, c, c->rounds);
   memcpy(out, s, 16);
 }
 
@@ -174,7 +176,7 @@ void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
                           uint8_t out[16]) {
   uint8_t s[16];
   memcpy(s, in, 16);
-  add_round_key(s, &c->rk[4 * c->rounds]);
+  add_round_key(s, c, c->rounds);
   for (int round = c->rounds - 1; round >= 1; round--) {
     /* InvShiftRows */
     uint8_t t[16];
@@ -185,7 +187,7 @@ void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
     }
     /* InvSubBytes */
     for (int i = 0; i < 16; i++) t[i] = kInvSbox[t[i]];
-    add_round_key(t, &c->rk[4 * round]);
+    add_round_key(t, c, round);
     /* InvMixColumns */
     for (int col = 0; col < 4; col++) {
       uint8_t a0 = t[4 * col + 0], a1 = t[4 * col + 1], a2 = t[4 * col + 2],
@@ -209,7 +211,7 @@ void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
       }
     }
     for (int i = 0; i < 16; i++) t[i] = kInvSbox[t[i]];
-    add_round_key(t, &c->rk[0]);
+    add_round_key(t, c, 0);
     memcpy(out, t, 16);
   }
 }
@@ -217,7 +219,7 @@ void nc_aes_decrypt_block(const nc_aes_ctx* c, const uint8_t in[16],
 /* ------------------------------------------------------------------ */
 /* GCM                                                                */
 /* ------------------------------------------------------------------ */
-static void ghash_mul(uint8_t* x, const uint8_t* y) {
+static void ghash_mul(uint8_t x[16], const uint8_t y[16]) {
   uint8_t z[16] = {0};
   uint8_t v[16];
   memcpy(v, y, 16);
@@ -233,8 +235,10 @@ static void ghash_mul(uint8_t* x, const uint8_t* y) {
   memcpy(x, z, 16);
 }
 
-static void ghash(uint8_t* tag, const uint8_t* h, const uint8_t* data,
+static void ghash(uint8_t tag[16], const uint8_t h[16],
+                  const uint8_t *_Nullable __counted_by_or_null(len) data,
                   size_t len) {
+  if (!data) return;
   for (size_t off = 0; off < len; off += 16) {
     size_t n = (len - off < 16) ? len - off : 16;
     for (size_t j = 0; j < n; ++j) tag[j] ^= data[off + j];
@@ -242,9 +246,11 @@ static void ghash(uint8_t* tag, const uint8_t* h, const uint8_t* data,
   }
 }
 
-static void gcm_tag(const nc_aes_ctx* aes, const uint8_t h[16],
-                    const uint8_t iv[12], const uint8_t* aad, size_t aadlen,
-                    const uint8_t* ct, size_t ctlen, uint8_t tag[16]) {
+static void gcm_tag(
+    const nc_aes_ctx* aes, const uint8_t h[16], const uint8_t iv[12],
+    const uint8_t *_Nullable __counted_by_or_null(aadlen) aad, size_t aadlen,
+    const uint8_t *_Nullable __counted_by_or_null(ctlen) ct, size_t ctlen,
+    uint8_t tag[16]) {
   memset(tag, 0, 16);
   ghash(tag, h, aad, aadlen);
   ghash(tag, h, ct, ctlen);
@@ -263,7 +269,9 @@ static void gcm_tag(const nc_aes_ctx* aes, const uint8_t h[16],
 }
 
 static void gcm_ctr(const nc_aes_ctx* aes, const uint8_t iv[12],
-                    const uint8_t* in, size_t len, uint8_t* out) {
+                    const uint8_t *_Nullable __counted_by_or_null(len) in,
+                    size_t len, uint8_t *__counted_by(len) out) {
+  if (!in) return;
   uint8_t ctr[16] = {0};
   memcpy(ctr, iv, 12);
   ctr[15] = 1;  /* J0; first keystream block uses J0+1 */
@@ -277,26 +285,34 @@ static void gcm_ctr(const nc_aes_ctx* aes, const uint8_t iv[12],
   }
 }
 
-void nc_aes_gcm_seal(const uint8_t* key, size_t keylen, const uint8_t iv[12],
-                     const uint8_t* aad, size_t aadlen, const uint8_t* pt,
-                     size_t ptlen, uint8_t* ct, uint8_t tag[16]) {
+void nc_aes_gcm_seal(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                     size_t keylen, const uint8_t iv[12],
+                     const uint8_t *_Nullable __counted_by_or_null(aadlen) aad,
+                     size_t aadlen,
+                     const uint8_t *_Nullable __counted_by_or_null(ptlen) pt,
+                     size_t ptlen, uint8_t *__counted_by(ptlen) ct,
+                     uint8_t tag[16]) {
   nc_aes_ctx aes;
   if (nc_aes_init(&aes, key, keylen) != 0) return;
   uint8_t h[16] = {0};
   nc_aes_encrypt_block(&aes, h, h);
   gcm_ctr(&aes, iv, pt, ptlen, ct);
-  gcm_tag(&aes, h, iv, aad ? aad : (const uint8_t*)"", aadlen, ct, ptlen, tag);
+  gcm_tag(&aes, h, iv, aad, aadlen, ct, ptlen, tag);
 }
 
-int nc_aes_gcm_open(const uint8_t* key, size_t keylen, const uint8_t iv[12],
-                    const uint8_t* aad, size_t aadlen, const uint8_t* ct,
-                    size_t ctlen, const uint8_t tag[16], uint8_t* pt) {
+int nc_aes_gcm_open(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                    size_t keylen, const uint8_t iv[12],
+                    const uint8_t *_Nullable __counted_by_or_null(aadlen) aad,
+                    size_t aadlen,
+                    const uint8_t *_Nullable __counted_by_or_null(ctlen) ct,
+                    size_t ctlen, const uint8_t tag[16],
+                    uint8_t *__counted_by(ctlen) pt) {
   nc_aes_ctx aes;
   if (nc_aes_init(&aes, key, keylen) != 0) return 0;
   uint8_t h[16] = {0};
   nc_aes_encrypt_block(&aes, h, h);
   uint8_t want[16];
-  gcm_tag(&aes, h, iv, aad ? aad : (const uint8_t*)"", aadlen, ct, ctlen, want);
+  gcm_tag(&aes, h, iv, aad, aadlen, ct, ctlen, want);
   uint8_t diff = 0;
   for (int j = 0; j < 16; ++j) diff |= (uint8_t)(want[j] ^ tag[j]);
   if (diff) return 0;
@@ -307,9 +323,12 @@ int nc_aes_gcm_open(const uint8_t* key, size_t keylen, const uint8_t iv[12],
 /* ------------------------------------------------------------------ */
 /* CBC                                                                */
 /* ------------------------------------------------------------------ */
-int nc_aes_cbc_encrypt(const uint8_t* key, size_t keylen, const uint8_t iv[16],
-                       const uint8_t* in, size_t inlen, uint8_t* out) {
+int nc_aes_cbc_encrypt(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                       size_t keylen, const uint8_t iv[16],
+                       const uint8_t *_Nullable __counted_by_or_null(inlen) in,
+                       size_t inlen, uint8_t *__counted_by(inlen) out) {
   if (inlen % 16 != 0) return -1;
+  if (!in) return inlen == 0 ? 0 : -1;
   nc_aes_ctx aes;
   if (nc_aes_init(&aes, key, keylen) != 0) return -1;
   uint8_t prev[16];
@@ -323,9 +342,12 @@ int nc_aes_cbc_encrypt(const uint8_t* key, size_t keylen, const uint8_t iv[16],
   return 0;
 }
 
-int nc_aes_cbc_decrypt(const uint8_t* key, size_t keylen, const uint8_t iv[16],
-                       const uint8_t* in, size_t inlen, uint8_t* out) {
+int nc_aes_cbc_decrypt(const uint8_t *_Nullable __counted_by_or_null(keylen) key,
+                       size_t keylen, const uint8_t iv[16],
+                       const uint8_t *_Nullable __counted_by_or_null(inlen) in,
+                       size_t inlen, uint8_t *__counted_by(inlen) out) {
   if (inlen % 16 != 0) return -1;
+  if (!in) return inlen == 0 ? 0 : -1;
   nc_aes_ctx aes;
   if (nc_aes_init(&aes, key, keylen) != 0) return -1;
   uint8_t prev[16];

@@ -32,7 +32,7 @@ static uint32_t rotr32(uint32_t x, uint32_t n) {
   return (x >> n) | (x << (32 - n));
 }
 
-static void sha256_transform(uint32_t state[8], const uint8_t* block) {
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
   uint32_t w[64];
   int i;
   uint32_t a, b, c, d, e, f, g, h;
@@ -71,7 +71,9 @@ void nc_sha256_init(nc_sha256_ctx* c) {
   c->buflen = 0;
 }
 
-void nc_sha256_update(nc_sha256_ctx* c, const uint8_t* data, size_t len) {
+void nc_sha256_update(nc_sha256_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len) {
   size_t i = 0;
   if (data == NULL || len == 0) return;
   c->count += len;
@@ -120,7 +122,8 @@ void nc_sha256_final(nc_sha256_ctx* c, uint8_t out[NC_SHA256_LEN]) {
   }
 }
 
-void nc_sha256(const uint8_t* data, size_t len, uint8_t out[NC_SHA256_LEN]) {
+void nc_sha256(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA256_LEN]) {
   nc_sha256_ctx c;
   nc_sha256_init(&c);
   nc_sha256_update(&c, data, len);
@@ -135,7 +138,7 @@ static uint32_t rotl32(uint32_t x, uint32_t n) {
   return (x << n) | (x >> (32 - n));
 }
 
-static void sha1_transform(uint32_t state[5], const uint8_t* block) {
+static void sha1_transform(uint32_t state[5], const uint8_t block[64]) {
   uint32_t w[80];
   int i;
   uint32_t a, b, c, d, e;
@@ -182,7 +185,9 @@ void nc_sha1_init(nc_sha1_ctx* c) {
   c->buflen = 0;
 }
 
-void nc_sha1_update(nc_sha1_ctx* c, const uint8_t* data, size_t len) {
+void nc_sha1_update(nc_sha1_ctx* c,
+                    const uint8_t *_Nullable __counted_by_or_null(len) data,
+                    size_t len) {
   size_t i = 0;
   if (data == NULL || len == 0) return;
   c->count += len;
@@ -231,7 +236,8 @@ void nc_sha1_final(nc_sha1_ctx* c, uint8_t out[NC_SHA1_LEN]) {
   }
 }
 
-void nc_sha1(const uint8_t* data, size_t len, uint8_t out[NC_SHA1_LEN]) {
+void nc_sha1(const uint8_t *_Nullable __counted_by_or_null(len) data,
+             size_t len, uint8_t out[NC_SHA1_LEN]) {
   nc_sha1_ctx c;
   nc_sha1_init(&c);
   nc_sha1_update(&c, data, len);
@@ -285,7 +291,7 @@ static uint64_t rotr64(uint64_t x, uint64_t n) {
   return (x >> n) | (x << (64 - n));
 }
 
-static void sha512_transform(uint64_t state[8], const uint8_t* block) {
+static void sha512_transform(uint64_t state[8], const uint8_t block[128]) {
   uint64_t w[80];
   int i;
   uint64_t a, b, c, d, e, f, g, h;
@@ -322,8 +328,9 @@ static void sha512_transform(uint64_t state[8], const uint8_t* block) {
   state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
-static void sha512_update_impl(nc_sha512_ctx* c, const uint8_t* data,
-                               size_t len) {
+static void sha512_update_impl(
+    nc_sha512_ctx* c,
+    const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len) {
   size_t i = 0;
   if (data == NULL || len == 0) return;
   c->count += len;
@@ -372,7 +379,9 @@ void nc_sha512_init(nc_sha512_ctx* c) {
   c->buflen = 0;
 }
 
-void nc_sha512_update(nc_sha512_ctx* c, const uint8_t* data, size_t len) {
+void nc_sha512_update(nc_sha512_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len) {
   sha512_update_impl(c, data, len);
 }
 
@@ -391,7 +400,8 @@ void nc_sha512_final(nc_sha512_ctx* c, uint8_t out[NC_SHA512_LEN]) {
   }
 }
 
-void nc_sha512(const uint8_t* data, size_t len, uint8_t out[NC_SHA512_LEN]) {
+void nc_sha512(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA512_LEN]) {
   nc_sha512_ctx c;
   nc_sha512_init(&c);
   nc_sha512_update(&c, data, len);
@@ -404,7 +414,9 @@ void nc_sha384_init(nc_sha512_ctx* c) {
   c->buflen = 0;
 }
 
-void nc_sha384_update(nc_sha512_ctx* c, const uint8_t* data, size_t len) {
+void nc_sha384_update(nc_sha512_ctx* c,
+                      const uint8_t *_Nullable __counted_by_or_null(len) data,
+                      size_t len) {
   sha512_update_impl(c, data, len);
 }
 
@@ -423,7 +435,8 @@ void nc_sha384_final(nc_sha512_ctx* c, uint8_t out[NC_SHA384_LEN]) {
   }
 }
 
-void nc_sha384(const uint8_t* data, size_t len, uint8_t out[NC_SHA384_LEN]) {
+void nc_sha384(const uint8_t *_Nullable __counted_by_or_null(len) data,
+               size_t len, uint8_t out[NC_SHA384_LEN]) {
   nc_sha512_ctx c;
   nc_sha384_init(&c);
   nc_sha384_update(&c, data, len);

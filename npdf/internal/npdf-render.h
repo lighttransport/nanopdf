@@ -48,7 +48,7 @@ int npdf_render_context_into(npdf_render_context* context,
  * UserUnit. The crop is intersected with the visible page before rendering. */
 int npdf_render_context_region(npdf_render_context* context,
                                uint32_t page_index,
-                               const double* _Nullable crop_xywh,
+                               const double* _Nullable __counted_by_or_null(4) crop_xywh,
                                double scale, uint32_t max_dimension,
                                npdf_pixel_format format, uint8_t *_Owned _Nullable *out,
                                uint32_t* width, uint32_t* height, size_t* size);
