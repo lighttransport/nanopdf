@@ -18,7 +18,8 @@ struct npdf_struct_tree {
   npdf_struct_element *_Nullable _Owned __counted_by(capacity) elements;
   size_t capacity;
   size_t count;
-  npdf_buffer arena; /* NUL-separated strings; starts with "" at offset 0 */
+  char *_Owned _Nullable __null_terminated *_Owned _Nullable __counted_by_or_null(string_cap) strings;
+  size_t string_count, string_cap;
 };
 
 /* Standard structure types (ISO 32000-1 14.8.4). */
@@ -35,26 +36,39 @@ static int npdf_struct_is_standard(const char *__null_terminated _Noescape s) {
   return 0;
 }
 
-/* Append a NUL-terminated string to the arena; returns its offset (0 = ""). */
+static int npdf_struct_string_grow(npdf_struct_tree *t) {
+  if (t->string_count < t->string_cap) return 1;
+  size_t cap = t->string_cap ? t->string_cap * 2 : 64;
+  if (cap > 0x7FFFFFFFu) return 0;
+  char *_Owned _Nullable __null_terminated *_Owned _Nullable p = calloc(cap, sizeof(*p));
+  if (!p) return 0;
+  if (t->strings) {
+    for (size_t i = 0; i < t->string_count; i++) p[i] = _Take(t->strings[i]);
+    free(_Take(t->strings));
+  }
+  _Set(t->strings, t->string_cap, p, cap);
+  return 1;
+}
+
+/* Add a NUL-terminated string; returns its offset (0 = ""). */
 static uint32_t npdf_struct_intern(npdf_struct_tree *t,
                                    const char *_Nullable __null_terminated _Noescape s) {
   if (!s || !s[0]) return 0;
-  if (t->arena.size >= 0x7FFFFFFFu) return 0;
-  uint32_t off = (uint32_t)t->arena.size;
-  if (!npdf_buffer_puts(&t->arena, s) || !npdf_buffer_append(&t->arena, "", 1)) {
-    t->arena.failed = 1;
-    return 0;
-  }
-  return off;
+  if (t->string_count >= 0x7FFFFFFFu || !npdf_struct_string_grow(t) || !t->strings) return 0;
+  char *_Nullable _Owned __null_terminated copy = npdf_strdup(s);
+  if (!copy) return 0;
+  t->strings[t->string_count] = _Take(copy);
+  t->string_count++;
+  return (uint32_t)t->string_count;
 }
 
 /* Intern a PDF text string (PDFDocEncoding or UTF-16) as UTF-8. */
-__unsafe static uint32_t npdf_struct_intern_text(npdf_struct_tree *t, const npdf_value *v) {
+static uint32_t npdf_struct_intern_text(npdf_struct_tree *t, const npdf_value *v) {
   if (!v || v->kind != NPDF_VALUE_STRING) return 0;
   size_t n = npdf_value_string_size(v);
   if (n == 0) return 0;
   const uint8_t *__bidi_indexable bytes =
-      NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+      npdf_bytes_view(npdf_value_string_data(v), n);
   char *_Nullable _Owned __null_terminated s = npdf_pdf_string(bytes, n);
   uint32_t off = npdf_struct_intern(t, s);
   free(s);
@@ -83,21 +97,24 @@ static uint32_t npdf_struct_standard(npdf_struct_tree *t, const npdf_value *_Nul
   return 0;
 }
 
-__unsafe static int npdf_struct_grow(npdf_struct_tree *t) {
+static int npdf_struct_grow(npdf_struct_tree *t) {
   if (t->count < t->capacity) return 1;
   size_t nc = t->capacity ? t->capacity * 2 : 64;
   if (nc > NPDF_STRUCT_MAX_ELEMENTS) nc = NPDF_STRUCT_MAX_ELEMENTS;
   if (nc <= t->count) return 0;
-  npdf_struct_element *tmp =
-      (npdf_struct_element *)realloc(t->elements, nc * sizeof(npdf_struct_element));
+  npdf_struct_element *_Owned _Nullable tmp = calloc(nc, sizeof(npdf_struct_element));
   if (!tmp) return 0;
-  t->elements = tmp;
-  t->capacity = nc;
+  if (t->elements) {
+    for (size_t i = 0; i < t->count; i++) tmp[i] = t->elements[i];
+  }
+  free(_Take(t->elements));
+  _Set(t->elements, t->capacity, tmp, nc);
   return 1;
 }
 
-__unsafe static npdf_struct_element *__bidi_indexable npdf_struct_elems(npdf_struct_tree *t) {
-  return NPDF_VIEW(npdf_struct_element *, t->elements, t->capacity ? t->capacity : 1);
+static npdf_struct_element *__bidi_indexable npdf_struct_elems(npdf_struct_tree *t) {
+  if (!t->elements) abort();
+  return t->elements;
 }
 
 /* Walk context: the document, the resolved /RoleMap (or NULL) and the
@@ -245,7 +262,6 @@ npdf_struct_tree *_Owned _Nullable npdf_document_load_struct_tree(npdf_document 
     npdf_value_destroy(&root);
     return NULL;
   }
-  npdf_buffer_append(&t->arena, "", 1); /* offset 0 = "" */
 
   npdf_value role_map;
   npdf_value_init(&role_map);
@@ -255,8 +271,7 @@ npdf_struct_tree *_Owned _Nullable npdf_document_load_struct_tree(npdf_document 
 
   const npdf_value *_Nullable rm = NULL;
   if (have_rm) rm = &role_map;
-  npdf_imap visited_map;
-  npdf_imap_init(&visited_map);
+  npdf_imap visited_map = {0};
   npdf_imap *visited = &visited_map;
   const npdf_value *k = npdf_value_dict_get_const(&root, "K");
   if (k && k->kind == NPDF_VALUE_ARRAY) {
@@ -270,18 +285,20 @@ npdf_struct_tree *_Owned _Nullable npdf_document_load_struct_tree(npdf_document 
   npdf_imap_destroy(&visited_map);
   npdf_value_destroy(&role_map);
   npdf_value_destroy(&root);
-  if (t->arena.failed) {
-    npdf_struct_tree_destroy(t);
-    return NULL;
-  }
+
   return t;
 }
 
 void npdf_struct_tree_destroy(npdf_struct_tree *_Owned _Nullable t) {
   if (!t) return;
   free(_Take(t->elements));
-  char *_Nullable _Owned __null_terminated arena = npdf_buffer_take(&t->arena);
-  free(arena);
+  if (t->strings) {
+    for (size_t i = 0; i < t->string_count; i++) {
+      char *_Owned _Nullable s = _Take(t->strings[i]);
+      free(s);
+    }
+    free(_Take(t->strings));
+  }
   free(t);
 }
 
@@ -293,10 +310,131 @@ int npdf_struct_tree_get(const npdf_struct_tree *t, size_t index, npdf_struct_el
   return 1;
 }
 
-__unsafe const char *__null_terminated npdf_struct_tree_text(const npdf_struct_tree *t,
+const char *__null_terminated npdf_struct_tree_text(const npdf_struct_tree *t,
                                                              uint32_t offset) {
-  if (!t || !t->arena.data || offset == 0 || offset >= t->arena.size) return "";
-  /* Every interned string is NUL-terminated inside the arena. */
-  const char *__bidi_indexable a = NPDF_VIEW(const char *, t->arena.data, t->arena.size);
-  return __unsafe_forge_null_terminated(const char *, &a[offset]);
+  if (!t || !t->strings || offset == 0 || offset > t->string_count) return "";
+  const char *_Nullable __null_terminated s = t->strings[offset - 1];
+  if (s) return s;
+  return "";
+}
+
+/* IDTree keys are byte strings, not PDF text strings. ParentTree values can
+ * be arrays indexed by MCID, with null entries for gaps. Do not flatten them. */
+static int struct_find(npdf_document *doc, const npdf_value *node, uint32_t number,
+                       const uint8_t *_Nullable __counted_by_or_null(len) id, size_t len,
+                       npdf_imap *seen, size_t *budget, unsigned depth, npdf_value *out) {
+  if (depth > 64 || !*budget || node->kind != NPDF_VALUE_DICT) return 0;
+  --*budget;
+  const npdf_value *pairs = npdf_value_dict_get_const(node, id ? "Names" : "Nums");
+  if (pairs && pairs->kind == NPDF_VALUE_ARRAY) {
+    size_t n = npdf_value_array_length(pairs);
+    for (size_t i = 0; i + 1 < n && *budget; i += 2) {
+      --*budget;
+      const npdf_value *key = npdf_value_array_get_const(pairs, i);
+      if (!key) continue;
+      if (id) {
+        if (key->kind != NPDF_VALUE_STRING || npdf_value_string_size(key) != len) continue;
+        const uint8_t *_Nullable bytes = npdf_value_string_data(key);
+        if (len && (!bytes || npdf_memcmp_bytes(bytes, id, len))) continue;
+      } else if (key->kind != NPDF_VALUE_NUMBER || !key->is_integer || key->integer != number)
+        continue;
+      const npdf_value *value = npdf_value_array_get_const(pairs, i + 1);
+      return value && npdf_resolve_copy(doc, value, out) &&
+             (out->kind == NPDF_VALUE_DICT || (!id && out->kind == NPDF_VALUE_ARRAY));
+    }
+  }
+  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
+  if (!kids || kids->kind != NPDF_VALUE_ARRAY) return 0;
+  size_t count = npdf_value_array_length(kids);
+  for (size_t i = 0; i < count && *budget; ++i) {
+    --*budget;
+    const npdf_value *kid = npdf_value_array_get_const(kids, i);
+    if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+    uint32_t obj = kid->ref.object_number;
+    if (npdf_imap_contains(seen, obj)) continue;
+    if (!npdf_imap_set(seen, obj, 1, 0)) return 0;
+    npdf_value child = {0};
+    int found = npdf_resolve_copy(doc, kid, &child) &&
+        struct_find(doc, &child, number, id, len, seen, budget, depth + 1, out);
+    npdf_value_destroy(&child);
+    if (found) return 1;
+  }
+  return 0;
+}
+
+static int struct_lookup(npdf_document *doc, uint32_t number,
+                         const uint8_t *_Nullable __counted_by_or_null(len) id, size_t len,
+                         npdf_value *out) {
+  npdf_value root = {0}, tree = {0}, result = {0};
+  npdf_imap seen = {0};
+  size_t budget = NPDF_STRUCT_MAX_ELEMENTS;
+  int found = 0;
+  if (npdf_struct_catalog_get(doc, "StructTreeRoot", &root)) {
+    const npdf_value *v = npdf_value_dict_get_const(&root, id ? "IDTree" : "ParentTree");
+    if (v && npdf_resolve_copy(doc, v, &tree))
+      found = struct_find(doc, &tree, number, id, len, &seen, &budget, 0, &result);
+  }
+  if (found) npdf_value_move(out, &result);
+  npdf_value_destroy(&result);
+  npdf_value_destroy(&tree);
+  npdf_value_destroy(&root);
+  npdf_imap_destroy(&seen);
+  return found;
+}
+
+int npdf_document_struct_parent(npdf_document *doc, uint32_t key, npdf_value *out) {
+  return struct_lookup(doc, key, NULL, 0, out);
+}
+
+int npdf_document_struct_id(npdf_document *doc, const uint8_t *__counted_by(len) id,
+                            size_t len, npdf_value *out) {
+  return id && struct_lookup(doc, 0, id, len, out);
+}
+
+/* Resolve a dictionary, class name, or revision-numbered array. ClassMap
+ * entries can themselves be arrays, but cannot introduce more class names. */
+static int collect_attributes(npdf_document *doc, const npdf_value *raw,
+                              const npdf_value *_Nullable classes, npdf_value *array,
+                              size_t *budget, unsigned depth) {
+  if (!*budget || depth > 4) return 0;
+  --*budget;
+  npdf_value value = {0};
+  int ok = npdf_resolve_copy(doc, raw, &value);
+  if (ok && value.kind == NPDF_VALUE_ARRAY) {
+    size_t n = npdf_value_array_length(&value);
+    for (size_t i = 0; ok && i < n; i++) {
+      const npdf_value *v = npdf_value_array_get_const(&value, i);
+      ok = v && collect_attributes(doc, v, classes, array, budget, depth + 1);
+    }
+  } else if (ok && classes && value.kind == NPDF_VALUE_NAME) {
+    const char *_Nullable __null_terminated name = npdf_value_name(&value);
+    const npdf_value *v = name ? npdf_value_dict_get_const(classes, name) : NULL;
+    if (v) ok = collect_attributes(doc, v, NULL, array, budget, depth + 1);
+  } else if (ok && !classes && value.kind == NPDF_VALUE_DICT) {
+    ok = npdf_value_array_push(array, &value);
+  }
+  npdf_value_destroy(&value);
+  return ok;
+}
+
+int npdf_document_struct_attributes(npdf_document *doc, const npdf_value *element,
+                                    npdf_value *out) {
+  if (element->kind != NPDF_VALUE_DICT) return 0;
+  npdf_value root = {0}, classes = {0}, result = {0};
+  npdf_value_set_array(&result);
+  int ok = 1;
+  size_t budget = 4096;
+  const npdf_value *c = npdf_value_dict_get_const(element, "C");
+  if (c && npdf_struct_catalog_get(doc, "StructTreeRoot", &root)) {
+    const npdf_value *map = npdf_value_dict_get_const(&root, "ClassMap");
+    if (map && npdf_resolve_copy(doc, map, &classes))
+      ok = collect_attributes(doc, c, &classes, &result, &budget, 0);
+  }
+  const npdf_value *a = npdf_value_dict_get_const(element, "A");
+  if (ok && a) ok = collect_attributes(doc, a, NULL, &result, &budget, 0);
+  if (ok) npdf_value_move(out, &result);
+  npdf_value_destroy(&result);
+  npdf_value_destroy(&classes);
+  npdf_value_destroy(&root);
+  return ok;
 }

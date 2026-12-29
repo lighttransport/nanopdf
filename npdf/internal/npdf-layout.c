@@ -13,60 +13,49 @@ typedef struct {
   double x, y, size;
 } sort_span;
 typedef struct {
-  uint32_t* _Nullable _Owned _Unchecked ids;
+  uint32_t *_Nullable _Owned __counted_by_or_null(count) ids;
   size_t count;
   npdf_rect box;
   double size;
   int used;
 } line;
-__unsafe static line *__bidi_indexable npdf_lines_view(
-    line *_Unchecked *lines, size_t n) {
-  return NPDF_VIEW(line *, *lines, n ? n : 1);
+typedef struct {
+  double *_Owned _Nullable __counted_by_or_null(cap) vals;
+  size_t count, cap;
+} double_vec;
+typedef struct {
+  line *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t count, cap;
+} line_vec;
+static double *__bidi_indexable npdf_dvalues(double_vec *v) {
+  if (!v->vals) abort();
+  return v->vals;
 }
-__unsafe static double *__bidi_indexable npdf_dvalues(
-    double *_Unchecked *slot, size_t n) {
-  return NPDF_VIEW(double *, *slot, n ? n : 1);
-}
-
-__unsafe static uint32_t *__bidi_indexable npdf_span_indices(npdf_layout_block *b) {
-  return NPDF_VIEW(uint32_t *, b->span_indices, b->span_count + 1);
-}
-
-__unsafe static npdf_text_glyph *__bidi_indexable npdf_d_glyphs(npdf_text_page_data *d) {
-  return NPDF_VIEW(npdf_text_glyph *, d->glyphs,
-                                       d->capacity ? d->capacity : 1);
-}
-__unsafe static npdf_rule *__bidi_indexable npdf_d_rules(npdf_text_page_data *d) {
-  return NPDF_VIEW(npdf_rule *, d->rules,
-                                       d->rule_capacity ? d->rule_capacity : 1);
+static line *__bidi_indexable npdf_line_items(line_vec *lv) {
+  if (!lv->items) abort();
+  return lv->items;
 }
 
-__unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
-  return NPDF_VIEW(char *, b->data,
-                                       b->capacity ? b->capacity : 1);
+static uint32_t *__bidi_indexable npdf_ids(line *l) {
+  if (!l->ids) abort();
+  return l->ids;
 }
 
-
-__unsafe static uint32_t *__bidi_indexable npdf_ids(line *l) {
-  return NPDF_VIEW(uint32_t *, l->ids,
-                                       l->count ? l->count : 1);
+static npdf_layout_span *__bidi_indexable npdf_spans(const npdf_page_layout *p) {
+  if (!p->spans) abort();
+  return p->spans;
 }
-
-_Thread_local static char npdf_layout_empty_bytes[256];
-__unsafe static void *__bidi_indexable npdf_layout_empty_view(size_t size) {
-  return NPDF_VIEW(char *, npdf_layout_empty_bytes, size ? size : 1);
+static npdf_layout_block *__bidi_indexable npdf_blocks(npdf_page_layout *p) {
+  if (!p->blocks) abort();
+  return p->blocks;
 }
-__unsafe static npdf_layout_span *__bidi_indexable npdf_spans(const npdf_page_layout *p) {
-  return p->spans ? p->spans : (npdf_layout_span *)npdf_layout_empty_view(sizeof(npdf_layout_span));
+static npdf_table *__bidi_indexable npdf_tables(npdf_page_layout *p) {
+  if (!p->tables) abort();
+  return p->tables;
 }
-__unsafe static npdf_layout_block *__bidi_indexable npdf_blocks(npdf_page_layout *p) {
-  return p->blocks ? p->blocks : (npdf_layout_block *)npdf_layout_empty_view(sizeof(npdf_layout_block));
-}
-__unsafe static npdf_table *__bidi_indexable npdf_tables(npdf_page_layout *p) {
-  return p->tables ? p->tables : (npdf_table *)npdf_layout_empty_view(sizeof(npdf_table));
-}
-__unsafe static npdf_table_cell *__bidi_indexable npdf_cells(npdf_table *t) {
-  return t->cells ? t->cells : (npdf_table_cell *)npdf_layout_empty_view(sizeof(npdf_table_cell));
+static npdf_table_cell *__bidi_indexable npdf_cells(npdf_table *t) {
+  if (!t->cells) abort();
+  return t->cells;
 }
 
 static npdf_rect empty_rect(void) {
@@ -82,102 +71,124 @@ static void unite(npdf_rect* a, npdf_rect b) {
 static int inside(npdf_rect r, double x, double y) {
   return x >= r.x0 - .5 && x <= r.x1 + .5 && y >= r.y0 - .5 && y <= r.y1 + .5;
 }
-__unsafe static int compare_span(const void* a, const void* b) {
-  const sort_span *x = (const sort_span *)a; const sort_span *y = (const sort_span *)b;
-  if (x->y != y->y) return x->y < y->y ? -1 : 1;
-  return x->x < y->x ? -1 : x->x > y->x;
+static int compare_span(const void* a, const void* b) {
+  sort_span x, y;
+  npdf_memcpy_bytes(&x, a, sizeof(x));
+  npdf_memcpy_bytes(&y, b, sizeof(y));
+  if (x.y != y.y) return x.y < y.y ? -1 : 1;
+  return x.x < y.x ? -1 : x.x > y.x;
 }
-/* qsort with a runtime element count crashes the Safe-C front end when it
- * tries to constant-fold nmemb*size for the bounds check; route through an
- * unchecked wrapper. */
-__unsafe static sort_span *__bidi_indexable npdf_spans_view(sort_span *p,
-                                                             size_t n) {
-  return NPDF_VIEW(sort_span *, p, n ? n : 1);
-}
-static void npdf_qsort_spans(sort_span *base, size_t n,
+static void npdf_qsort_spans(sort_span *__bidi_indexable base, size_t n,
                              int (*cmp)(const void*, const void*)) {
-  qsort(npdf_spans_view(base, n), n, sizeof(sort_span), cmp);
+  qsort(base, n, sizeof(sort_span), cmp);
+}
+__unsafe static void line_array_destroy(
+    line *_Nullable __counted_by_or_null(n) _Owned items, size_t n) {
+  if (items)
+    for (size_t i = 0; i < n; i++) free(_Take(items[i].ids));
+  free(items);
+}
+static void line_move(line *dst, line *src) {
+  dst->box = src->box;
+  dst->size = src->size;
+  dst->used = src->used;
+  uint32_t *ids = _Take(src->ids);
+  free(_Take(dst->ids));
+  dst->count = src->count;
+  dst->ids = ids;
+  src->ids = NULL;
+  src->count = 0;
 }
 
-__unsafe static int compare_x(const void* a, const void* b) {
-  const sort_span *x = (const sort_span *)a; const sort_span *y = (const sort_span *)b;
-  return x->x < y->x ? -1 : x->x > y->x;
+static int compare_x(const void* a, const void* b) {
+  sort_span x, y;
+  npdf_memcpy_bytes(&x, a, sizeof(x));
+  npdf_memcpy_bytes(&y, b, sizeof(y));
+  return x.x < y.x ? -1 : x.x > y.x;
 }
-__unsafe static int compare_number(const void* a, const void* b) {
-  double x = *(const double*)a, y = *(const double*)b;
+static int compare_number(const void* a, const void* b) {
+  double x, y;
+  npdf_memcpy_bytes(&x, a, sizeof(x));
+  npdf_memcpy_bytes(&y, b, sizeof(y));
   return x < y ? -1 : x > y;
 }
-__unsafe static char* copy_string(const char* s) {
-  size_t n = strlen(s);
-  char* p = malloc(n + 1);
-  if (p) {
-    char *__bidi_indexable pd = NPDF_VIEW(char *, p, n + 1);
-    const char *__bidi_indexable sd =
-        __unsafe_null_terminated_to_indexable(s);
-    npdf_memcpy_bytes(pd, sd, n + 1);
-  }
-  return p;
+static char* _Nullable _Owned __null_terminated copy_string(const char* s) {
+  return npdf_strdup(s);
 }
-__unsafe static int push_line(line *_Unchecked *lines, size_t *_Unchecked count,
+static int push_line(line_vec *lv,
                               sort_span* __counted_by(n) s, size_t n,
                      npdf_page_layout* p) {
-  void* q = realloc(*lines, (*count + 1) * sizeof(**lines));
-  if (!q) return 0;
-  *lines = q;
-  size_t idx = *count;
-  line* l = &npdf_lines_view(lines, idx + 1)[idx];
-  *count = idx + 1;
-  npdf_memset_bytes(l, 0, sizeof(*l));
+  size_t old = lv->count;
+  size_t newcap = old + 1;
+  line *_Nullable old_items = _Take(lv->items);
+  line *q = (line *)calloc(newcap, sizeof(*q));
+  if (!q) {
+    line_array_destroy(_Take(old_items), old);
+    return 0;
+  }
+  if (old_items)
+    for (size_t i = 0; i < old; i++) line_move(&q[i], &old_items[i]);
+  line_array_destroy(_Take(old_items), old);
+  lv->cap = newcap;
+  lv->items = q;
+  lv->count = old;
+  line* l = &lv->items[old];
+  free(_Take(l->ids));
   l->box = empty_rect();
-  l->ids = malloc(n * sizeof(*l->ids));
-  if (!l->ids) return 0;
-  l->count = n;
+  l->size = 0;
+  l->used = 0;
+    uint32_t *ids = malloc(n * sizeof(*ids));
+    if (!ids) {
+      lv->count = old;
+      return 0;
+    }
+    l->count = n;
+    l->ids = ids;
   for (size_t i = 0; i < n; i++) {
     npdf_ids(l)[i] = s[i].id;
     unite(&l->box, npdf_spans(p)[s[i].id].bounds);
     l->size += npdf_spans(p)[s[i].id].font_size;
   }
   l->size /= n;
+  lv->count = old + 1;
   return 1;
 }
-__unsafe static const uint32_t *__bidi_indexable npdf_ids_const_view(
-    const uint32_t *p, size_t n) {
-  return NPDF_VIEW(const uint32_t *, p, n ? n : 1);
-}
-__unsafe static char* _Nullable _Owned __null_terminated line_text(const npdf_page_layout* p,
+static char* _Nullable _Owned __null_terminated line_text(const npdf_page_layout* p,
                        const uint32_t* _Nullable __counted_by(count) ids,
                        size_t count) {
   npdf_buffer b = {0};
-  for (size_t i = 0; i < count; i++) {
-    const npdf_layout_span* s = &npdf_spans(p)[ids[i]];
-    if (i) {
-      const npdf_layout_span* prev = &npdf_spans(p)[ids[i - 1]];
-      double gap = s->bounds.x0 - prev->bounds.x1;
-      if (gap > fmax(.5, s->font_size * .12) && b.size &&
-          npdf_buf_data(&b)[b.size - 1] != ' ' && s->text[0] != ' ')
-        npdf_buffer_puts(&b, " ");
+  if (ids)
+    for (size_t i = 0; i < count; i++) {
+      const npdf_layout_span* s = &npdf_spans(p)[ids[i]];
+      if (i) {
+        const npdf_layout_span* prev = &npdf_spans(p)[ids[i - 1]];
+        double gap = s->bounds.x0 - prev->bounds.x1;
+        if (gap > fmax(.5, s->font_size * .12) && b.size && b.data &&
+            b.data[b.size - 1] != ' ' && s->text && s->text[0] != ' ')
+          npdf_buffer_puts(&b, " ");
+      }
+      npdf_buffer_puts(&b, s->text);
     }
-    npdf_buffer_puts(&b, s->text);
+  while (b.size && b.data && b.data[b.size - 1] == ' ') b.data[--b.size] = 0;
+  size_t start = 0;
+  while (start < b.size && b.data && b.data[start] == ' ') start++;
+  if (start && b.data) {
+    npdf_memmove_bytes(b.data, b.data + start, b.size - start + 1);
+    b.size -= start;
   }
-  char* _Nullable _Owned __null_terminated s = npdf_buffer_take(&b);
-  if (s) {
-    size_t n = strlen(s);
-    char *__bidi_indexable sv = NPDF_VIEW(char *, s, n + 1);
-    while (n && sv[n - 1] == ' ') sv[--n] = 0;
-    size_t i = 0;
-    while (sv[i] == ' ') i++;
-    if (i) npdf_memmove_bytes(sv, sv + i, n - i + 1);
-  }
-  return s;
+  return npdf_buffer_take(&b);
 }
-__unsafe static void view_matrix(const npdf_value* page, double m[6], double* w,
+static void view_matrix(const npdf_value* page, double m[6], double* w,
                         double* h) {
   const npdf_value* box = npdf_value_dict_get_const(page, "CropBox");
   if (!box) box = npdf_value_dict_get_const(page, "MediaBox");
   double r[4] = {0, 0, 612, 792};
   if (box && box->kind == NPDF_VALUE_ARRAY && box->array.count >= 4)
-    for (int i = 0; i < 4; i++)
-      r[i] = npdf_value_as_real(&((npdf_value *)box)->array.items[i]);
+    for (int i = 0; i < 4; i++) {
+      const npdf_value *item = npdf_value_array_get_const(box, (size_t)i);
+      if (item && item->kind == NPDF_VALUE_NUMBER)
+        r[i] = npdf_value_as_real(item);
+    }
   double u = npdf_dict_number(page, "UserUnit", 1);
   if (u <= 0 || u > 75000) u = 1;
   int rot = (int)fmod(npdf_dict_number(page, "Rotate", 0), 360);
@@ -198,17 +209,21 @@ __unsafe static void view_matrix(const npdf_value* page, double m[6], double* w,
   *w = (rot == 90 || rot == 270 ? height : width) * u;
   *h = (rot == 90 || rot == 270 ? width : height) * u;
 }
-__unsafe static int coordinates(double *_Nullable _Unchecked *values,
-                                size_t *_Unchecked n, double v) {
-  if (!isfinite(v)) return 1;
-  double *__bidi_indexable vv = NPDF_VIEW(double *, *values, *n ? *n : 1);
-  for (size_t i = 0; i < *n; i++)
-    if (fabs(vv[i] - v) < 3.0) return 1;
-  void* p = realloc(*values, (*n + 1) * sizeof(double));
-  if (!p) return 0;
-  *values = p;
-  double *__bidi_indexable vv2 = NPDF_VIEW(double *, *values, *n + 1);
-  vv2[(*n)++] = v;
+static int coordinates(double_vec *v, double value) {
+  if (!isfinite(value)) return 1;
+  for (size_t i = 0; i < v->count; i++)
+    if (fabs(npdf_dvalues(v)[i] - value) < 3.0) return 1;
+  if (v->count == v->cap) {
+    size_t newcap = v->cap ? v->cap * 2 : 8;
+    double *q = (double *)calloc(newcap, sizeof(double));
+    if (!q) return 0;
+    for (size_t i = 0; i < v->count; i++) q[i] = npdf_dvalues(v)[i];
+    double *old = _Take(v->vals);
+    free(old);
+    v->cap = newcap;
+    v->vals = q;
+  }
+  npdf_dvalues(v)[v->count++] = value;
   return 1;
 }
 static int covers(const npdf_rule* __counted_by(n) r, size_t n, int horizontal, double position,
@@ -224,7 +239,7 @@ static int covers(const npdf_rule* __counted_by(n) r, size_t n, int horizontal, 
   }
   return 0;
 }
-__unsafe static int append_cell_text(npdf_table_cell* cell, const char* text,
+static int append_cell_text(npdf_table_cell* cell, const char* text,
                             int newline) {
   npdf_buffer b = {0};
   npdf_buffer_puts(&b, cell->text);
@@ -233,8 +248,8 @@ __unsafe static int append_cell_text(npdf_table_cell* cell, const char* text,
   npdf_buffer_puts(&b, text);
   char* _Nullable _Owned __null_terminated s = npdf_buffer_take(&b);
   if (!s) return 0;
-  free(cell->text);
-  cell->text = s;
+  free(_Take(cell->text));
+  cell->text = _Take(s);
   return 1;
 }
 __unsafe static void table_destroy(npdf_table* t) {
@@ -244,14 +259,14 @@ __unsafe static void table_destroy(npdf_table* t) {
   npdf_memset_bytes(t, 0, sizeof(*t));
 }
 /* Repeated whitespace corridors supplement partial vertical rules. */
-__unsafe static int infer_columns(const npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl,
-                         npdf_rect box, double *_Nullable _Unchecked *xs,
-                         size_t *_Unchecked nx) {
+static int infer_columns(const npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl,
+                         npdf_rect box, double_vec *xs) {
   typedef struct {
     double lo, hi;
     size_t row;
   } gap;
-  gap* gaps = NULL;
+  size_t gaps_cap = 0;
+  gap *_Owned _Nullable gaps = NULL;
   size_t ng = 0, rows = 0;
   int ok = 1;
   for (size_t i = 0; i < nl; i++) {
@@ -262,64 +277,79 @@ __unsafe static int infer_columns(const npdf_page_layout* p, line* __counted_by(
     for (size_t j = 1; j < l->count; j++) {
       npdf_layout_span *a = &npdf_spans(p)[npdf_ids(l)[j - 1]], *b = &npdf_spans(p)[npdf_ids(l)[j]];
       if (b->bounds.x0 - a->bounds.x1 > fmax(7, l->size * 1.2)) {
-        void* q = realloc(gaps, (ng + 1) * sizeof(*gaps));
-        if (!q) {
+        if (ng >= gaps_cap) {
+          size_t newcap = gaps_cap ? gaps_cap * 2 : 16;
+          if (newcap < gaps_cap || newcap > SIZE_MAX / sizeof(gap)) {
+            ok = 0;
+            goto done;
+          }
+          gap *_Owned _Nullable q = calloc(newcap, sizeof(*q));
+          if (!q) {
+            ok = 0;
+            goto done;
+          }
+          if (gaps) {
+            for (size_t g = 0; g < ng; ++g) q[g] = gaps[g];
+            free(_Take(gaps));
+          }
+          _Set(gaps, gaps_cap, _Take(q), newcap);
+        }
+        if (!gaps) {
           ok = 0;
           goto done;
         }
-        gaps = q;
         gaps[ng++] = (gap){a->bounds.x1, b->bounds.x0, i};
       }
     }
   }
+  gap *__bidi_indexable gv = gaps;
+  if (!gv) {
+    if (ng) ok = 0;
+    goto done;
+  }
   for (size_t i = 0; i < ng; i++) {
-    double candidate = (gaps[i].lo + gaps[i].hi) / 2;
+    double candidate = (gv[i].lo + gv[i].hi) / 2;
     size_t support = 0, last = SIZE_MAX;
-    double lo = gaps[i].lo, hi = gaps[i].hi;
+    double lo = gv[i].lo, hi = gv[i].hi;
     for (size_t j = 0; j < ng; j++)
-      if (candidate > gaps[j].lo && candidate < gaps[j].hi &&
-          last != gaps[j].row) {
+      if (candidate > gv[j].lo && candidate < gv[j].hi &&
+          last != gv[j].row) {
         support++;
-        last = gaps[j].row;
-        lo = fmax(lo, gaps[j].lo);
-        hi = fmin(hi, gaps[j].hi);
+        last = gv[j].row;
+        lo = fmax(lo, gv[j].lo);
+        hi = fmin(hi, gv[j].hi);
       }
     if (support >= 2 && support * 3 >= rows) {
       candidate = (lo + hi) / 2;
       int duplicate = 0;
-      double *__bidi_indexable xv = NPDF_VIEW(double *, *xs, *nx ? *nx : 1);
-      for (size_t j = 0; j < *nx; j++)
-        if (xv[j] > lo - 2 && xv[j] < hi + 2) duplicate = 1;
+      for (size_t j = 0; j < xs->count; j++)
+        if (npdf_dvalues(xs)[j] > lo - 2 && npdf_dvalues(xs)[j] < hi + 2) duplicate = 1;
       int cuts = 0;
       for (size_t k = 0; k < p->span_count; k++) {
         const npdf_layout_span* v = &npdf_spans(p)[k];
-        if (v->text[0] != ' ' && v->bounds.y0 > box.y0 + v->font_size * 2 &&
+        if (v->text && v->text[0] != ' ' && v->bounds.y0 > box.y0 + v->font_size * 2 &&
             v->bounds.y1 < box.y1 && v->bounds.x0 < candidate - .3 &&
             v->bounds.x1 > candidate + .3)
           cuts = 1;
       }
-      if (!duplicate && !cuts && !coordinates(xs, nx, candidate)) {
+      if (!duplicate && !cuts && !coordinates(xs, candidate)) {
         ok = 0;
         goto done;
       }
     }
   }
 done:
-  free(gaps);
+  free(_Take(gaps));
   return ok;
 }
 __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl,
                        const npdf_rule* __counted_by(nr) rules, size_t nr, npdf_rect box,
                        int ruled) {
-  double *_Nullable xs_slot[1] = {NULL};
-  double *_Nullable ys_slot[1] = {NULL};
-  double *_Nullable inferred_slot[1] = {NULL};
-  size_t inferred_count = 0;
-  size_t nx = 0, ny = 0;
+  double_vec xs = {0}, ys = {0}, inferred = {0};
   npdf_table t = {0};
   int ok = 0;
-  if (!coordinates(xs_slot, &nx, box.x0) || !coordinates(xs_slot, &nx, box.x1) ||
-      !coordinates(ys_slot, &ny, box.y0) || !coordinates(ys_slot, &ny, box.y1))
+  if (!coordinates(&xs, box.x0) || !coordinates(&xs, box.x1) ||
+      !coordinates(&ys, box.y0) || !coordinates(&ys, box.y1))
     goto done;
   if (ruled)
     for (size_t i = 0; i < nr; i++) {
@@ -333,22 +363,22 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
               inside(box, (rules[j].x0 + rules[j].x1) / 2,
                      (rules[j].y0 + rules[j].y1) / 2))
             coverage += fabs(rules[j].y1 - rules[j].y0);
-        if (coverage > (box.y1 - box.y0) * .5 && !coordinates(xs_slot, &nx, r->x0))
+        if (coverage > (box.y1 - box.y0) * .5 && !coordinates(&xs, r->x0))
           goto done;
       }
       if (fabs(r->y0 - r->y1) < .6 &&
           fabs(r->x1 - r->x0) > (box.x1 - box.x0) * .45) {
-        if (!coordinates(ys_slot, &ny, r->y0)) goto done;
+        if (!coordinates(&ys, r->y0)) goto done;
       }
     }
   /* Without an interior vertical rule, require a nearby table label:
    * plot frames and axes alone are not evidence of tabular data. */
-  if (nx <= 2 && ruled) {
+  if (xs.count <= 2 && ruled) {
     int label = 0;
     for (size_t i = 0; i < nl; i++)
       if (lines[i].box.y1 <= box.y0 + 1 && box.y0 - lines[i].box.y1 < 45 &&
           fabs(lines[i].box.x0 - box.x0) < 20) {
-        char* _Nullable _Owned __null_terminated text = line_text(p, npdf_ids_const_view(lines[i].ids, lines[i].count), lines[i].count);
+        char* _Nullable _Owned __null_terminated text = line_text(p, lines[i].ids, lines[i].count);
         if (text &&
             (!strncmp(text, "Table ", 6) || !strncmp(text, "TABLE ", 6)))
           label = 1;
@@ -359,35 +389,35 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
       goto done;
     }
   }
-  if (nx <= 2 && !infer_columns(p, lines, nl, box, xs_slot, &nx)) goto done;
+  if (xs.count <= 2 && !infer_columns(p, lines, nl, box, &xs)) goto done;
   /* Borderless tables use baseline rows; ruled tables keep multiline cells. */
-  if (ny <= 2) {
+  if (ys.count <= 2) {
     double previous = -1;
     for (size_t i = 0; i < nl; i++) {
       line* l = &lines[i];
       double y = (l->box.y0 + l->box.y1) / 2;
       if (!inside(box, (l->box.x0 + l->box.x1) / 2, y)) continue;
       if (previous >= 0 && y - previous > 2 &&
-          !coordinates(ys_slot, &ny, (previous + y) / 2))
+          !coordinates(&ys, (previous + y) / 2))
         goto done;
       previous = y;
     }
   }
-  if (nx < 3 || ny < 3 || nx > 65 || ny > 1025) {
+  if (xs.count < 3 || ys.count < 3 || xs.count > 65 || ys.count > 1025) {
     ok = 1;
     goto done;
   }
-  qsort(npdf_dvalues(xs_slot, nx), nx, sizeof(double), compare_number);
-  qsort(npdf_dvalues(ys_slot, ny), ny, sizeof(double), compare_number);
+  qsort(npdf_dvalues(&xs), xs.count, sizeof(double), compare_number);
+  qsort(npdf_dvalues(&ys), ys.count, sizeof(double), compare_number);
   /* Numeric comparison tables often rule groups, not individual records.
    * Split rows only when most columns carry text on successive baselines;
    * multiline descriptions in a single column stay in one cell. */
-  if (ruled && nx >= 4 && nx <= 9) {
+  if (ruled && xs.count >= 4 && xs.count <= 9) {
     double previous = -1;
     for (size_t i = 0; i < nl; i++) {
       line* l = &lines[i];
       double cy = (l->box.y0 + l->box.y1) / 2;
-      if (cy <= npdf_dvalues(ys_slot, ny)[1] || cy >= box.y1) continue;
+      if (cy <= npdf_dvalues(&ys)[1] || cy >= box.y1) continue;
       unsigned occupied = 0;
       for (size_t j = 0; j < l->count; j++) {
         const npdf_layout_span* span = &npdf_spans(p)[npdf_ids(l)[j]];
@@ -396,45 +426,45 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
             cx > box.x1)
           continue;
         size_t col = 0;
-        while (col + 2 < nx && cx >= npdf_dvalues(xs_slot, nx)[col + 1]) col++;
+        while (col + 2 < xs.count && cx >= npdf_dvalues(&xs)[col + 1]) col++;
         occupied |= 1u << col;
       }
       size_t count = 0;
       for (unsigned bits = occupied; bits; bits >>= 1) count += bits & 1;
-      if (count + 1 < nx - 1) {
+      if (count + 1 < xs.count - 1) {
         previous = -1;
         continue;
       }
       if (previous >= 0 && cy - previous > 3 && cy - previous < l->size * 2.2) {
         double boundary = (previous + cy) / 2;
         int exists = 0;
-        for (size_t j = 0; j < ny; j++)
-          if (fabs(npdf_dvalues(ys_slot, ny)[j] - boundary) < 3) exists = 1;
-        if (!exists && (!coordinates(ys_slot, &ny, boundary) ||
-                        !coordinates(inferred_slot, &inferred_count, boundary)))
+        for (size_t j = 0; j < ys.count; j++)
+          if (fabs(npdf_dvalues(&ys)[j] - boundary) < 3) exists = 1;
+        if (!exists && (!coordinates(&ys, boundary) ||
+                        !coordinates(&inferred, boundary)))
           goto done;
       }
       previous = cy;
     }
-    qsort(npdf_dvalues(ys_slot, ny), ny, sizeof(double), compare_number);
+    qsort(npdf_dvalues(&ys), ys.count, sizeof(double), compare_number);
   }
-  t.rows = (uint32_t)(ny - 1);
-  t.columns = (uint32_t)(nx - 1);
+  t.rows = (uint32_t)(ys.count - 1);
+  t.columns = (uint32_t)(xs.count - 1);
   t.bounds = box;
   t.page_index = p->page_index;
   t.table_index = (uint32_t)p->table_count;
   t.previous_page = t.previous_table = UINT32_MAX;
-  size_t ncells = (nx - 1) * (ny - 1);
+  size_t ncells = (xs.count - 1) * (ys.count - 1);
   t.cells = calloc(ncells, sizeof(*t.cells));
   t.cell_count = ncells;
   if (!t.cells) goto done;
-  for (size_t row = 0; row + 1 < ny; row++)
-    for (size_t col = 0; col + 1 < nx; col++) {
-      npdf_table_cell* cell = &npdf_cells(&t)[row * (nx - 1) + col];
+  for (size_t row = 0; row + 1 < ys.count; row++)
+    for (size_t col = 0; col + 1 < xs.count; col++) {
+      npdf_table_cell* cell = &npdf_cells(&t)[row * (xs.count - 1) + col];
       cell->row = (uint32_t)row;
       cell->column = (uint32_t)col;
       cell->row_span = cell->column_span = 1;
-      cell->bounds = (npdf_rect){npdf_dvalues(xs_slot, nx)[col], npdf_dvalues(ys_slot, ny)[row], npdf_dvalues(xs_slot, nx)[col + 1], npdf_dvalues(ys_slot, ny)[row + 1]};
+      cell->bounds = (npdf_rect){npdf_dvalues(&xs)[col], npdf_dvalues(&ys)[row], npdf_dvalues(&xs)[col + 1], npdf_dvalues(&ys)[row + 1]};
       cell->text = copy_string("");
       if (!cell->text) goto done;
     }
@@ -446,32 +476,38 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
         l->box.x0 > box.x1)
       continue;
     size_t row = 0;
-    while (row + 2 < ny && cy >= npdf_dvalues(ys_slot, ny)[row + 1]) row++;
-    for (size_t col = 0; col + 1 < nx; col++) {
-      uint32_t* ids = malloc(l->count * sizeof(*ids));
-      if (!ids) goto done;
+    while (row + 2 < ys.count && cy >= npdf_dvalues(&ys)[row + 1]) row++;
+    for (size_t col = 0; col + 1 < xs.count; col++) {
+      if (!l->count) continue;
+      size_t lc;
+      uint32_t* __counted_by(lc) ids;
+      size_t tmp_n = l->count;
+      uint32_t* ids_raw = (uint32_t *)malloc(tmp_n * sizeof(*ids_raw));
+      if (!ids_raw) goto done;
+      lc = tmp_n;
+      ids = ids_raw;
       size_t n = 0;
-      for (size_t j = 0; j < l->count; j++) {
+      for (size_t j = 0; j < lc; j++) {
         npdf_rect r = npdf_spans(p)[npdf_ids(l)[j]].bounds;
         double cx = (r.x0 + r.x1) / 2;
-        if (cx >= npdf_dvalues(xs_slot, nx)[col] - .1 && cx < npdf_dvalues(xs_slot, nx)[col + 1] - .1) ids[n++] = npdf_ids(l)[j];
+        if (cx >= npdf_dvalues(&xs)[col] - .1 && cx < npdf_dvalues(&xs)[col + 1] - .1) ids[n++] = npdf_ids(l)[j];
       }
       if (n) {
-        char* _Nullable _Owned __null_terminated text = line_text(p, npdf_ids_const_view(ids, n), n);
+        char* _Nullable _Owned __null_terminated text = line_text(p, ids, n);
         if (!text) {
-          free(ids);
+          free(ids_raw);
           goto done;
         }
-        npdf_table_cell* cell = &npdf_cells(&t)[row * (nx - 1) + col];
+        npdf_table_cell* cell = &npdf_cells(&t)[row * (xs.count - 1) + col];
         if (text[0] && !cell->text[0]) populated++;
         if (!append_cell_text(cell, text, 1)) {
-          free(ids);
+          free(ids_raw);
           free(text);
           goto done;
         }
         free(text);
       }
-      free(ids);
+      free(ids_raw);
     }
   }
   if (populated < 4 || populated * 4 < t.cell_count ||
@@ -481,47 +517,47 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
     goto done;
   }
   /* Merge vertically only where a ruled grid provides positive evidence. */
-  if (ruled && ny > 3)
-    for (size_t col = 0; col + 1 < nx; col++)
-      for (size_t row = 0; row + 1 < ny; row++) {
-        npdf_table_cell* cell = &npdf_cells(&t)[row * (nx - 1) + col];
+  if (ruled && ys.count > 3)
+    for (size_t col = 0; col + 1 < xs.count; col++)
+      for (size_t row = 0; row + 1 < ys.count; row++) {
+        npdf_table_cell* cell = &npdf_cells(&t)[row * (xs.count - 1) + col];
         if (!cell->row_span) continue;
-        while (row + cell->row_span + 1 < ny &&
-               !covers(rules, nr, 1, npdf_dvalues(ys_slot, ny)[row + cell->row_span],
-                       (npdf_dvalues(xs_slot, nx)[col] + npdf_dvalues(xs_slot, nx)[col + 1]) / 2)) {
+        while (row + cell->row_span + 1 < ys.count &&
+               !covers(rules, nr, 1, npdf_dvalues(&ys)[row + cell->row_span],
+                       (npdf_dvalues(&xs)[col] + npdf_dvalues(&xs)[col + 1]) / 2)) {
           int inferred_row = 0;
-          for (size_t j = 0; j < inferred_count; j++)
-            if (fabs(npdf_dvalues(ys_slot, ny)[row + cell->row_span] - npdf_dvalues(inferred_slot, inferred_count)[j]) < 1)
+          for (size_t j = 0; j < inferred.count; j++)
+            if (fabs(npdf_dvalues(&ys)[row + cell->row_span] - npdf_dvalues(&inferred)[j]) < 1)
               inferred_row = 1;
           if (inferred_row) break;
           npdf_table_cell* next =
-              &npdf_cells(&t)[(row + cell->row_span) * (nx - 1) + col];
+              &npdf_cells(&t)[(row + cell->row_span) * (xs.count - 1) + col];
           if (!append_cell_text(cell, next->text, 1)) goto done;
           free(next->text);
           next->text = copy_string("");
           if (!next->text) goto done;
           next->row_span = 0;
           cell->row_span++;
-          cell->bounds.y1 = npdf_dvalues(ys_slot, ny)[row + cell->row_span];
+          cell->bounds.y1 = npdf_dvalues(&ys)[row + cell->row_span];
         }
       }
   t.header_rows = 1;
   /* Reunite header cells split by inferred (unruled) boundaries when a text
    * span actually crosses the divider. Never infer spans from empty cells. */
-  for (size_t row = 0; row + 1 < ny; row++)
-    for (size_t col = 0; col + 2 < nx; col++) {
-      npdf_table_cell* cell = &npdf_cells(&t)[row * (nx - 1) + col];
+  for (size_t row = 0; row + 1 < ys.count; row++)
+    for (size_t col = 0; col + 2 < xs.count; col++) {
+      npdf_table_cell* cell = &npdf_cells(&t)[row * (xs.count - 1) + col];
       if (!cell->column_span || !cell->row_span) continue;
-      double boundary = npdf_dvalues(xs_slot, nx)[col + 1];
+      double boundary = npdf_dvalues(&xs)[col + 1];
       int crosses = 0;
       for (size_t j = 0; j < p->span_count; j++) {
         npdf_rect r = npdf_spans(p)[j].bounds;
-        if (r.y0 >= npdf_dvalues(ys_slot, ny)[row] - 1 && r.y1 <= npdf_dvalues(ys_slot, ny)[row + 1] + 1 &&
+        if (r.y0 >= npdf_dvalues(&ys)[row] - 1 && r.y1 <= npdf_dvalues(&ys)[row + 1] + 1 &&
             r.x0 < boundary - 1 && r.x1 > boundary + 1)
           crosses = 1;
       }
       if (crosses &&
-          !covers(rules, nr, 0, boundary, (npdf_dvalues(ys_slot, ny)[row] + npdf_dvalues(ys_slot, ny)[row + 1]) / 2)) {
+          !covers(rules, nr, 0, boundary, (npdf_dvalues(&ys)[row] + npdf_dvalues(&ys)[row + 1]) / 2)) {
         npdf_table_cell* next = cell + 1;
         if (!append_cell_text(cell, next->text, 0)) goto done;
         free(next->text);
@@ -529,13 +565,13 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
         if (!next->text) goto done;
         next->column_span = 0;
         cell->column_span++;
-        cell->bounds.x1 = npdf_dvalues(xs_slot, nx)[col + 2];
+        cell->bounds.x1 = npdf_dvalues(&xs)[col + 2];
       }
     }
   for (size_t i = 0; i < nl; i++) {
     line* l = &lines[i];
     if (l->box.y1 <= box.y0 + 1 && box.y0 - l->box.y1 < 40) {
-      char* _Nullable _Owned __null_terminated text = line_text(p, npdf_ids_const_view(l->ids, l->count), l->count);
+      char* _Nullable _Owned __null_terminated text = line_text(p, l->ids, l->count);
       if (!text) goto done;
       if (!strncmp(text, "Table ", 6) || !strncmp(text, "TABLE ", 6)) {
         free(t.caption);
@@ -560,17 +596,18 @@ __unsafe static int build_table(npdf_page_layout* p, line* __counted_by(nl) line
   ok = 1;
 done:
   table_destroy(&t);
-  if (xs_slot[0]) free(xs_slot[0]);
-  if (ys_slot[0]) free(ys_slot[0]);
-  if (inferred_slot[0]) free(inferred_slot[0]);
+  free(_Take(xs.vals));
+  free(_Take(ys.vals));
+  free(_Take(inferred.vals));
   return ok;
 }
-static int tables(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl, npdf_rule* __counted_by(nr) rules,
-                  size_t nr) {
+static int tables(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl,
+                  npdf_rule* __counted_by(rule_capacity) rules,
+                  size_t nr, size_t rule_capacity) {
+  (void)rule_capacity;
   if (nr > 12000) {
     p->warnings++;
     nr = 12000;
-    rules = rules;
   }
   /* PDF producers often paint each cell border separately. Join collinear
    * segments before looking for full-width row separators. */
@@ -592,11 +629,6 @@ static int tables(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl, 
       rules[i].x1 = hi;
     }
   /* Connected ruling components, bounded independently of document size. */
-  if (nr > 12000) {
-    p->warnings++;
-    nr = 12000;
-    rules = rules;
-  }
   npdf_rect* groups = calloc(nr ? nr : 1, sizeof(*groups));
   size_t* counts = calloc(nr ? nr : 1, sizeof(*counts));
   if (!groups || !counts) {
@@ -671,10 +703,8 @@ static int tables(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl, 
     int caption = 0;
     for (size_t j = 0; j < start; j++)
       if (lines[j].box.y1 <= b.y0 && b.y0 - lines[j].box.y1 < 45) {
-        char* _Nullable _Owned __null_terminated label;
-        __unsafe {
-          label = line_text(p, npdf_ids_const_view(lines[j].ids, lines[j].count), lines[j].count);
-        }
+        char* _Nullable _Owned __null_terminated label =
+            line_text(p, lines[j].ids, lines[j].count);
         if (label &&
             (!strncmp(label, "Table ", 6) || !strncmp(label, "TABLE ", 6)))
           caption = 1;
@@ -706,11 +736,12 @@ __unsafe static int add_block(npdf_page_layout* p, line* l, npdf_block_kind kind
   b->kind = kind;
   b->table_index = UINT32_MAX;
   b->column = col;
-  b->span_indices = malloc(l->count * sizeof(uint32_t));
-  if (!b->span_indices) return 0;
-  npdf_memcpy_bytes(b->span_indices, l->ids, l->count * sizeof(uint32_t));
+  uint32_t *ids = (uint32_t *)malloc(l->count * sizeof(uint32_t));
+  if (!ids) return 0;
   b->span_count = l->count;
-  b->text = line_text(p, npdf_ids_const_view(l->ids, l->count), l->count);
+  b->span_indices = ids;
+  npdf_memcpy_bytes(b->span_indices, l->ids, l->count * sizeof(uint32_t));
+  b->text = line_text(p, l->ids, l->count);
   return b->text != NULL;
 }
 __unsafe static int block_order(const void* a, const void* b) {
@@ -726,6 +757,7 @@ __unsafe static int block_y_order(const void* a, const void* b) {
 }
 __unsafe static void reading_order(npdf_page_layout* p, int columns, double split,
                           double body) {
+  if (!p->block_count) return;
   qsort(p->blocks, p->block_count, sizeof(*p->blocks), block_y_order);
   if (!columns) return;
   size_t start = 0;
@@ -775,11 +807,13 @@ __unsafe static int table_blocks(npdf_page_layout* p, int columns, double split)
     for (size_t j = 0; j < p->span_count; j++) {
       npdf_rect r = npdf_spans(p)[j].bounds;
       if (!inside(t->bounds, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)) continue;
-      void* ids =
-          realloc(b->span_indices, (b->span_count + 1) * sizeof(uint32_t));
+      size_t new_count = b->span_count + 1;
+      uint32_t *ids =
+          (uint32_t *)realloc(b->span_indices, new_count * sizeof(uint32_t));
       if (!ids) return 0;
+      b->span_count = new_count;
       b->span_indices = ids;
-      npdf_span_indices(b)[b->span_count++] = (uint32_t)j;
+      b->span_indices[new_count - 1] = (uint32_t)j;
     }
   }
   return 1;
@@ -818,6 +852,7 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
               body * 1.5) {
         line a = *l, b = *l;
         a.count = cut;
+        a.ids = a.ids;
         b.ids = npdf_ids(l) + cut;
         b.count = l->count - cut;
         a.box = empty_rect();
@@ -838,7 +873,7 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
     npdf_layout_block* b = &npdf_blocks(p)[p->block_count - 1];
     if (!b->text[0]) {
       free(b->text);
-      free(b->span_indices);
+      free(_Take(b->span_indices));
       p->block_count--;
       p->blocks = p->blocks;
       continue;
@@ -862,34 +897,36 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
       npdf_buffer_puts(&text, a->text);
       size_t n = text.size;
       int join = 0;
-      if (n >= 2 && !npdf_memcmp_bytes(npdf_buf_data(&text) + n - 2, "\xc2\xad", 2)) {
+      if (n >= 2 && text.data && !npdf_memcmp_bytes(text.data + n - 2, "\xc2\xad", 2)) {
         text.size -= 2;
-        npdf_buf_data(&text)[text.size] = 0;
+        text.data[text.size] = 0;
         join = 1;
-      } else if (opts->join_visible_hyphens && n && npdf_buf_data(&text)[n - 1] == '-' &&
+      } else if (opts->join_visible_hyphens && n && text.data && text.data[n - 1] == '-' &&
                  b->text[0] >= 'a' && b->text[0] <= 'z') {
-        text.size--; npdf_buf_data(&text)[text.size] = 0;
+        text.size--; text.data[text.size] = 0;
         join = 1;
       }
       if (!join) npdf_buffer_puts(&text, " ");
       npdf_buffer_puts(&text, b->text);
       char* s = npdf_buffer_take(&text);
       if (!s) return 0;
-      void* q = realloc(a->span_indices,
-                        (a->span_count + b->span_count) * sizeof(uint32_t));
+      size_t old_count = a->span_count;
+      size_t total_count = a->span_count + b->span_count;
+      void* q = realloc(a->span_indices, total_count * sizeof(uint32_t));
       if (!q) {
         free(s);
         return 0;
       }
+      a->span_count = total_count;
       a->span_indices = q;
-      npdf_memcpy_bytes(npdf_span_indices(a) + a->span_count, npdf_span_indices(b),
-             b->span_count * sizeof(uint32_t));
-      a->span_count += b->span_count;
+      if (a->span_indices && b->span_indices)
+        npdf_memcpy_bytes(a->span_indices + old_count, b->span_indices,
+               b->span_count * sizeof(uint32_t));
       free(a->text);
       a->text = s;
       unite(&a->bounds, b->bounds);
       free(b->text);
-      free(b->span_indices);
+      free(_Take(b->span_indices));
       npdf_memmove_bytes(b, b + 1, (p->block_count - i - 1) * sizeof(*b));
       p->block_count--;
       p->blocks = p->blocks;
@@ -922,21 +959,19 @@ __unsafe void npdf_page_layout_destroy(npdf_page_layout* _Owned p) {
   free(p->spans);
   for (size_t i = 0; i < p->block_count; i++) {
     free(npdf_blocks(p)[i].text);
-    free(npdf_blocks(p)[i].span_indices);
+    free(_Take(npdf_blocks(p)[i].span_indices));
   }
   free(p->blocks);
   for (size_t i = 0; i < p->table_count; i++) table_destroy(&npdf_tables(p)[i]);
   free(p->tables);
   free(p);
 }
-__unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t index,
+int npdf_document_extract_page_layout(npdf_document* doc, uint32_t index,
                                       const npdf_rag_options* _Nullable options,
                                       npdf_page_layout* _Owned _Nullable *out) {
-  __unsafe {
-  line *_Nullable lines_slot[1] = {NULL};
-  size_t nl_slot[1] = {0};
+  line_vec lv = {0};
   if (!out) return 0;
-  *out = NULL;
+  if (*out) npdf_page_layout_destroy(_Take(*out));
   npdf_rag_options eff;
   if (options) {
     eff = *options;
@@ -946,10 +981,15 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
   if (eff.struct_size != sizeof(eff)) return 0;
   npdf_value page;
   npdf_value_init(&page);
-  if (!npdf_document_get_page(doc, index, &page)) return 0;
+  if (!npdf_document_get_page(doc, index, &page)) {
+    npdf_value_destroy(&page);
+    return 0;
+  }
   npdf_text_page_data d = {0};
   npdf_page_layout* p = calloc(1, sizeof(*p));
-  sort_span* sort = NULL;
+  size_t sort_n = 0;
+  sort_span* __counted_by_or_null(sort_n) sort = NULL;
+  sort_span *_Owned _Nullable sort_raw = NULL;
   int ok = 0;
   npdf_buffer raw = {0};
   if (!p || !npdf_text_collect(doc, &page, &d)) goto done;
@@ -963,13 +1003,17 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
     goto done;
   p->spans = calloc(d.count ? d.count : 1, sizeof(*p->spans));
   p->span_count = d.count;
-  sort = calloc(d.count ? d.count : 1, sizeof(*sort));
-  if (!p->spans || !sort) goto done;
-  for (size_t i = 0; i < d.count; i++) {
-    npdf_text_glyph* g = &npdf_d_glyphs(&d)[i];
+  size_t n_sort = d.count ? d.count : 1;
+  sort_raw = (sort_span *)calloc(n_sort, sizeof(sort_span));
+  if (!p->spans || !sort_raw) goto done;
+  sort_n = n_sort;
+  sort = sort_raw;
+  (void)sort_n;
+  for (size_t i = 0; i < d.count && d.glyphs; i++) {
+    npdf_text_glyph* g = &d.glyphs[i];
     npdf_layout_span* s = &npdf_spans(p)[i];
-    s->text = g->text;
-    g->text = NULL;
+    free(_Take(s->text));
+    s->text = _Take(g->text);
     s->bounds = empty_rect();
     s->font_size = g->size * hypot(m[0], m[1]);
     s->font_id = g->font_id;
@@ -987,7 +1031,7 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
     npdf_matrix_point(m, g->x, g->y, &bx, &by);
     sort[i] = (sort_span){(uint32_t)i, s->bounds.x0, by, s->font_size};
     if (i) {
-      npdf_text_glyph* prev = &npdf_d_glyphs(&d)[i - 1];
+      npdf_text_glyph* prev = &d.glyphs[i - 1];
       if (fabs(g->y - prev->y) > fmax(1, g->size * .4))
         npdf_buffer_puts(&raw, "\n");
       else if (g->x - prev->x - prev->advance_x > g->size * .12)
@@ -995,10 +1039,11 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
     }
     npdf_buffer_puts(&raw, s->text);
   }
+  free(_Take(p->raw_text));
   p->raw_text = npdf_buffer_take(&raw);
   if (!p->raw_text) goto done;
-  for (size_t i = 0; i < d.rule_count; i++) {
-    npdf_rule* r = &npdf_d_rules(&d)[i];
+  for (size_t i = 0; i < d.rule_count && d.rules; i++) {
+    npdf_rule* r = &d.rules[i];
     double a, b;
     npdf_matrix_point(m, r->x0, r->y0, &a, &b);
     r->x0 = a;
@@ -1007,27 +1052,24 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
     r->x1 = a;
     r->y1 = b;
   }
-  size_t sort_n = d.count ? d.count : 1;
-  sort_span *__bidi_indexable sortv =
-      NPDF_VIEW(sort_span *, sort, sort_n);
   npdf_qsort_spans(sort, d.count, compare_span);
   for (size_t i = 0; i < d.count;) {
     size_t j = i + 1;
-    double tol = fmax(1, sortv[i].size * .25);
-    while (j < d.count && fabs(sortv[j].y - sortv[i].y) <= tol) j++;
-    npdf_qsort_spans(sortv + i, (size_t)(j - i), compare_x);
-    if (!push_line(lines_slot, nl_slot, sortv + i, j - i, p)) goto done;
+    double tol = fmax(1, sort[i].size * .25);
+    while (j < d.count && fabs(sort[j].y - sort[i].y) <= tol) j++;
+    npdf_qsort_spans(sort + i, (size_t)(j - i), compare_x);
+    if (!push_line(&lv, sort + i, j - i, p)) goto done;
     i = j;
   }
-  line* lines = lines_slot[0];
-  size_t nl = nl_slot[0];
-  line *__bidi_indexable lines_v =
-      NPDF_VIEW(line *, lines, nl ? nl : 1);
-  if (eff.detect_tables &&
-      !tables(p, lines_v, nl,
-              NPDF_VIEW(npdf_rule *, d.rules,
-                        d.rule_count ? d.rule_count : 1),
-              d.rule_count))
+  size_t nl = lv.count;
+  if (!lv.items) {
+    line *_Owned _Nullable one = calloc(1, sizeof(line));
+    if (!one) goto done;
+    _Set(lv.items, lv.cap, _Take(one), 1);
+  }
+  line *__bidi_indexable lines_v = npdf_line_items(&lv);
+  if (eff.detect_tables && d.rules &&
+      !tables(p, lines_v, nl, d.rules, d.rule_count, d.rule_capacity))
     goto done;
   for (size_t i = 0; i < nl; i++) {
     line* l = &lines_v[i];
@@ -1044,7 +1086,8 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
         unite(&l->box, b);
       }
     }
-    l->count = keep;
+    uint32_t *_Owned _Nullable kept_ids = _Take(l->ids);
+    _Set(l->ids, l->count, _Take(kept_ids), keep);
     l->used = !keep;
   }
   if (!reconstruct(p, lines_v, nl, &eff)) goto done;
@@ -1052,20 +1095,10 @@ __unsafe int npdf_document_extract_page_layout(npdf_document* doc, uint32_t inde
   p = NULL;
   ok = 1;
 done:;
-  /* Read the slots, not `lines`/`nl`: an early `goto done` jumps past their
-   * initialization, and the slots are set before the first goto. */
-  line *_Nullable _Unchecked lines_done = lines_slot[0];
-  size_t nl_done = nl_slot[0];
-  if (lines_done) {
-    line *__bidi_indexable lv_done =
-        NPDF_VIEW(line *, lines_done, nl_done ? nl_done : 1);
-    for (size_t i = 0; i < nl_done; i++) free(lv_done[i].ids);
-    free(lines_done);
-  }
-  free(sort);
+  if (lv.items) line_array_destroy(_Take(lv.items), lv.count);
+  free(_Take(sort_raw));
   npdf_page_layout_destroy(p);
   npdf_text_page_data_destroy(&d);
   npdf_value_destroy(&page);
   return ok;
-  }
 }

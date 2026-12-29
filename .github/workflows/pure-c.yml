@@ -7,9 +7,9 @@ name: Pure C (nanopdf-c)
 on:
   push:
     branches: [main]
-    paths: ['npdf/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   pull_request:
-    paths: ['npdf/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   workflow_dispatch:
 
 jobs:
@@ -27,6 +27,29 @@ jobs:
         run: cmake --build build-pure
       - name: Test
         run: ctest --test-dir build-pure --output-on-failure
+      - name: Test relocated CMake package
+        run: |
+          cmake --install build-pure --prefix "$RUNNER_TEMP/stage"
+          mv "$RUNNER_TEMP/stage" "$RUNNER_TEMP/installed"
+          cmake -S tests/c/installed -B check-package -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/installed"
+          cmake --build check-package --target core reader
+          ctest --test-dir check-package -R 'installed_(core|reader)' --output-on-failure
+
+  meson-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y meson ninja-build pkg-config
+      - name: Test relocated pkg-config packages
+        run: |
+          meson setup build-meson -Dpure_c=true -Dbuild_tests=false --libdir=lib \
+            --prefix="$RUNNER_TEMP/stage" -Dpkgconfig.relocatable=true
+          meson install -C build-meson
+          mv "$RUNNER_TEMP/stage" "$RUNNER_TEMP/installed"
+          export PKG_CONFIG_LIBDIR="$RUNNER_TEMP/installed/lib/pkgconfig"
+          meson setup check-package tests/c/installed
+          meson test -C check-package --print-errorlogs
 
   safe-c:
     # The Safe C toolchain is not on a package index: set the repository

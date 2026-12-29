@@ -2,69 +2,67 @@
 #include "npdf-rag.h"
 
 #include "npdf-safec.h"
+#include <stdlib.h>
 
-static const char npdf_empty_bytes[256];
-_Thread_local static char npdf_empty_mut_bytes[256];
-__unsafe static const void *__bidi_indexable npdf_empty_view(size_t size) {
-  return NPDF_VIEW(const char *, npdf_empty_bytes, size ? size : 1);
+static const npdf_outline_item *npdf_meta_outline_at(
+    const npdf_metadata *m, size_t i) {
+  if (!m->outline || i >= m->outline_count) abort();
+  const npdf_outline_item *_Nullable item = m->outline[i];
+  if (!item) abort();
+  return item;
 }
-__unsafe static void *__bidi_indexable npdf_empty_mut_view(size_t size) {
-  return NPDF_VIEW(char *, npdf_empty_mut_bytes, size ? size : 1);
+static npdf_outline_item *npdf_meta_outline_mut_at(npdf_metadata *m, size_t i) {
+  if (!m->outline || i >= m->outline_count) abort();
+  npdf_outline_item *_Nullable item = m->outline[i];
+  if (!item) abort();
+  return item;
+}
+static const npdf_page_label *npdf_meta_labels_at(
+    const npdf_metadata *m, size_t i) {
+  if (!m->page_labels || i >= m->page_label_count) abort();
+  const npdf_page_label *_Nullable label = m->page_labels[i];
+  if (!label) abort();
+  return label;
+}
+static npdf_page_label *npdf_meta_labels_mut_at(npdf_metadata *m, size_t i) {
+  if (!m->page_labels || i >= m->page_label_count) abort();
+  npdf_page_label *_Nullable label = m->page_labels[i];
+  if (!label) abort();
+  return label;
 }
 
-__unsafe static const npdf_outline_item *__bidi_indexable npdf_meta_outline(
-    const npdf_metadata *m) {
-  return m->outline ? m->outline
-                    : (const npdf_outline_item *)npdf_empty_view(sizeof(npdf_outline_item));
-}
-static npdf_outline_item *__bidi_indexable _Nullable npdf_meta_outline_mut(
-    npdf_metadata *m) {
-  return m->outline;
-}
-static npdf_page_label *__bidi_indexable _Nullable npdf_meta_labels_mut(npdf_metadata *m) {
-  return m->page_labels;
-}
-__unsafe static const npdf_page_label *__bidi_indexable npdf_meta_labels(
-    const npdf_metadata *m) {
-  return m->page_labels ? m->page_labels
-                        : (const npdf_page_label *)npdf_empty_view(sizeof(npdf_page_label));
-}
-
-__unsafe static const npdf_layout_span *__bidi_indexable npdf_rag_spans_const(
+static const npdf_layout_span *__bidi_indexable npdf_rag_spans_const(
     const npdf_page_layout *p) {
-  return p->spans ? p->spans
-                  : (const npdf_layout_span *)npdf_empty_view(sizeof(npdf_layout_span));
+  if (!p->spans) abort();
+  return p->spans;
 }
-static npdf_layout_block *__bidi_indexable _Nullable npdf_rag_blocks(const npdf_page_layout *p) {
+static npdf_layout_block *__bidi_indexable npdf_rag_blocks(const npdf_page_layout *p) {
+  if (!p->blocks) abort();
   return p->blocks;
 }
-__unsafe static const npdf_layout_block *__bidi_indexable npdf_rag_blocks_const(
+static const npdf_layout_block *__bidi_indexable npdf_rag_blocks_const(
     const npdf_page_layout *p) {
-  return p->blocks ? p->blocks
-                   : (const npdf_layout_block *)npdf_empty_view(sizeof(npdf_layout_block));
-}
-__unsafe static const uint32_t *__bidi_indexable npdf_rag_span_indices_const(
-    const npdf_layout_block *v) {
-  return NPDF_VIEW(const uint32_t *, v->span_indices,
-                                       v->span_count ? v->span_count : 1);
+  if (!p->blocks) abort();
+  return p->blocks;
 }
 
-__unsafe static const npdf_table *__bidi_indexable npdf_rag_tables_const(
+static const npdf_table *__bidi_indexable npdf_rag_tables_const(
     const npdf_page_layout *p) {
-  return p->tables ? p->tables
-                   : (const npdf_table *)npdf_empty_view(sizeof(npdf_table));
-}
-static npdf_table *__bidi_indexable _Nullable npdf_rag_tables(const npdf_page_layout *p) {
+  if (!p->tables) abort();
   return p->tables;
 }
-__unsafe static const npdf_table_cell *__bidi_indexable npdf_rag_cells_const(
-    const npdf_table *t) {
-  return t->cells ? t->cells
-                  : (const npdf_table_cell *)npdf_empty_view(sizeof(npdf_table_cell));
+static npdf_table *__bidi_indexable npdf_rag_tables(const npdf_page_layout *p) {
+  if (!p->tables) abort();
+  return p->tables;
 }
-__unsafe static npdf_table_cell *__bidi_indexable npdf_rag_cells(const npdf_table *t) {
-  return t->cells ? t->cells
-                  : (npdf_table_cell *)npdf_empty_mut_view(sizeof(npdf_table_cell));
+static const npdf_table_cell *__bidi_indexable npdf_rag_cells_const(
+    const npdf_table *t) {
+  if (!t->cells) abort();
+  return t->cells;
+}
+static npdf_table_cell *__bidi_indexable npdf_rag_cells(const npdf_table *t) {
+  if (!t->cells) abort();
+  return t->cells;
 }
 
 #include <ctype.h>
@@ -74,11 +72,6 @@ __unsafe static npdf_table_cell *__bidi_indexable npdf_rag_cells(const npdf_tabl
 
 #include "npdf-text-util.h"
 
-__unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
-  return NPDF_VIEW(char *, b->data,
-                                       b->capacity ? b->capacity : 1);
-}
-
 static int npdf_lit_eq(const char *__bidi_indexable p,
                               const char *__null_terminated lit, size_t litlen) {
   const char *__bidi_indexable l = __null_terminated_to_indexable(lit);
@@ -86,32 +79,31 @@ static int npdf_lit_eq(const char *__bidi_indexable p,
   return 1;
 }
 
-__unsafe static npdf_chunk *__bidi_indexable npdf_chunks(npdf_chunk* _Unchecked *out,
-                                                         size_t n) {
-  return NPDF_VIEW(npdf_chunk *, *out, n ? n : 1);
+typedef struct {
+  npdf_chunk *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t count, cap;
+} npdf_chunk_vec;
+static int put_size(npdf_buffer *b, size_t v) {
+  char tmp[32];
+  size_t n = 0;
+  if (!v) tmp[n++] = '0';
+  while (v) {
+    tmp[n++] = (char)('0' + (int)(v % 10));
+    v /= 10;
+  }
+  for (size_t i = 0; i < n / 2; ++i) {
+    char t = tmp[i];
+    tmp[i] = tmp[n - 1 - i];
+    tmp[n - 1 - i] = t;
+  }
+  return npdf_buffer_append(b, tmp, n);
 }
-
-__unsafe static void npdf_chunk_move(npdf_chunk *dst, npdf_chunk *src) {
-  dst->document_id = _Take(src->document_id);
-  dst->id = _Take(src->id);
-  dst->text = _Take(src->text);
-  dst->section = _Take(src->section);
-  dst->page_index = src->page_index;
-  dst->block_index = src->block_index;
-  dst->table_index = src->table_index;
-  dst->row_start = src->row_start;
-  dst->row_end = src->row_end;
-  dst->bounds = src->bounds;
-  dst->is_table = src->is_table;
-  dst->oversized = src->oversized;
-}
-
-static char* _Nullable _Owned __null_terminated dup(const char* s) {
+static char* _Nullable _Owned __null_terminated dup(const char *__null_terminated _Noescape s) {
   npdf_buffer b = {0};
   npdf_buffer_puts(&b, s);
   return npdf_buffer_take(&b);
 }
-__unsafe void npdf_rag_free(void* p) { free(p); }
+void npdf_rag_free(void *_Owned _Nullable p) { free(p); }
 static void rect_json(npdf_buffer* b, npdf_rect r) {
   npdf_buffer_printf(b, "[%.6g,%.6g,%.6g,%.6g]", r.x0, r.y0, r.x1, r.y1);
 }
@@ -120,14 +112,13 @@ static const char* _Static kind_name(npdf_block_kind k) {
                                 "header",    "footer",  "table"};
   return (unsigned)k < 7 ? names[k] : "paragraph";
 }
-__unsafe static char* _Nullable _Owned __null_terminated info_string(const npdf_value* info, const char* __null_terminated key) {
+static char* _Nullable _Owned __null_terminated info_string(const npdf_value* info, const char* __null_terminated key) {
   const npdf_value* v = npdf_value_dict_get_const(info, key);
-  return v && v->kind == NPDF_VALUE_STRING
-             ? npdf_pdf_string(
-                   NPDF_VIEW(const uint8_t *, v->str.data,
-                             v->str.size ? v->str.size : 1),
-                   v->str.size)
-             : dup("");
+  if (v && v->kind == NPDF_VALUE_STRING) {
+    size_t n = npdf_value_string_size(v);
+    if (n) return npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(v), n), n);
+  }
+  return dup("");
 }
 static void npdf_buffer_json_field(npdf_buffer *b, const char *_Static key,
                                    const char *__null_terminated _Nullable v) {
@@ -184,13 +175,13 @@ static char* _Nullable _Owned __null_terminated xml_text(
       }
     }
     if (isspace((unsigned char)sv[i])) {
-      if (b.size && npdf_buf_data(&b)[b.size - 1] != ' ') npdf_buffer_puts(&b, " ");
+      if (b.size && b.data && b.data[b.size - 1] != ' ') npdf_buffer_puts(&b, " ");
     } else
       npdf_buffer_append(&b, sv + i, 1);
   }
-  if (b.size && npdf_buf_data(&b)[b.size - 1] == ' ') {
+  if (b.size && b.data && b.data[b.size - 1] == ' ') {
     b.size--;
-    npdf_buf_data(&b)[b.size] = 0;
+    b.data[b.size] = 0;
   }
   return npdf_buffer_take(&b);
 }
@@ -267,14 +258,20 @@ static char* _Nullable _Owned __null_terminated xml_value(const char* __null_ter
   }
   return NULL;
 }
-__unsafe int npdf_document_get_metadata(npdf_document* doc,
-                                        npdf_metadata* _Owned _Nullable *out) {
+/* Preserve the complete storage bound of the terminated ID field. */
+static void set_document_id(const npdf_document *doc, char (*id)[65]) {
+  npdf_document_fingerprint(doc, *id);
+}
+
+int npdf_document_get_metadata(npdf_document* doc,
+                               npdf_metadata* _Owned _Nullable *out) {
   if (!out) return 0;
-  *out = NULL;
+  npdf_metadata *_Owned _Nullable previous = _Take(*out);
+  if (previous) npdf_metadata_destroy(previous);
   if (!doc) return 0;
-  npdf_metadata* m = calloc(1, sizeof(*m));
+  npdf_metadata *_Owned _Nullable m = calloc(1, sizeof(*m));
   if (!m) return 0;
-  npdf_value info, root, meta;
+  npdf_value info = {0}, root = {0}, meta = {0};
   npdf_value_init(&info);
   npdf_value_init(&root);
   npdf_value_init(&meta);
@@ -289,23 +286,29 @@ __unsafe int npdf_document_get_metadata(npdf_document* doc,
   m->modification_date = info_string(&info, "ModDate");
   npdf_buffer raw = {0};
   npdf_buffer_puts(&raw, "{");
-  if (info.kind == NPDF_VALUE_DICT)
-    for (size_t i = 0; i < info.dict.count; i++) {
-      const npdf_dict_entry* e = &npdf_value_dict_entries(&info)[i];
+  if (info.kind == NPDF_VALUE_DICT) {
+    const npdf_dict_entry *__bidi_indexable entries = npdf_value_dict_entries(&info);
+    for (size_t i = 0; entries && i < info.dict.count; i++) {
+      const npdf_dict_entry *e = &entries[i];
       if (i) npdf_buffer_puts(&raw, ",");
       npdf_buffer_json(&raw, e->key);
       npdf_buffer_puts(&raw, ":");
       if (e->value.kind == NPDF_VALUE_STRING) {
-        char* s = npdf_pdf_string(
-            NPDF_VIEW(const uint8_t *, e->value.str.data,
-                      e->value.str.size ? e->value.str.size : 1),
-            e->value.str.size);
+        size_t n = npdf_value_string_size(&e->value);
+        char *_Nullable _Owned __null_terminated s = NULL;
+        if (n) {
+          const uint8_t *data = npdf_value_string_data(&e->value);
+          if (data) s = npdf_pdf_string(npdf_bytes_view(data, n), n);
+        } else {
+          s = npdf_strdup("");
+        }
         if (!s) raw.failed = 1;
         npdf_buffer_json(&raw, s);
-        free(s);
+        free(_Take(s));
       } else
         npdf_buffer_puts(&raw, "null");
     }
+  }
   npdf_buffer_puts(&raw, "}");
   m->info_json = npdf_buffer_take(&raw);
   npdf_resolved_object ro;
@@ -314,14 +317,15 @@ __unsafe int npdf_document_get_metadata(npdf_document* doc,
   npdf_resolved_object_destroy(&ro);
   m->language = info_string(&root, "Lang");
   m->xmp = dup("");
-  if (npdf_resolve_copy(doc, npdf_value_dict_get_const(&root, "Metadata"),
-                        &meta) &&
+  const npdf_value *metadata_value = npdf_value_dict_get_const(&root, "Metadata");
+  if (metadata_value &&
+      npdf_resolve_copy(doc, metadata_value, &meta) &&
       meta.kind == NPDF_VALUE_STREAM) {
     npdf_decoded_stream d;
     npdf_document_decode_stream(
         doc, &meta, meta.object_number, meta.generation, &d);
-    if (d.success && d.size <= 16u * 1024u * 1024u) {
-      free(m->xmp);
+    if (d.success && d.data && d.size <= 16u * 1024u * 1024u) {
+      free(_Take(m->xmp));
       m->xmp = npdf_utf8_clean(d.data, d.size);
     }
     npdf_decoded_stream_destroy(&d);
@@ -347,78 +351,109 @@ __unsafe int npdf_document_get_metadata(npdf_document* doc,
   if (!m->language || !m->language[0]) {
     char* _Nullable _Owned __null_terminated s = xml_value(m->xmp, "language");
     if (s) {
-      free(m->language);
+      free(_Take(m->language));
       m->language = s;
     }
   }
   m->page_count = npdf_document_page_count(doc);
-  npdf_document_fingerprint(doc, m->document_id);
+  set_document_id(doc, &m->document_id);
   size_t outline_count = npdf_document_outline_count(doc);
+  free(_Take(m->outline));
   m->outline = calloc(outline_count ? outline_count : 1, sizeof(*m->outline));
   m->outline_count = outline_count;
   int ok = m->info_json && m->xmp && m->language && m->outline && m->title &&
            m->author && m->subject && m->keywords && m->creator &&
            m->producer && m->creation_date && m->modification_date;
-  if (ok)
-    for (size_t i = 0; i < m->outline_count; i++) {
-      if (!npdf_document_get_outline(doc, (uint32_t)i, &npdf_meta_outline_mut(m)[i])) {
-        ok = 0;
-        break;
-      }
-      char* title =
-          npdf_pdf_string(__null_terminated_to_indexable(npdf_meta_outline(m)[i].title),
-                      npdf_meta_outline(m)[i].title_len);
-      if (!title) {
-        ok = 0;
-        break;
-      }
-      npdf_outline_item *oi = &npdf_meta_outline_mut(m)[i];
-      free(_Take(oi->title));
-      oi->title = (uint8_t*)title;
-      oi->title_len = strlen(title);
+  for (size_t i = 0; ok && m->outline && i < m->outline_count; i++) {
+    npdf_outline_item *_Owned _Nullable item = calloc(1, sizeof(*item));
+    if (!item) {
+      ok = 0;
+      break;
     }
+    m->outline[i] = _Take(item);
+    npdf_outline_item *oi = npdf_meta_outline_mut_at(m, i);
+    if (!npdf_document_get_outline(doc, (uint32_t)i, oi)) {
+      ok = 0;
+      break;
+    }
+    char *_Owned _Nullable __null_terminated title = NULL;
+    if (oi->title && oi->title_len) {
+      const char *__bidi_indexable ots = __null_terminated_to_indexable(oi->title);
+      size_t tn = strlen(oi->title);
+      if (tn > oi->title_len) tn = oi->title_len;
+      title = npdf_pdf_string(npdf_bytes_view(ots, tn), tn);
+    } else {
+      title = npdf_strdup("");
+    }
+    if (!title) {
+      ok = 0;
+      break;
+    }
+    free(_Take(oi->title));
+    oi->title = _Take(title);
+    oi->title_len = oi->title ? strlen(oi->title) : 0;
+  }
   size_t page_label_count = npdf_document_page_label_count(doc);
+  free(_Take(m->page_labels));
   m->page_labels = calloc(page_label_count ? page_label_count : 1,
                           sizeof(*m->page_labels));
   m->page_label_count = page_label_count;
   if (!m->page_labels) ok = 0;
-  if (ok)
-    for (size_t i = 0; i < m->page_label_count; i++)
-      if (!npdf_document_get_page_label(doc, (uint32_t)i, &npdf_meta_labels_mut(m)[i])) {
-        ok = 0;
-        break;
-      }
+  for (size_t i = 0; ok && m->page_labels && i < m->page_label_count; i++) {
+    npdf_page_label *_Owned _Nullable label = calloc(1, sizeof(*label));
+    if (!label) {
+      ok = 0;
+      break;
+    }
+    m->page_labels[i] = _Take(label);
+    if (!npdf_document_get_page_label(doc, (uint32_t)i, npdf_meta_labels_mut_at(m, i))) {
+      ok = 0;
+      break;
+    }
+  }
   npdf_value_destroy(&info);
   npdf_value_destroy(&root);
   npdf_value_destroy(&meta);
   if (!ok) {
-    npdf_metadata_destroy(m);
+    npdf_metadata_destroy(_Take(m));
     return 0;
   }
-  *out = m;
+  *out = _Take(m);
   return 1;
 }
-__unsafe void npdf_metadata_destroy(npdf_metadata* _Owned m) {
+void npdf_metadata_destroy(npdf_metadata* _Owned m) {
   if (!m) return;
-  free(m->title);
-  free(m->author);
-  free(m->subject);
-  free(m->keywords);
-  free(m->creator);
-  free(m->producer);
-  free(m->creation_date);
-  free(m->modification_date);
-  free(m->language);
-  free(m->xmp);
-  free(m->info_json);
-  if (m->outline)
-    for (size_t i = 0; i < m->outline_count; i++)
-      npdf_outline_item_destroy(&npdf_meta_outline_mut(m)[i]);
-  free(m->outline);
-  if (m->page_labels)
-    for (size_t i = 0; i < m->page_label_count; i++)
-      npdf_page_label_destroy(&npdf_meta_labels_mut(m)[i]);
-  free(m->page_labels);
+  free(_Take(m->title));
+  free(_Take(m->author));
+  free(_Take(m->subject));
+  free(_Take(m->keywords));
+  free(_Take(m->creator));
+  free(_Take(m->producer));
+  free(_Take(m->creation_date));
+  free(_Take(m->modification_date));
+  free(_Take(m->language));
+  free(_Take(m->xmp));
+  free(_Take(m->info_json));
+  if (m->outline) {
+    for (size_t i = 0; i < m->outline_count; i++) {
+      npdf_outline_item *_Owned _Nullable item = _Take(m->outline[i]);
+      if (item) {
+        npdf_outline_item_destroy(item);
+        free(item);
+      }
+    }
+    free(_Take(m->outline));
+  }
+  if (m->page_labels) {
+    for (size_t i = 0; i < m->page_label_count; i++) {
+      npdf_page_label *_Owned _Nullable label = _Take(m->page_labels[i]);
+      if (label) {
+        npdf_page_label_destroy(label);
+        free(label);
+      }
+    }
+    free(_Take(m->page_labels));
+  }
   free(m);
 }
 char* _Nullable _Owned __null_terminated npdf_metadata_to_json(const npdf_metadata* m) {
@@ -444,18 +479,18 @@ char* _Nullable _Owned __null_terminated npdf_metadata_to_json(const npdf_metada
   for (size_t i = 0; i < m->outline_count; i++) {
     if (i) npdf_buffer_puts(&b, ",");
     npdf_buffer_printf(&b,
-                       "{\"depth\":%u,\"page_index\":", npdf_meta_outline(m)[i].depth);
-    if (npdf_meta_outline(m)[i].dest_page == UINT32_MAX)
+                       "{\"depth\":%u,\"page_index\":", npdf_meta_outline_at(m, i)->depth);
+    if (npdf_meta_outline_at(m, i)->dest_page == UINT32_MAX)
       npdf_buffer_puts(&b, "null");
     else
-      npdf_buffer_printf(&b, "%u", npdf_meta_outline(m)[i].dest_page);
+      npdf_buffer_printf(&b, "%u", npdf_meta_outline_at(m, i)->dest_page);
     npdf_buffer_puts(&b, ",\"title\":");
-    npdf_buffer_json(&b, (const char*)npdf_meta_outline(m)[i].title);
+    npdf_buffer_json(&b, (const char*)npdf_meta_outline_at(m, i)->title);
     npdf_buffer_puts(&b, "}");
   }
   npdf_buffer_puts(&b, "],\"page_labels\":[");
   for (size_t i = 0; i < m->page_label_count; i++) {
-    const npdf_page_label *l = &npdf_meta_labels(m)[i];
+    const npdf_page_label *l = npdf_meta_labels_at(m, i);
     if (i) npdf_buffer_puts(&b, ",");
     npdf_buffer_printf(
         &b, "{\"page_index\":%u,\"style\":%d,\"start_value\":%u,\"prefix\":",
@@ -555,7 +590,7 @@ char* _Nullable _Owned __null_terminated npdf_page_layout_to_json(const npdf_pag
     npdf_buffer_puts(&b, ",\"span_indices\":[");
     for (size_t j = 0; j < v->span_count; j++)
       npdf_buffer_printf(&b, "%s%u", npdf_comma(j),
-                         npdf_rag_span_indices_const(v)[j]);
+                         v->span_indices ? v->span_indices[j] : 0u);
     npdf_buffer_puts(&b, "]}");
   }
   npdf_buffer_puts(&b, "],\"tables\":[");
@@ -743,21 +778,28 @@ typedef struct {
   char* _Owned _Nullable __null_terminated header;
 } prior_table;
 struct npdf_rag_session {
-  npdf_document* _Unchecked doc;
+  /* Borrowed for the original two-argument iterator only. */
+  npdf_document *_Unchecked doc;
   npdf_rag_options options;
   uint32_t next, count;
-  margin* _Nullable _Owned margins;
+  margin *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(margin_cap) margins;
   size_t margin_count;
-  prior_table* _Nullable _Owned prior;
+  size_t margin_cap;
+  prior_table *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(prior_capacity) prior;
   size_t prior_count;
+  size_t prior_capacity;
 };
-__unsafe static margin *__bidi_indexable npdf_s_margins(npdf_rag_session *s) {
-  return NPDF_VIEW(margin *, s->margins,
-                                       s->margin_count ? s->margin_count : 1);
+static margin *margin_at(npdf_rag_session *s, size_t i) {
+  if (!s->margins || i >= s->margin_count) abort();
+  margin *_Nullable m = s->margins[i];
+  if (!m) abort();
+  return m;
 }
-__unsafe static prior_table *__bidi_indexable npdf_s_priors(npdf_rag_session *s) {
-  return NPDF_VIEW(prior_table *, s->prior,
-                                       s->prior_count ? s->prior_count : 1);
+static prior_table *prior_at(npdf_rag_session *s, size_t i) {
+  if (!s->prior || i >= s->prior_count) abort();
+  prior_table *_Nullable p = s->prior[i];
+  if (!p) abort();
+  return p;
 }
 static char* _Nullable _Owned __null_terminated margin_key(const char* s) {
   npdf_buffer b = {0};
@@ -785,20 +827,27 @@ static char* _Nullable _Owned __null_terminated table_header(const npdf_table* t
   }
   return npdf_buffer_take(&b);
 }
-__unsafe static void free_prior(npdf_rag_session* s) {
-  prior_table *__bidi_indexable pr = npdf_s_priors(s);
-  for (size_t i = 0; i < s->prior_count; i++) free(_Take(pr[i].header));
-  free(s->prior);
-  s->prior = NULL;
+static void free_prior(npdf_rag_session* s) {
+  if (s->prior) {
+    for (size_t i = 0; i < s->prior_capacity; i++) {
+      prior_table *_Owned _Nullable p = _Take(s->prior[i]);
+      if (!p) continue;
+      free(_Take(p->header));
+      free(p);
+    }
+    free(_Take(s->prior));
+  }
+  _Set(s->prior, s->prior_capacity, NULL, 0);
   s->prior_count = 0;
 }
-__unsafe int npdf_rag_session_create(npdf_document* doc,
+int npdf_rag_session_create(npdf_document* doc,
                             const npdf_rag_options* _Nullable options,
                             npdf_rag_session* _Owned _Nullable *out) {
   if (!out) return 0;
-  *out = NULL;
+  npdf_rag_session *_Owned _Nullable previous = _Take(*out);
+  if (previous) npdf_rag_session_destroy(previous);
   if (!doc) return 0;
-  npdf_rag_session* s = calloc(1, sizeof(*s));
+  npdf_rag_session *_Owned _Nullable s = calloc(1, sizeof(*s));
   if (!s) return 0;
   s->doc = doc;
   npdf_rag_options_init(&s->options);
@@ -810,20 +859,24 @@ __unsafe int npdf_rag_session_create(npdf_document* doc,
     s->options = *options;
   }
   s->count = npdf_document_page_count(doc);
-  npdf_rag_options scan;
-  npdf_memcpy_bytes(&scan, &s->options, sizeof(scan));
+  npdf_rag_options scan = s->options;
   scan.detect_tables = 0;
   for (uint32_t i = 0; i < s->count; i++) {
-    npdf_page_layout* slots[1] = {NULL};
-    if (!npdf_document_extract_page_layout(doc, i, &scan, &slots[0])) {
+    npdf_page_layout *__single _Owned _Nullable p = NULL;
+    if (!npdf_document_extract_page_layout(doc, i, &scan, &p)) {
+      if (p) npdf_page_layout_destroy(p);
       npdf_rag_session_destroy(s);
       return 0;
     }
-    npdf_page_layout* p = slots[0];
+    if (!p) {
+      npdf_rag_session_destroy(s);
+      return 0;
+    }
     for (size_t j = 0; j < p->block_count; j++) {
       npdf_layout_block* b = &npdf_rag_blocks(p)[j];
       if (b->bounds.y1 > p->height * .08 && b->bounds.y0 < p->height * .92)
         continue;
+      if (!b->text) continue;
       char* key = margin_key(b->text);
       if (!key) {
         npdf_page_layout_destroy(p);
@@ -831,169 +884,272 @@ __unsafe int npdf_rag_session_create(npdf_document* doc,
         return 0;
       }
       size_t k = 0;
-      while (k < s->margin_count && strcmp(npdf_s_margins(s)[k].key, key)) k++;
+      while (k < s->margin_count) {
+        margin *m = margin_at(s, k);
+        if (m->key && !strcmp(m->key, key)) break;
+        k++;
+      }
       if (k < s->margin_count) {
-        if (npdf_s_margins(s)[k].last_page != i) {
-          npdf_s_margins(s)[k].count++;
-          npdf_s_margins(s)[k].last_page = i;
+        margin *m = margin_at(s, k);
+        if (m->last_page != i) {
+          m->count++;
+          m->last_page = i;
         }
-        free(key);
+        free(_Take(key));
       } else if (s->margin_count < 1024) {
-        void* q =
-            realloc(s->margins, (s->margin_count + 1) * sizeof(*s->margins));
-        if (!q) {
-          free(key);
+        if (s->margin_count >= s->margin_cap) {
+          size_t cap = s->margin_cap ? s->margin_cap * 2 : 16;
+          if (cap > 1024) cap = 1024;
+          margin *_Owned _Nullable *_Owned _Nullable grown = calloc(cap, sizeof(*grown));
+          if (!grown) {
+            free(_Take(key));
+            npdf_page_layout_destroy(p);
+            npdf_rag_session_destroy(s);
+            return 0;
+          }
+          if (s->margins) {
+            for (size_t g = 0; g < s->margin_count; ++g) grown[g] = _Take(s->margins[g]);
+            free(_Take(s->margins));
+          }
+          _Set(s->margins, s->margin_cap, _Take(grown), cap);
+        }
+        if (!s->margins) abort();
+        margin *_Owned _Nullable marg = calloc(1, sizeof(*marg));
+        if (!marg) {
+          free(_Take(key));
           npdf_page_layout_destroy(p);
           npdf_rag_session_destroy(s);
           return 0;
         }
-        s->margins = q;
-        margin *marg = &npdf_s_margins(s)[s->margin_count++];
-        marg->key = key;
+        marg->key = _Take(key);
         marg->count = 1;
         marg->last_page = i;
-        s->margin_count++;
+        s->margins[s->margin_count++] = _Take(marg);
       } else
-        free(key);
+        free(_Take(key));
     }
     npdf_page_layout_destroy(p);
   }
-  *out = s;
+  *out = _Take(s);
   return 1;
 }
-__unsafe int npdf_rag_next_page(npdf_rag_session* s,
-                            npdf_page_layout* _Owned _Nullable *out) {
+int npdf_rag_next_page_for_document(npdf_rag_session* s, npdf_document* doc,
+                       npdf_page_layout* _Owned _Nullable *out) {
   npdf_buffer text = {0};
-  if (!out || !s) return -1;
-  *out = NULL;
+  if (!out || !s || !doc || s->doc != doc) return -1;
+  npdf_page_layout *_Owned _Nullable stale = _Take(*out);
+  if (stale) npdf_page_layout_destroy(stale);
   if (s->next >= s->count) return 0;
-  if (!npdf_document_extract_page_layout(s->doc, s->next, &s->options, out))
+  npdf_page_layout *__single _Owned _Nullable page = NULL;
+  if (!npdf_document_extract_page_layout(doc, s->next, &s->options, &page)) {
+    if (page) npdf_page_layout_destroy(page);
     return -1;
-  npdf_page_layout* p = *out;
+  }
+  if (!page) return -1;
+  npdf_page_layout *p = page;
   for (size_t j = 0; j < p->block_count; j++) {
     npdf_layout_block* b = &npdf_rag_blocks(p)[j];
     if (b->kind == NPDF_BLOCK_TABLE) continue;
     if (b->bounds.y1 > p->height * .08 && b->bounds.y0 < p->height * .92)
       continue;
+    if (!b->text) continue;
     char* key = margin_key(b->text);
     if (!key) goto fail;
-    for (size_t k = 0; k < s->margin_count; k++)
-      if (npdf_s_margins(s)[k].count >= 2 && !strcmp(npdf_s_margins(s)[k].key, key))
+    for (size_t k = 0; k < s->margin_count; k++) {
+      margin *m = margin_at(s, k);
+      if (m->key && m->count >= 2 && !strcmp(m->key, key))
         b->kind = b->bounds.y0 < p->height / 2 ? NPDF_BLOCK_HEADER
                                                : NPDF_BLOCK_FOOTER;
-    free(key);
+    }
+    free(_Take(key));
   }
   for (size_t j = 0; j < p->table_count; j++) {
     npdf_table* t = &npdf_rag_tables(p)[j];
-    char* h = table_header(t);
+    char *h = table_header(t);
     if (!h) goto fail;
     for (size_t k = 0; k < s->prior_count; k++) {
-      prior_table* prev = &npdf_s_priors(s)[k];
+      prior_table* prev = prior_at(s, k);
       if (prev->page + 1 == p->page_index && prev->columns == t->columns &&
           fabs(prev->x0 - t->bounds.x0) < 3 &&
-          fabs(prev->x1 - t->bounds.x1) < 3 && !strcmp(prev->header, h)) {
+          fabs(prev->x1 - t->bounds.x1) < 3 && prev->header &&
+          !strcmp(prev->header, h)) {
         t->continued = 1;
         t->previous_page = prev->page;
         t->previous_table = prev->index;
         break;
       }
     }
-    free(h);
+    free(_Take(h));
   }
   free_prior(s);
+  free(_Take(s->prior));
   if (p->table_count) {
-    s->prior = calloc(p->table_count, sizeof(*s->prior));
+    prior_table *_Owned _Nullable *_Owned _Nullable list = calloc(p->table_count, sizeof(*list));
+    if (!list) goto fail;
+    _Set(s->prior, s->prior_capacity, _Take(list), p->table_count);
     if (!s->prior) goto fail;
     for (size_t i = 0; i < p->table_count; i++) {
       npdf_table* t = &npdf_rag_tables(p)[i];
       if (t->bounds.y1 < p->height * .75) continue;
-      prior_table* v = &npdf_s_priors(s)[s->prior_count++];
-      *v = (prior_table){t->bounds.x0,  t->bounds.x1,   t->columns,
-                         p->page_index, t->table_index, NULL};
+      prior_table *_Owned _Nullable v = calloc(1, sizeof(*v));
+      if (!v) goto fail;
+      v->x0 = t->bounds.x0;
+      v->x1 = t->bounds.x1;
+      v->columns = t->columns;
+      v->page = p->page_index;
+      v->index = t->table_index;
       v->header = table_header(t);
-      if (!v->header) goto fail;
+      if (!v->header) {
+        free(v);
+        goto fail;
+      }
+      size_t idx = s->prior_count++;
+      s->prior[idx] = _Take(v);
     }
   }
-  free(p->text);
+  free(_Take(p->text));
   for (size_t i = 0; i < p->block_count; i++) {
     npdf_layout_block* b = &npdf_rag_blocks(p)[i];
     if (b->kind == NPDF_BLOCK_HEADER || b->kind == NPDF_BLOCK_FOOTER ||
         b->kind == NPDF_BLOCK_TABLE)
       continue;
+    if (!b->text) continue;
     if (text.size) npdf_buffer_puts(&text, "\n\n");
     npdf_buffer_puts(&text, b->text);
   }
   p->text = npdf_buffer_take(&text);
   if (!p->text) goto fail;
   s->next++;
+  *out = _Take(page);
   return 1;
 fail:
-  npdf_page_layout_destroy(*out);
-  *out = NULL;
+  npdf_buffer_destroy(&text);
+  npdf_page_layout *_Owned _Nullable doomed = _Take(page);
+  if (doomed) npdf_page_layout_destroy(doomed);
   return -1;
 }
-__unsafe void npdf_rag_session_destroy(npdf_rag_session* _Owned s) {
+void npdf_rag_session_destroy(npdf_rag_session* _Owned s) {
   if (!s) return;
-  for (size_t i = 0; i < s->margin_count; i++) free(npdf_s_margins(s)[i].key);
-  free(s->margins);
-  free_prior(s);
+  size_t mc = s->margin_cap;
+  margin *_Owned _Nullable *_Owned _Nullable margins = _Take(s->margins);
+  if (margins) {
+    for (size_t i = 0; i < mc; i++) {
+      margin *_Owned _Nullable m = _Take(margins[i]);
+      if (m) {
+        free(_Take(m->key));
+        free(m);
+      }
+    }
+    free(margins);
+  }
+  size_t pc = s->prior_capacity;
+  prior_table *_Owned _Nullable *_Owned _Nullable priors = _Take(s->prior);
+  if (priors) {
+    for (size_t i = 0; i < pc; i++) {
+      prior_table *_Owned _Nullable p = _Take(priors[i]);
+      if (p) {
+        free(_Take(p->header));
+        free(p);
+      }
+    }
+    free(priors);
+  }
   free(s);
 }
-static size_t characters(const char* s) {
+static size_t characters_n(const unsigned char *__bidi_indexable s, size_t len) {
   size_t n = 0;
-  const char *__bidi_indexable sv =
-      __unsafe_null_terminated_to_indexable(s);
-  for (size_t i = 0; sv[i]; i++)
-    if (((unsigned char)sv[i] & 0xc0) != 0x80) n++;
+  for (size_t i = 0; i < len; i++)
+    if ((s[i] & 0xc0) != 0x80) n++;
   return n;
 }
-static size_t bytes_for(const char *__bidi_indexable s, size_t count) {
+static size_t characters(const char *__null_terminated _Noescape s) {
+  const char *__bidi_indexable sv = __null_terminated_to_indexable(s);
+  return characters_n((const unsigned char *)sv, strlen(s));
+}
+static size_t bytes_for(const char *__bidi_indexable s, size_t len, size_t count) {
   size_t i = 0;
-  while (s[i] && count) {
+  while (count && i < len) {
+    if (!s[i]) break;
     i++;
-    while (((unsigned char)s[i] & 0xc0) == 0x80) i++;
+    while (i < len && ((unsigned char)s[i] & 0xc0) == 0x80) i++;
     count--;
   }
   return i;
 }
-__unsafe static char* _Nullable _Owned __null_terminated section_for(const npdf_metadata* m, uint32_t page) {
+static char* _Nullable _Owned __null_terminated section_for(const npdf_metadata* m, uint32_t page) {
   npdf_buffer b = {0};
-  const char *_Nullable _Unchecked titles[64] = {0};
+  size_t title_index[64];
+  for (size_t i = 0; i < 64; i++) title_index[i] = SIZE_MAX;
   if (m)
     for (size_t i = 0; i < m->outline_count; i++) {
-      const npdf_outline_item* o = &npdf_meta_outline(m)[i];
+      const npdf_outline_item* o = npdf_meta_outline_at(m, i);
       if (o->dest_page == UINT32_MAX || o->dest_page > page || o->depth >= 64)
         continue;
-      titles[o->depth] = (char*)o->title;
-      for (size_t j = o->depth + 1; j < 64; j++) titles[j] = NULL;
+      title_index[o->depth] = i;
+      for (size_t j = o->depth + 1; j < 64; j++) title_index[j] = SIZE_MAX;
     }
-  for (size_t i = 0; i < 64; i++)
-    if (titles[i]) {
+  for (size_t i = 0; i < 64; i++) {
+    if (title_index[i] == SIZE_MAX || !m) continue;
+    const npdf_outline_item *o = npdf_meta_outline_at(m, title_index[i]);
+    if (o->title) {
       if (b.size) npdf_buffer_puts(&b, " / ");
-      npdf_buffer_puts(&b, titles[i]);
+      npdf_buffer_puts(&b, o->title);
     }
+  }
   return npdf_buffer_take(&b);
 }
-__unsafe static int add_chunk(npdf_chunk* _Unchecked *out, size_t* count, const npdf_metadata* m,
+static void chunk_destroy(npdf_chunk *_Owned c) {
+  free(_Take(c->id));
+  free(_Take(c->document_id));
+  free(_Take(c->text));
+  free(_Take(c->section));
+  free(c);
+}
+
+static void chunk_items_destroy(npdf_chunks *_Empties chunks) {
+  size_t n = chunks->count;
+  npdf_chunk *_Owned _Nullable *_Owned _Nullable items = _Take(chunks->items);
+  _Set(chunks->items, chunks->count, NULL, 0);
+  if (!items) return;
+  for (size_t i = 0; i < n; i++) {
+    npdf_chunk *_Owned _Nullable item = _Take(items[i]);
+    if (item) chunk_destroy(item);
+  }
+  free(items);
+}
+
+static int add_chunk(npdf_chunk_vec* vec, const npdf_metadata* m,
                      uint32_t page, uint32_t block, npdf_rect bounds,
-                     const char* section, const char* text, size_t n,
+                     const char *__null_terminated _Noescape section,
+                     const char *__counted_by(n) _Noescape text, size_t n,
                      uint32_t table, uint32_t first, uint32_t end,
                      const npdf_rag_options* o) {
-  void* q = realloc(*out, (*count + 1) * sizeof(**out));
-  if (!q) return 0;
-  *out = q;
-  npdf_chunk *__bidi_indexable items =
-      NPDF_VIEW(npdf_chunk *, *out, *count + 1);
-  npdf_chunk* c = &items[(*count)++];
-  npdf_memset_bytes(c, 0, sizeof(*c));
-  char *_Owned _Nullable buf = malloc(n + 1);
-  if (!buf) return 0;
-  {
-    char *__bidi_indexable bv = NPDF_VIEW(char *, buf, n + 1);
-    npdf_memcpy_bytes(bv, __unsafe_null_terminated_to_indexable(text), n);
-    bv[n] = 0;
+  if (vec->count == vec->cap) {
+    size_t newcap = vec->cap ? vec->cap * 2 : 16;
+    npdf_chunk *_Owned _Nullable *_Owned _Nullable q = calloc(newcap, sizeof(*q));
+    if (!q) return 0;
+    if (vec->items) {
+      for (size_t i = 0; i < vec->count; i++) q[i] = _Take(vec->items[i]);
+      free(_Take(vec->items));
+    }
+    _Set(vec->items, vec->cap, _Take(q), newcap);
   }
-  c->text = buf;
+  if (!vec->items) return 0;
+  npdf_chunk *_Owned _Nullable c = calloc(1, sizeof(*c));
+  if (!c) return 0;
+  npdf_buffer tb = {0};
+  if (n && !npdf_buffer_append(&tb, npdf_bytes_view(text, n), n)) {
+    npdf_buffer_destroy(&tb);
+    free(c);
+    return 0;
+  }
+  char *_Owned _Nullable __null_terminated owned_text = npdf_buffer_take(&tb);
+  if (!owned_text) {
+    npdf_buffer_destroy(&tb);
+    free(c);
+    return 0;
+  }
+  c->text = _Take(owned_text);
   c->document_id = dup(m ? m->document_id : "");
   c->section = dup(section);
   c->page_index = page;
@@ -1003,14 +1159,29 @@ __unsafe static int add_chunk(npdf_chunk* _Unchecked *out, size_t* count, const 
   c->is_table = table != UINT32_MAX;
   c->row_start = first;
   c->row_end = end;
-  c->oversized = characters(c->text) > o->chunk_characters;
+  if (!c->text) c->oversized = 0;
+  else c->oversized = characters(c->text) > o->chunk_characters;
   npdf_buffer id = {0};
-  npdf_buffer_printf(&id, "%s:v1:%zu:%zu:p%u:%s%u:%u:%zu",
-                     m ? m->document_id : "", o->chunk_characters,
-                     o->overlap_characters, page, c->is_table ? "t" : "b",
-                     c->is_table ? table : block, first, *count - 1);
+  npdf_buffer_puts(&id, m ? m->document_id : "");
+  npdf_buffer_puts(&id, ":v1:");
+  put_size(&id, o->chunk_characters);
+  npdf_buffer_puts(&id, ":");
+  put_size(&id, o->overlap_characters);
+  npdf_buffer_puts(&id, ":p");
+  put_size(&id, (size_t)page);
+  npdf_buffer_puts(&id, c->is_table ? ":t" : ":b");
+  put_size(&id, (size_t)(c->is_table ? table : block));
+  npdf_buffer_puts(&id, ":");
+  put_size(&id, (size_t)first);
+  npdf_buffer_puts(&id, ":");
+  put_size(&id, vec->count);
   c->id = npdf_buffer_take(&id);
-  return c->id && c->document_id && c->section;
+  if (!c->id || !c->document_id || !c->section) {
+    chunk_destroy(c);
+    return 0;
+  }
+  vec->items[vec->count++] = _Take(c);
+  return 1;
 }
 static void row_text(npdf_buffer* b, const npdf_table* t, uint32_t row) {
   for (size_t i = 0; i < t->cell_count; i++) {
@@ -1021,53 +1192,56 @@ static void row_text(npdf_buffer* b, const npdf_table* t, uint32_t row) {
   }
   npdf_buffer_puts(b, "\n");
 }
-__unsafe int npdf_page_make_chunks(const npdf_page_layout* p, const npdf_metadata* m,
+int npdf_page_make_chunk_list(const npdf_page_layout* p, const npdf_metadata* m,
                           const npdf_rag_options* _Nullable options,
-                          npdf_chunk* _Owned _Nullable *out, size_t* count) {
-  if (!out || !count) return 0;
-  *out = NULL;
-  *count = 0;
+                          npdf_chunks *_Owned _Nullable *out) {
+  if (!out) return 0;
+  if (*out) {
+    npdf_chunks *_Owned _Nullable old = _Take(*out);
+    if (old) npdf_chunk_list_destroy(old);
+  }
   if (!p) return 0;
   npdf_rag_options def;
-  npdf_rag_options_init(&def);
-  if (!options) options = &def;
-  if (options->struct_size != sizeof(*options) || !options->chunk_characters ||
-      options->overlap_characters >= options->chunk_characters)
+  if (options) def = *options;
+  else npdf_rag_options_init(&def);
+  if (def.struct_size != sizeof(def) || !def.chunk_characters ||
+      def.overlap_characters >= def.chunk_characters)
     return 0;
-  char* section = section_for(m, p->page_index);
+  npdf_chunk_vec vec = {0};
+  char* _Nullable _Owned __null_terminated section = section_for(m, p->page_index);
   if (!section) return 0;
   for (size_t i = 0; i < p->block_count; i++) {
     const npdf_layout_block* b = &npdf_rag_blocks(p)[i];
     if (b->kind == NPDF_BLOCK_HEADER || b->kind == NPDF_BLOCK_FOOTER ||
         b->kind == NPDF_BLOCK_TABLE)
       continue;
+    if (!b->text) continue;
     if (b->kind == NPDF_BLOCK_HEADING) {
-      free(section);
+      free(_Take(section));
       section = dup(b->text);
       if (!section) goto fail;
     }
     size_t offset = 0, total = strlen(b->text);
     while (offset < total) {
-      const char *__bidi_indexable s =
-          __unsafe_null_terminated_to_indexable(b->text) + offset;
-      size_t n = bytes_for(s, options->chunk_characters);
+      const char *__bidi_indexable s = __null_terminated_to_indexable(b->text) + offset;
+      size_t n = bytes_for(s, total - offset, def.chunk_characters);
       if (n < total - offset) {
         size_t cut = n;
         while (cut > n / 2 && s[cut] != ' ' && s[cut] != '\n') cut--;
         if (cut > n / 2) n = cut;
       }
-      if (!add_chunk(out, count, m, p->page_index, (uint32_t)i, b->bounds,
+      if (!add_chunk(&vec, m, p->page_index, (uint32_t)i, b->bounds,
                      section, s, n, UINT32_MAX, (uint32_t)offset,
-                     (uint32_t)(offset + n), options))
+                     (uint32_t)(offset + n), &def))
         goto fail;
       if (offset + n == total) break;
       size_t units = 0;
       for (size_t j = 0; j < n; j++)
         if (((unsigned char)s[j] & 0xc0) != 0x80) units++;
-      size_t advance = units > options->overlap_characters
-                           ? units - options->overlap_characters
+      size_t advance = units > def.overlap_characters
+                           ? units - def.overlap_characters
                            : units;
-      size_t z = bytes_for(s, advance);
+      size_t z = bytes_for(s, total - offset, advance);
       if (!z) goto fail;
       offset += z;
     }
@@ -1075,14 +1249,15 @@ __unsafe int npdf_page_make_chunks(const npdf_page_layout* p, const npdf_metadat
   for (size_t i = 0; i < p->table_count; i++) {
     const npdf_table* t = &npdf_rag_tables(p)[i];
     uint32_t block = UINT32_MAX;
-    free(section);
+    free(_Take(section));
     section = section_for(m, p->page_index);
     if (!section) goto fail;
     for (size_t j = 0; j < p->block_count; j++) {
       if (npdf_rag_blocks(p)[j].kind == NPDF_BLOCK_HEADING) {
-        free(section);
-        section = dup(npdf_rag_blocks(p)[j].text);
-        if (!section) goto fail;
+        free(_Take(section));
+        const char *_Nullable __null_terminated heading_text = npdf_rag_blocks(p)[j].text;
+        if (!heading_text) { section = dup(""); if (!section) goto fail; }
+        else { section = dup(heading_text); if (!section) goto fail; }
       }
       if (npdf_rag_blocks(p)[j].kind == NPDF_BLOCK_TABLE &&
           npdf_rag_blocks(p)[j].table_index == i) {
@@ -1095,7 +1270,7 @@ __unsafe int npdf_page_make_chunks(const npdf_page_layout* p, const npdf_metadat
     npdf_buffer_puts(&head, "\n");
     for (uint32_t r = 0; r < t->header_rows && r < t->rows; r++)
       row_text(&head, t, r);
-    char* header = npdf_buffer_take(&head);
+    char* _Nullable _Owned __null_terminated header = npdf_buffer_take(&head);
     if (!header) goto fail;
     uint32_t row = t->header_rows;
     while (row < t->rows) {
@@ -1105,69 +1280,79 @@ __unsafe int npdf_page_make_chunks(const npdf_page_layout* p, const npdf_metadat
       do {
         npdf_buffer next = {0};
         row_text(&next, t, row);
-        char* text = npdf_buffer_take(&next);
+        char* _Nullable _Owned __null_terminated text = npdf_buffer_take(&next);
         if (!text) {
-          free(header);
-          free(b.data);
+          npdf_buffer_destroy(&b);
+          free(_Take(header));
           goto fail;
         }
+        size_t current_chars = 0;
+        if (b.data) current_chars = characters_n(npdf_bytes_view(b.data, b.size), b.size);
         if (row > first &&
-            characters(b.data) + characters(text) > options->chunk_characters) {
-          free(text);
+            current_chars + characters(text) > def.chunk_characters) {
+          free(_Take(text));
           break;
         }
         npdf_buffer_puts(&b, text);
-        free(text);
+        free(_Take(text));
         row++;
       } while (row < t->rows);
-      char* text = npdf_buffer_take(&b);
+      char* _Nullable _Owned __null_terminated text = npdf_buffer_take(&b);
       if (!text) {
-        free(header);
+        free(_Take(header));
         goto fail;
       }
+      const char *__bidi_indexable textv = __null_terminated_to_indexable(text);
+      size_t text_len = strlen(text);
       int ok =
-          add_chunk(out, count, m, p->page_index, block, t->bounds, section,
-                    text, strlen(text), (uint32_t)i, first, row, options);
-      free(text);
+          add_chunk(&vec, m, p->page_index, block, t->bounds, section,
+                    textv, text_len, (uint32_t)i, first, row, &def);
+      free(_Take(text));
       if (!ok) {
-        free(header);
+        free(_Take(header));
         goto fail;
       }
     }
-    free(header);
+    free(_Take(header));
   }
   /* Stable ordering keeps row groups and overlapping text chunks together. */
-  for (size_t i = 1; i < *count; i++) {
-    npdf_chunk value;
-    npdf_memset_bytes(&value, 0, sizeof(value));
-    npdf_chunk_move(&value, &npdf_chunks(out, *count)[i]);
+  for (size_t i = 1; i < vec.count; i++) {
+    if (!vec.items) goto fail;
+    npdf_chunk *_Owned _Nullable value = _Take(vec.items[i]);
+    if (!value) continue;
+    uint32_t block_index = value->block_index;
     size_t j = i;
-    while (j && npdf_chunks(out, *count)[j - 1].block_index > value.block_index) {
-      npdf_chunk_move(&npdf_chunks(out, *count)[j], &npdf_chunks(out, *count)[j - 1]);
+    while (j && vec.items) {
+      npdf_chunk *_Nullable before = vec.items[j - 1];
+      if (!before || before->block_index <= block_index) break;
+      npdf_chunk *_Owned _Nullable prev = _Take(vec.items[j - 1]);
+      if (!prev) break;
+      vec.items[j] = _Take(prev);
       j--;
     }
-    npdf_chunk_move(&npdf_chunks(out, *count)[j], &value);
+    if (!vec.items) {
+      chunk_destroy(value);
+      goto fail;
+    }
+    vec.items[j] = _Take(value);
   }
-  free(section);
+  free(_Take(section));
+  npdf_chunks *_Owned _Nullable res = calloc(1, sizeof(*res));
+  if (!res) goto fail;
+  _Set(res->items, res->count, _Take(vec.items), vec.count);
+  *out = _Take(res);
   return 1;
 fail:
-  free(section);
-  npdf_chunks_destroy(*out, *count);
-  *out = NULL;
-  *count = 0;
+  free(_Take(section));
+  npdf_chunks failed = {0};
+  _Set(failed.items, failed.count, _Take(vec.items), vec.count);
+  chunk_items_destroy(&failed);
   return 0;
 }
-__unsafe void npdf_chunks_destroy(npdf_chunk *_Unchecked _Owned c, size_t n) {
-  if (c) {
-    npdf_chunk *__bidi_indexable cv = NPDF_VIEW(npdf_chunk *, c, n ? n : 1);
-    for (size_t i = 0; i < n; i++) {
-      free(cv[i].id);
-      free(cv[i].document_id);
-      free(cv[i].text);
-      free(cv[i].section);
-    }
-    free(c);
-  }
+void npdf_chunk_list_destroy(npdf_chunks *_Owned chunks) {
+  if (!chunks) return;
+  chunk_items_destroy(chunks);
+  free(chunks);
 }
 char* _Nullable _Owned __null_terminated npdf_chunk_to_json(const npdf_chunk* c) {
   if (!c) return NULL;
@@ -1190,4 +1375,48 @@ char* _Nullable _Owned __null_terminated npdf_chunk_to_json(const npdf_chunk* c)
   rect_json(&b, c->bounds);
   npdf_buffer_puts(&b, "}");
   return npdf_buffer_take(&b);
+}
+
+/* Limit the legacy borrowed pointer and flat-array ownership conventions
+ * to these ABI adapters. The extraction pipeline uses explicit bounds. */
+__unsafe int npdf_rag_next_page(npdf_rag_session *s, npdf_page_layout *_Owned _Nullable *out) {
+  if (!s || !out) return -1;
+  *out = NULL;
+  return npdf_rag_next_page_for_document(s, s->doc, out);
+}
+
+__unsafe int npdf_page_make_chunks(const npdf_page_layout *page, const npdf_metadata *metadata,
+                                   const npdf_rag_options *_Nullable options,
+                                   npdf_chunk *_Owned _Nullable *out, size_t *count) {
+  if (!out || !count) return 0;
+  *out = NULL;
+  *count = 0;
+  npdf_chunks *__single _Owned _Nullable list = NULL;
+  if (!npdf_page_make_chunk_list(page, metadata, options, &list) || !list) return 0;
+  size_t n = list->count;
+  npdf_chunk *flat = n ? calloc(n, sizeof(*flat)) : NULL;
+  if (n && !flat) {
+    npdf_chunk_list_destroy(list);
+    return 0;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    npdf_chunk *item = list->items[i];
+    flat[i] = *item;
+    memset(item, 0, sizeof(*item));
+  }
+  npdf_chunk_list_destroy(list);
+  *out = flat;
+  *count = n;
+  return 1;
+}
+
+__unsafe void npdf_chunks_destroy(npdf_chunk *_Owned __counted_by(count) chunks, size_t count) {
+  if (!chunks) return;
+  for (size_t i = 0; i < count; ++i) {
+    free(chunks[i].id);
+    free(chunks[i].document_id);
+    free(chunks[i].text);
+    free(chunks[i].section);
+  }
+  free(chunks);
 }

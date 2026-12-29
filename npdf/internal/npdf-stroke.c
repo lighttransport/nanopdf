@@ -569,12 +569,6 @@ void npdf_outline_stroke(npdf_outline *o, const npdf_pt *__counted_by(n) pts,
 /* coverage                                                            */
 /* ------------------------------------------------------------------ */
 
-__unsafe static int npdf_crossing_order(const void *a, const void *b) {
-  double xa = ((const npdf_crossing *)a)->x;
-  double xb = ((const npdf_crossing *)b)->x;
-  return xa < xb ? -1 : xa > xb;
-}
-
 /* Sort a row's crossings. They mostly keep the order of the row before, which
  * insertion makes use of; dense drawings can mix many new ones in. */
 static void npdf_sort_crossings(npdf_crossing *__counted_by(n) c, size_t n) {
@@ -585,7 +579,17 @@ static void npdf_sort_crossings(npdf_crossing *__counted_by(n) c, size_t n) {
     for (; j > 0 && c[j - 1].x > v.x && moves > 0; --j, --moves) c[j] = c[j - 1];
     c[j] = v;
     if (moves == 0) {
-      qsort(c, n, sizeof(npdf_crossing), npdf_crossing_order);
+      for (size_t gap = n / 2; gap > 0; gap /= 2) {
+        for (size_t i = gap; i < n; ++i) {
+          npdf_crossing v = c[i];
+          size_t j = i;
+          while (j >= gap && c[j - gap].x > v.x) {
+            c[j] = c[j - gap];
+            j -= gap;
+          }
+          c[j] = v;
+        }
+      }
       return;
     }
   }

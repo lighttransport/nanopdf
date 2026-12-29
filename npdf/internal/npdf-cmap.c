@@ -203,19 +203,17 @@ size_t npdf_cmap_next(const npdf_cmap *m, const uint8_t *__counted_by(n) s, size
 /* ---- embedded encodings ---- */
 
 /* The name is held in `s`, which outlives its use as a string. */
-__unsafe static int load_named(const char s[64], npdf_cmap *m) {
-  return npdf_cmap_predefined(__unsafe_forge_null_terminated(const char *, s), m);
+static int load_named(const char *__counted_by(64) s, npdf_cmap *m) {
+  char buf[65] = {0};
+  for (size_t i = 0; i < 64 && s[i]; ++i) buf[i] = s[i];
+  return npdf_cmap_predefined(buf, m);
 }
 
 static int is_op(const npdf_content_token *t, const char *__null_terminated _Noescape word) {
   const size_t n = strlen(word);
-  int same = 0;
-  __unsafe {
-    same = t->kind == NPDF_CTOK_OPERATOR && (size_t)t->op_len == n && t->op &&
-           npdf_memcmp_bytes(__null_terminated_to_indexable(t->op),
-                             __null_terminated_to_indexable(word), n) == 0;
-  }
-  return same;
+  return t->kind == NPDF_CTOK_OPERATOR && (size_t)t->op_len == n && t->op &&
+         npdf_memcmp_bytes(__null_terminated_to_indexable(t->op),
+                           __null_terminated_to_indexable(word), n) == 0;
 }
 
 static int code_of(const npdf_content_token *t, uint32_t *v, uint32_t *len) {
@@ -227,18 +225,35 @@ static int code_of(const npdf_content_token *t, uint32_t *v, uint32_t *len) {
 }
 
 /* `to` is empty, and `from` is afterwards. */
-__unsafe static void move_cmap(npdf_cmap *to, npdf_cmap *_Empties from) {
-  *to = *from;
-  npdf_memset_bytes(from, 0, sizeof(*from));
+static void move_cmap(npdf_cmap *to, npdf_cmap *_Empties from) {
+  npdf_cmap_range *_Owned _Nullable ranges = _Take(from->ranges);
+  free(_Take(to->ranges));
+  _Set(to->ranges, to->range_cap, ranges, from->range_cap);
+  free(_Take(from->ranges));
+  _Set(from->ranges, from->range_cap, NULL, 0);
+  for (size_t i = 0; i < NPDF_CMAP_LAYERS; ++i) to->layer_end[i] = from->layer_end[i];
+  to->layer_count = from->layer_count;
+  for (size_t i = 0; i < NPDF_CMAP_SPACES; ++i) to->spaces[i] = from->spaces[i];
+  to->space_count = from->space_count;
+  to->identity = from->identity;
+  to->vertical = from->vertical;
+  to->collection = from->collection;
+  from->layer_count = from->space_count = 0;
+  from->identity = from->vertical = from->collection = 0;
 }
 
-__unsafe static int compare_ranges(const void *a, const void *b) {
-  const npdf_cmap_range *x = (const npdf_cmap_range *)a, *y = (const npdf_cmap_range *)b;
-  if (x->len != y->len) return x->len < y->len ? -1 : 1;
-  return x->lo < y->lo ? -1 : x->lo > y->lo;
-}
 static void sort_ranges(npdf_cmap_range *__counted_by(n) r, size_t n) {
-  qsort(r, n, sizeof(*r), compare_ranges);
+  for (size_t gap = n / 2; gap > 0; gap /= 2)
+    for (size_t i = gap; i < n; ++i) {
+      const npdf_cmap_range v = r[i];
+      size_t j = i;
+      while (j >= gap && (r[j - gap].len > v.len ||
+                          (r[j - gap].len == v.len && r[j - gap].lo > v.lo))) {
+        r[j] = r[j - gap];
+        j -= gap;
+      }
+      r[j] = v;
+    }
 }
 
 int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cmap *m) {
@@ -267,10 +282,14 @@ int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cm
       mode = is_op(&a, "begincodespacerange") ? SPACES : is_op(&a, "begincidrange") ? RANGES
              : is_op(&a, "begincidchar") ? CHARS : NOTHING;
     } else if (a.kind == NPDF_CTOK_NAME) {
-      __unsafe {
-        const size_t n = a.name ? strlen(a.name) : sizeof(name);
-        name[0] = 0;
-        if (n < sizeof(name)) npdf_memcpy_bytes(name, __null_terminated_to_indexable(a.name), n + 1);
+      name[0] = 0;
+      if (a.name) {
+        const size_t n = strlen(a.name);
+        if (n < sizeof(name)) {
+          const char *__bidi_indexable nm = __null_terminated_to_indexable(a.name);
+          for (size_t i = 0; i < n; ++i) name[i] = nm[i];
+          name[n] = 0;
+        }
       }
       if (!npdf_memcmp_bytes(name, "WMode", 6)) {
         if (npdf_content_next(&p, &b) && b.kind == NPDF_CTOK_NUMBER) m->vertical = b.number == 1;

@@ -15,9 +15,43 @@ meson test -C build-c11-meson
 ```
 
 `nanopdf-extract-core` excludes rasterizers, image codecs, and the writer.
-`nanopdf-c` adds those components. Install with `cmake --install`; consumers use
-`#include <nanopdf/npdf.h>` and link the chosen static library plus `libm`.
-The extraction library implements the read/extraction subset of that header.
+`nanopdf-c` adds those components. Choose one library per executable. Both
+expose `#include <npdf.h>` through their package metadata. The smaller library
+implements the read and extraction subset, including layout and RAG.
+
+## Installing and linking
+
+For CMake, run `cmake --install build-c11 --prefix "$PWD/install"`. In a
+separate C project, use the imported target to get the include path and
+required libraries, including OpenMP when enabled.
+
+```cmake
+find_package(nanopdf CONFIG REQUIRED)
+add_executable(reader reader.c)
+target_link_libraries(reader PRIVATE nanopdf::nanopdf-extract-core)
+# For writing or rendering, use nanopdf::nanopdf-c instead.
+```
+
+Configure that project with `-DCMAKE_PREFIX_PATH=/absolute/path/to/install`.
+For Meson, build a relocatable pkg-config installation as follows.
+
+```sh
+meson setup build-package -Dpure_c=true -Dbuild_tests=false \
+  --prefix="$PWD/install-meson" --libdir=lib -Dpkgconfig.relocatable=true
+meson install -C build-package
+export PKG_CONFIG_PATH="$PWD/install-meson/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+```
+
+```meson
+reader_lib = dependency('nanopdf-extract-core', method: 'pkg-config', static: true)
+executable('reader', 'reader.c', dependencies: reader_lib)
+# For writing or rendering, use dependency('nanopdf-c', static: true).
+```
+
+The [installed consumer examples](../tests/c/installed/) exercise both
+profiles. The packages do not install fallback fonts. Native builds default
+to the checkout's `fonts/` directory. For deployment, set a directory with
+`npdf_fallback_font_set_dir()` before rendering or provide faces in memory.
 
 ## CLI
 
@@ -46,6 +80,20 @@ Each result has a matching destructor. Serialized strings use
 until closing the document. Sessions and rendering contexts borrow documents
 and must be destroyed first. Separate documents/contexts can be used by separate
 threads; do not share a mutable session or renderer concurrently.
+
+Initialize owned output pointers to `NULL`. Pass the session's original
+document to `npdf_rag_next_page_for_document(session, doc, &page)`. It
+returns 1 for a page, 0 at the end and −1 on error. With a matching document,
+advancing releases the previous page in that slot, including at end of input.
+If you stop early, release the last page with `npdf_page_layout_destroy()`.
+
+`npdf_page_make_chunk_list(page, metadata, NULL, &list)` returns an owned
+`npdf_chunks *`. Iterate over `list->items[i]` for `i < list->count`.
+An empty page can produce a successful result with zero chunks. Chunks
+outlive the page. Release the list with `npdf_chunk_list_destroy(list)`.
+The compatibility functions `npdf_rag_next_page()` and `npdf_page_make_chunks()`
+remain available. Release each legacy page before advancing and release the
+contiguous chunk array with `npdf_chunks_destroy(array, count)`.
 
 * Metadata includes normalized Info/XMP fields, raw decoded Info and XMP,
   language, outlines, page-label ranges, and SHA-256 of the original PDF bytes.

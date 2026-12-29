@@ -29,7 +29,8 @@ typedef struct {
 } npdf_attach_walk;
 
 static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int depth,
-                              npdf_imap *visited, npdf_attach_walk *w) {
+                              npdf_imap *visited, npdf_attach_walk *w,
+                              const char *_Nullable __null_terminated _Noescape name) {
   if (!node || node->kind != NPDF_VALUE_DICT || depth > NPDF_ATTACH_MAX_DEPTH || w->found)
     return;
   const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
@@ -39,10 +40,10 @@ static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int de
       const npdf_value *kid = npdf_value_array_get_const(kids, i);
       if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
       if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
-      npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0);
+      if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) return;
       npdf_resolved_object ro;
       npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
-      if (ro.success) npdf_attach_visit(doc, &ro.value, depth + 1, visited, w);
+      if (ro.success) npdf_attach_visit(doc, &ro.value, depth + 1, visited, w, name);
       npdf_resolved_object_destroy(&ro);
     }
     return;
@@ -54,7 +55,17 @@ static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int de
     const npdf_value *key = npdf_value_array_get_const(names, i);
     const npdf_value *val = npdf_value_array_get_const(names, i + 1);
     if (!key || key->kind != NPDF_VALUE_STRING || !val) continue;
-    if (w->counter == w->target) {
+    if (name) {
+      size_t len = npdf_value_string_size(key);
+      char *_Owned _Nullable __null_terminated text =
+          npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(key), len), len);
+      int match = text && strcmp(name, text) == 0;
+      free(text);
+      if (match) {
+        w->found = 1;
+        return;
+      }
+    } else if (w->counter == w->target) {
       npdf_value_copy(&w->key, key);
       npdf_value_copy(&w->filespec, val);
       w->found = 1;
@@ -66,7 +77,8 @@ static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int de
 }
 
 /* Walk the tree; with target < count, w->filespec holds that entry. */
-static void npdf_attach_run(npdf_document *doc, npdf_attach_walk *w) {
+static void npdf_attach_run(npdf_document *doc, npdf_attach_walk *w,
+                            const char *_Nullable __null_terminated _Noescape name) {
   uint32_t root_num = npdf_document_root_object(doc);
   if (root_num == 0) return;
   npdf_resolved_object root;
@@ -78,12 +90,11 @@ static void npdf_attach_run(npdf_document *doc, npdf_attach_walk *w) {
     const npdf_value *names = npdf_value_dict_get_const(&root.value, "Names");
     if (names && npdf_resolve_copy(doc, names, &names_v) && names_v.kind == NPDF_VALUE_DICT) {
       const npdf_value *tree = npdf_value_dict_get_const(&names_v, "EmbeddedFiles");
-      npdf_imap visited;
-      npdf_imap_init(&visited);
+      npdf_imap visited = {0};
       if (tree && tree->kind == NPDF_VALUE_REFERENCE)
         npdf_imap_set(&visited, (uint64_t)tree->ref.object_number, 0, 0);
       if (tree && npdf_resolve_copy(doc, tree, &tree_v))
-        npdf_attach_visit(doc, &tree_v, 0, &visited, w);
+        npdf_attach_visit(doc, &tree_v, 0, &visited, w, name);
       npdf_imap_destroy(&visited);
     }
     npdf_value_destroy(&tree_v);
@@ -92,8 +103,11 @@ static void npdf_attach_run(npdf_document *doc, npdf_attach_walk *w) {
   npdf_resolved_object_destroy(&root);
 }
 
-__unsafe static void npdf_attach_zero_stream(npdf_decoded_stream *_Empties p) {
-  npdf_memset_bytes(p, 0, sizeof(*p));
+static void npdf_attach_zero_stream(npdf_decoded_stream *_Empties p) {
+  free(_Take(p->data));
+  _Set(p->data, p->size, NULL, 0);
+  p->success = 0;
+  p->error = NULL;
 }
 
 uint32_t npdf_document_attachment_count(npdf_document *doc) {
@@ -104,10 +118,45 @@ uint32_t npdf_document_attachment_count(npdf_document *doc) {
   w.found = 0;
   npdf_value_init(&w.key);
   npdf_value_init(&w.filespec);
-  npdf_attach_run(doc, &w);
+  npdf_attach_run(doc, &w, NULL);
   npdf_value_destroy(&w.key);
   npdf_value_destroy(&w.filespec);
   return w.counter;
+}
+
+int npdf_document_find_attachment(npdf_document *doc, const char *__null_terminated _Noescape name,
+                                  uint32_t *index) {
+  if (!doc || !name || !index) return 0;
+  npdf_attach_walk w = {0};
+  npdf_attach_run(doc, &w, name);
+  if (w.found) *index = w.counter;
+  npdf_value_destroy(&w.key);
+  npdf_value_destroy(&w.filespec);
+  return w.found;
+}
+
+/* Resolve /FS independently of the name tree. A file may be reachable
+ * through both routes, and annotation order must stay stable. */
+static int annotation_file(npdf_document *doc, uint32_t page, uint32_t index, npdf_value *fs) {
+  npdf_value p = {0}, annots = {0}, annot = {0};
+  int ok = 0;
+  if (npdf_document_get_page(doc, page, &p)) {
+    const npdf_value *a = npdf_value_dict_get_const(&p, "Annots");
+    if (a && npdf_resolve_copy(doc, a, &annots) && annots.kind == NPDF_VALUE_ARRAY) {
+      const npdf_value *item = npdf_value_array_get_const(&annots, index);
+      if (item && npdf_resolve_copy(doc, item, &annot) && annot.kind == NPDF_VALUE_DICT) {
+        const npdf_value *type = npdf_value_dict_get_const(&annot, "Subtype");
+        const char *_Nullable __null_terminated subtype = type ? npdf_value_name(type) : NULL;
+        const npdf_value *spec = npdf_value_dict_get_const(&annot, "FS");
+        ok = subtype && !strcmp(subtype, "FileAttachment") && spec &&
+             npdf_resolve_copy(doc, spec, fs) && fs->kind == NPDF_VALUE_DICT;
+      }
+    }
+  }
+  npdf_value_destroy(&annot);
+  npdf_value_destroy(&annots);
+  npdf_value_destroy(&p);
+  return ok;
 }
 
 /* Resolve entry `index` to its file-specification dictionary. */
@@ -119,7 +168,7 @@ static int npdf_attach_lookup(npdf_document *doc, uint32_t index, npdf_value *ke
   w.found = 0;
   npdf_value_init(&w.key);
   npdf_value_init(&w.filespec);
-  npdf_attach_run(doc, &w);
+  npdf_attach_run(doc, &w, NULL);
   int ok = 0;
   if (w.found) {
     npdf_value_move(key, &w.key);
@@ -131,16 +180,14 @@ static int npdf_attach_lookup(npdf_document *doc, uint32_t index, npdf_value *ke
 }
 
 /* Copy a PDF text string (PDFDocEncoding or UTF-16 with BOM) as UTF-8. */
-/* __unsafe: string values expose unsized data (as in npdf-document.c). */
-__unsafe static void npdf_attach_text(const npdf_value *v, char *__counted_by(cap) out,
-                                      size_t cap) {
+static void npdf_attach_text(const npdf_value *v, char *__counted_by(cap) out,
+                             size_t cap) {
   if (cap == 0) return;
   out[0] = '\0';
   if (!v || v->kind != NPDF_VALUE_STRING) return;
   size_t n = npdf_value_string_size(v);
   if (n == 0) return;
-  const uint8_t *__bidi_indexable bytes =
-      NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+  const uint8_t *__bidi_indexable bytes = npdf_bytes_view(npdf_value_string_data(v), n);
   char *_Nullable _Owned __null_terminated s = npdf_pdf_string(bytes, n);
   if (!s) return;
   snprintf(out, cap, "%s", s);
@@ -173,11 +220,11 @@ static int npdf_attach_stream(npdf_document *doc, const npdf_value *filespec,
 }
 
 /* /CheckSum: 16-byte MD5 string -> 32 lowercase hex digits. */
-__unsafe static void npdf_attach_checksum(const npdf_value *ck, char out[33]) {
+static void npdf_attach_checksum(const npdf_value *ck, char out[33]) {
   static const char hex[] = "0123456789abcdef";
   out[0] = '\0';
   if (!ck || ck->kind != NPDF_VALUE_STRING || npdf_value_string_size(ck) != 16) return;
-  const uint8_t *__bidi_indexable b = NPDF_VIEW(const uint8_t *, npdf_value_string_data(ck), 16);
+  const uint8_t *__bidi_indexable b = npdf_bytes_view(npdf_value_string_data(ck), 16);
   for (size_t i = 0; i < 16; i++) {
     out[2 * i] = hex[b[i] >> 4];
     out[2 * i + 1] = hex[b[i] & 15u];
@@ -185,7 +232,7 @@ __unsafe static void npdf_attach_checksum(const npdf_value *ck, char out[33]) {
   out[32] = '\0';
 }
 
-int npdf_document_get_attachment_info(npdf_document *doc, uint32_t index,
+static int attachment_info(npdf_document *doc, uint32_t page, uint32_t index,
                                       npdf_attachment_info *out) {
   if (!out) return 0;
   npdf_memset_bytes(out, 0, sizeof(*out));
@@ -196,7 +243,8 @@ int npdf_document_get_attachment_info(npdf_document *doc, uint32_t index,
   npdf_value_init(&fs);
   npdf_value_init(&stream);
   npdf_value_init(&params);
-  int ok = npdf_attach_lookup(doc, index, &key, &fs);
+  int ok = page == UINT32_MAX ? npdf_attach_lookup(doc, index, &key, &fs)
+                              : annotation_file(doc, page, index, &fs);
   if (ok) {
     npdf_attach_text(&key, out->key, sizeof(out->key));
     const npdf_value *fname = npdf_value_dict_get_const(&fs, "UF");
@@ -234,7 +282,7 @@ int npdf_document_get_attachment_info(npdf_document *doc, uint32_t index,
   return ok;
 }
 
-int npdf_document_get_attachment_data(npdf_document *doc, uint32_t index,
+static int attachment_data(npdf_document *doc, uint32_t page, uint32_t index,
                                       npdf_decoded_stream *out) {
   if (!out) return 0;
   npdf_attach_zero_stream(out);
@@ -244,7 +292,8 @@ int npdf_document_get_attachment_data(npdf_document *doc, uint32_t index,
   npdf_value_init(&key);
   npdf_value_init(&fs);
   npdf_value_init(&stream);
-  if (npdf_attach_lookup(doc, index, &key, &fs)) {
+  if (page == UINT32_MAX ? npdf_attach_lookup(doc, index, &key, &fs)
+                              : annotation_file(doc, page, index, &fs)) {
     if (npdf_attach_stream(doc, &fs, &stream)) {
       npdf_document_decode_stream(doc, &stream, stream.object_number, stream.generation, out);
     } else {
@@ -255,4 +304,24 @@ int npdf_document_get_attachment_data(npdf_document *doc, uint32_t index,
   npdf_value_destroy(&fs);
   npdf_value_destroy(&key);
   return out->success;
+}
+
+int npdf_document_get_attachment_info(npdf_document *doc, uint32_t index,
+                                      npdf_attachment_info *out) {
+  return attachment_info(doc, UINT32_MAX, index, out);
+}
+
+int npdf_document_get_annotation_attachment_info(npdf_document *doc, uint32_t page, uint32_t index,
+                                                 npdf_attachment_info *out) {
+  return page != UINT32_MAX && attachment_info(doc, page, index, out);
+}
+
+int npdf_document_get_attachment_data(npdf_document *doc, uint32_t index,
+                                      npdf_decoded_stream *out) {
+  return attachment_data(doc, UINT32_MAX, index, out);
+}
+
+int npdf_document_get_annotation_attachment_data(npdf_document *doc, uint32_t page, uint32_t index,
+                                                 npdf_decoded_stream *out) {
+  return page != UINT32_MAX && attachment_data(doc, page, index, out);
 }

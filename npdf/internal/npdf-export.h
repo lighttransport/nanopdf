@@ -29,11 +29,11 @@ typedef enum {
 } npdf_export_format;
 
 /* Zero it for the defaults. */
-typedef struct {
+typedef struct _View {
   npdf_export_format format;
   /* Start of all ids in SVG, and the name of the function in JavaScript; for
    * several pages in one document. A letter, then letters, digits and "_". */
-  const char *_Nullable _Unchecked __null_terminated name;
+  const char *_Nullable __null_terminated name;
   /* Leave out the invisible text over the glyphs that makes SVG searchable
    * and lets text be selected. */
   int no_text;

@@ -13,7 +13,7 @@
 #include "npdf-safemath.h"
 
 uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
-npdf_dct_decode_reduced_counted(const uint8_t *data, size_t size, int reduction,
+npdf_dct_decode_reduced_counted(const uint8_t *__counted_by(size) data, size_t size, int reduction,
                                 size_t *out_size, int *width, int *height,
                                 int *channels) {
   *out_size = 0;
@@ -28,7 +28,7 @@ npdf_dct_decode_reduced_counted(const uint8_t *data, size_t size, int reduction,
   int w = 0, h = 0, c = 0;
   size_t decoded_size = 0;
   uint8_t *_Owned _Nullable copy =
-      npdf_jpeg_decode(npdf_bytes_view(data, size), size, reduction, &decoded_size, &w, &h, &c);
+      npdf_jpeg_decode(data, size, reduction, &decoded_size, &w, &h, &c);
   if (!copy) return NULL;
 
   *out_size = decoded_size;
@@ -38,10 +38,10 @@ npdf_dct_decode_reduced_counted(const uint8_t *data, size_t size, int reduction,
   return copy;
 }
 
-__unsafe int npdf_dct_decode_reduced(const uint8_t *data, size_t size, int reduction,
+int npdf_dct_decode_reduced(const uint8_t *__counted_by(size) data, size_t size, int reduction,
                             uint8_t *_Owned _Nullable *out, size_t *out_size, int *width,
                             int *height, int *channels) {
-  *out = NULL;
+  free(_Take(*out));
   uint8_t *_Owned _Nullable p =
       npdf_dct_decode_reduced_counted(data, size, reduction, out_size, width,
                                       height, channels);
@@ -50,7 +50,7 @@ __unsafe int npdf_dct_decode_reduced(const uint8_t *data, size_t size, int reduc
   return 1;
 }
 
-__unsafe int npdf_dct_decode(const uint8_t *data, size_t size, uint8_t *_Nullable _Unchecked *out,
+int npdf_dct_decode(const uint8_t *__counted_by(size) data, size_t size, uint8_t *_Owned _Nullable *out,
                     size_t *out_size, int *width, int *height, int *channels) {
   return npdf_dct_decode_reduced(data, size, 1, out, out_size, width, height,
                                  channels);

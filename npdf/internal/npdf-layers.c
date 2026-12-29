@@ -45,27 +45,23 @@ static size_t npdf_layers_find(const npdf_document *doc, uint32_t number) {
   return index < doc->layer_total ? index : SIZE_MAX;
 }
 
-/* __unsafe: the checker can't see that the old entries own nothing any more. */
-__unsafe static int npdf_layers_reserve(npdf_document *doc) {
+static int npdf_layers_reserve(npdf_document *doc) {
   if (doc->layer_total < doc->layer_cap) return 1;
   size_t cap = doc->layer_cap ? doc->layer_cap * 2 : 16;
   if (cap > 1u << 20) return 0;
-  npdf_layer *_Owned _Nullable grown = (npdf_layer *)calloc(cap, sizeof(npdf_layer));
+  npdf_layer *_Owned _Nullable *_Owned _Nullable grown = calloc(cap, sizeof(*grown));
   if (!grown) return 0;
-  npdf_layer *_Nullable __bidi_indexable old = doc->layers;
-  for (size_t i = 0; old && i < doc->layer_total; ++i) {
-    grown[i].number = old[i].number;
-    grown[i].depth = old[i].depth;
-    grown[i].listed = old[i].listed;
-    grown[i].on = old[i].on;
-    grown[i].initial = old[i].initial;
-    grown[i].locked = old[i].locked;
-    grown[i].heading = _Take(old[i].heading);
+  if (doc->layers) {
+    for (size_t i = 0; i < doc->layer_total; ++i) grown[i] = _Take(doc->layers[i]);
+    free(_Take(doc->layers));
   }
-  free(_Take(doc->layers));
-  doc->layer_cap = cap;
-  doc->layers = grown;
+  _Set(doc->layers, doc->layer_cap, grown, cap);
   return 1;
+}
+
+static npdf_layer *_Nullable layer_at(npdf_document *doc, size_t index) {
+  if (!doc->layers || index >= doc->layer_total) return NULL;
+  return doc->layers[index];
 }
 
 /* Append a group, unless it is known, or a heading (number 0). Returns its
@@ -80,31 +76,33 @@ static size_t npdf_layers_add(npdf_document *doc, uint32_t number, int depth, in
   if (number) {
     if (!npdf_imap_set(&doc->layer_index, number, index, 0)) return SIZE_MAX;
   }
-  npdf_layer *layer = &doc->layers[index];
+  npdf_layer *_Owned _Nullable layer = calloc(1, sizeof(*layer));
+  if (!layer) return SIZE_MAX;
   layer->number = number;
   layer->depth = depth;
   layer->listed = listed;
   layer->on = layer->initial = !doc->layers_base_off;
+  doc->layers[index] = _Take(layer);
   doc->layer_total = index + 1;
   return index;
 }
 
-/* __unsafe: string values expose unsized data. */
-__unsafe static char *_Owned _Nullable __null_terminated npdf_layers_text(const npdf_value *v) {
+static char *_Owned _Nullable __null_terminated npdf_layers_text(const npdf_value *v) {
   size_t n = v->kind == NPDF_VALUE_STRING ? npdf_value_string_size(v) : 0;
   if (!n) return npdf_pdf_string((const uint8_t *)"", 0);
-  return npdf_pdf_string(NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n), n);
+  return npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(v), n), n);
 }
 
 static void npdf_layers_add_heading(npdf_document *doc, const npdf_value *text, int depth) {
   char *_Owned _Nullable __null_terminated title = npdf_layers_text(text);
   size_t index = npdf_layers_add(doc, 0, depth, 1);
-  if (index == SIZE_MAX || !doc->layers) {
+  npdf_layer *layer = index == SIZE_MAX ? NULL : layer_at(doc, index);
+  if (!layer) {
     free(title);
     return;
   }
-  free(_Take(doc->layers[index].heading));
-  doc->layers[index].heading = title;
+  free(_Take(layer->heading));
+  layer->heading = title;
 }
 
 /* /Order: groups, and arrays of what is below the group before them or below
@@ -148,8 +146,8 @@ static void npdf_layers_list(npdf_document *doc, const npdf_value *dict,
     size_t index = role == LAYERS_LOCKED
                        ? npdf_layers_find(doc, v->ref.object_number)
                        : npdf_layers_add(doc, v->ref.object_number, 0, 0);
-    if (index == SIZE_MAX || !doc->layers) continue;
-    npdf_layer *layer = &doc->layers[index];
+    npdf_layer *layer = index == SIZE_MAX ? NULL : layer_at(doc, index);
+    if (!layer) continue;
     if (role == LAYERS_SWITCHED) layer->on = layer->initial = doc->layers_base_off;
     if (role == LAYERS_LOCKED) layer->locked = 1;
   }
@@ -201,7 +199,8 @@ int npdf_document_layer_info(npdf_document *doc, uint32_t index, npdf_layer_info
   npdf_memset_bytes(out, 0, sizeof(*out));
   npdf_layers_build(doc);
   if (index >= doc->layer_count || !doc->layers) return 0;
-  const npdf_layer *layer = &doc->layers[index];
+  const npdf_layer *_Nullable layer = doc->layers[index];
+  if (!layer) return 0;
   out->object_number = layer->number;
   out->depth = layer->depth;
   out->heading = layer->number == 0;
@@ -214,7 +213,9 @@ int npdf_document_layer_info(npdf_document *doc, uint32_t index, npdf_layer_info
 
 static uint32_t npdf_layers_number(npdf_document *doc, uint32_t index) {
   npdf_layers_build(doc);
-  return index < doc->layer_count && doc->layers ? doc->layers[index].number : 0;
+  if (index >= doc->layer_count || !doc->layers) return 0;
+  const npdf_layer *_Nullable layer = doc->layers[index];
+  return layer ? layer->number : 0;
 }
 
 char *_Owned _Nullable __null_terminated npdf_document_layer_name(npdf_document *doc,
@@ -222,7 +223,8 @@ char *_Owned _Nullable __null_terminated npdf_document_layer_name(npdf_document 
   uint32_t number = npdf_layers_number(doc, index);
   if (index >= doc->layer_count) return NULL;
   if (!number) {
-    const char *_Nullable __null_terminated title = doc->layers ? doc->layers[index].heading : NULL;
+    const npdf_layer *_Nullable layer = doc->layers && index < doc->layer_count ? doc->layers[index] : NULL;
+    const char *_Nullable __null_terminated title = layer ? layer->heading : NULL;
     npdf_buffer copy = {0};
     npdf_buffer_puts(&copy, title ? title : "");
     return npdf_buffer_take(&copy);
@@ -240,7 +242,8 @@ char *_Owned _Nullable __null_terminated npdf_document_layer_name(npdf_document 
 
 static void npdf_layers_switch(npdf_document *doc, uint32_t number, int on) {
   size_t index = npdf_layers_find(doc, number);
-  if (index != SIZE_MAX && doc->layers) doc->layers[index].on = on;
+  npdf_layer *layer = index != SIZE_MAX ? layer_at(doc, index) : NULL;
+  if (layer) layer->on = on;
 }
 
 /* Switch off what may not be shown along with a group. */
@@ -281,8 +284,11 @@ int npdf_document_set_layer_visible(npdf_document *doc, uint32_t index, int visi
 }
 
 void npdf_document_reset_layers(npdf_document *doc) {
-  npdf_layer *_Nullable __bidi_indexable layers = doc->layers;
-  for (size_t i = 0; layers && i < doc->layer_total; ++i) layers[i].on = layers[i].initial;
+  if (doc->layers)
+    for (size_t i = 0; i < doc->layer_total; ++i) {
+      npdf_layer *_Nullable layer = doc->layers[i];
+      if (layer) layer->on = layer->initial;
+    }
 }
 
 /* ---- visibility ---- */
@@ -294,7 +300,10 @@ int npdf_layers_present(npdf_document *doc) {
 
 static int npdf_layers_group_on(const npdf_document *doc, uint32_t number) {
   size_t index = npdf_layers_find(doc, number);
-  if (index != SIZE_MAX && doc->layers) return doc->layers[index].on;
+  if (index != SIZE_MAX && doc->layers && index < doc->layer_total) {
+    const npdf_layer *_Nullable layer = doc->layers[index];
+    if (layer) return layer->on;
+  }
   return !doc->layers_base_off;
 }
 

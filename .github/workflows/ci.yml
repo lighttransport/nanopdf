@@ -148,7 +148,7 @@ jobs:
 
       - name: Build Release
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNANOPDF_BUILD_TESTS=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNANOPDF_PURE_C=OFF -DNANOPDF_BUILD_TESTS=ON
           cmake --build build --config Release
 
       - name: Run benchmark

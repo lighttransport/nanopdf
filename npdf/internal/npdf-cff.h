@@ -78,8 +78,9 @@ uint32_t npdf_cff_glyph_name_to_unicode(const char *__null_terminated _Noescape 
 
 /* Minimal "OTTO" wrapper with a single CFF table (not fully loadable by
  * stb_truetype, which needs metric tables). Used as last resort. */
-uint8_t *_Nullable _Unchecked npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
-                                size_t *out_size);
+uint8_t *_Nullable _Owned __counted_by_or_null(*out_size)
+npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
+                       size_t *out_size);
 
 typedef struct {
   uint32_t unicode;
@@ -88,12 +89,11 @@ typedef struct {
 
 /* Synthesize a fully loadable OpenType-CFF sfnt (head/hhea/maxp/hmtx/cmap
  * format-12 + CFF). Returns malloc'd buffer; caller frees. */
-uint8_t *_Nullable _Unchecked npdf_cff_build_simple_opentype(const uint8_t *cff_data,
-                                        size_t cff_size,
-                                        const npdf_uni_gid *uni_to_gid,
-                                        size_t uni_count, uint16_t num_glyphs,
-                                        uint16_t units_per_em,
-                                        size_t *out_size);
+uint8_t *_Nullable _Owned __counted_by_or_null(*out_size)
+npdf_cff_build_simple_opentype(const uint8_t *cff_data, size_t cff_size,
+                               const npdf_uni_gid *uni_to_gid,
+                               size_t uni_count, uint16_t num_glyphs,
+                               uint16_t units_per_em, size_t *out_size);
 
 #ifdef __cplusplus
 }

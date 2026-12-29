@@ -9,8 +9,8 @@
 #include "npdf-safemath.h"
 
 struct npdf_stream {
-  const uint8_t *_Unchecked data; /* borrowed, length bytes */
   size_t length;
+  uint8_t *_Owned _Nullable __counted_by_or_null(length) data;
   int swap_endian;
   size_t pos;
 };
@@ -19,14 +19,33 @@ npdf_stream *_Owned _Nullable npdf_stream_create(const uint8_t *__counted_by(len
                                                   size_t length, int swap_endian) {
   npdf_stream *s = (npdf_stream *)calloc(1, sizeof(*s));
   if (!s) return NULL;
-  s->data = data;
-  s->length = length;
+  if (length) {
+    if (!data) {
+      free(s);
+      return NULL;
+    }
+    uint8_t *_Owned _Nullable copy = malloc(length);
+    if (!copy) {
+      free(s);
+      return NULL;
+    }
+    for (size_t i = 0; i < length; i++) copy[i] = data[i];
+    s->length = length;
+    s->data = copy;
+  } else {
+    s->length = 0;
+    s->data = NULL;
+  }
   s->swap_endian = swap_endian;
   s->pos = 0;
   return s;
 }
 
-void npdf_stream_destroy(npdf_stream *_Owned _Nullable s) { free(s); }
+void npdf_stream_destroy(npdf_stream *_Owned _Nullable s) {
+  if (!s) return;
+  free(_Take(s->data));
+  free(s);
+}
 
 static void swap2(uint16_t *val) {
   uint16_t v = *val;
@@ -65,7 +84,7 @@ int npdf_stream_seek_cur(npdf_stream *s, int64_t offset) {
   return 1;
 }
 
-__unsafe size_t npdf_stream_read(npdf_stream *s, uint8_t *__counted_by(len) dst, size_t len) {
+size_t npdf_stream_read(npdf_stream *s, uint8_t *__counted_by(len) dst, size_t len) {
   size_t end;
   if (!npdf_size_add(s->pos, len, &end)) {
     end = SIZE_MAX;
@@ -75,48 +94,44 @@ __unsafe size_t npdf_stream_read(npdf_stream *s, uint8_t *__counted_by(len) dst,
     actual = s->length - s->pos;
   }
   if (actual > 0 && dst) {
-    const uint8_t *data = NPDF_VIEW(const uint8_t *, s->data, s->length);
-    npdf_memcpy_bytes((void *)dst, (const void *)(data + s->pos), actual);
+    if (!s->data) return 0;
+    npdf_memcpy_bytes(dst, &s->data[s->pos], actual);
     s->pos += actual;
   }
   return actual;
 }
 
-__unsafe int npdf_stream_read1(npdf_stream *s, uint8_t *ret) {
-  if (s->pos >= s->length) return 0;
-  const uint8_t *data = NPDF_VIEW(const uint8_t *, s->data, s->length);
-  *ret = data[s->pos];
+int npdf_stream_read1(npdf_stream *s, uint8_t *ret) {
+  if (s->pos >= s->length || !s->data) return 0;
+  *ret = s->data[s->pos];
   s->pos += 1;
   return 1;
 }
 
-__unsafe int npdf_stream_read2(npdf_stream *s, uint16_t *ret) {
-  if (s->length < 2 || s->pos > s->length - 2) return 0;
-  const uint8_t *data = NPDF_VIEW(const uint8_t *, s->data, s->length);
+int npdf_stream_read2(npdf_stream *s, uint16_t *ret) {
+  if (s->length < 2 || s->pos > s->length - 2 || !s->data) return 0;
   uint16_t val;
-  npdf_memcpy_bytes(&val, data + s->pos, sizeof(val));
+  npdf_memcpy_bytes(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap2(&val);
   *ret = val;
   s->pos += 2;
   return 1;
 }
 
-__unsafe int npdf_stream_read4(npdf_stream *s, uint32_t *ret) {
-  if (s->length < 4 || s->pos > s->length - 4) return 0;
-  const uint8_t *data = NPDF_VIEW(const uint8_t *, s->data, s->length);
+int npdf_stream_read4(npdf_stream *s, uint32_t *ret) {
+  if (s->length < 4 || s->pos > s->length - 4 || !s->data) return 0;
   uint32_t val;
-  npdf_memcpy_bytes(&val, data + s->pos, sizeof(val));
+  npdf_memcpy_bytes(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap4(&val);
   *ret = val;
   s->pos += 4;
   return 1;
 }
 
-__unsafe int npdf_stream_read8(npdf_stream *s, uint64_t *ret) {
-  if (s->length < 8 || s->pos > s->length - 8) return 0;
-  const uint8_t *data = NPDF_VIEW(const uint8_t *, s->data, s->length);
+int npdf_stream_read8(npdf_stream *s, uint64_t *ret) {
+  if (s->length < 8 || s->pos > s->length - 8 || !s->data) return 0;
   uint64_t val;
-  npdf_memcpy_bytes(&val, data + s->pos, sizeof(val));
+  npdf_memcpy_bytes(&val, &s->data[s->pos], sizeof(val));
   if (s->swap_endian) swap8(&val);
   *ret = val;
   s->pos += 8;

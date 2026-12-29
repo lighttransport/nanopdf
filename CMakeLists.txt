@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 
 set(BUILD_TARGET "nanopdf")
 set(TEST_TARGET "test_nanopdf")
-option(NANOPDF_PURE_C "Build only the C11 core and standalone profiles" OFF)
+option(NANOPDF_PURE_C "Build only the C11 core and standalone profiles" ON)
 if(NANOPDF_PURE_C)
   project(${BUILD_TARGET} LANGUAGES C)
 else()
@@ -200,9 +200,9 @@ set(NANOPDF_SOURCES
   src/third_party/stb_truetype_impl.cc
   src/third_party/tiny_dng_impl.cc
   # TrueType/CFF font parser + kerning (kern + GPOS PairPos); ported from lightui/src/fonts.
-  src/third_party/ttf_parse.c
+  third_party/npdf/ttf_parse.c
   # Analytic-area glyph outline rasterizer; pairs with ttf_parse. Ported from lightui/src/fonts.
-  src/third_party/rasterize.c
+  third_party/npdf/rasterize.c
   # JBIG2 decoder infrastructure (Phase 1.4)
   src/jbig2/JBig2_BitStream.cc
   src/jbig2/JBig2_Image.cc
@@ -448,7 +448,7 @@ if(NANOPDF_BUILD_WASM)
   target_link_options(${BUILD_TARGET} PRIVATE "SHELL:-s USE_ZLIB=1")
 else()
   # Always use embedded miniz as zlib replacement (no external dependencies)
-  target_sources(${BUILD_TARGET} PRIVATE src/third_party/miniz.c)
+  target_sources(${BUILD_TARGET} PRIVATE third_party/npdf/miniz.c)
   target_compile_definitions(${BUILD_TARGET} PUBLIC "NANOPDF_USE_MINIZ")
   message(STATUS "Using embedded miniz (no system zlib dependency)")
 endif()
@@ -771,7 +771,7 @@ set(NANOPDF_C_API_SOURCES
   src/c/nanopdf_c_api.c
   src/c/nanopdf_parse_bridge.cc
   src/c/nanopdf_write.cc
-  src/third_party/miniz.c
+  third_party/npdf/miniz.c
 )
 
 if(NANOPDF_C_USE_CPP_IMAGE_BRIDGE)
@@ -978,16 +978,8 @@ endif()
 # wrapper above was renamed to `nanopdf-capi`.
 # ============================================================
 include(cmake/npdf-sources.cmake)
-set(NANOPDF_C11_SOURCES ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES}
-    npdf/internal/npdf-writer.c npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
 
-add_library(nanopdf-c STATIC ${NANOPDF_C11_SOURCES})
-target_include_directories(nanopdf-c
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/npdf
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/npdf
-            ${CMAKE_CURRENT_SOURCE_DIR}/npdf/internal
-            ${CMAKE_CURRENT_SOURCE_DIR}/ncrypto/include
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
+npdf_add_core(${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES})
 if(NANOPDF_USE_LIBDEFLATE)
   target_sources(nanopdf-c PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
   target_include_directories(nanopdf-c PRIVATE ${LIBDEFLATE_DIR})
@@ -999,9 +991,6 @@ if(EMSCRIPTEN)
   # free and continue using the bundled implementation.
   target_compile_definitions(nanopdf-c PRIVATE NPDF_USE_SYSTEM_ZLIB=1)
 endif()
-set_property(TARGET nanopdf-c PROPERTY C_STANDARD 11)
-set_property(TARGET nanopdf-c PROPERTY C_STANDARD_REQUIRED ON)
-set_property(TARGET nanopdf-c PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
   set_property(TARGET nanopdf-c PROPERTY C_STANDARD 17)
 endif()

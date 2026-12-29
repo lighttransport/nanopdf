@@ -1,0 +1,5 @@
+include(CMakeFindDependencyMacro)
+if(@NPDF_NEEDS_OPENMP@)
+  find_dependency(OpenMP COMPONENTS C)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/nanopdfTargets.cmake")

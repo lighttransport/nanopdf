@@ -33,7 +33,8 @@ typedef struct {
   size_t capacity;
   npdf_xml_node *_Nullable _Owned __counted_by_or_null(capacity) nodes;
   size_t count; /* node 0 is the root element */
-  npdf_buffer strings;
+  size_t string_count, string_cap;
+  char *_Owned _Nullable __null_terminated *_Owned _Nullable __counted_by_or_null(string_cap) strings;
 } npdf_xml;
 
 /* Read UTF-8 or UTF-16 (with a byte order mark) XML. Returns 0 if it is not

@@ -1412,7 +1412,7 @@ static std::vector<Bookmark> bookmarks() {
     if (npdf_document_get_outline(g_pdf, i, &item)) {
       Bookmark mark;
       if (item.title) {
-        char* title = npdf_pdf_string(item.title, item.title_len);
+        char* title = npdf_pdf_string(reinterpret_cast<const uint8_t*>(item.title), item.title_len);
         if (title) mark.title = title;
         free(title);
       }
@@ -3315,6 +3315,15 @@ const char* nanopdf_get_revision_history() {
       list += "]";
     }
     std::free(objects.objects);
+    npdf_object_list deleted = {};
+    if (before && doc) npdf_document_deleted_objects(before, doc, &deleted);
+    list += ",\"deletedObjects\":[";
+    for (size_t k = 0; k < deleted.count; ++k) {
+      if (k) list += ",";
+      list += std::to_string(deleted.keys[k] >> 32);
+    }
+    list += "]";
+    std::free(deleted.keys);
     if (doc) {
       if (before) npdf_document_close(before);
       before = doc;

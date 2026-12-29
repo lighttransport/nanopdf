@@ -34,7 +34,7 @@ typedef struct {
   char* _Nullable _Owned __null_terminated text;
   npdf_rect bounds;
   npdf_block_kind kind;
-  uint32_t* _Nullable _Owned _Unchecked span_indices;
+  uint32_t* _Nullable _Owned __counted_by_or_null(span_count) span_indices;
   size_t span_count;
   int column;
   uint32_t table_index; /* UINT32_MAX for non-table blocks */
@@ -47,7 +47,7 @@ typedef struct {
 typedef struct {
   npdf_rect bounds;
   uint32_t rows, columns, header_rows;
-  npdf_table_cell* _Nullable _Owned _Unchecked __counted_by(cell_count) cells;
+  npdf_table_cell *_Nullable _Owned __counted_by_or_null(cell_count) cells;
   size_t cell_count;
   char* _Nullable _Owned __null_terminated caption;
   uint32_t page_index, table_index;
@@ -81,9 +81,9 @@ typedef struct {
   char *_Nullable _Owned __null_terminated info_json;
   char document_id[65] __null_terminated;
   uint32_t page_count;
-  npdf_outline_item* _Nullable _Owned __counted_by(outline_count) outline;
+  npdf_outline_item *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(outline_count) outline;
   size_t outline_count;
-  npdf_page_label* _Nullable _Owned __counted_by(page_label_count) page_labels;
+  npdf_page_label *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(page_label_count) page_labels;
   size_t page_label_count;
 } npdf_metadata;
 typedef struct {
@@ -115,14 +115,27 @@ int npdf_rag_session_create(npdf_document* doc,
                             const npdf_rag_options* _Nullable options,
                             npdf_rag_session* _Owned _Nullable *out);
 /* 1 = page returned, 0 = end of document, -1 = error. */
-int npdf_rag_next_page(npdf_rag_session* session,
+int npdf_rag_next_page_for_document(npdf_rag_session* session, npdf_document* doc,
                        npdf_page_layout* _Owned _Nullable *out);
 void npdf_rag_session_destroy(npdf_rag_session* _Owned session);
+typedef struct {
+  size_t count;
+  npdf_chunk *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(count) items;
+} npdf_chunks;
+int npdf_page_make_chunk_list(const npdf_page_layout* page,
+                          const npdf_metadata* metadata,
+                          const npdf_rag_options* _Nullable options,
+                          npdf_chunks *_Owned _Nullable *out);
+void npdf_chunk_list_destroy(npdf_chunks *_Owned chunks);
+/* Compatibility API. The returned contiguous array owns its strings.
+ * New code can use the counted list interface above. */
+int npdf_rag_next_page(npdf_rag_session* session,
+                       npdf_page_layout* _Owned _Nullable *out);
 int npdf_page_make_chunks(const npdf_page_layout* page,
                           const npdf_metadata* metadata,
                           const npdf_rag_options* _Nullable options,
                           npdf_chunk* _Owned _Nullable *out, size_t* count);
-void npdf_chunks_destroy(npdf_chunk *_Unchecked _Owned chunks, size_t count);
+void npdf_chunks_destroy(npdf_chunk *_Owned __counted_by(count) chunks, size_t count);
 /* Serialized strings are malloc-owned; release with npdf_rag_free(). */
 char* _Nullable _Owned __null_terminated npdf_metadata_to_json(const npdf_metadata* metadata);
 char* _Nullable _Owned __null_terminated npdf_page_layout_to_json(const npdf_page_layout* page);
@@ -136,7 +149,7 @@ char* _Nullable _Owned __null_terminated npdf_table_to_csv(const npdf_table* tab
 char* _Nullable _Owned __null_terminated npdf_table_to_html(const npdf_table* table);
 char* _Nullable _Owned __null_terminated npdf_table_to_json(const npdf_table* table);
 char* _Nullable _Owned __null_terminated npdf_table_to_markdown(const npdf_table* table);
-void npdf_rag_free(void* allocation);
+void npdf_rag_free(void *_Owned _Nullable allocation);
 #ifdef __cplusplus
 }
 #endif

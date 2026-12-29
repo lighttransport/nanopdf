@@ -40,8 +40,9 @@ objs = [
     b"<< /Type /Page /Parent 2 0 R /Annots [16 0 R] >>",                                     # 4
     b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",                 # 5
     b"<< /Type /StructTreeRoot /K 7 0 R /RoleMap << /Heading /H1 /Para /Custom "
-    b"/Custom /P /Loop1 /Loop2 /Loop2 /Loop1 >> >>",                                         # 6
-    b"<< /Type /StructElem /S /Document /P 6 0 R /Lang (en-US) /ID (doc1) "
+    b"/Custom /P /Loop1 /Loop2 /Loop2 /Loop1 >> /IDTree 17 0 R /ParentTree 18 0 R "
+    b"/ClassMap << /Wide [<< /O /Layout /Width 45 >>] >> >>",                                         # 6
+    b"<< /Type /StructElem /S /Document /P 6 0 R /Lang (en-US) /ID (doc1) /C [/Wide 1] /A << /O /Layout /Width 77 >> "
     b"/K [8 0 R 9 0 R 10 0 R 11 0 R 15 0 R 7 0 R] >>",                                       # 7 (cycle)
     b"<< /Type /StructElem /S /Heading /P 7 0 R /Pg 3 0 R /K 0 >>",                          # 8
     b"<< /Type /StructElem /S /Para /P 7 0 R /T (Intro) /E (expansion) /ActualText " +
@@ -54,6 +55,11 @@ objs = [
     b"null",                                                                                 # 14
     b"<< /Type /StructElem /S /Fancy /P 7 0 R >>",                                           # 15
     b"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /StructParent 1 >>",                  # 16
+]
+objs += [
+    b"<< /Kids [17 0 R 19 0 R] >>",
+    b"<< /Nums [0 [8 0 R 9 0 R null] 1 10 0 R] >>",
+    b"<< /Names [(doc1) 7 0 R <780079> 9 0 R] >>",
 ]
 path = sys.argv[1] if len(sys.argv) > 1 else "tests/fixtures/structure/tagged.pdf"
 open(path, "wb").write(pdf(objs))

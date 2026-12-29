@@ -49,20 +49,6 @@ void npdf_free(npdf_decode_result *result);
 
 /* --- Filter dispatch --- */
 
-/* Decode a stream through one or more filters. filter_chain is a
- * NUL-terminated array of filter names (e.g. {"FlateDecode", "Predictor",
- * NULL}).  params supplies decode parameters. */
-typedef struct {
-  const char *_Nullable _Unchecked names[16];
-  size_t count;
-} npdf_filter_chain;
-
-int npdf_decode_filter(const uint8_t *__counted_by(input_len) input,
-                       size_t input_len,
-                       const npdf_filter_chain *_Nullable filter_chain,
-                       const npdf_decode_params *_Nullable params,
-                       npdf_decode_result *out);
-
 /* --- Individual filter implementations --- */
 
 /* ASCII85Decode / A85 */

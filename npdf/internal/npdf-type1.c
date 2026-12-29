@@ -5,6 +5,7 @@
 #include "npdf-type1.h"
 
 #include "npdf-safec.h"
+#include "npdf-text-util.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -53,24 +54,16 @@ static const char* _Nullable const _Static kStandardEncoding[256] = {
 #define kCharStringKey ((uint16_t)4330)
 #define kCSStackLimit 48
 
-__unsafe static int atoi_s(const void* _Unchecked s, int len);
+static int atoi_s(const char* __counted_by(len) s, int len);
 
-__unsafe static char* _Nullable _Owned t1_strdup(const char* s) {
-  const char *__bidi_indexable sv =
-      __unsafe_null_terminated_to_indexable(s);
-  size_t n = strlen(s) + 1;
-  char* _Owned _Nullable copy = (char*)malloc(n);
-  if (copy) {
-    char *__bidi_indexable d = NPDF_VIEW(char *, copy, n);
-    for (size_t i = 0; i < n; i++) d[i] = sv[i];
-  }
-  return copy;
+static char* _Nullable _Owned __null_terminated t1_strdup(const char* s) {
+  return npdf_strdup(s);
 }
 
 __unsafe static void t1_crypt(uint8_t* _Unchecked buf, uint32_t len,
                               uint16_t key) {
   uint8_t *__bidi_indexable b =
-      NPDF_VIEW(uint8_t *, buf, len > 0 ? (size_t)len : 1);
+      npdf_mut_bytes_view(buf, len > 0 ? (size_t)len : 1);
   for (uint32_t i = 0; i < len; i++) {
     uint8_t cipher = b[i];
     uint8_t plain = (uint8_t)(cipher ^ (uint8_t)(key >> 8));
@@ -134,7 +127,7 @@ __unsafe static uint8_t* _Unchecked _Nullable undo_pfb(
 /* CharString storage                                                  */
 /* ------------------------------------------------------------------ */
 typedef struct {
-  char* _Unchecked name;   /* borrowed slice into t1->program */
+  char* _Unchecked __null_terminated name; /* borrowed into t1->program */
   uint8_t* _Unchecked data; /* borrowed slice into t1->program */
   size_t len;
 } t1_cs;
@@ -152,23 +145,26 @@ struct npdf_type1 {
   size_t ncs, capcs;
   t1_subr* _Owned _Nullable __counted_by_or_null(capsubrs) subrs;
   size_t nsubrs, capsubrs;
-  char* _Unchecked encoding[256]; /* borrowed: standard literals or enc_alloc */
-  char* _Owned _Nullable _Unchecked enc_alloc[256];
+  const char* _Nullable _Unchecked __null_terminated
+      encoding[256]; /* borrowed: standard literals or enc_alloc */
+  char* _Owned _Nullable __null_terminated enc_alloc[256];
   double font_matrix_scale;
   int default_width;
   int nominal_width;
   int lenIV;
 };
 
-__unsafe static void t1_set_cs(npdf_type1* t1, t1_cs* _Owned _Nullable p, size_t cap) {
-  t1_cs* __bidi_indexable v = cap ? NPDF_VIEW(t1_cs*, p, cap) : NULL;
-  t1->capcs = cap;
-  t1->cs = v;
+static void t1_set_cs(
+    npdf_type1* t1, t1_cs* _Owned _Nullable __counted_by_or_null(cap) p,
+    size_t cap) {
+  free(_Take(t1->cs));
+  _Set(t1->cs, t1->capcs, _Take(p), cap);
 }
-__unsafe static void t1_set_subrs(npdf_type1* t1, t1_subr* _Owned _Nullable p, size_t cap) {
-  t1_subr* __bidi_indexable v = cap ? NPDF_VIEW(t1_subr*, p, cap) : NULL;
-  t1->capsubrs = cap;
-  t1->subrs = v;
+static void t1_set_subrs(
+    npdf_type1* t1, t1_subr* _Owned _Nullable __counted_by_or_null(cap) p,
+    size_t cap) {
+  free(_Take(t1->subrs));
+  _Set(t1->subrs, t1->capsubrs, _Take(p), cap);
 }
 __unsafe static int push_cs(npdf_type1* t1, char* _Unchecked name,
                             uint8_t* _Unchecked data, size_t len) {
@@ -192,16 +188,12 @@ __unsafe static int push_cs(npdf_type1* t1, char* _Unchecked name,
   return 1;
 }
 
-__unsafe static int find_cs(const npdf_type1* t1, const char* _Nullable _Unchecked name) {
-  if (!t1->ncs || !t1->cs || !name) return -1;
+static int find_cs(const npdf_type1* t1, const char *__bidi_indexable nm) {
+  if (!t1->ncs || !t1->cs) return -1;
   t1_cs *__bidi_indexable arr = t1->cs;
-  const char *__bidi_indexable nm =
-      __unsafe_null_terminated_to_indexable(
-          __unsafe_forge_null_terminated(const char *, name));
   for (size_t i = 0; i < t1->ncs; i++) {
-    const char *__bidi_indexable an =
-        __unsafe_null_terminated_to_indexable(
-            __unsafe_forge_null_terminated(const char *, arr[i].name));
+    const char *__bidi_indexable an;
+    __unsafe { an = __unsafe_null_terminated_to_indexable(arr[i].name); }
     size_t k = 0;
     while (nm[k] && nm[k] == an[k]) k++;
     if (nm[k] == an[k]) return (int)i;
@@ -239,26 +231,21 @@ __unsafe static int ensure_subr(npdf_type1* t1, size_t index) {
 /* ------------------------------------------------------------------ */
 /* Decrypt a charstring / subr body (lenIV already stripped)          */
 /* ------------------------------------------------------------------ */
-__unsafe static void extract_cs_in_place(uint8_t* _Unchecked src, int count,
-                                         int lenIV, size_t* out_len,
-                                         uint8_t* _Unchecked _Nullable *out) {
-  uint8_t* _Unchecked s =
-      NPDF_VIEW(uint8_t*, src,
-                                    count > 0 ? (size_t)count : 1);
-  *out = NULL;
+static uint8_t* _Nullable __counted_by_or_null(*out_len) extract_cs_in_place(
+    uint8_t* __counted_by(count) src, int count,
+    int lenIV, size_t* out_len) {
   *out_len = 0;
-  if (count <= 0) return;
+  if (count <= 0) return NULL;
   if (lenIV == -1) {
     *out_len = (size_t)count;
-    *out = s;
-    return;
+    return src;
   }
-  t1_crypt(s, (uint32_t)count, kCharStringKey);
+  t1_crypt(src, (uint32_t)count, kCharStringKey);
   int skip = (lenIV < count) ? lenIV : count;
   int actual = count - skip;
-  if (actual <= 0) return;
+  if (actual <= 0) return NULL;
   *out_len = (size_t)actual;
-  *out = s + skip;
+  return src + skip;
 }
 
 /* ------------------------------------------------------------------ */
@@ -276,24 +263,22 @@ static int is_delim(char c) {
 /* Find `name` as a delimited token in the raw program buffer. Returns the
  * byte offset just past the match, or -1. (An offset keeps the Safe-C checker
  * from inferring string attributes on the returned pointer.) */
-__unsafe static long find_name(const void* _Unchecked data_v, size_t size,
-                               const char* name) {
-  const char* data = (const char*)data_v;
+static long find_name(const uint8_t* __bidi_indexable dv, size_t size,
+                      const char* name) {
   size_t nl = strlen(name);
   if (nl == 0 || size < nl) return -1;
-  const char *__bidi_indexable dv = NPDF_VIEW(const char *, data, size);
   const char *__bidi_indexable nv = __null_terminated_to_indexable(name);
   for (size_t pos = 0; pos + nl <= size; pos++) {
-    if ((unsigned char)dv[pos] != (unsigned char)nv[0]) continue;
+    if (dv[pos] != (unsigned char)nv[0]) continue;
     int same = 1;
     for (size_t k = 0; k < nl; k++) {
-      if (dv[pos + k] != nv[k]) {
+      if (dv[pos + k] != (unsigned char)nv[k]) {
         same = 0;
         break;
       }
     }
     if (!same) continue;
-    char n = (pos + nl < size) ? dv[pos + nl] : '\0';
+    char n = (pos + nl < size) ? (char)dv[pos + nl] : '\0';
     if (is_ps_space(n) || is_delim(n) || n == '\0')
       return (long)(pos + nl);
   }
@@ -348,6 +333,10 @@ static long parse_real(const char *__bidi_indexable s, size_t len, double* out) 
 /* ------------------------------------------------------------------ */
 /* Charstring interpreter                                              */
 /* ------------------------------------------------------------------ */
+typedef struct _View {
+  size_t n;
+  const t1_subr* _Nullable __counted_by_or_null(n) p;
+} t1_subr_span;
 typedef struct {
   npdf_t1_point* _Owned _Nullable __counted_by_or_null(cap_pts) pts;
   int num_pts, cap_pts;
@@ -365,44 +354,45 @@ typedef struct {
   int flex_count;
   double other_results[24];
   int other_sp;
-  const t1_subr* _Unchecked subrs;
-  size_t nsubrs;
 } t1_interp;
 
-__unsafe static int ob_add(t1_interp* ti, double x, double y, int on) {
+static int ob_add(t1_interp* ti, double x, double y, int on) {
   if (ti->num_pts >= ti->cap_pts) {
     int nc = ti->cap_pts ? ti->cap_pts * 2 : 64;
-    npdf_t1_point* _Unchecked n =
-        (npdf_t1_point*)calloc((size_t)nc, sizeof(npdf_t1_point));
+    npdf_t1_point *_Owned _Nullable n = calloc((size_t)nc, sizeof(npdf_t1_point));
     if (!n) return -1;
-    if (ti->num_pts > 0 && ti->pts) {
-      for (int i = 0; i < ti->num_pts && i < ti->cap_pts; ++i) n[i] = ti->pts[i];
+    const npdf_t1_point *_Nullable old = ti->pts;
+    if (ti->num_pts > 0 && old) {
+      for (int i = 0; i < ti->num_pts && i < ti->cap_pts; ++i) n[i] = old[i];
     }
-    free(ti->pts);
-    ti->cap_pts = nc;
-    ti->pts = n;
+    free(_Take(ti->pts));
+    _Set(ti->pts, ti->cap_pts, _Take(n), nc);
   }
-  ti->pts[ti->num_pts].x = (int16_t)x;
-  ti->pts[ti->num_pts].y = (int16_t)y;
-  ti->pts[ti->num_pts].on_curve = on;
+  npdf_t1_point *_Nullable __bidi_indexable pts = ti->pts;
+  if (!pts) return -1;
+  pts[ti->num_pts].x = (int16_t)x;
+  pts[ti->num_pts].y = (int16_t)y;
+  pts[ti->num_pts].on_curve = on;
   ti->num_pts++;
   return 0;
 }
-__unsafe static int ob_end(t1_interp* ti) {
+static int ob_end(t1_interp* ti) {
   if (ti->num_pts == 0) return 0;
   if (ti->num_contours >= ti->cap_contours) {
     int nc = ti->cap_contours ? ti->cap_contours * 2 : 16;
-    int* _Unchecked n = (int*)calloc((size_t)nc, sizeof(int));
+    int *_Owned _Nullable n = calloc((size_t)nc, sizeof(int));
     if (!n) return -1;
-    if (ti->num_contours > 0 && ti->ends) {
+    const int *_Nullable old = ti->ends;
+    if (ti->num_contours > 0 && old) {
       for (int i = 0; i < ti->num_contours && i < ti->cap_contours; ++i)
-        n[i] = ti->ends[i];
+        n[i] = old[i];
     }
-    free(ti->ends);
-    ti->cap_contours = nc;
-    ti->ends = n;
+    free(_Take(ti->ends));
+    _Set(ti->ends, ti->cap_contours, _Take(n), nc);
   }
-  ti->ends[ti->num_contours++] = ti->num_pts - 1;
+  int *_Nullable __bidi_indexable ends = ti->ends;
+  if (!ends) return -1;
+  ends[ti->num_contours++] = ti->num_pts - 1;
   return 0;
 }
 static void close_contour(t1_interp* ti) {
@@ -410,15 +400,15 @@ static void close_contour(t1_interp* ti) {
   ti->started = 0;
 }
 
-static int run_cs(t1_interp* ti, const uint8_t* cs, uint32_t len,
-                  int depth);
+static int run_cs(t1_interp* ti, const t1_subr_span* subs, const uint8_t* cs,
+                  uint32_t len, int depth);
 
-__unsafe static int run_cs(t1_interp* ti, const uint8_t* cs, uint32_t len,
-                           int depth) {
+static int run_cs(t1_interp* ti, const t1_subr_span* subs,
+                  const uint8_t* cs, uint32_t len, int depth) {
   if (depth > 10) return -1;
   __unsafe {
   const uint8_t* _Unchecked c =
-      NPDF_VIEW(const uint8_t*, cs, len ? len : 1);
+      npdf_bytes_view(cs, len ? len : 1);
   const uint8_t* _Unchecked end = c + len;
   while (c < end) {
     uint8_t b0 = *c++;
@@ -512,11 +502,10 @@ __unsafe static int run_cs(t1_interp* ti, const uint8_t* cs, uint32_t len,
     } else if (b0 == 10) { /* callsubr */
       if (ti->sp < 1) break;
       int idx = (int)ti->stack[--ti->sp];
-      const t1_subr* _Unchecked subs =
-          NPDF_VIEW(const t1_subr*, ti->subrs,
-                                        ti->nsubrs ? ti->nsubrs : 1);
-      if (idx >= 0 && (size_t)idx < ti->nsubrs && subs[idx].data) {
-        run_cs(ti, subs[idx].data, (uint32_t)subs[idx].len, depth + 1);
+      if (idx >= 0 && (size_t)idx < subs->n && subs->p) {
+        const t1_subr* sub = &subs->p[idx];
+        if (sub->data)
+          run_cs(ti, subs, sub->data, (uint32_t)sub->len, depth + 1);
       }
     } else if (b0 == 11) { /* return */
       return 0;
@@ -688,14 +677,14 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
   if (!pfa) return NULL;
 
   /* Find eexec and decrypt */
-  long eexec_off = find_name((const void* _Unchecked)pfa, pfa_size, "eexec");
+  long eexec_off = find_name(npdf_bytes_view(pfa, pfa_size ? pfa_size : 1), pfa_size, "eexec");
   if (eexec_off < 0) {
     free(pfa);
     return NULL;
   }
 
   const char *__bidi_indexable pfa_v =
-      NPDF_VIEW(const char *, pfa, pfa_size ? pfa_size : 1);
+      npdf_chars_view(pfa, pfa_size ? pfa_size : 1);
   const char *__bidi_indexable p = pfa_v + (size_t)eexec_off;
   const char *__bidi_indexable end = pfa_v + pfa_size;
   while (p < end && is_ps_space(*p)) p++;
@@ -800,35 +789,31 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
   t1->lenIV = 4;
   t1->font_matrix_scale = 0.001;
   for (int i = 0; i < 256; i++) {
-    const char *enc_name = kStandardEncoding[i];
-    t1->encoding[i] =
-        enc_name
-            ? (char *_Unchecked)__unsafe_forge_single(char *, enc_name)
-            : NULL;
+    t1->encoding[i] = kStandardEncoding[i];
   }
 
   const char* _Unchecked dec =
       (const char* _Unchecked)binary + decrypted_offset;
   const char* _Unchecked dec_end = dec + bin_len;
   const char *__bidi_indexable bin_v =
-      NPDF_VIEW(const char *, binary, binary_capacity ? binary_capacity : 1);
+      npdf_chars_view(binary, binary_capacity ? binary_capacity : 1);
   const char *__bidi_indexable dec_v = bin_v + decrypted_offset;
 
   /* Pass A: lenIV / defaultwidthx / nominalwidthx / FontMatrix / Encoding */
   long q_off;
-  if ((q_off = find_name(dec, bin_len, "/lenIV")) >= 0 &&
+  if ((q_off = find_name(npdf_bytes_view(dec, bin_len ? bin_len : 1), bin_len, "/lenIV")) >= 0 &&
       (size_t)q_off < bin_len) {
     int v = 0;
     long noff = parse_int(dec_v + (size_t)q_off, bin_len - (size_t)q_off, &v);
     if (noff >= 0 && v >= -1) t1->lenIV = v;
   }
-  if ((q_off = find_name(dec, bin_len, "/defaultwidthx")) >= 0 &&
+  if ((q_off = find_name(npdf_bytes_view(dec, bin_len ? bin_len : 1), bin_len, "/defaultwidthx")) >= 0 &&
       (size_t)q_off < bin_len) {
     int v = 0;
     long noff = parse_int(dec_v + (size_t)q_off, bin_len - (size_t)q_off, &v);
     if (noff >= 0) t1->default_width = v;
   }
-  if ((q_off = find_name(dec, bin_len, "/nominalwidthx")) >= 0 &&
+  if ((q_off = find_name(npdf_bytes_view(dec, bin_len ? bin_len : 1), bin_len, "/nominalwidthx")) >= 0 &&
       (size_t)q_off < bin_len) {
     int v = 0;
     long noff = parse_int(dec_v + (size_t)q_off, bin_len - (size_t)q_off, &v);
@@ -841,7 +826,7 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
     const char *base = region ? dec : (const char *)pfa;
     size_t length =
         region ? bin_len : (size_t)eexec_off;
-    if ((q_off = find_name(base, length, "/FontMatrix")) >= 0) {
+    if ((q_off = find_name(npdf_bytes_view(base, length ? length : 1), length, "/FontMatrix")) >= 0) {
       size_t qi = (size_t)q_off;
       while (qi < length && is_ps_space(base_v[qi])) ++qi;
       if (qi < length && base_v[qi] == '[') {
@@ -852,7 +837,7 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
           t1->font_matrix_scale = scale;
       }
     }
-    if ((q_off = find_name(base, length, "/Encoding")) >= 0) {
+    if ((q_off = find_name(npdf_bytes_view(base, length ? length : 1), length, "/Encoding")) >= 0) {
       size_t qi = (size_t)q_off;
       while (qi < length && is_ps_space(base_v[qi])) ++qi;
       int array = qi < length && base_v[qi] == '[';
@@ -882,11 +867,9 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
                  !is_delim(base_v[qend])) ++qend;
           if (code >= 0 && code < 256) {
             size_t n = qend - name_start;
-            char* copy = (char*)malloc(n + 1);
+            char* copy = npdf_strndup(base_v + name_start, n);
             if (copy) {
-              npdf_memcpy_bytes(copy, base_v + name_start, n);
-              copy[n] = 0;
-              free(t1->enc_alloc[code]);
+              free(_Take(t1->enc_alloc[code]));
               t1->enc_alloc[code] = copy;
               t1->encoding[code] = copy;
             }
@@ -959,10 +942,8 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
         if (dp + count <= dec_end) {
           if (in_cs && pending_name[0]) { /* glyph */
             size_t ol;
-            uint8_t* _Unchecked od = NULL;
-            uint8_t* _Unchecked _Nullable od_slot[1] = {NULL};
-            extract_cs_in_place((uint8_t*)dp, count, t1->lenIV, &ol, od_slot);
-            od = od_slot[0];
+            uint8_t* _Unchecked od =
+                extract_cs_in_place((uint8_t*)dp, count, t1->lenIV, &ol);
             if (pending_name[0] && od) {
               uint8_t* entry_start = packed;
               npdf_memmove_bytes(packed, od, ol);
@@ -980,10 +961,8 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
             size_t idx = (size_t)pending_sub;
             if (ensure_subr(t1, idx)) {
               size_t ol;
-              uint8_t* _Unchecked od = NULL;
-              uint8_t* _Unchecked _Nullable od_slot[1] = {NULL};
-              extract_cs_in_place((uint8_t*)dp, count, t1->lenIV, &ol, od_slot);
-              od = od_slot[0];
+              uint8_t* _Unchecked od =
+                  extract_cs_in_place((uint8_t*)dp, count, t1->lenIV, &ol);
               if (od) {
                 npdf_memmove_bytes(packed, od, ol);
                 t1_subr *__bidi_indexable subs = t1->subrs;
@@ -1086,9 +1065,8 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
 }
 
 /* atoi for fixed-length string */
-__unsafe static int atoi_s(const void* _Unchecked sv, int len) {
+static int atoi_s(const char* __counted_by(len) s, int len) {
   if (len <= 0) return 0;
-  const char *__bidi_indexable s = NPDF_VIEW(const char *, sv, (size_t)len);
   int v = 0, neg = 0;
   int i = 0;
   if (i < len && s[i] == '-') {
@@ -1101,7 +1079,7 @@ __unsafe static int atoi_s(const void* _Unchecked sv, int len) {
   return neg ? -v : v;
 }
 
-__unsafe void npdf_type1_destroy(npdf_type1* t1) {
+void npdf_type1_destroy(npdf_type1* _Nullable _Owned t1) {
   if (!t1) return;
   free(_Take(t1->cs));
   free(_Take(t1->subrs));
@@ -1110,36 +1088,23 @@ __unsafe void npdf_type1_destroy(npdf_type1* t1) {
   free(t1);
 }
 
-__unsafe static const char* _Unchecked t1_encoding_at(const npdf_type1* t1,
-                                                      int code) {
-  return __unsafe_forge_single(const char*, t1->encoding[code]);
-}
-
-int npdf_type1_glyph_name(const npdf_type1* t1, int code,
-                          const char* _Unchecked *name) {
-  int ok = 0;
-  __unsafe {
-    const char* _Unchecked n = t1_encoding_at(t1, code);
-    if (n && n[0] != '\0') {
-      *name = n;
-      ok = 1;
-    }
-  }
-  return ok;
+static const char* _Nullable _Unchecked __null_terminated t1_encoding_at(
+    const npdf_type1* t1, int code) {
+  return t1->encoding[code];
 }
 
 const char *_Nullable _Static __null_terminated npdf_type1_standard_name(int code) {
   return code >= 0 && code < 256 ? kStandardEncoding[code] : NULL;
 }
 
-__unsafe int npdf_type1_set_glyph_name(npdf_type1* t1, int code,
+int npdf_type1_set_glyph_name(npdf_type1* t1, int code,
                                        const char* name) {
   if (!t1 || code < 0 || code > 255 || !name || !name[0]) return 0;
-  char* copy = t1_strdup(name);
+  char *_Nullable _Owned __null_terminated copy = t1_strdup(name);
   if (!copy) return 0;
-  free(t1->enc_alloc[code]);
-  t1->enc_alloc[code] = copy;
-  t1->encoding[code] = copy;
+  free(_Take(t1->enc_alloc[code]));
+  t1->enc_alloc[code] = _Take(copy);
+  t1->encoding[code] = t1->enc_alloc[code];
   return 1;
 }
 
@@ -1152,7 +1117,8 @@ int npdf_type1_glyph_outline_for_code(const npdf_type1* t1,
                                       int code,
                                       npdf_t1_outline* out) {
   if (!t1 || code < 0 || code > 255) return -1;
-  const char *_Unchecked raw = t1_encoding_at(t1, code);
+  const char *_Nullable _Unchecked __null_terminated raw =
+      t1_encoding_at(t1, code);
   if (!raw) return -1;
   return npdf_type1_glyph_outline(t1, raw, out);
 }
@@ -1162,7 +1128,8 @@ __unsafe int npdf_type1_glyph_outline(const npdf_type1* t1,
                                       npdf_t1_outline* out) {
   npdf_memset_bytes(out, 0, sizeof(*out));
   if (!t1 || !name) return -1;
-  int idx = find_cs(t1, name);
+  const char *__bidi_indexable nm = __unsafe_null_terminated_to_indexable(name);
+  int idx = find_cs(t1, nm);
   if (idx < 0) return -1;
   t1_cs *__bidi_indexable cs_arr = t1->cs;
   const uint8_t* _Unchecked cs = cs_arr[idx].data;
@@ -1171,11 +1138,12 @@ __unsafe int npdf_type1_glyph_outline(const npdf_type1* t1,
 
   t1_interp ti;
   npdf_memset_bytes(&ti, 0, sizeof(ti));
-  ti.subrs = t1->subrs;
-  ti.nsubrs = t1->nsubrs;
+  t1_subr_span subs;
+  subs.n = t1->nsubrs;
+  subs.p = t1->subrs;
   ti.width = t1->default_width;
 
-  if (run_cs(&ti, cs, (uint32_t)len, 0) != 0) {
+  if (run_cs(&ti, &subs, cs, (uint32_t)len, 0) != 0) {
     free(ti.pts);
     free(ti.ends);
     return -1;
@@ -1195,11 +1163,13 @@ __unsafe int npdf_type1_glyph_outline(const npdf_type1* t1,
   return 0;
 }
 
-__unsafe void npdf_t1_outline_free(npdf_t1_outline* out) {
+void npdf_t1_outline_free(npdf_t1_outline* out) {
   if (!out) return;
   free(_Take(out->pts));
   free(_Take(out->contour_ends));
-  npdf_memset_bytes(out, 0, sizeof(*out));
+  _Set(out->pts, out->num_pts, NULL, 0);
+  _Set(out->contour_ends, out->num_contours, NULL, 0);
+  out->advance = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1209,36 +1179,38 @@ typedef struct {
   double x0, y0, x1, y1;
 } t1_edge;
 
-__unsafe static int add_edge(t1_edge* _Unchecked _Nullable *edges, int* n,
-                             int* cap, double x0, double y0, double x1,
-                             double y1) {
+typedef struct {
+  int n, cap;
+  t1_edge* _Owned _Nullable __counted_by_or_null(cap) edges;
+} t1_edge_list;
+
+static int add_edge(t1_edge_list* el, double x0, double y0, double x1,
+                    double y1) {
   if (y0 == y1) return 1;
-  if (*n >= *cap) {
-    int nc = *cap ? *cap * 2 : 256;
-    t1_edge* _Unchecked ne = (t1_edge*)calloc((size_t)nc, sizeof(t1_edge));
+  if (el->n >= el->cap) {
+    int nc = el->cap ? el->cap * 2 : 256;
+    t1_edge* _Owned _Nullable ne =
+        (t1_edge*)calloc((size_t)nc, sizeof(t1_edge));
     if (!ne) return 0;
-    if (*n > 0 && *edges) {
-      t1_edge *__bidi_indexable old =
-          NPDF_VIEW(t1_edge *, *edges, *cap > 0 ? (size_t)*cap : 1);
-      for (int i = 0; i < *n && i < *cap; ++i) ne[i] = old[i];
+    if (el->n > 0 && el->edges) {
+      for (int i = 0; i < el->n && i < el->cap; ++i) ne[i] = el->edges[i];
     }
-    free(*edges);
-    *edges = ne;
-    *cap = nc;
+    free(_Take(el->edges));
+    el->cap = nc;
+    el->edges = ne;
   }
-  t1_edge *__bidi_indexable arr =
-      NPDF_VIEW(t1_edge *, *edges, *cap > 0 ? (size_t)*cap : 1);
-  arr[*n].x0 = x0;
-  arr[*n].y0 = y0;
-  arr[*n].x1 = x1;
-  arr[*n].y1 = y1;
-  (*n)++;
+  if (!el->edges) return 0;
+  el->edges[el->n].x0 = x0;
+  el->edges[el->n].y0 = y0;
+  el->edges[el->n].x1 = x1;
+  el->edges[el->n].y1 = y1;
+  el->n++;
   return 1;
 }
 
 static int flatten_cubic(double x0, double y0, double x1, double y1, double x2,
                          double y2, double x3, double y3, int depth,
-                         t1_edge* _Unchecked _Nullable *edges, int* n, int* cap) {
+                         t1_edge_list* el) {
   /* recursive subdivision until flat */
   double mx = (x0 + x1) * 0.5, my = (y0 + y1) * 0.5;
   double mmx = (x1 + x2) * 0.5, mmy = (y1 + y2) * 0.5;
@@ -1249,22 +1221,26 @@ static int flatten_cubic(double x0, double y0, double x1, double y1, double x2,
   double dx = fabs(x0 - ex) + fabs(x1 - cx) + fabs(x2 - cx2) + fabs(x3 - ex);
   double dy = fabs(y0 - ey) + fabs(y1 - cy) + fabs(y2 - cy2) + fabs(y3 - ey);
   if (dx + dy < 1.0 || depth >= 16) {
-    return add_edge(edges, n, cap, x0, y0, x3, y3);
+    return add_edge(el, x0, y0, x3, y3);
   }
-  return flatten_cubic(x0, y0, mx, my, cx, cy, ex, ey, depth + 1, edges, n,
-                       cap) &&
-         flatten_cubic(ex, ey, cx2, cy2, mx2, my2, x3, y3, depth + 1, edges, n,
-                       cap);
+  return flatten_cubic(x0, y0, mx, my, cx, cy, ex, ey, depth + 1, el) &&
+         flatten_cubic(ex, ey, cx2, cy2, mx2, my2, x3, y3, depth + 1, el);
 }
 
 typedef struct {
   double x;
   int dir;
 } t1_crossing;
-__unsafe static int compare_crossing(const void* a, const void* b) {
-  double ax = ((const t1_crossing* _Unchecked)a)->x;
-  double bx = ((const t1_crossing* _Unchecked)b)->x;
-  return ax < bx ? -1 : (ax > bx ? 1 : 0);
+static void sort_crossings(t1_crossing* __counted_by(n) cross, int n) {
+  for (int i = 1; i < n; ++i) {
+    t1_crossing v = cross[i];
+    int j = i;
+    while (j > 0 && cross[j - 1].x > v.x) {
+      cross[j] = cross[j - 1];
+      --j;
+    }
+    cross[j] = v;
+  }
 }
 
 __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
@@ -1307,9 +1283,7 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
   }
 
   /* Flatten all contours into edges (pixel space, Y down) */
-  t1_edge* edges_slot[1] = {NULL};
-  int ne_slot[1] = {0};
-  int cap_slot[1] = {0};
+  t1_edge_list edges = {0};
   for (int c = 0; c < out->num_contours; c++) {
     int start = (c == 0) ? 0 : oends[c - 1] + 1;
     int eend = oends[c];
@@ -1323,16 +1297,15 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
       int on = opts[k].on_curve == 1;
       if (on) {
         if (noff == 0) {
-          if (!add_edge(edges_slot, ne_slot, cap_slot, curx, cury, x, y)) goto raster_done;
+          if (!add_edge(&edges, curx, cury, x, y)) goto raster_done;
         } else if (noff == 1) {
           if (!flatten_cubic(curx, cury, offx[0], offy[0], offx[0], offy[0], x,
-                             y, 0, edges_slot, ne_slot, cap_slot))
+                             y, 0, &edges))
             goto raster_done;
         } else { /* 2 (or more) off: use last two as cubic controls */
           double c1x = offx[noff - 2], c1y = offy[noff - 2];
           double c2x = offx[noff - 1], c2y = offy[noff - 1];
-          if (!flatten_cubic(curx, cury, c1x, c1y, c2x, c2y, x, y, 0,
-                             edges_slot, ne_slot, cap_slot))
+          if (!flatten_cubic(curx, cury, c1x, c1y, c2x, c2y, x, y, 0, &edges))
             goto raster_done;
         }
         curx = x;
@@ -1359,11 +1332,10 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
         c2x = offx[noff - 1];
         c2y = offy[noff - 1];
       }
-      if (!flatten_cubic(curx, cury, c1x, c1y, c2x, c2y, px0, py0, 0,
-                         edges_slot, ne_slot, cap_slot))
+      if (!flatten_cubic(curx, cury, c1x, c1y, c2x, c2y, px0, py0, 0, &edges))
         goto raster_done;
     } else if (curx != px0 || cury != py0) {
-      if (!add_edge(edges_slot, ne_slot, cap_slot, curx, cury, px0, py0)) goto raster_done;
+      if (!add_edge(&edges, curx, cury, px0, py0)) goto raster_done;
     }
   }
 
@@ -1371,11 +1343,11 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
    * per subpixel row avoids testing every glyph edge for every pixel. */
   const int SS = 3; /* 3x3 = 9 coverage levels */
   t1_crossing* cross =
-      ne_slot[0] > 0
-          ? (t1_crossing*)malloc((size_t)ne_slot[0] * sizeof(t1_crossing))
+      edges.n > 0
+          ? (t1_crossing*)malloc((size_t)edges.n * sizeof(t1_crossing))
           : NULL;
   uint16_t* coverage = (uint16_t*)calloc((size_t)bw, sizeof(uint16_t));
-  if ((ne_slot[0] > 0 && !cross) || !coverage) {
+  if ((edges.n > 0 && !cross) || !coverage) {
     free(cross);
     free(coverage);
     goto raster_done;
@@ -1385,21 +1357,19 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
     for (int sy2 = 0; sy2 < SS; sy2++) {
       double yy = (double)(by0 + py) + (sy2 + 0.5) / SS;
       int nc = 0;
-      t1_edge* _Unchecked edges = edges_slot[0];
-      int ne = ne_slot[0];
-      const t1_edge *__bidi_indexable edges_v =
-          NPDF_VIEW(const t1_edge *, edges, ne > 0 ? (size_t)ne : 1);
-      for (int e = 0; e < ne; ++e) {
-        double y0 = edges_v[e].y0, y1 = edges_v[e].y1;
-        if ((y0 <= yy && yy < y1) || (y1 <= yy && yy < y0)) {
-          cross[nc].x = edges_v[e].x0 +
-                        (yy - y0) / (y1 - y0) *
-                            (edges_v[e].x1 - edges_v[e].x0);
-          cross[nc].dir = y1 > y0 ? 1 : -1;
-          nc++;
+      if (edges.n > 0 && edges.edges) {
+        for (int e = 0; e < edges.n; ++e) {
+          double y0 = edges.edges[e].y0, y1 = edges.edges[e].y1;
+          if ((y0 <= yy && yy < y1) || (y1 <= yy && yy < y0)) {
+            cross[nc].x = edges.edges[e].x0 +
+                          (yy - y0) / (y1 - y0) *
+                              (edges.edges[e].x1 - edges.edges[e].x0);
+            cross[nc].dir = y1 > y0 ? 1 : -1;
+            nc++;
+          }
         }
       }
-      qsort(cross, (size_t)nc, sizeof(t1_crossing), compare_crossing);
+      sort_crossings(cross, nc);
       int ci = 0, wind = 0;
       for (int pxc = 0; pxc < bw; pxc++) {
         for (int sx2 = 0; sx2 < SS; sx2++) {
@@ -1418,19 +1388,20 @@ __unsafe void npdf_t1_rasterize(const npdf_t1_outline* out, double s,
   free(cross);
   free(coverage);
 raster_done:
-  free(edges_slot[0]);
+  free(_Take(edges.edges));
+  edges.cap = 0;
+  edges.edges = NULL;
   free(sx);
   free(sy);
 }
 
-__unsafe size_t npdf_type1_memory_size(const npdf_type1* t1) {
+size_t npdf_type1_memory_size(const npdf_type1* t1) {
   if (!t1) return 0;
   size_t bytes = sizeof(*t1) + t1->program_capacity +
                  t1->capcs * sizeof(t1_cs) + t1->capsubrs * sizeof(t1_subr);
-  for (int i = 0; i < 256; i++)
-    if (t1->enc_alloc[i])
-      bytes +=
-          strlen((const char* _Unchecked)__unsafe_forge_single(
-                     const char*, t1->enc_alloc[i])) + 1;
+  for (int i = 0; i < 256; i++) {
+    const char *_Nullable __null_terminated p = t1->enc_alloc[i];
+    if (p) bytes += strlen(p) + 1;
+  }
   return bytes;
 }

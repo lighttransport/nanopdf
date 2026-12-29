@@ -67,106 +67,175 @@ static NPDF_WASM_STATE g;
 
 /* State accessors: Safe-C forbids pointer-holding mutable globals, so the
  * adapter keeps raw handles in a thread-local numeric record and crosses the
- * checked boundary through these audited helpers. */
-__unsafe static npdf_document *_Nullable _Static state_document(void) {
-  return __unsafe_forge_single(npdf_document *, g.document);
-}
-__unsafe static void state_set_document(npdf_document *_Nullable _Owned doc) {
-  g.document = doc;
-}
-__unsafe static void state_close_document(void) {
+ * checked boundary through one audited helper per resource. */
+__unsafe static npdf_document *_Nullable _Static state_document_op(
+    int op, npdf_document *_Nullable _Owned doc) {
+  if (op == 0) return __unsafe_forge_single(npdf_document *, g.document);
+  if (op == 1) {
+    g.document = __unsafe_forge_single(npdf_document *, doc);
+    return NULL;
+  }
   if (g.document) {
     npdf_document_close(g.document);
     g.document = NULL;
   }
+  return NULL;
+}
+static npdf_document *_Nullable _Static state_document(void) {
+  return state_document_op(0, NULL);
+}
+static void state_set_document(npdf_document *_Nullable _Owned doc) {
+  (void)state_document_op(1, _Take(doc));
+}
+static void state_close_document(void) {
+  (void)state_document_op(2, NULL);
 }
 #ifndef NPDF_NO_RENDER
-__unsafe static npdf_render_context *_Nullable _Static state_render(void) {
-  return __unsafe_forge_single(npdf_render_context *, g.render_context);
-}
-__unsafe static void state_set_render(
-    npdf_render_context *_Nullable _Owned ctx) {
-  g.render_context = ctx;
-}
-__unsafe static void state_close_render(void) {
+__unsafe static npdf_render_context *_Nullable _Static state_render_op(
+    int op, npdf_render_context *_Nullable _Owned ctx) {
+  if (op == 0) return __unsafe_forge_single(npdf_render_context *, g.render_context);
+  if (op == 1) {
+    g.render_context = __unsafe_forge_single(npdf_render_context *, ctx);
+    return NULL;
+  }
   if (g.render_context) {
     npdf_render_context_destroy(g.render_context);
     g.render_context = NULL;
   }
+  return NULL;
+}
+static npdf_render_context *_Nullable _Static state_render(void) {
+  return state_render_op(0, NULL);
+}
+static void state_set_render(npdf_render_context *_Nullable _Owned ctx) {
+  (void)state_render_op(1, _Take(ctx));
+}
+static void state_close_render(void) {
+  (void)state_render_op(2, NULL);
 }
 #endif
-__unsafe static npdf_rag_session *_Nullable _Static state_rag(void) {
-  return __unsafe_forge_single(npdf_rag_session *, g.rag_session);
-}
-__unsafe static void state_set_rag(npdf_rag_session *_Nullable _Owned sess) {
-  g.rag_session = sess;
-}
-__unsafe static void state_close_rag(void) {
+__unsafe static npdf_rag_session *_Nullable _Static state_rag_op(
+    int op, npdf_rag_session *_Nullable _Owned sess) {
+  if (op == 0) return __unsafe_forge_single(npdf_rag_session *, g.rag_session);
+  if (op == 1) {
+    g.rag_session = __unsafe_forge_single(npdf_rag_session *, sess);
+    return NULL;
+  }
   if (g.rag_session) {
     npdf_rag_session_destroy(g.rag_session);
     g.rag_session = NULL;
   }
+  return NULL;
 }
-__unsafe static const uint8_t *_Nullable _Static state_pdf(void) {
-  return __unsafe_forge_single(const uint8_t *, g.pdf_data);
+static npdf_rag_session *_Nullable _Static state_rag(void) {
+  return state_rag_op(0, NULL);
 }
-__unsafe static int state_copy_pdf(const void *__sized_by(size) data,
-                                   size_t size) {
-  g.pdf_data = (uint8_t *)malloc(size);
-  if (!g.pdf_data) return 0;
-  uint8_t *__bidi_indexable dst = NPDF_VIEW(uint8_t *, g.pdf_data, size);
-  const uint8_t *__bidi_indexable src =
-      NPDF_VIEW(const uint8_t *, data, size);
-  for (size_t i = 0; i < size; i++) dst[i] = src[i];
-  g.pdf_size = size;
-  return 1;
+static void state_set_rag(npdf_rag_session *_Nullable _Owned sess) {
+  (void)state_rag_op(1, _Take(sess));
 }
-__unsafe static int state_adopt_pdf(uint8_t *_Nullable _Owned data,
-                                    size_t size) {
-  if (!data || size == 0) {
-    if (data) free(data);
-    return 0;
+static void state_close_rag(void) {
+  (void)state_rag_op(2, NULL);
+}
+__unsafe static const uint8_t *_Nullable _Static state_pdf_op(
+    int op, const void *_Nullable data, uint8_t *_Nullable _Owned p, size_t size) {
+  if (op == 0) return __unsafe_forge_single(const uint8_t *, g.pdf_data);
+  if (op == 1) {
+    if (g.pdf_data) free(g.pdf_data);
+    g.pdf_data = NULL;
+    g.pdf_size = 0;
+    if (!data || size == 0) return NULL;
+    g.pdf_data = (uint8_t *)malloc(size);
+    if (!g.pdf_data) return NULL;
+    uint8_t *__bidi_indexable dst = NPDF_VIEW(uint8_t *, g.pdf_data, size);
+    const uint8_t *__bidi_indexable src =
+        NPDF_VIEW(const uint8_t *, data, size);
+    for (size_t i = 0; i < size; i++) dst[i] = src[i];
+    g.pdf_size = size;
+    return __unsafe_forge_single(const uint8_t *, g.pdf_data);
   }
-  g.pdf_data = data;
-  g.pdf_size = size;
-  return 1;
-}
-__unsafe static void state_free_pdf(void) {
+  if (op == 2) {
+    if (!p || size == 0) {
+      if (p) free(p);
+      return NULL;
+    }
+    if (g.pdf_data) free(g.pdf_data);
+    g.pdf_data = __unsafe_forge_single(uint8_t *, p);
+    g.pdf_size = size;
+    return __unsafe_forge_single(const uint8_t *, g.pdf_data);
+  }
   if (g.pdf_data) free(g.pdf_data);
   g.pdf_data = NULL;
   g.pdf_size = 0;
+  return NULL;
 }
-__unsafe static const char *_Nullable _Static __null_terminated
-state_adopt_text(char *_Nullable _Owned __null_terminated text) {
-  if (g.text) free(g.text);
-  g.text = __unsafe_forge_single(char *, text);
-  if (!text) return NULL;
-  return __unsafe_forge_null_terminated(const char *, g.text);
+static const uint8_t *_Nullable _Static state_pdf(void) {
+  return state_pdf_op(0, NULL, NULL, 0);
 }
-__unsafe static void state_clear_text(void) {
+static int state_copy_pdf(const void *__sized_by(size) data, size_t size) {
+  return state_pdf_op(1, data, NULL, size) != NULL;
+}
+static int state_adopt_pdf(uint8_t *_Nullable _Owned data, size_t size) {
+  return state_pdf_op(2, NULL, _Take(data), size) != NULL;
+}
+static void state_free_pdf(void) {
+  (void)state_pdf_op(3, NULL, NULL, 0);
+}
+__unsafe static const char *_Nullable _Static __null_terminated state_text_op(
+    int op, char *_Nullable _Owned __null_terminated text) {
+  if (op == 0) {
+    if (!g.text) return NULL;
+    return __unsafe_forge_null_terminated(const char *, g.text);
+  }
   if (g.text) free(g.text);
   g.text = NULL;
+  if (op == 1 && text) {
+    g.text = __unsafe_forge_single(char *, text);
+    return __unsafe_forge_null_terminated(const char *, g.text);
+  }
+  if (text) free(text);
+  return NULL;
 }
-__unsafe static uint8_t *_Nullable _Static state_rgba(void) {
-  return __unsafe_forge_single(uint8_t *, g.rgba);
+static const char *_Nullable _Static __null_terminated
+state_adopt_text(char *_Nullable _Owned __null_terminated text) {
+  return state_text_op(1, _Take(text));
 }
-__unsafe static int state_ensure_rgba(size_t required) {
-  if (required <= g.rgba_capacity) return 1;
+static void state_clear_text(void) {
+  (void)state_text_op(2, NULL);
+}
+__unsafe static uint8_t *_Nullable _Static state_rgba_op(int op, size_t required) {
+  if (op == 0) return __unsafe_forge_single(uint8_t *, g.rgba);
+  if (op == 2) {
+    if (g.rgba) free(g.rgba);
+    g.rgba = NULL;
+    g.rgba_capacity = 0;
+    return NULL;
+  }
+  if (required <= g.rgba_capacity)
+    return __unsafe_forge_single(uint8_t *, g.rgba);
   uint8_t *p = (uint8_t *)realloc(g.rgba, required);
-  if (!p) return 0;
+  if (!p) return NULL;
   g.rgba = p;
   g.rgba_capacity = required;
-  return 1;
+  return __unsafe_forge_single(uint8_t *, g.rgba);
 }
-__unsafe static void state_clear_rgba(void) {
-  if (g.rgba) free(g.rgba);
-  g.rgba = NULL;
-  g.rgba_capacity = 0;
+static uint8_t *_Nullable _Static state_rgba(void) {
+  return state_rgba_op(0, 0);
 }
-__unsafe static void state_store_error(
-    const char *_Nullable __null_terminated message, size_t length) {
+static int state_ensure_rgba(size_t required) {
+  if (required == 0) return 1;
+  return state_rgba_op(1, required) != NULL;
+}
+static void state_clear_rgba(void) {
+  (void)state_rgba_op(2, 0);
+}
+__unsafe static const char *_Nullable _Static __null_terminated state_error_op(
+    int op, const char *_Nullable __null_terminated message, size_t length) {
+  if (op == 0) {
+    if (!g.error) return NULL;
+    return __unsafe_forge_null_terminated(const char *, g.error);
+  }
   if (!g.error) g.error = (const char *)malloc(192);
-  if (!g.error) return;
+  if (!g.error) return NULL;
   char *__bidi_indexable buf = NPDF_VIEW(char *, g.error, 192);
   if (message) {
     const char *__bidi_indexable msg =
@@ -174,11 +243,15 @@ __unsafe static void state_store_error(
     for (size_t i = 0; i < length; i++) buf[i] = msg[i];
   }
   buf[length] = '\0';
+  return NULL;
 }
-__unsafe static const char *_Nullable _Static __null_terminated
+static void state_store_error(
+    const char *_Nullable __null_terminated message, size_t length) {
+  (void)state_error_op(1, message, length);
+}
+static const char *_Nullable _Static __null_terminated
 state_error(void) {
-  if (!g.error) return NULL;
-  return __unsafe_forge_null_terminated(const char *, g.error);
+  return state_error_op(0, NULL, 0);
 }
 
 __unsafe static char *_Nullable _Owned __null_terminated
@@ -750,7 +823,12 @@ nanopdf_rag_next_page_json(void) {
     set_error("no RAG session");
     return NULL;
   }
-  int status = npdf_rag_next_page(session, &p);
+  npdf_document *doc = state_document();
+  if (!doc) {
+    set_error("no document");
+    return NULL;
+  }
+  int status = npdf_rag_next_page_for_document(session, doc, &p);
   if (status <= 0) {
     if (p) npdf_page_layout_destroy(p);
     set_error(status < 0 ? "C11 RAG iteration failed" : "");
@@ -761,16 +839,11 @@ nanopdf_rag_next_page_json(void) {
   npdf_page_layout_destroy(p);
   return rag_result(s);
 }
-__unsafe static npdf_chunk *__bidi_indexable chunk_view(npdf_chunk *p,
-                                                        size_t n) {
-  return NPDF_VIEW(npdf_chunk *, p, n ? n : 1);
-}
 EMSCRIPTEN_KEEPALIVE const char* _Nullable __null_terminated
 nanopdf_extract_chunks_json(int page, int target, int overlap) {
   npdf_page_layout* __single _Owned _Nullable p = NULL;
   npdf_metadata* __single _Owned _Nullable m = NULL;
-  npdf_chunk* __single _Owned _Nullable chunks = NULL;
-  size_t count = 0;
+  npdf_chunks *__single _Owned _Nullable chunks = NULL;
   npdf_rag_options options;
   npdf_rag_options_init(&options);
   if (target <= 0 || overlap < 0 || overlap >= target) return rag_result(NULL);
@@ -791,13 +864,15 @@ nanopdf_extract_chunks_json(int page, int target, int overlap) {
         npdf_page_layout_destroy(p);
         return rag_result(NULL);
       }
-      int cok = npdf_page_make_chunks(p, m, &options, &chunks, &count);
+      int cok = npdf_page_make_chunk_list(p, m, &options, &chunks);
       if (chunks && cok) {
         npdf_buffer b = {0};
         npdf_buffer_puts(&b, "[");
-        npdf_chunk *__bidi_indexable cv = chunk_view(chunks, count);
+        size_t count = chunks->count;
         for (size_t i = 0; i < count; i++) {
-          char* s = npdf_chunk_to_json(&cv[i]);
+          const npdf_chunk *_Nullable ch = chunks->items ? chunks->items[i] : NULL;
+          char* _Nullable _Owned __null_terminated s = NULL;
+          if (ch) s = npdf_chunk_to_json(ch);
           if (!s) {
             b.failed = 1;
             break;
@@ -807,7 +882,7 @@ nanopdf_extract_chunks_json(int page, int target, int overlap) {
           free(s);
         }
         npdf_buffer_puts(&b, "]");
-        npdf_chunks_destroy(chunks, count);
+        npdf_chunk_list_destroy(chunks);
         chunks = NULL;
         npdf_page_layout_destroy(p);
         p = NULL;
@@ -815,7 +890,7 @@ nanopdf_extract_chunks_json(int page, int target, int overlap) {
         m = NULL;
         return rag_result(npdf_buffer_take(&b));
       }
-      if (chunks) npdf_chunks_destroy(chunks, count);
+      if (chunks) npdf_chunk_list_destroy(chunks);
       npdf_metadata_destroy(m);
       npdf_page_layout_destroy(p);
       return rag_result(NULL);

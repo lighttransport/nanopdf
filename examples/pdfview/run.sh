@@ -21,7 +21,7 @@ if [[ -n "${NANOPDF_BUILD_DIR:-}" ]]; then
   nanopdf_build="$NANOPDF_BUILD_DIR"
   if [[ ! -f "$nanopdf_build/libnanopdf.a" ]]; then
     echo ">> building nanopdf into $nanopdf_build"
-    cmake -S "$root" -B "$nanopdf_build" -DCMAKE_BUILD_TYPE=Release
+    cmake -DNANOPDF_PURE_C=OFF -S "$root" -B "$nanopdf_build" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$nanopdf_build" --target nanopdf -j"$jobs"
   fi
 else
@@ -29,7 +29,7 @@ else
   # current source; ThorVG OFF avoids the tvg:: link error).
   nanopdf_build="$root/build-pdfview"
   echo ">> building nanopdf (LightVG-only) into $nanopdf_build"
-  cmake -S "$root" -B "$nanopdf_build" -DCMAKE_BUILD_TYPE=Release \
+  cmake -DNANOPDF_PURE_C=OFF -S "$root" -B "$nanopdf_build" -DCMAKE_BUILD_TYPE=Release \
         -DNANOPDF_USE_THORVG=OFF -DNANOPDF_BUILD_TESTS=OFF
   cmake --build "$nanopdf_build" --target nanopdf -j"$jobs"
 fi

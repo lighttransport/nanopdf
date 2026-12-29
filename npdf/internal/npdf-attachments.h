@@ -43,6 +43,17 @@ int npdf_document_get_attachment_info(npdf_document *doc, uint32_t index,
 int npdf_document_get_attachment_data(npdf_document *doc, uint32_t index,
                                       npdf_decoded_stream *out);
 
+/* First exact UTF-8 name-tree key match. Leaves index unchanged on failure. */
+int npdf_document_find_attachment(npdf_document *doc, const char *__null_terminated _Noescape name,
+                                  uint32_t *index);
+
+/* Zero-based page and /Annots index. Reads a FileAttachment's own /FS.
+ * The name-tree key is empty. Data uses the same ownership as above. */
+int npdf_document_get_annotation_attachment_info(npdf_document *doc, uint32_t page, uint32_t index,
+                                                 npdf_attachment_info *out);
+int npdf_document_get_annotation_attachment_data(npdf_document *doc, uint32_t page, uint32_t index,
+                                                 npdf_decoded_stream *out);
+
 #ifdef __cplusplus
 }
 #endif

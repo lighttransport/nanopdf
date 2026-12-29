@@ -61,16 +61,16 @@ typedef struct {
 } npdf_writer_object;
 
 struct npdf_writer {
-  npdf_writer_object *_Nullable _Owned _Unchecked objects;
+  npdf_writer_object *_Nullable _Owned __counted_by_or_null(object_cap) objects;
   size_t object_count;
   size_t object_cap;
-  uint8_t *_Nullable _Owned data;
+  uint8_t *_Nullable _Owned __counted_by_or_null(cap) data;
   size_t size;
   size_t cap;
-  npdf_writer_page *_Nullable _Owned _Unchecked pages;
+  npdf_writer_page *_Nullable _Owned __counted_by_or_null(page_cap) pages;
   size_t page_count;
   size_t page_cap;
-  npdf_writer_font *_Nullable _Owned _Unchecked fonts;
+  npdf_writer_font *_Nullable _Owned __counted_by_or_null(font_cap) fonts;
   size_t font_count;
   size_t font_cap;
   int form_font; /* 0 = none */
@@ -79,7 +79,7 @@ struct npdf_writer {
   int pdfa_part; /* 0 = no PDF/A */
   char pdfa_level;
   /* incremental-update state (set by load_existing) */
-  uint8_t *_Nullable _Owned _Unchecked existing_pdf; /* copy of the original document */
+  uint8_t *_Nullable _Owned __counted_by_or_null(existing_size) existing_pdf;
   size_t existing_size;
   int has_existing;
   int rewritten; /* the base is a sound copy of a damaged file */
@@ -90,8 +90,8 @@ struct npdf_writer {
   uint16_t existing_info_gen;
   uint32_t existing_pages_obj;
   uint16_t existing_pages_gen;
-  uint32_t *_Nullable _Owned _Unchecked existing_kids; /* object numbers of existing leaf pages */
-  uint16_t *_Nullable _Owned _Unchecked existing_kids_gen;
+  uint32_t *_Nullable _Owned __counted_by_or_null(existing_kids_cap) existing_kids;
+  uint16_t *_Nullable _Owned __counted_by_or_null(existing_kids_cap) existing_kids_gen;
   size_t existing_kids_count;
   size_t existing_kids_cap;
   uint32_t next_obj_id; /* first free object number (= original /Size) */
@@ -105,26 +105,33 @@ struct npdf_writer {
   npdf_value encrypt; /* the trailer's entry */
 };
 
-__unsafe static uint8_t *__bidi_indexable npdf_w_data(npdf_writer *w) {
-  return NPDF_VIEW(uint8_t *, w->data, w->cap ? w->cap : 1);
+static uint8_t *__bidi_indexable npdf_w_data(npdf_writer *w) {
+  if (!w->data) abort();
+  return w->data;
 }
-__unsafe static const uint8_t *__bidi_indexable npdf_w_existing(npdf_writer *w) {
-  return NPDF_VIEW(const uint8_t *, w->existing_pdf, w->existing_size);
+static const uint8_t *__bidi_indexable npdf_w_existing(npdf_writer *w) {
+  if (!w->existing_pdf) abort();
+  return w->existing_pdf;
 }
-__unsafe static npdf_writer_object *__bidi_indexable npdf_w_objects(npdf_writer *w) {
-  return NPDF_VIEW(npdf_writer_object *, w->objects, w->object_cap ? w->object_cap : 1);
+static npdf_writer_object *__bidi_indexable npdf_w_objects(npdf_writer *w) {
+  if (!w->objects) abort();
+  return w->objects;
 }
-__unsafe static npdf_writer_page *__bidi_indexable npdf_w_pages(npdf_writer *w) {
-  return NPDF_VIEW(npdf_writer_page *, w->pages, w->page_cap ? w->page_cap : 1);
+static npdf_writer_page *__bidi_indexable npdf_w_pages(npdf_writer *w) {
+  if (!w->pages) abort();
+  return w->pages;
 }
-__unsafe static npdf_writer_font *__bidi_indexable npdf_w_fonts(npdf_writer *w) {
-  return NPDF_VIEW(npdf_writer_font *, w->fonts, w->font_cap ? w->font_cap : 1);
+static npdf_writer_font *__bidi_indexable npdf_w_fonts(npdf_writer *w) {
+  if (!w->fonts) abort();
+  return w->fonts;
 }
-__unsafe static uint32_t *__bidi_indexable npdf_w_kids(npdf_writer *w) {
-  return NPDF_VIEW(uint32_t *, w->existing_kids, w->existing_kids_cap ? w->existing_kids_cap : 1);
+static uint32_t *__bidi_indexable npdf_w_kids(npdf_writer *w) {
+  if (!w->existing_kids) abort();
+  return w->existing_kids;
 }
-__unsafe static uint16_t *__bidi_indexable npdf_w_kids_gen(npdf_writer *w) {
-  return NPDF_VIEW(uint16_t *, w->existing_kids_gen, w->existing_kids_cap ? w->existing_kids_cap : 1);
+static uint16_t *__bidi_indexable npdf_w_kids_gen(npdf_writer *w) {
+  if (!w->existing_kids_gen) abort();
+  return w->existing_kids_gen;
 }
 
 static void w_font_clear(npdf_writer_font *f) {
@@ -140,20 +147,20 @@ npdf_writer *_Nullable _Owned npdf_writer_create(void) {
 
 __unsafe void npdf_writer_destroy(npdf_writer *_Owned w) {
   if (!w) return;
-  free(w->data);
+  free(_Take(w->data));
   for (size_t i = 0; i < w->page_count; ++i) {
     free(npdf_w_pages(w)[i].content);
   }
-  free(w->pages);
+  free(_Take(w->pages));
   for (size_t i = 0; i < w->font_count; ++i) w_font_clear(&npdf_w_fonts(w)[i]);
-  free(w->fonts);
+  free(_Take(w->fonts));
   free(w->title);
   free(w->author);
-  free(w->existing_pdf);
-  free(w->existing_kids);
-  free(w->existing_kids_gen);
+  free(_Take(w->existing_pdf));
+  free(_Take(w->existing_kids));
+  free(_Take(w->existing_kids_gen));
   for (size_t i = 0; i < w->object_count; ++i) free(npdf_w_objects(w)[i].body);
-  free(w->objects);
+  free(_Take(w->objects));
   npdf_value_destroy(&w->encrypt);
   free(w);
 }
@@ -234,14 +241,19 @@ const uint8_t *_Nullable __counted_by_or_null(*size) npdf_writer_existing_data(n
 }
 
 
-__unsafe static int w_reserve(npdf_writer *w, size_t extra) {
+static int w_reserve(npdf_writer *w, size_t extra) {
   if (w->size + extra <= w->cap) return 1;
   size_t nc = w->cap ? w->cap * 2 : 4096;
   while (nc < w->size + extra) nc *= 2;
-  uint8_t *tmp = (uint8_t *)realloc(w->data, nc);
+  uint8_t *_Owned _Nullable tmp = malloc(nc);
   if (!tmp) return 0;
-  w->data = tmp;
-  w->cap = nc;
+  if (w->data && w->size) {
+    const uint8_t *__bidi_indexable old = npdf_w_data(w);
+    uint8_t *__bidi_indexable dst = npdf_mut_bytes_view(tmp, w->size);
+    npdf_memcpy_bytes(dst, old, w->size);
+  }
+  free(_Take(w->data));
+  _Set(w->data, w->cap, _Take(tmp), nc);
   return 1;
 }
 
@@ -297,17 +309,6 @@ static int w_tag_eq(const uint8_t *__counted_by(n) buf,
   return 1;
 }
 
-__unsafe static char *w_dup(const char *s) {
-  if (!s) return NULL;
-  size_t n = strlen(s);
-  char *d = (char *)malloc(n + 1);
-  if (!d) return NULL;
-  char *__bidi_indexable dd = NPDF_VIEW(char *, d, n + 1);
-  const char *__bidi_indexable sd = __null_terminated_to_indexable(s);
-  npdf_memcpy_bytes(dd, sd, n + 1);
-  return d;
-}
-
 /* Copy a font, giving it a Unicode cmap if it has none, and check it. */
 static int w_load_font(npdf_writer_font *f, const uint8_t *__counted_by(size) data,
                        size_t size) {
@@ -356,7 +357,7 @@ __unsafe static int w_add_font(npdf_writer *w, const char *__null_terminated nam
   npdf_writer_font *f = &npdf_w_fonts(w)[w->font_count];
   npdf_memset_bytes(f, 0, sizeof(*f));
   f->unicode = unicode;
-  f->name = w_dup(name);
+  f->name = npdf_strdup(name);
   if (!f->name || !w_load_font(f, data, size)) {
     w_font_clear(f);
     return 0;
@@ -476,16 +477,16 @@ int npdf_writer_set_form_font(npdf_writer *w, int font) {
 
 int npdf_writer_form_font(const npdf_writer *w) { return w ? w->form_font : 0; }
 
-__unsafe void npdf_writer_set_title(npdf_writer *w, const char *title) {
+void npdf_writer_set_title(npdf_writer *w, const char *__null_terminated _Nullable title) {
   if (!w) return;
-  free(w->title);
-  w->title = w_dup(title);
+  free(_Take(w->title));
+  if (title) w->title = npdf_strdup(title);
 }
 
-__unsafe void npdf_writer_set_author(npdf_writer *w, const char *author) {
+void npdf_writer_set_author(npdf_writer *w, const char *__null_terminated _Nullable author) {
   if (!w) return;
-  free(w->author);
-  w->author = w_dup(author);
+  free(_Take(w->author));
+  if (author) w->author = npdf_strdup(author);
 }
 
 /* Escape a string for a PDF literal string. */
@@ -565,7 +566,7 @@ static int w_stream(npdf_writer *w, const uint8_t *__counted_by(size) data, size
 }
 
 /* ToUnicode CMap of a Unicode font. */
-__unsafe static int w_to_unicode(npdf_writer *w, const npdf_writer_font *f) {
+static int w_to_unicode(npdf_writer *w, const npdf_writer_font *f) {
   npdf_buffer b = {0};
   npdf_buffer_puts(&b,
       "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
@@ -587,7 +588,7 @@ __unsafe static int w_to_unicode(npdf_writer *w, const npdf_writer_font *f) {
   }
   npdf_buffer_puts(&b, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
   int ok = !b.failed && w_stream(w, npdf_bytes_view(b.data, b.size), b.size, "", 0);
-  free(b.data);
+  npdf_buffer_destroy(&b);
   return ok;
 }
 
@@ -724,9 +725,9 @@ int npdf_writer_set_pdfa(npdf_writer *w, int part, char conformance) {
   return 1;
 }
 
-__unsafe static void w_buffer_free(npdf_buffer *b) { free(b->data); }
+static void w_buffer_free(npdf_buffer *_Empties b) { npdf_buffer_destroy(b); }
 static const uint8_t *__bidi_indexable w_buffer_view(const npdf_buffer *b) {
-  __unsafe { return npdf_bytes_view(b->data, b->size); }
+  return npdf_bytes_view(b->data, b->size);
 }
 
 /* The XMP metadata as object `num` and the sRGB profile as the next. */
@@ -749,7 +750,7 @@ static int w_pdfa_objects(npdf_writer *w, size_t num, size_t *metadata, size_t *
     w_bytes(w, "\nendstream\nendobj\n", 18);
     *profile = w->size;
     w_printf(w, "%zu 0 obj\n<< /N 3 /Length %zu >>\nstream\n", num + 1, icc.size);
-    __unsafe { w_bytes(w, npdf_bytes_view(icc.data, icc.size), icc.size); }
+    w_bytes(w, npdf_bytes_view(icc.data, icc.size), icc.size);
     w_bytes(w, "\nendstream\nendobj\n", 18);
   }
   w_buffer_free(&icc);
@@ -902,19 +903,22 @@ __unsafe int npdf_writer_write(npdf_writer *w, uint8_t *_Owned _Nullable *out_da
   return 1;
 }
 
-__unsafe int npdf_writer_write_file(npdf_writer *w, const char *path) {
-  uint8_t *buf[1] = {NULL};
+int npdf_writer_write_file(npdf_writer *w, const char *__null_terminated _Noescape path) {
+  uint8_t *__single _Owned _Nullable data = NULL;
   size_t size = 0;
-  if (!npdf_writer_write(w, buf, &size)) return 0;
-  uint8_t *data = buf[0];
-  FILE *f = fopen(path, "wb");
-  if (!f) {
-    free(data);
+  if (!npdf_writer_write(w, &data, &size)) {
+    free(_Take(data));
     return 0;
   }
-  size_t n = fwrite(data, 1, size, f);
+  FILE *f = fopen(path, "wb");
+  if (!f) {
+    free(_Take(data));
+    return 0;
+  }
+  size_t n = 0;
+  if (data) n = fwrite(npdf_bytes_view(data, size), 1, size, f);
   fclose(f);
-  free(data);
+  free(_Take(data));
   return n == size;
 }
 
@@ -1180,10 +1184,11 @@ __unsafe int npdf_writer_load_existing_password(npdf_writer *w,
   if (!ok) return 0;
 
   /* Copy the original document for the incremental base. */
-  w->existing_pdf = (uint8_t *)malloc(size);
-  if (!w->existing_pdf) return 0;
-  npdf_memcpy_bytes(w->existing_pdf, data, size);
+  uint8_t *copy = (uint8_t *)malloc(size);
+  if (!copy) return 0;
+  npdf_memcpy_bytes(copy, data, size);
   w->existing_size = size;
+  w->existing_pdf = copy;
   w->prev_xref_offset = xref_off;
   w->has_existing = 1;
 
@@ -1213,13 +1218,12 @@ int npdf_writer_current_bytes(npdf_writer *w, uint8_t *_Owned _Nullable *out,
   return 1;
 }
 
-__unsafe static void w_write_hex_id(npdf_writer *w,
-                                  const uint8_t *__counted_by(len) id, size_t len) {
-  static const char *hex = "0123456789ABCDEF";
-  const char *__bidi_indexable hexv = __null_terminated_to_indexable(hex);
+static void w_write_hex_id(npdf_writer *w,
+                           const uint8_t *__counted_by(len) id, size_t len) {
+  static const char hex[] = "0123456789ABCDEF";
   w_bytes(w, "<", 1);
   for (size_t i = 0; i < len; ++i) {
-    char b[2] = {hexv[id[i] >> 4], hexv[id[i] & 0xf]};
+    char b[2] = {hex[id[i] >> 4], hex[id[i] & 0xf]};
     w_bytes(w, b, 2);
   }
   w_bytes(w, ">", 1);
@@ -1233,7 +1237,7 @@ static int w_signature_rest(const npdf_value *dict, npdf_value *rest) {
   const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(dict);
   for (size_t i = 0; i < n && e; ++i) {
     const char *_Nullable __null_terminated key = NULL;
-    __unsafe { key = e[i].key; }
+    key = e[i].key;
     if (!key || strcmp(key, "ByteRange") == 0 || strcmp(key, "Contents") == 0) continue;
     npdf_value copy;
     npdf_value_init(&copy);
@@ -1528,8 +1532,7 @@ __unsafe int npdf_writer_write_incremental(npdf_writer *w, uint8_t *_Owned _Null
   }
 
   if (w->encrypted) {
-    npdf_imap moved;
-    npdf_imap_init(&moved);
+    npdf_imap moved = {0};
     int ok = w_encrypt_update(w, &moved) &&
              w_move_offsets(&moved, base, NPDF_VIEW(size_t *, offsets, new_total), new_total) &&
              w_move_offsets(&moved, base, NPDF_VIEW(size_t *, obj_offsets, w->object_count),

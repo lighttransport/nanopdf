@@ -26,18 +26,18 @@ typedef struct {
 } item;
 
 typedef struct {
-  item *_Nullable _Unchecked items;
+  item *_Nullable _Owned __counted_by_or_null(capacity) items;
   size_t count, capacity;
 } item_list;
 
 typedef struct {
-  npdf_value *_Nullable _Unchecked names; /* strings, UTF-8 */
+  npdf_value *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(capacity) names; /* strings, UTF-8 */
   size_t count, capacity;
 } name_list;
 
 typedef struct {
-  npdf_document *_Nullable _Unchecked was; /* the signed state */
-  npdf_document *_Nullable _Unchecked is;
+  npdf_document *_Nullable _Owned was; /* the signed state */
+  npdf_document *_Nullable _Owned is;
   npdf_imap apart; /* numbers of the parts, which are not compared as a whole */
   npdf_imap seen;  /* numbers of other objects that were compared */
   item_list parts;
@@ -50,34 +50,37 @@ typedef struct {
 } comparison;
 
 static npdf_document *before(comparison *c) {
-  __unsafe { return c->was; }
+  if (!c->was) abort();
+  return c->was;
 }
 static npdf_document *after(comparison *c) {
-  __unsafe { return c->is; }
+  if (!c->is) abort();
+  return c->is;
 }
-__unsafe static item *__bidi_indexable items_of(const item_list *l) {
-  return NPDF_VIEW(item *, l->items, l->capacity);
+static item *__bidi_indexable items_of(const item_list *l) {
+  if (!l->items) abort();
+  return l->items;
 }
 static item item_at(const item_list *l, size_t i) { return items_of(l)[i]; }
-__unsafe static npdf_value *__bidi_indexable names_of(const name_list *l) {
-  return NPDF_VIEW(npdf_value *, l->names, l->capacity);
-}
 
 static void changed(comparison *c, unsigned kind, uint32_t object) {
   if (kind > c->result.changes) c->result.object = object;
   c->result.changes |= kind;
 }
 
-__unsafe static int item_push(item_list *l, uint32_t number, uint16_t generation, unsigned kind) {
+static int item_push(item_list *l, uint32_t number, uint16_t generation, unsigned kind) {
   if (l->count == l->capacity) {
     const size_t capacity = l->capacity ? l->capacity * 2 : 64;
     if (capacity > MAX_PARTS) return 0;
-    item *items = (item *)realloc(l->items, capacity * sizeof(*items));
+    item *_Owned _Nullable items = calloc(capacity, sizeof(*items));
     if (!items) return 0;
-    l->items = items;
-    l->capacity = capacity;
+    if (l->items)
+      for (size_t i = 0; i < l->count; i++) items[i] = l->items[i];
+    free(_Take(l->items));
+    _Set(l->items, l->capacity, items, capacity);
   }
-  item *to = &items_of(l)[l->count++];
+  if (!l->items) return 0;
+  item *to = &l->items[l->count++];
   to->number = number;
   to->generation = generation;
   to->kind = (uint16_t)kind;
@@ -143,10 +146,11 @@ static int same_bytes(const uint8_t *_Nullable a, size_t a_size, const uint8_t *
 
 /* What one key has in two dictionaries. */
 static const npdf_value *_Nullable entry_of(const npdf_value *dict, const npdf_dict_entry *like) {
-  __unsafe { return npdf_value_dict_get_const(dict, like->key); }
+  if (!like->key) return NULL;
+  return npdf_value_dict_get_const(dict, like->key);
 }
 static int key_is(const npdf_dict_entry *e, const char *__null_terminated _Noescape key) {
-  __unsafe { return strcmp(e->key, key) == 0; }
+  return e->key && strcmp(e->key, key) == 0;
 }
 
 static int same(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind, int depth);
@@ -385,57 +389,81 @@ npdf_certification npdf_document_certification(npdf_document *doc) {
 }
 
 /* A text string as UTF-8. */
-__unsafe static void append_text(npdf_buffer *to, const npdf_value *string) {
+static void append_text(npdf_buffer *to, const npdf_value *string) {
   const size_t n = npdf_value_string_size(string);
-  char *text = npdf_pdf_string(NPDF_VIEW(const uint8_t *, npdf_value_string_data(string), n), n);
-  npdf_buffer_puts(to, text);
+  char *text = npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(string), n), n);
+  npdf_buffer_puts(to, text ? text : "");
   free(text);
 }
 
-__unsafe static void buffer_free(npdf_buffer *b) {
-  free(b->data);
-  b->data = NULL;
-  b->size = b->capacity = 0;
+static void buffer_free(npdf_buffer *_Empties b) {
+  npdf_buffer_destroy(b);
 }
 
 /* Put `string` and a dot before what `name` has. */
-__unsafe static void prepend_name(npdf_buffer *name, const npdf_value *string) {
+static void prepend_name(npdf_buffer *name, const npdf_value *string) {
   npdf_buffer joined = {0};
   append_text(&joined, string);
-  if (name->size) {
+  if (name->size && name->data) {
     npdf_buffer_puts(&joined, ".");
-    npdf_buffer_append(&joined, NPDF_VIEW(const char *, name->data, name->size), name->size);
+    npdf_buffer_append(&joined, name->data, name->size);
   }
+  const size_t size = joined.size, capacity = joined.capacity;
+  const int failed = joined.failed;
+  char *_Owned _Nullable data = _Take(joined.data);
   buffer_free(name);
-  *name = joined;
+  name->size = size;
+  _Set(name->data, name->capacity, data, capacity);
+  name->failed = failed;
 }
 
-__unsafe static int name_push(name_list *l, const npdf_value *string) {
+static int name_push(name_list *l, const npdf_value *string) {
   if (string->kind != NPDF_VALUE_STRING) return 1;
   if (l->count == l->capacity) {
     const size_t capacity = l->capacity ? l->capacity * 2 : 16;
-    npdf_value *names = realloc(l->names, capacity * sizeof(*names));
-    if (!names) return 0;
-    l->names = names;
-    l->capacity = capacity;
+    npdf_value *_Owned _Nullable *_Owned _Nullable grown = calloc(capacity, sizeof(*grown));
+    if (!grown) return 0;
+    if (l->names) {
+      for (size_t i = 0; i < l->count; i++) grown[i] = _Take(l->names[i]);
+      free(_Take(l->names));
+    }
+    _Set(l->names, l->capacity, grown, capacity);
   }
+  if (!l->names) return 0;
   npdf_buffer text = {0};
   append_text(&text, string);
-  npdf_value *name = &names_of(l)[l->count];
+  npdf_value *_Owned _Nullable name = calloc(1, sizeof(*name));
+  if (!name) {
+    npdf_buffer_destroy(&text);
+    return 0;
+  }
   npdf_value_init(name);
   const int ok =
-      text.data && npdf_value_set_string(name, NPDF_VIEW(const uint8_t *, text.data, text.size),
+      text.data && npdf_value_set_string(name, npdf_bytes_view(text.data, text.size),
                                          text.size);
-  free(text.data);
-  if (ok) ++l->count;
-  return ok || !text.size;
+  const int no_text = text.size == 0;
+  npdf_buffer_destroy(&text);
+  if (ok) {
+    l->names[l->count++] = _Take(name);
+    return 1;
+  }
+  npdf_value_destroy(name);
+  free(name);
+  return no_text;
 }
 
-__unsafe static void name_list_free(name_list *l) {
-  for (size_t i = 0; i < l->count; ++i) npdf_value_destroy(&names_of(l)[i]);
-  free(l->names);
-  l->names = NULL;
-  l->count = l->capacity = 0;
+static void name_list_free(name_list *_Empties l) {
+  if (l->names)
+    for (size_t i = 0; i < l->count; ++i) {
+      npdf_value *_Owned _Nullable v = _Take(l->names[i]);
+      if (v) {
+        npdf_value_destroy(v);
+        free(v);
+      }
+    }
+  free(_Take(l->names));
+  l->count = 0;
+  _Set(l->names, l->capacity, NULL, 0);
 }
 
 static void read_signature(comparison *c, const npdf_value *signature) {
@@ -476,12 +504,15 @@ static void full_name(npdf_document *doc, const npdf_value *field, npdf_buffer *
 }
 
 /* Whether `want` is the name of the field, or of one that it is part of. */
-__unsafe static int is_name_or_above(const npdf_buffer *name, const npdf_value *want) {
+static int is_name_or_above(const npdf_buffer *name, const npdf_value *want) {
   const size_t n = npdf_value_string_size(want);
   if (!name->data || name->size < n) return 0;
-  const uint8_t *__bidi_indexable has = NPDF_VIEW(const uint8_t *, name->data, name->size + 1);
-  return npdf_memcmp_bytes(has, npdf_value_string_data(want), n) == 0 &&
-         (name->size == n || has[n] == '.');
+  const uint8_t *__bidi_indexable has = npdf_bytes_view(name->data, name->size + 1);
+  if (n) {
+    const uint8_t *_Nullable data = npdf_value_string_data(want);
+    if (!data || npdf_memcmp_bytes(has, data, n) != 0) return 0;
+  }
+  return name->size == n || has[n] == '.';
 }
 
 /* Whether the signature locks this field. */
@@ -491,8 +522,11 @@ static int is_locked(comparison *c, const npdf_value *field) {
   npdf_buffer name = {0};
   full_name(before(c), field, &name);
   int listed = 0;
-  for (size_t i = 0; !listed && i < c->locked.count; ++i)
-    listed = is_name_or_above(&name, &names_of(&c->locked)[i]);
+  if (c->locked.names)
+    for (size_t i = 0; !listed && i < c->locked.count; ++i) {
+      const npdf_value *_Nullable want = c->locked.names[i];
+      if (want) listed = is_name_or_above(&name, want);
+    }
   buffer_free(&name);
   return c->lock_others ? !listed : listed;
 }
@@ -570,8 +604,6 @@ static void compare_lists(comparison *c, const npdf_value *a, const npdf_value *
                           uint32_t object) {
   npdf_imap has = {0};
   npdf_imap had = {0};
-  npdf_imap_init(&has);
-  npdf_imap_init(&had);
   const size_t n = a->kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(a) : 0;
   const size_t m = b->kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(b) : 0;
   size_t next = 0; /* of those in b without a number */
@@ -651,7 +683,7 @@ static unsigned entry_kind(entry_set set, const char *__null_terminated key,
 
 static unsigned kind_of(entry_set set, const npdf_dict_entry *e, unsigned field_kind,
                         int newly_signed) {
-  __unsafe { return entry_kind(set, e->key, field_kind, newly_signed); }
+  return entry_kind(set, e->key ? e->key : "", field_kind, newly_signed);
 }
 
 /* The entries of two dictionaries, one by one. */
@@ -777,12 +809,16 @@ static void compare(comparison *c) {
   npdf_value_destroy(&a);
 }
 
-__unsafe static void release(comparison *c) {
+static void release(comparison *_Empties c) {
+  npdf_document *_Owned _Nullable old_doc = _Take(c->was);
+  if (old_doc) npdf_document_close(old_doc);
+  npdf_document *_Owned _Nullable new_doc = _Take(c->is);
+  if (new_doc) npdf_document_close(new_doc);
   npdf_imap_destroy(&c->apart);
   npdf_imap_destroy(&c->seen);
   name_list_free(&c->locked);
-  free(c->parts.items);
-  free(c->rest.items);
+  free(_Take(c->parts.items));
+  free(_Take(c->rest.items));
 }
 
 static int is_space(uint8_t c) {
@@ -814,23 +850,17 @@ int npdf_signature_check_changes(const uint8_t *__counted_by(size) pdf, size_t s
 
   npdf_document_out before = {0}, after = {0};
   if (open(pdf, end, password, &before)) open(pdf, size, password, &after);
-  npdf_document *_Owned _Nullable was = _Take(before.doc);
-  npdf_document *_Owned _Nullable is = _Take(after.doc);
-  if (was && is && !npdf_document_is_repaired(is)) {
-    comparison c = {0};
+  comparison c = {0};
+  c.was = _Take(before.doc);
+  c.is = _Take(after.doc);
+  if (c.was && c.is && !npdf_document_is_repaired(c.is)) {
     for (int i = 0; i < 4; ++i) c.range[i] = byte_range[i];
-    c.result.certification = npdf_document_certification(was);
-    c.was = was;
-    c.is = is;
-    npdf_imap_init(&c.apart);
-    npdf_imap_init(&c.seen);
+    c.result.certification = npdf_document_certification(c.was);
     compare(&c);
-    release(&c);
     *result = c.result;
     result->checked = !c.failed;
   }
-  if (was) npdf_document_close(was);
-  if (is) npdf_document_close(is);
+  release(&c);
   result->allowed = result->checked && !(result->changes & ~kAllowed[result->certification]);
   return result->checked;
 }
@@ -959,4 +989,22 @@ int npdf_document_new_objects(npdf_document *_Nullable before, npdf_document *af
   out->objects = objects;
   free(_Take(all.keys));
   return ok;
+}
+
+int npdf_document_deleted_objects(npdf_document *before, npdf_document *after,
+                                  npdf_object_list *out) {
+  if (!npdf_document_objects(before, out)) return 0;
+  uint64_t *_Nullable __bidi_indexable keys = out->keys;
+  size_t n = 0;
+  for (size_t i = 0; keys && i < out->count; ++i) {
+    uint64_t place[2];
+    if (npdf_document_object_place(before, keys[i], place) &&
+        !npdf_document_object_place(after, keys[i], place))
+      keys[n++] = keys[i];
+  }
+  if (out->keys) {
+    uint64_t *_Owned _Nullable kept = _Take(out->keys);
+    _Set(out->keys, out->count, kept, n);
+  }
+  return 1;
 }

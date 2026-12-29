@@ -59,6 +59,18 @@ int npdf_struct_tree_get(const npdf_struct_tree *tree, size_t index,
 const char *__null_terminated npdf_struct_tree_text(const npdf_struct_tree *tree,
                                                     uint32_t offset);
 
+/* Initialize out before calling. On success destroy the owned value with
+ * npdf_value_destroy. Returns 0 on failure, including missing keys.
+ * ParentTree returns a dictionary or a sparse array of references by MCID.
+ * IDTree keys are exact PDF byte strings, including embedded zero bytes. */
+int npdf_document_struct_parent(npdf_document *doc, uint32_t key, npdf_value *out);
+int npdf_document_struct_id(npdf_document *doc, const uint8_t *__counted_by(len) id,
+                            size_t len, npdf_value *out);
+/* Array of attribute dictionaries from /C through /ClassMap, then /A,
+ * in declaration order. Revision numbers are omitted. */
+int npdf_document_struct_attributes(npdf_document *doc, const npdf_value *element,
+                                    npdf_value *out);
+
 #ifdef __cplusplus
 }
 #endif

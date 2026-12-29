@@ -72,6 +72,24 @@ objs = [
     stream(b"", content),
 ] + [stream(d, s) for d, s in zip(images, datas)]
 open("jpx.pdf", "wb").write(pdf(objs))
+# Identical red stripes represented with straight and premultiplied opacity.
+from io import BytesIO
+def alpha_image(mode):
+    im = Image.new("RGBA", (12, 4))
+    for x in range(12):
+        alpha = (0, 128, 255)[x // 4]
+        for y in range(4):
+            im.putpixel((x, y), (255 if mode == 1 else alpha, 0, 0, alpha))
+    buf = BytesIO()
+    im.save(buf, "JPEG2000", num_resolutions=1)
+    return stream(b"/Type /XObject /Subtype /Image /Width 12 /Height 4 /Filter /JPXDecode "
+                  b"/SMaskInData %d" % mode + (b" /ColorSpace /DeviceRGB" if mode == 2 else b""), buf.getvalue())
+open("alpha.pdf", "wb").write(pdf(objs[:2] + [
+    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 12 8] /Contents 4 0 R "
+    b"/Resources << /XObject << /A 5 0 R /B 6 0 R >> >> >>",
+    stream(b"", b"q 12 0 0 4 0 4 cm /A Do Q q 12 0 0 4 0 0 cm /B Do Q"),
+    alpha_image(1), alpha_image(2)]))
+
 PY
 for f in gray_n1.j2k gray.j2k rgb.j2k rgb.jp2 rgb_tiled.j2k rgb_lossy.j2k; do
   cp "$f" "$root/fuzz/corpus/jpx/$f"

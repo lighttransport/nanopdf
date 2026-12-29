@@ -18,7 +18,7 @@ endif()
 if(NOT EXISTS ${NANOPDF_BUILD_DIR}/libnanopdf.a)
   message(FATAL_ERROR
     "libnanopdf.a not found in ${NANOPDF_BUILD_DIR}. Build nanopdf first:\n"
-    "  cmake -S ${NANOPDF_ROOT} -B ${NANOPDF_ROOT}/build -DCMAKE_BUILD_TYPE=Release && cmake --build ${NANOPDF_ROOT}/build")
+    "  cmake -DNANOPDF_PURE_C=OFF -S ${NANOPDF_ROOT} -B ${NANOPDF_ROOT}/build -DCMAKE_BUILD_TYPE=Release && cmake --build ${NANOPDF_ROOT}/build")
 endif()
 
 set(LUI ${CMAKE_CURRENT_SOURCE_DIR}/deps/lightui)

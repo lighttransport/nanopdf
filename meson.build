@@ -11,75 +11,37 @@ project('nanopdf', 'c',
 
 if get_option('pure_c')
   c = meson.get_compiler('c')
-  inc = include_directories('npdf', 'npdf/internal', 'ncrypto/include', 'src/third_party')
+  inc = include_directories('npdf', 'npdf/internal', 'ncrypto/include', 'third_party/npdf')
   math = c.find_library('m', required: false)
-  reader = files(
-    'npdf/internal/npdf-log.c',
-    'npdf/internal/npdf-stream.c',
-    'npdf/internal/npdf-imap.c',
-    'npdf/internal/npdf-object.c',
-    'npdf/internal/npdf-parser.c',
-    'npdf/internal/npdf-content.c',
-    'npdf/internal/npdf-filter.c',
-    'npdf/internal/npdf-flate.c',
-    'npdf/internal/npdf-security.c',
-    'npdf/internal/npdf-document.c',
-    'npdf/internal/npdf-text-util.c',
-    'npdf/internal/npdf-font.c',
-    'npdf/internal/npdf-text.c',
-    'npdf/internal/npdf-layout.c',
-    'npdf/internal/npdf-rag.c',
-    'ncrypto/src/nc_aes.c',
-    'ncrypto/src/nc_hash.c',
-    'src/third_party/miniz.c',
-  )
-  raster = files(
-    'npdf/internal/npdf-ccitt.c',
-    'npdf/internal/npdf-cff.c',
-    'npdf/internal/npdf-dct.c',
-    'npdf/internal/npdf-image.c',
-    'npdf/internal/npdf-render.c',
-    'npdf/internal/npdf-color.c',
-    'npdf/internal/npdf-function.c',
-    'npdf/internal/npdf-type1.c',
-    'npdf/internal/npdf-truetype.c',
-  )
-  core = static_library('nanopdf-c', reader + raster + files('npdf/internal/npdf-writer.c'), include_directories: inc, dependencies: math, install: true)
-  static_library('nanopdf-extract-core', reader, c_args: ['-DNPDF_NO_IMAGES=1'], include_directories: inc, dependencies: math, install: true)
-  executable('npdf-extract-text', ['examples/npdf-extract-text/npdf-extract-text.c', 'examples/npdf-extract-text/npdf-rag-cli.c'], include_directories: inc, link_with: core, dependencies: math, install: true)
-  install_headers('npdf/npdf.h', 'npdf/npdf-rag.h', subdir: 'nanopdf')
-  install_headers(
-    'npdf/internal/npdf-analysis.h',
-    'npdf/internal/npdf-ccitt.h',
-    'npdf/internal/npdf-cff-data.h',
-    'npdf/internal/npdf-cff.h',
-    'npdf/internal/npdf-color.h',
-    'npdf/internal/npdf-content.h',
-    'npdf/internal/npdf-crypto.h',
-    'npdf/internal/npdf-dct.h',
-    'npdf/internal/npdf-document.h',
-    'npdf/internal/npdf-filter.h',
-    'npdf/internal/npdf-flate.h',
-    'npdf/internal/npdf-font.h',
-    'npdf/internal/npdf-function.h',
-    'npdf/internal/npdf-glyphnames.h',
-    'npdf/internal/npdf-image.h',
-    'npdf/internal/npdf-imap.h',
-    'npdf/internal/npdf-log.h',
-    'npdf/internal/npdf-object.h',
-    'npdf/internal/npdf-parser.h',
-    'npdf/internal/npdf-render.h',
-    'npdf/internal/npdf-safemath.h',
-    'npdf/internal/npdf-security.h',
-    'npdf/internal/npdf-stream.h',
-    'npdf/internal/npdf-text-util.h',
-    'npdf/internal/npdf-text.h',
-    'npdf/internal/npdf-type1.h',
-    'npdf/internal/npdf-writer.h',
-    subdir: 'nanopdf/internal')
+  groups = {}
+  foreach row : import('fs').read('npdf/sources.txt').strip().split('\n')
+    pair = row.split()
+    groups += {pair[0]: groups.get(pair[0], []) + files(pair[1])}
+  endforeach
+  reader = groups['READER_SOURCES_OWNED'] + groups['READER_SOURCES_VENDORED']
+  raster = groups['RASTER_SOURCES_OWNED'] + groups['RASTER_SOURCES_VENDORED']
+  font_dir = '-DNPDF_DEFAULT_FONT_DIR="' + (meson.project_source_root() / 'fonts') + '"'
+  core = static_library('nanopdf-c', reader + raster + groups['WRITER_SOURCES'],
+    c_args: [font_dir], include_directories: inc, dependencies: math, install: true)
+  extract = static_library('nanopdf-extract-core', reader, c_args: [font_dir, '-DNPDF_NO_IMAGES=1'],
+    include_directories: inc, dependencies: math, install: true)
+  crypto = static_library('npdf-sign-crypto', groups['SIGN_CRYPTO_SOURCES'],
+    include_directories: inc, link_with: core, install: true)
+  signing = static_library('nanopdf-c-sign', groups['SIGN_SOURCES'],
+    include_directories: inc, link_with: [crypto, core], install: true)
+  pkg = import('pkgconfig')
+  pkg.generate(core, subdirs: 'nanopdf', description: 'NanoPDF C11 library')
+  pkg.generate(extract, subdirs: 'nanopdf', description: 'NanoPDF C11 reader')
+  pkg.generate(signing, subdirs: 'nanopdf', description: 'NanoPDF C11 signing and verification')
+  executable('npdf-extract-text', ['examples/npdf-extract-text/npdf-extract-text.c', 'examples/npdf-extract-text/npdf-rag-cli.c'],
+    include_directories: inc, link_with: core, dependencies: math, install: true)
+  install_headers('npdf/npdf.h', 'npdf/npdf-rag.h', 'npdf/npdf-signing.h', subdir: 'nanopdf')
+  install_headers(import('fs').read('npdf/headers.txt').strip().split('\n'), subdir: 'nanopdf/internal')
   if get_option('build_tests')
-    foreach name : ['core', 'vertical_text', 'render', 'text_render', 'color_function', 'writer', 'rag']
-      exe = executable('test_c11_' + name, 'tests/c/test_nanopdf_' + name + '.c', include_directories: inc, link_with: core, dependencies: math)
+    foreach name : ['core', 'vertical_text', 'render', 'text_render', 'color_function', 'writer', 'rag', 'pages', 'attachments', 'structure', 'jbig2', 'jpx', 'certify']
+      libs = name == 'certify' ? [signing, crypto, core] : [core]
+      exe = executable('test_c11_' + name, 'tests/c/test_nanopdf_' + name + '.c',
+        include_directories: inc, link_with: libs, dependencies: math)
       test('c11_' + name, exe, workdir: meson.project_source_root())
     endforeach
   endif
@@ -128,7 +90,7 @@ nanopdf_sources = files(
   'src/third_party/stb_image_write_impl.cc',
   'src/third_party/stb_truetype_impl.cc',
   'src/third_party/tiny_dng_impl.cc',
-  'src/third_party/miniz.c',
+  'third_party/npdf/miniz.c',
   # JBIG2 decoder
   'src/jbig2/JBig2_BitStream.cc',
   'src/jbig2/JBig2_Image.cc',
@@ -223,7 +185,7 @@ nanopdf_c_sources = files(
   'src/c/nanopdf_basic_layout.c',
   'src/c/nanopdf_c_api.c',
   'src/c/nanopdf_write.cc',
-  'src/third_party/miniz.c',
+  'third_party/npdf/miniz.c',
 )
 nanopdf_c_bridge_cpp_args = []
 

@@ -284,23 +284,23 @@ static int put_reference(npdf_value *dict, const char *__null_terminated _Noesca
 }
 
 /* Add a stream with `dict`, which gets its /Length. Returns its number, or 0. */
-__unsafe static uint32_t add_stream(npdf_writer *w, npdf_value *dict,
+static uint32_t add_stream(npdf_writer *w, npdf_value *dict,
                                     const uint8_t *_Nullable __counted_by(size) data, size_t size) {
   npdf_buffer b = {0};
   uint32_t number = 0;
   if (put_number(dict, "Length", (double)size) && npdf_value_serialize(dict, &b)) {
     npdf_buffer_puts(&b, "\nstream\n");
-    if (size) npdf_buffer_append(&b, data, size);
+    if (size && data) npdf_buffer_append(&b, data, size);
     npdf_buffer_puts(&b, "\nendstream");
     if (!b.failed) number = npdf_writer_add_object(w, npdf_bytes_view(b.data, b.size), b.size);
   }
-  free(b.data);
+  npdf_buffer_destroy(&b);
   return number;
 }
 
 /* Add 8-bit pixels: as JPEG if `quality`, or without loss. `mask` is the number of the opacity,
  * or 0. */
-__unsafe static uint32_t add_image(npdf_writer *w, const uint8_t *__counted_by(size) pixels,
+static uint32_t add_image(npdf_writer *w, const uint8_t *__counted_by(size) pixels,
                                    size_t size, uint32_t width, uint32_t height, int channels,
                                    int quality, uint32_t mask) {
   npdf_flate_out out = {0};
@@ -317,7 +317,7 @@ __unsafe static uint32_t add_image(npdf_writer *w, const uint8_t *__counted_by(s
        set_name(&dict, "Filter", quality ? "DCTDecode" : "FlateDecode") &&
        (!mask || put_reference(&dict, "SMask", mask));
   if (ok) number = add_stream(w, &dict, npdf_bytes_view(out.data, out.size), out.size);
-  free(out.data);
+  free(_Take(out.data));
   npdf_value_destroy(&dict);
   return number;
 }
@@ -378,14 +378,14 @@ static uint32_t add_jpeg(npdf_writer *w, const npdf_mark *m) {
 }
 
 /* The picture of a stamp. Few colors are a drawing or a signature: these are kept exactly. */
-__unsafe static uint32_t add_rgba(npdf_writer *w, const npdf_mark *m) {
+static uint32_t add_rgba(npdf_writer *w, const npdf_mark *m) {
   const size_t n = (size_t)m->image_width * m->image_height;
   if (!m->image || !n || m->image_width > 30000 || m->image_height > 30000 || m->image_size != 4 * n)
     return 0;
   uint8_t *rgb = malloc(3 * n), *alpha = malloc(n);
   uint32_t number = 0;
   if (rgb && alpha) {
-    const uint8_t *__bidi_indexable from = NPDF_VIEW(const uint8_t *, m->image, m->image_size);
+    const uint8_t *__bidi_indexable from = npdf_bytes_view(m->image, m->image_size);
     int clear = 0;
     size_t steps = 0; /* pixels that differ from the one before */
     for (size_t i = 0; i < n; ++i) {
@@ -548,7 +548,7 @@ static int describe(const npdf_mark *m, npdf_document *doc, npdf_value *annot) {
 }
 
 /* Store the picture of a mark. */
-__unsafe static int draw_mark(npdf_writer *w, npdf_document *doc, const npdf_mark *m,
+static int draw_mark(npdf_writer *w, npdf_document *doc, const npdf_mark *m,
                               npdf_value *annot, const double r[4], int rotation, size_t *missing) {
   const int upright = m->kind == NPDF_MARK_TEXT || m->kind == NPDF_MARK_IMAGE;
   double box[4] = {r[0], r[1], r[2], r[3]};
@@ -595,7 +595,7 @@ __unsafe static int draw_mark(npdf_writer *w, npdf_document *doc, const npdf_mar
   const uint32_t number =
       ok ? add_stream(w, &form, npdf_bytes_view(content.data, content.size), content.size) : 0;
   ok = number && put_reference(&ap, "N", number) && put(annot, "AP", &ap);
-  free(content.data);
+  npdf_buffer_destroy(&content);
   npdf_value_destroy(&ap);
   npdf_value_destroy(&acroform);
   npdf_value_destroy(&form);
@@ -617,7 +617,7 @@ static void show_form(npdf_buffer *content, const npdf_mark *m, const double r[4
 }
 
 /* Draw `content` over what is on the page already, with `forms` as resources. */
-__unsafe static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *page,
+static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *page,
                               const npdf_buffer *content, const npdf_value *forms) {
   npdf_value dict, resources, xobjects, contents, list, ref;
   npdf_value_init(&dict);
@@ -633,9 +633,8 @@ __unsafe static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *pa
   ok = ok && (!v || npdf_resolve_copy(doc, v, &xobjects));
   if (xobjects.kind != NPDF_VALUE_DICT) npdf_value_set_dict(&xobjects);
   const size_t n = npdf_value_dict_length(forms);
-  const npdf_dict_entry *__bidi_indexable e =
-      NPDF_VIEW(const npdf_dict_entry *, npdf_value_dict_entries(forms), n ? n : 1);
-  for (size_t i = 0; ok && i < n; ++i) {
+  const npdf_dict_entry *_Nullable __bidi_indexable e = npdf_value_dict_entries(forms);
+  for (size_t i = 0; ok && e && i < n; ++i) {
     ok = e[i].key && npdf_value_copy(&ref, &e[i].value) &&
          npdf_value_dict_set(&xobjects, e[i].key, &ref);
     npdf_value_destroy(&ref);
@@ -652,7 +651,7 @@ __unsafe static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *pa
   if (content->size) npdf_buffer_append(&over, npdf_bytes_view(content->data, content->size), content->size);
   const uint32_t after = ok && !over.failed
       ? add_stream(w, &dict, npdf_bytes_view(over.data, over.size), over.size) : 0;
-  free(over.data);
+  npdf_buffer_destroy(&over);
   ok = before && after;
   npdf_value_set_array(&list);
   npdf_value_set_reference(&ref, before, 0);
@@ -687,7 +686,7 @@ __unsafe static int draw_over(npdf_writer *w, npdf_document *doc, npdf_value *pa
 }
 
 /* Add the marks of the page of marks[first] that follow. */
-__unsafe static int add_page_marks(npdf_writer *w, npdf_document *doc,
+static int add_page_marks(npdf_writer *w, npdf_document *doc,
                                    const npdf_mark *__counted_by(count) marks, size_t first,
                                    size_t count, int flat, size_t *missing) {
   npdf_value page, annots, annot, ref, forms;
@@ -731,7 +730,7 @@ __unsafe static int add_page_marks(npdf_writer *w, npdf_document *doc,
   }
   ok = ok && !content.failed && (!content.size || draw_over(w, doc, &page, &content, &forms)) &&
        annot_store(w, &page, &annots, annots_num);
-  free(content.data);
+  npdf_buffer_destroy(&content);
   npdf_value_destroy(&forms);
   npdf_value_destroy(&annots);
   npdf_value_destroy(&page);

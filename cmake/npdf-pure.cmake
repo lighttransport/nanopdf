@@ -19,13 +19,21 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(NPDF_IS_SAFE_C FALSE)
 if(CMAKE_C_COMPILER MATCHES "safecc" OR NANOPDF_SAFE_C)
   set(NPDF_IS_SAFE_C TRUE)
+  # safecc is an unknown compiler to CMake, so Ninja cannot relink on install.
+  set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
+  # CMake does not recognize safecc as Clang. Track header changes for ABI tags.
+  if(NOT CMAKE_DEPFILE_FLAGS_C)
+    set(CMAKE_DEPFILE_FLAGS_C "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
+  endif()
 endif()
 
 function(npdf_configure_c target)
-  target_include_directories(${target} PUBLIC
+  if(NOT target STREQUAL "nanopdf-c")
+    target_include_directories(${target} PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/npdf>
     $<INSTALL_INTERFACE:include/nanopdf>
-    PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/src/third_party)
+    PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/third_party/npdf)
+  endif()
   if(NOT MSVC)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     if(NPDF_IS_SAFE_C)
@@ -63,22 +71,21 @@ endfunction()
 # When building with Safe-C (safecc), vendored third-party C sources are not
 # ported to Safe-C annotations. safecc forces safe-c checks, so compile those
 # TUs with a host C compiler and link the resulting objects.
-set(NPDF_VENDORED_LINK_LIBS "")
+
 if(NPDF_IS_SAFE_C)
   if(NOT NPDF_HOST_C_COMPILER)
-    find_program(NPDF_HOST_C_COMPILER NAMES cc clang gcc)
-  endif()
-  if(NOT NPDF_HOST_C_COMPILER)
-    find_program(NPDF_HOST_C_COMPILER NAMES cc clang gcc PATHS /usr/bin /bin /usr/local/bin NO_DEFAULT_PATH)
+    find_program(_npdf_host_cc NAMES cc clang gcc)
+    set(NPDF_HOST_C_COMPILER "${_npdf_host_cc}")
   endif()
   if(NOT NPDF_HOST_C_COMPILER)
     message(FATAL_ERROR "NANOPDF_SAFE_C=ON requires a host C compiler for vendored TUs (set NPDF_HOST_C_COMPILER)")
   endif()
   message(STATUS "Safe-C build: using ${CMAKE_C_COMPILER} for nanopdf-owned C, ${NPDF_HOST_C_COMPILER} for vendored TUs")
-  set(_npdf_vendored_objs "")
+  set(_reader_objs "")
+  set(_raster_objs "")
   set(_npdf_vendored_srcs ${NPDF_READER_SOURCES_VENDORED} ${NPDF_RASTER_SOURCES_VENDORED})
   file(GLOB _npdf_vendored_headers ${PROJECT_SOURCE_DIR}/ncrypto/include/ncrypto/*.h
-    ${PROJECT_SOURCE_DIR}/npdf/internal/*.h ${PROJECT_SOURCE_DIR}/src/third_party/*.h)
+    ${PROJECT_SOURCE_DIR}/npdf/internal/*.h ${PROJECT_SOURCE_DIR}/third_party/npdf/*.h)
   foreach(_src ${_npdf_vendored_srcs})
     get_filename_component(_name ${_src} NAME_WE)
     get_filename_component(_abs ${PROJECT_SOURCE_DIR}/${_src} ABSOLUTE)
@@ -89,22 +96,19 @@ if(NPDF_IS_SAFE_C)
         -I${PROJECT_SOURCE_DIR}/npdf
         -I${PROJECT_SOURCE_DIR}/npdf/internal
         -I${PROJECT_SOURCE_DIR}/ncrypto/include
-        -I${PROJECT_SOURCE_DIR}/src/third_party
+        -I${PROJECT_SOURCE_DIR}/third_party/npdf
         -c ${_abs} -o ${_obj}
       DEPENDS ${_abs} ${_npdf_vendored_headers}
       COMMENT "Host-CC (vendored, safe-c build) ${_src}"
       VERBATIM)
-    list(APPEND _npdf_vendored_objs ${_obj})
+    if(_src IN_LIST NPDF_READER_SOURCES_VENDORED)
+      list(APPEND _reader_objs ${_obj})
+    else()
+      list(APPEND _raster_objs ${_obj})
+    endif()
   endforeach()
-  add_library(npdf-vendored-objects STATIC ${_npdf_vendored_objs})
-  set_target_properties(npdf-vendored-objects PROPERTIES LINKER_LANGUAGE C)
-  # npdf_configure_c adds -lm; vendored code may need it too.
-  if(NOT MSVC)
-    target_link_libraries(npdf-vendored-objects PUBLIC m)
-  endif()
-  set(NPDF_VENDORED_LINK_LIBS npdf-vendored-objects)
-  set(NPDF_READER_SOURCES_EFFECTIVE ${NPDF_READER_SOURCES_OWNED})
-  set(NPDF_RASTER_SOURCES_EFFECTIVE ${NPDF_RASTER_SOURCES_OWNED})
+  set(NPDF_READER_SOURCES_EFFECTIVE ${NPDF_READER_SOURCES_OWNED} ${_reader_objs})
+  set(NPDF_RASTER_SOURCES_EFFECTIVE ${NPDF_RASTER_SOURCES_OWNED} ${_raster_objs})
 else()
   set(NPDF_READER_SOURCES_EFFECTIVE ${NPDF_READER_SOURCES})
   set(NPDF_RASTER_SOURCES_EFFECTIVE ${NPDF_RASTER_SOURCES})
@@ -113,16 +117,10 @@ endif()
 add_library(nanopdf-extract-core STATIC ${NPDF_READER_SOURCES_EFFECTIVE})
 target_compile_definitions(nanopdf-extract-core PRIVATE NPDF_NO_IMAGES=1)
 npdf_configure_c(nanopdf-extract-core)
-if(NPDF_VENDORED_LINK_LIBS)
-  target_link_libraries(nanopdf-extract-core PUBLIC ${NPDF_VENDORED_LINK_LIBS})
-endif()
 
-add_library(nanopdf-c STATIC ${NPDF_READER_SOURCES_EFFECTIVE} ${NPDF_RASTER_SOURCES_EFFECTIVE} npdf/internal/npdf-writer.c
-  npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
+npdf_add_core(${NPDF_READER_SOURCES_EFFECTIVE} ${NPDF_RASTER_SOURCES_EFFECTIVE})
+add_library(nanopdf ALIAS nanopdf-c)
 npdf_configure_c(nanopdf-c)
-if(NPDF_VENDORED_LINK_LIBS)
-  target_link_libraries(nanopdf-c PUBLIC ${NPDF_VENDORED_LINK_LIBS})
-endif()
 # Plain C (no Safe-C annotations) as a library; host-compiled in Safe-C builds.
 function(npdf_add_plain_c_library target)
   if(NPDF_IS_SAFE_C)
@@ -153,13 +151,9 @@ endfunction()
 # Signing with a certificate file (npdf-sign-pkcs12.h) and checking signatures
 # (npdf-sign-verify.h), apart from nanopdf-c so
 # that the core carries no public-key code.
-npdf_add_plain_c_library(npdf-sign-crypto ncrypto/src/nc_pkcs12_sign.c
-  ncrypto/src/nc_pkcs12.c ncrypto/src/nc_pbe.c ncrypto/src/nc_cms.c ncrypto/src/nc_rsa.c
-  ncrypto/src/nc_asn1.c ncrypto/src/nc_bigint.c ncrypto/src/nc_x509.c ncrypto/src/nc_revocation.c
-  ncrypto/src/nc_ecc.c ncrypto/src/nc_kdf.c ncrypto/src/nc_rfc3161.c)
+npdf_add_plain_c_library(npdf-sign-crypto ${NPDF_SIGN_CRYPTO_SOURCES})
 target_link_libraries(npdf-sign-crypto PUBLIC nanopdf-c) # AES and hashes
-add_library(nanopdf-c-sign STATIC npdf/internal/npdf-sign-pkcs12.c
-  npdf/internal/npdf-sign-verify.c npdf/internal/npdf-timestamp.c)
+add_library(nanopdf-c-sign STATIC ${NPDF_SIGN_SOURCES})
 npdf_configure_c(nanopdf-c-sign)
 target_link_libraries(nanopdf-c-sign PUBLIC npdf-sign-crypto nanopdf-c)
 
@@ -201,14 +195,28 @@ else()
   add_executable(npdf-extract-text examples/npdf-extract-text/npdf-extract-text.c examples/npdf-extract-text/npdf-rag-cli.c)
   target_link_libraries(npdf-extract-text PRIVATE nanopdf-c)
   target_include_directories(npdf-extract-text PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal)
-  install(TARGETS npdf-extract-text nanopdf-c nanopdf-c-sign npdf-sign-crypto nanopdf-extract-core)
-  install(FILES npdf/npdf.h npdf/npdf-rag.h DESTINATION include/nanopdf)
-  install(DIRECTORY npdf/internal/ DESTINATION include/nanopdf/internal FILES_MATCHING PATTERN "*.h")
+  include(GNUInstallDirs)
+  install(TARGETS npdf-extract-text)
+  install(TARGETS nanopdf-c nanopdf-c-sign npdf-sign-crypto nanopdf-extract-core
+          EXPORT nanopdfTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  set(_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/nanopdf")
+  install(EXPORT nanopdfTargets NAMESPACE nanopdf:: DESTINATION ${_package_dir})
+  get_target_property(_deps nanopdf-c INTERFACE_LINK_LIBRARIES)
+  set(NPDF_NEEDS_OPENMP OFF)
+  if("OpenMP::OpenMP_C" IN_LIST _deps)
+    set(NPDF_NEEDS_OPENMP ON)
+  endif()
+  configure_file(cmake/nanopdfConfig.cmake.in nanopdfConfig.cmake @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/nanopdfConfig.cmake" DESTINATION ${_package_dir})
+  install(FILES npdf/npdf.h npdf/npdf-rag.h npdf/npdf-signing.h DESTINATION include/nanopdf)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/npdf/headers.txt")
+  file(STRINGS npdf/headers.txt _headers)
+  install(FILES ${_headers} DESTINATION include/nanopdf/internal)
   if(NANOPDF_BUILD_TESTS)
     foreach(test IN ITEMS core cmap vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write marks flate fallback_font encryption sfnt_cmap annot_render inline_type3 stroke_render softmask_layers split_contents smooth_text text_page font_embed pdfa shrink export patterns resolution_chart repair lost_font outline pages redact)
       add_executable(nanopdf_c11_${test} tests/c/test_nanopdf_${test}.c)
       target_link_libraries(nanopdf_c11_${test} PRIVATE nanopdf-c)
-      target_include_directories(nanopdf_c11_${test} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal ${PROJECT_SOURCE_DIR}/src/third_party)
+      target_include_directories(nanopdf_c11_${test} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal ${PROJECT_SOURCE_DIR}/third_party/npdf)
       add_test(NAME nanopdf_c11_${test} COMMAND nanopdf_c11_${test})
       set_tests_properties(nanopdf_c11_${test} PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     endforeach()
@@ -218,7 +226,7 @@ else()
     add_executable(nanopdf_c11_sign tests/c/test_nanopdf_sign.c)
     target_link_libraries(nanopdf_c11_sign PRIVATE npdf-sign-test-helper nanopdf-c)
     target_include_directories(nanopdf_c11_sign PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal
-      ${PROJECT_SOURCE_DIR}/src/third_party ${PROJECT_SOURCE_DIR}/tests/c)
+      ${PROJECT_SOURCE_DIR}/third_party/npdf ${PROJECT_SOURCE_DIR}/tests/c)
     add_test(NAME nanopdf_c11_sign COMMAND nanopdf_c11_sign)
     set_tests_properties(nanopdf_c11_sign PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
@@ -382,8 +390,7 @@ if(NANOPDF_BUILD_FUZZERS)
     message(FATAL_ERROR "NANOPDF_BUILD_FUZZERS needs a regular clang (not safecc)")
   endif()
   set(_npdf_fuzz_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1)
-  add_library(nanopdf-c-fuzz STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} npdf/internal/npdf-writer.c
-  npdf/internal/npdf-font-subset.c npdf/internal/npdf-type1-trim.c)
+  add_library(nanopdf-c-fuzz STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} ${NPDF_WRITER_SOURCES})
   npdf_configure_c(nanopdf-c-fuzz)
   target_compile_options(nanopdf-c-fuzz PRIVATE -fsanitize=fuzzer-no-link ${_npdf_fuzz_flags})
   # stb_truetype assembles 32-bit values with `byte << 24` on int, which UBSan
@@ -418,11 +425,13 @@ if(NANOPDF_BUILD_FUZZERS)
   file(GLOB _npdf_ncrypto_sources ${PROJECT_SOURCE_DIR}/ncrypto/src/*.c)
   list(FILTER _npdf_ncrypto_sources EXCLUDE REGEX "nc_tls")
   add_executable(npdf_fuzz_pkcs12 fuzz/fuzz_pkcs12.c ${_npdf_ncrypto_sources})
-  target_include_directories(npdf_fuzz_pkcs12 PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include)
+  target_include_directories(npdf_fuzz_pkcs12 PRIVATE
+    ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/npdf/internal)
   target_compile_definitions(npdf_fuzz_pkcs12 PRIVATE NC_PBE_MAX_ITERATIONS=4096u)
   target_compile_options(npdf_fuzz_pkcs12 PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_options(npdf_fuzz_pkcs12 PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
-  target_include_directories(npdf_fuzz_revocation PRIVATE ${PROJECT_SOURCE_DIR}/ncrypto/include)
+  target_include_directories(npdf_fuzz_revocation PRIVATE
+    ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/npdf/internal)
   target_compile_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_options(npdf_fuzz_revocation PRIVATE -fsanitize=fuzzer ${_npdf_fuzz_flags})
   target_link_libraries(npdf_fuzz_cms PRIVATE nanopdf-c-fuzz)

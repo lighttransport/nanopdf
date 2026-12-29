@@ -124,6 +124,24 @@ int main(int argc, char **argv) {
     npdf_struct_tree_destroy(tree);
   }
 
+  npdf_value entry = {0}, attrs = {0};
+  CHECK(npdf_document_struct_parent(doc, 0, &entry));
+  CHECK(npdf_value_array_length(&entry) == 3);
+  CHECK(npdf_document_struct_parent(doc, 1, &entry) && entry.kind == NPDF_VALUE_DICT);
+  CHECK(!npdf_document_struct_parent(doc, 2, &entry));
+  static const uint8_t binary_id[] = {'x', 0, 'y'};
+  CHECK(npdf_document_struct_id(doc, binary_id, 3, &entry));
+  CHECK(!npdf_document_struct_id(doc, binary_id, 1, &entry));
+  CHECK(npdf_document_struct_id(doc, (const uint8_t *)"doc1", 4, &entry));
+  CHECK(npdf_document_struct_attributes(doc, &entry, &attrs));
+  CHECK(npdf_value_array_length(&attrs) == 2);
+  for (size_t i = 0; i < 2; ++i) {
+    const npdf_value *a = npdf_value_array_get_const(&attrs, i);
+    const npdf_value *width = a ? npdf_value_dict_get_const(a, "Width") : NULL;
+    CHECK(width && npdf_value_as_integer(width) == (i ? 77 : 45));
+  }
+  npdf_value_destroy(&attrs);
+  npdf_value_destroy(&entry);
   npdf_document_close(doc);
   free(data);
   printf("structure: %s\n", failures == 0 ? "OK" : "FAILED");

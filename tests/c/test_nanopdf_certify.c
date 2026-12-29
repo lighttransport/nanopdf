@@ -350,6 +350,27 @@ __unsafe static void test_revisions(void) {
     if (i == 3) CHECK(replaced >= 1);
     free(o.objects);
   }
+  /* Delete the previously added stream. The old body remains in the
+   * input bytes, but the fallback scanner must not resurrect it. */
+  npdf_buffer update = {0};
+  npdf_buffer_append(&update, view(&third), third.size);
+  npdf_buffer_printf(&update, "xref\n%u 1\n0000000000 00001 f \n"
+      "trailer\n<< /Size %zu /Root %u 0 R /Prev %zu >>\nstartxref\n%zu\n%%%%EOF\n",
+      number, npdf_document_size(d[3].doc), npdf_document_root_object(d[3].doc),
+      all[3].xref, third.size);
+  npdf_document_out latest = {0};
+  CHECK(npdf_document_open(npdf_bytes_view(update.data, update.size), update.size, &latest));
+  if (latest.doc) {
+    npdf_object_list deleted = {0};
+    CHECK(npdf_document_deleted_objects(d[3].doc, latest.doc, &deleted));
+    CHECK(deleted.count == 1 && deleted.keys && deleted.keys[0] == ((uint64_t)number << 32));
+    free(deleted.keys);
+    npdf_resolved_object gone = {0};
+    CHECK(!npdf_document_load_object(latest.doc, number, 0, &gone));
+    npdf_resolved_object_destroy(&gone);
+    npdf_document_close(latest.doc);
+  }
+  npdf_buffer_destroy(&update);
   for (int i = 0; i < 4; ++i)
     if (d[i].doc) npdf_document_close(d[i].doc);
   save("revisions", &third);

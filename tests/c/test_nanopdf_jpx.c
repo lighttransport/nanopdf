@@ -87,8 +87,53 @@ static int read_ref(const char *dir, const char *name, uint8_t *_Owned _Nullable
   return read_file(path, out, out_size);
 }
 
+static void check_alpha(const char *dir) {
+  uint8_t *__single _Owned _Nullable data = NULL;
+  size_t size = 0;
+  CHECK(read_ref(dir, "alpha.pdf", &data, &size));
+  if (!data) return;
+  npdf_document_out opened = {0};
+  CHECK(npdf_document_open(npdf_bytes_view(data, size), size, &opened));
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  if (doc) {
+    npdf_value page = {0};
+    CHECK(npdf_document_get_page(doc, 0, &page));
+    uint8_t *__single _Owned _Nullable rgb = NULL;
+    uint32_t w = 0, h = 0;
+    size_t bytes = 0;
+    CHECK(npdf_page_render(doc, &page, 1, &rgb, &w, &h, &bytes));
+    CHECK(w == 12 && h == 8 && bytes == 288);
+    if (rgb && bytes == 288) {
+      const uint8_t *__bidi_indexable px = npdf_bytes_view(rgb, bytes);
+      for (size_t y = 0; y < 8; y++) {
+        for (size_t x = 0; x < 12; x++) {
+          size_t at = (y * 12 + x) * 3;
+          int bg = x < 4 ? 255 : x < 8 ? 127 : 0;
+          CHECK(px[at] == 255 && px[at + 1] == bg && px[at + 2] == bg);
+        }
+      }
+    }
+    free(rgb);
+    uint32_t count = 0;
+    npdf_image *__single _Owned _Nullable list = npdf_page_collect_images(doc, &page, &count);
+    CHECK(count == 2);
+    if (list && count == 2) {
+      npdf_image *__bidi_indexable images = image_view(list, count);
+      for (size_t i = 0; i < 2; i++) {
+        CHECK(!strcmp(images[i].colorspace, "DeviceRGB"));
+        CHECK(images[i].pixels && images[i].pixel_size == 144 && images[i].pixels[18] == 255);
+      }
+    }
+    destroy_images(list, count);
+    npdf_value_destroy(&page);
+    npdf_document_close(doc);
+  }
+  free(data);
+}
+
 int main(int argc, char **argv) {
   const char *dir = argc > 1 ? argv[1] : "tests/fixtures/jpx";
+  check_alpha(dir);
   char pdf_path[512];
   snprintf(pdf_path, sizeof(pdf_path), "%s/jpx.pdf", dir);
   uint8_t *__single _Owned _Nullable data = NULL;
@@ -130,9 +175,9 @@ int main(int argc, char **argv) {
   npdf_value_init(&page);
   CHECK(npdf_document_get_page(doc, 0, &page));
 
-  npdf_image *__single _Owned _Nullable imgs = NULL;
   uint32_t n = 0;
-  CHECK(npdf_page_collect_images(doc, &page, &imgs, &n));
+  npdf_image *__single _Owned _Nullable imgs = npdf_page_collect_images(doc, &page, &n);
+  CHECK(imgs != NULL);
   /* Im1-Im4 decode; Im5 (truncated) is dropped. */
   CHECK(n == 4);
   const uint8_t *__bidi_indexable gray_v = NULL;

@@ -58,7 +58,9 @@ static npdf_function *_Nullable _Owned compile_function_stream(
   npdf_value_destroy(&dict);
   npdf_value_init(&stream);
   {
-    npdf_value_set_stream(&stream, _Take(heap_dict), _Take(copy), size);
+    npdf_value_set_stream(&stream, heap_dict, _Take(copy), size);
+    npdf_value_destroy(heap_dict);
+    free(heap_dict);
   }
   npdf_function *_Owned _Nullable fn = npdf_function_parse(NULL, &stream);
   npdf_value_destroy(&stream);

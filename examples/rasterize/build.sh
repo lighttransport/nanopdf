@@ -41,11 +41,11 @@ if [ ! -f "$NANOPDF_BUILD_DIR/libnanopdf.a" ]; then
     # Build with ThorVG support if available (check dist/ or system)
     if [ -f "$NANOPDF_ROOT/dist/include/thorvg-1/thorvg.h" ] || pkg-config --exists thorvg 2>/dev/null; then
         echo "ThorVG found, building with ThorVG support..."
-        cmake .. -DNANOPDF_USE_THORVG=ON
+        cmake .. -DNANOPDF_PURE_C=OFF -DNANOPDF_USE_THORVG=ON
     else
         echo -e "${YELLOW}ThorVG not found, building without ThorVG support.${NC}"
         echo "To enable ThorVG support, install ThorVG and rebuild."
-        cmake ..
+        cmake .. -DNANOPDF_PURE_C=OFF
     fi
 
     make -j$(nproc)

@@ -224,7 +224,7 @@ static void put_table(npdf_buffer *b, int id, const huffman *h) {
   for (int i = 0; i < h->symbol_count; ++i) put(b, h->symbols[i]);
 }
 
-__unsafe int npdf_jpeg_encode(const uint8_t *__counted_by(size) pixels, size_t size, int width,
+int npdf_jpeg_encode(const uint8_t *__counted_by(size) pixels, size_t size, int width,
                               int height, int channels, int quality, int half_color,
                               npdf_flate_out *out) {
   if (width < 1 || height < 1 || width > 65500 || height > 65500 ||
@@ -253,15 +253,13 @@ __unsafe int npdf_jpeg_encode(const uint8_t *__counted_by(size) pixels, size_t s
   int unit = 8 * step;
   size_t across = (size_t)((width + unit - 1) / unit), down = (size_t)((height + unit - 1) / unit);
   size_t blocks = across * down * (size_t)per_unit;
-  int16_t *store = (int16_t *)malloc(blocks * 64 * sizeof(int16_t));
-  huffman *tables = (huffman *)calloc(4, sizeof(huffman));
-  if (!store || !tables) {
-    free(store);
-    free(tables);
+  int16_t *_Owned _Nullable coef = malloc(blocks * 64 * sizeof(int16_t));
+  huffman *_Owned _Nullable t = calloc(4, sizeof(huffman));
+  if (!coef || !t) {
+    free(coef);
+    free(t);
     return 0;
   }
-  int16_t *__bidi_indexable coef = NPDF_VIEW(int16_t *, store, blocks * 64);
-  huffman *__bidi_indexable t = NPDF_VIEW(huffman *, tables, 4);
   writer w = {0};
   for (int pass = 0; pass < 2; ++pass) {
     if (pass) {
@@ -318,21 +316,31 @@ __unsafe int npdf_jpeg_encode(const uint8_t *__counted_by(size) pixels, size_t s
         transform(values, basis, quant[c ? 1 : 0], block);
       }
       huffman *dc = &t[c ? 2 : 0], *ac = &t[c ? 3 : 1];
-      code_block(block, previous[c], dc, ac, pass ? &w : NULL);
+      if (pass) code_block(block, previous[c], dc, ac, &w);
+      else code_block(block, previous[c], dc, ac, NULL);
       previous[c] = block[0];
     }
   }
   if (w.count) put_bits(&w, 0x7F, 8 - w.count);
   put2(&w.out, 0xFFD9);
-  free(store);
-  free(tables);
+  free(coef);
+  free(t);
   if (w.out.failed) {
-    free(w.out.data);
+    npdf_buffer_destroy(&w.out);
     return 0;
   }
   free(_Take(out->data));
   size_t n = w.out.size;
+  uint8_t *_Owned _Nullable bytes = malloc(n ? n : 1);
+  if (!bytes) {
+    npdf_buffer_destroy(&w.out);
+    return 0;
+  }
+  if (n && w.out.data) {
+    for (size_t i = 0; i < n; i++) bytes[i] = (uint8_t)w.out.data[i];
+  }
+  npdf_buffer_destroy(&w.out);
   out->size = n;
-  out->data = NPDF_VIEW(uint8_t *, w.out.data, n);
+  out->data = bytes;
   return 1;
 }

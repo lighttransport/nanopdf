@@ -26,7 +26,7 @@ if [ ! -d "${NANOPDF_ROOT}/fonts/noto-sans-jp" ] || [ ! -d "${NANOPDF_ROOT}/font
 fi
 
 # Configure + build nanopdf static library with ThorVG and embedded fonts.
-cmake -S "${NANOPDF_ROOT}" -B "${NANOPDF_BUILD_DIR}" \
+cmake -DNANOPDF_PURE_C=OFF -S "${NANOPDF_ROOT}" -B "${NANOPDF_BUILD_DIR}" \
   -DNANOPDF_USE_THORVG=ON \
   -DNANOPDF_EMBED_FONTS=ON \
   -DNANOPDF_EMBED_CJK_FONTS=ON

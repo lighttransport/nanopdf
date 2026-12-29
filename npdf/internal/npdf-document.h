@@ -82,8 +82,7 @@ unsigned npdf_document_hidden_annotations(const npdf_document *doc);
 
 void npdf_document_close(npdf_document *_Owned doc);
 /* SHA-256 of the original input, hex encoded (65-byte output). */
-void npdf_document_fingerprint(const npdf_document *doc,
-                               char *__null_terminated out);
+void npdf_document_fingerprint(const npdf_document *doc, char *__counted_by(65) out);
 
 int npdf_document_version_major(const npdf_document *doc);
 int npdf_document_version_minor(const npdf_document *doc);
@@ -127,7 +126,7 @@ const npdf_value *_Nullable npdf_document_trailer(const npdf_document *doc);
 
 /* Last error state. */
 npdf_error_kind npdf_document_last_error_kind(const npdf_document *doc);
-char *_Nullable _Owned npdf_document_last_error(const npdf_document *doc);
+char *_Nullable _Owned __null_terminated npdf_document_last_error(const npdf_document *doc);
 
 /* --- page tree --- */
 
@@ -157,7 +156,7 @@ typedef enum {
  * (raw string bytes, see npdf_pdf_string()). `dest_page` is the 0-based page index or
  * 0xFFFFFFFF. */
 typedef struct {
-  uint8_t *_Nullable _Owned __null_terminated title;
+  char *_Nullable _Owned __null_terminated title;
   size_t title_len;
   uint32_t depth;
   uint32_t dest_page;
@@ -167,7 +166,7 @@ typedef struct {
   uint8_t bold, italic, closed; /* closed: the items below are not shown at first */
 } npdf_outline_item;
 
-__unsafe void npdf_outline_item_destroy(npdf_outline_item *_Empties item);
+void npdf_outline_item_destroy(npdf_outline_item *_Empties item);
 
 /* 0-based page index for a page object number, or 0xFFFFFFFF if unknown. */
 uint32_t npdf_document_page_index_of_object(npdf_document *doc,
@@ -313,7 +312,7 @@ int npdf_document_decode_stream_reduced_dct(
     npdf_document *doc, const npdf_value *stream_obj, uint32_t obj_num,
     uint16_t gen, int reduction, int *decoded_width, int *decoded_height,
     int *decoded_channels, npdf_decoded_stream *out);
-__unsafe void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream);
+void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream);
 
 #ifdef __cplusplus
 }

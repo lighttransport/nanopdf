@@ -32,7 +32,9 @@ void npdf_log_set_handler(npdf_log_handler _Nullable handler);
 npdf_log_level npdf_log_level_from_string(
     const char *__null_terminated _Nullable str);
 
-/* Log at the given level; returns silently if level < current. */
+/* Use this entry point for literal messages, including untrusted text. */
+void npdf_log_message(npdf_log_level level, const char *__null_terminated tag,
+                      const char *__null_terminated message);
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((format(printf, 3, 4)))
 #endif

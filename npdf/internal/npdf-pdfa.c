@@ -35,6 +35,9 @@ typedef struct {
   int attached;     /* there are files that must be associated */
 } pa_check;
 
+static npdf_document *pa_doc(pa_check *c) { __unsafe { return c->doc; } }
+static npdf_pdfa_report *pa_report(pa_check *c) { __unsafe { return c->report; } }
+
 static const char *const kRuleText[] = {
     "",
     "The file must start with a %PDF-1.x header (%PDF-2.x for PDF/A-4) and a comment of binary bytes.",
@@ -82,9 +85,9 @@ void npdf_pdfa_report_destroy(npdf_pdfa_report *_Empties report) {
   report->issue_count = 0;
 }
 
-__unsafe static void pa_issue(pa_check *c, npdf_pdfa_rule rule, uint32_t object,
+static void pa_issue(pa_check *c, npdf_pdfa_rule rule, uint32_t object,
                      const char *__null_terminated _Noescape detail) {
-  npdf_pdfa_report *r = c->report;
+  npdf_pdfa_report *r = pa_report(c);
   if (!r->issues || (c->part == 4 && rule == NPDF_PDFA_LIMIT)) return; /* PDF 2.0 has none */
   for (size_t i = 0; i < r->issue_count; ++i)
     if (r->issues[i].rule == rule && r->issues[i].object == object &&
@@ -111,7 +114,7 @@ static void pa_issue_name(pa_check *c, npdf_pdfa_rule rule, uint32_t object,
 /* ---- values ---- */
 
 static int pa_load(pa_check *c, const npdf_value *ref, npdf_resolved_object *out) {
-  __unsafe { npdf_document_load_object(c->doc, ref->ref.object_number, ref->ref.generation, out); }
+  npdf_document_load_object(pa_doc(c), ref->ref.object_number, ref->ref.generation, out);
   return out->success;
 }
 
@@ -242,9 +245,7 @@ static int pa_profile(pa_check *c, const npdf_value *stream, uint32_t object,
   npdf_decoded_stream d = {0};
   int parts = 0;
   int ok = 0;
-  __unsafe {
-    ok = npdf_document_decode_stream(c->doc, stream, object, 0, &d);
-  }
+  ok = npdf_document_decode_stream(pa_doc(c), stream, object, 0, &d);
   if (ok && d.data && d.size >= 128 && d.data[36] == 'a' && d.data[37] == 'c' &&
       d.data[38] == 's' && d.data[39] == 'p') {
     char space[5] = {0};
@@ -734,12 +735,19 @@ static void pa_copy_name(char *__counted_by(64) out, const char *__counted_by(64
   for (int i = 0; i < 64; ++i) out[i] = name[i];
 }
 
-__unsafe static void pa_operator_text(const npdf_content_token *t, char *__counted_by(8) out) {
-  size_t n = t->op && t->op_len < 7 ? t->op_len : 0;
-  const char *__bidi_indexable op = NPDF_VIEW(const char *, t->op, n ? n : 1);
+static void pa_operator_text(const npdf_content_token *t, char *__counted_by(8) out) {
+  out[0] = 0;
+  if (!t->op) return;
+  if (t->op_len >= 7) {
+    snprintf(out, 8, "%s", "unknown");
+    return;
+  }
+  const char *__bidi_indexable op = __null_terminated_to_indexable(t->op);
+  size_t n = t->op_len;
+  const size_t avail = strlen(t->op);
+  if (n > avail) n = avail;
   for (size_t i = 0; i < n; ++i) out[i] = op[i];
   out[n] = 0;
-  if (t->op && t->op_len >= 7) snprintf(out, 8, "%s", "unknown");
 }
 
 /* 1 the first time for a kind of resource and its name. */
@@ -757,8 +765,7 @@ static void pa_run(pa_check *c, const uint8_t *__counted_by(size) data, size_t s
   npdf_parser_init(&p, data, size);
   pa_text stack[PA_STACK] = {{{0}, 0}};
   int level = 0;
-  npdf_imap done; /* resources checked, each once per stream */
-  npdf_imap_init(&done);
+  npdf_imap done = {0}; /* resources checked, each once per stream */
   char name[64] = {0};
   double number = 0;
   for (;;) {
@@ -768,7 +775,7 @@ static void pa_run(pa_check *c, const uint8_t *__counted_by(size) data, size_t s
       break;
     }
     if (t.kind == NPDF_CTOK_NAME) {
-      __unsafe { snprintf(name, sizeof(name), "%s", t.name ? t.name : ""); }
+      snprintf(name, sizeof(name), "%s", t.name ? t.name : "");
     } else if (t.kind == NPDF_CTOK_NUMBER) {
       number = t.number;
       if (t.is_integer && (t.integer > 2147483647 || t.integer < -2147483648LL))
@@ -873,7 +880,7 @@ static void pa_content(pa_check *c, const npdf_value *stream, uint32_t object,
   if (depth > PA_MAX_DEPTH) return;
   npdf_decoded_stream d = {0};
   int ok = 0;
-  __unsafe { ok = npdf_document_decode_stream(c->doc, stream, object, 0, &d); }
+  ok = npdf_document_decode_stream(pa_doc(c), stream, object, 0, &d);
   if (ok && d.data && d.size) {
     npdf_value own;
     pa_resources(c, stream, &own);
@@ -1014,7 +1021,7 @@ static void pa_page(pa_check *c, uint32_t index) {
   npdf_value page, resources, annots;
   npdf_value_init(&page);
   int ok = 0;
-  __unsafe { ok = npdf_document_get_page(c->doc, index, &page); }
+  ok = npdf_document_get_page(pa_doc(c), index, &page);
   c->page = index;
   c->transparency = 0;
   const int document_intent = c->has_intent, document_parts = c->intent_parts;
@@ -1025,7 +1032,7 @@ static void pa_page(pa_check *c, uint32_t index) {
       pa_issue(c, NPDF_PDFA_ACTION, page.object_number, "sub-page navigation");
     pa_resources(c, &page, &resources);
     npdf_decoded_stream d = {0};
-    __unsafe { ok = npdf_page_decode_contents(c->doc, &page, &d, NULL); }
+    ok = npdf_page_decode_contents(pa_doc(c), &page, &d, NULL);
     if (ok && d.data && d.size)
       pa_run(c, npdf_bytes_view(d.data, d.size), d.size, &resources, page.object_number, 0);
     npdf_decoded_stream_destroy(&d);
@@ -1099,7 +1106,7 @@ static void pa_additional_actions(pa_check *c, const npdf_value *v, uint32_t obj
       actions.kind == NPDF_VALUE_DICT ? npdf_value_dict_entries(&actions) : NULL;
   for (size_t i = 0; e && i < npdf_value_dict_length(&actions); ++i) {
     const char *_Nullable __null_terminated key = NULL;
-    __unsafe { key = e[i].key; }
+    key = e[i].key;
     if (key && !field && !pa_listed(" E X D U Fo Bl ", key))
       pa_issue_name(c, NPDF_PDFA_ACTION, object, "additional action ", key);
     pa_action(c, &e[i].value, object);
@@ -1127,10 +1134,8 @@ static void pa_embedded_file(pa_check *c, const npdf_value *spec, uint32_t objec
     npdf_decoded_stream d = {0};
     npdf_document_out opened = {0};
     int claimed = 0;
-    __unsafe {
-      if (npdf_document_decode_stream(c->doc, &file, file.object_number, 0, &d) && d.data && d.size)
-        npdf_document_open(npdf_bytes_view(d.data, d.size), d.size, &opened);
-    }
+    if (npdf_document_decode_stream(pa_doc(c), &file, file.object_number, 0, &d) && d.data && d.size)
+      npdf_document_open(npdf_bytes_view(d.data, d.size), d.size, &opened);
     npdf_document *_Owned _Nullable inner = _Take(opened.doc);
     if (inner) {
       npdf_xmp xmp = {0};
@@ -1246,7 +1251,7 @@ static void pa_walk(pa_check *c, const npdf_value *v, uint32_t object, int depth
     const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
     for (size_t i = 0; e && i < n; ++i) {
       const char *_Nullable __null_terminated key = NULL;
-      __unsafe { key = e[i].key; }
+      key = e[i].key;
       if (key && strlen(key) > 127) pa_issue(c, NPDF_PDFA_LIMIT, object, "name too long");
       pa_walk(c, &e[i].value, object, depth + 1);
     }
@@ -1284,13 +1289,13 @@ static void pa_file(pa_check *c, const uint8_t *__counted_by(size) d, size_t siz
   if (end < 5 || npdf_memcmp_bytes(d + end - 5, "%%EOF", 5) != 0)
     pa_issue(c, NPDF_PDFA_FILE_TRAILER, 0, "data after the end of the file");
   int has_id = 0, encrypted = 0, damaged = 0;
-  __unsafe {
-    const npdf_value *trailer = npdf_document_trailer(c->doc);
+  {
+    const npdf_value *trailer = npdf_document_trailer(pa_doc(c));
     has_id = trailer && pa_get(trailer, "ID") != NULL;
-    encrypted = npdf_document_has_encryption(c->doc);
-    damaged = npdf_document_is_repaired(c->doc);
     if (c->part == 1 && trailer && pa_is_name(pa_get(trailer, "Type"), "XRef"))
       pa_issue(c, NPDF_PDFA_XREF_STREAM, 0, "cross-reference stream");
+    encrypted = npdf_document_has_encryption(pa_doc(c));
+    damaged = npdf_document_is_repaired(pa_doc(c));
   }
   if (!has_id) pa_issue(c, NPDF_PDFA_FILE_TRAILER, 0, "ID missing");
   if (damaged)
@@ -1609,7 +1614,7 @@ static void pa_properties(pa_check *c, const npdf_value *stream) {
   npdf_decoded_stream d = {0};
   npdf_xml xml = {0};
   int ok = 0;
-  __unsafe { ok = npdf_document_decode_stream(c->doc, stream, stream->object_number, 0, &d); }
+  ok = npdf_document_decode_stream(pa_doc(c), stream, stream->object_number, 0, &d);
   if (ok && d.data && d.size && npdf_xml_parse(npdf_bytes_view(d.data, d.size), d.size, &xml)) {
     int budget = 1000;
     const uint8_t *__bidi_indexable p = npdf_bytes_view(d.data, d.size);
@@ -1650,8 +1655,10 @@ static void pa_metadata(pa_check *c, const npdf_value *root, int readable, const
       pa_issue(c, NPDF_PDFA_IDENTIFICATION, stream.object_number, "no PDF/A part");
     else if (xmp->pdfa_part != c->part)
       pa_issue(c, NPDF_PDFA_IDENTIFICATION, stream.object_number, "claims another part");
-    char level[4];
-    __unsafe { snprintf(level, sizeof(level), "%s", xmp->pdfa_conformance); }
+    char level[4] = {0};
+    level[0] = xmp->pdfa_conformance[0];
+    level[1] = xmp->pdfa_conformance[1];
+    level[2] = xmp->pdfa_conformance[2];
     int valid = 0;
     if (c->part == 4)
       valid = level[0] == c->level && (!level[0] || !level[1]);
@@ -1667,7 +1674,7 @@ static void pa_metadata(pa_check *c, const npdf_value *root, int readable, const
       npdf_value info;
       npdf_value_init(&info);
       int ok = 0;
-      __unsafe { ok = npdf_document_get_info(c->doc, &info); }
+      ok = npdf_document_get_info(pa_doc(c), &info);
       if (ok && info.kind == NPDF_VALUE_DICT) {
         pa_info_entry(c, &info, "Title", xmp->title, 0);
         pa_info_entry(c, &info, "Author", xmp->author, 0);
@@ -1727,8 +1734,7 @@ static void pa_layer_config(pa_check *c, const npdf_value *props, const npdf_val
   }
   npdf_value_destroy(&name);
   if (!pa_get(config, "Order")) return;
-  npdf_imap found;
-  npdf_imap_init(&found);
+  npdf_imap found = {0};
   pa_layer_order(c, pa_get(config, "Order"), &found, 0);
   pa_entry(c, props, "OCGs", &layers);
   int missing = 0;
@@ -1751,8 +1757,7 @@ static void pa_layers(pa_check *c, const npdf_value *root) {
       pa_issue(c, NPDF_PDFA_LAYERS, props.object_number, "layers");
     } else {
       npdf_value configs;
-      npdf_imap names;
-      npdf_imap_init(&names);
+      npdf_imap names = {0};
       pa_entry(c, &props, "Configs", &configs);
       size_t n = configs.kind == NPDF_VALUE_ARRAY ? npdf_value_array_length(&configs) : 0;
       for (size_t i = 0; i <= n; ++i) {
@@ -1786,10 +1791,10 @@ static void pa_catalog_4(pa_check *c, const npdf_value *root) {
     pa_issue_name(c, NPDF_PDFA_FILE_HEADER, root->object_number, "version ", version);
   npdf_value_init(&v);
   int has_info = 0;
-  __unsafe {
-    const npdf_value *trailer = npdf_document_trailer(c->doc);
+  {
+    const npdf_value *trailer = npdf_document_trailer(pa_doc(c));
     has_info = trailer && pa_get(trailer, "Info") != NULL;
-    if (has_info) npdf_document_get_info(c->doc, &v);
+    if (has_info) npdf_document_get_info(pa_doc(c), &v);
   }
   if (has_info && !pa_get(root, "PieceInfo"))
     pa_issue(c, NPDF_PDFA_INFO_MISMATCH, v.object_number, "information dictionary");
@@ -1828,7 +1833,7 @@ static void pa_catalog(pa_check *c, const npdf_value *root) {
       v.kind == NPDF_VALUE_DICT ? npdf_value_dict_entries(&v) : NULL;
   for (size_t i = 0; c->part > 1 && e && i < npdf_value_dict_length(&v); ++i) {
     const char *_Nullable __null_terminated key = NULL;
-    __unsafe { key = e[i].key; }
+    key = e[i].key;
     if (key && !pa_listed(c->part == 4 ? " DocMDP " : " UR3 DocMDP ", key))
       pa_issue_name(c, NPDF_PDFA_PERMISSIONS, root->object_number, "permission ", key);
   }
@@ -1894,7 +1899,6 @@ int npdf_pdfa_check_password(const uint8_t *__counted_by(size) data, size_t size
   c.part = part;
   c.level = conformance;
   c.page = PA_NO_PAGE;
-  npdf_imap_init(&c.seen);
 
   if (out->locked) {
     /* Anything else found in there would be about encrypted data. */

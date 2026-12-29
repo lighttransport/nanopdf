@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 typedef struct {
-  const uint8_t *_Nullable _Unchecked data; /* borrowed, size bytes (NULL iff size 0) */
+  const uint8_t *_Nullable _Unchecked __counted_by_or_null(size) data;
   size_t size;
   size_t pos;
   /* Recursion depth guard for nested arrays/dictionaries (DoS defense). */
@@ -37,6 +37,7 @@ void npdf_parser_init(npdf_parser *p, const uint8_t *__counted_by(size) data, si
 int npdf_parser_read(npdf_parser *p, uint8_t *ch);
 /* Peek one byte without advancing; returns 0 on EOF. */
 int npdf_parser_peek(npdf_parser *p, uint8_t *ch);
+const uint8_t *__bidi_indexable npdf_parser_bytes(const npdf_parser *p);
 /* Rewind `n` bytes (must not underflow). */
 void npdf_parser_unread(npdf_parser *p, size_t n);
 int npdf_parser_eof(npdf_parser *p);

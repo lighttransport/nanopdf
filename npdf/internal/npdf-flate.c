@@ -61,7 +61,7 @@ npdf_flate_context *_Nullable npdf_flate_context_create(void) {
 #endif
 }
 
-__unsafe void npdf_flate_context_destroy(npdf_flate_context *_Nullable context) {
+void npdf_flate_context_destroy(npdf_flate_context *_Nullable _Owned context) {
   if (!context) return;
 #if defined(NANOPDF_USE_LIBDEFLATE)
   libdeflate_free_decompressor(context->decompressor);

@@ -17,10 +17,6 @@ int npdf_rag_cli_positive(const char* s, size_t* out) {
   *out = n;
   return 1;
 }
-__unsafe static npdf_chunk *__bidi_indexable chunk_view(npdf_chunk *p,
-                                                        size_t n) {
-  return NPDF_VIEW(npdf_chunk *, p, n ? n : 1);
-}
 static int selected(const char* ranges, uint32_t page, uint32_t count) {
   if (!ranges) return 1;
   const char* p = ranges;
@@ -209,7 +205,7 @@ int npdf_rag_cli_run(const char* _Nullable path,
   if (!npdf_rag_session_create(doc, &options, &session)) goto done;
   if (!session) goto done;
   int first = 1, status;
-  while ((status = npdf_rag_next_page(session, &p)) == 1) {
+  while ((status = npdf_rag_next_page_for_document(session, doc, &p)) == 1) {
     if (!p) break;
     if (!selected(pages, p->page_index, metadata->page_count)) {
       npdf_page_layout_destroy(p);
@@ -217,20 +213,21 @@ int npdf_rag_cli_run(const char* _Nullable path,
       continue;
     }
     if (chunks) {
-      npdf_chunk* __single _Owned _Nullable items = NULL;
-      size_t count = 0;
-      if (!npdf_page_make_chunks(p, metadata, &options, &items, &count)) {
-        if (items) npdf_chunks_destroy(items, count);
+      npdf_chunks *__single _Owned _Nullable items = NULL;
+      if (!npdf_page_make_chunk_list(p, metadata, &options, &items)) {
+        if (items) npdf_chunk_list_destroy(items);
         npdf_page_layout_destroy(p);
         p = NULL;
         goto done;
       }
       if (items) {
-        npdf_chunk* __bidi_indexable cv = chunk_view(items, count);
+        size_t count = items->count;
         for (size_t j = 0; j < count; j++) {
-          char* _Nullable _Owned __null_terminated s = npdf_chunk_to_json(&cv[j]);
+          const npdf_chunk *_Nullable ch = items->items ? items->items[j] : NULL;
+          char* _Nullable _Owned __null_terminated s = NULL;
+          if (ch) s = npdf_chunk_to_json(ch);
           if (!s) {
-            npdf_chunks_destroy(items, count);
+            npdf_chunk_list_destroy(items);
             npdf_page_layout_destroy(p);
             p = NULL;
             goto done;
@@ -238,8 +235,8 @@ int npdf_rag_cli_run(const char* _Nullable path,
           puts(s);
           free(s);
         }
+        npdf_chunk_list_destroy(items);
       }
-      if (items) npdf_chunks_destroy(items, count);
     } else {
       char *_Nullable _Owned __null_terminated s = NULL;
       if (full || jsonl) s = npdf_page_layout_to_json(p);

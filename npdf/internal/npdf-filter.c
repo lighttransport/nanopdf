@@ -9,35 +9,17 @@
 #include "npdf-flate.h"
 #include "npdf-safemath.h"
 
-static const char *_Nullable _Static npdf_name_nt(
-    const char *_Nullable _Unchecked p) {
-  __unsafe { return p; }
-}
-
-__unsafe static void npdf_seed_copy(uint8_t *_Nullable _Unchecked dst,
-                                    const uint8_t *_Nullable _Unchecked src,
-                                    size_t n) {
-  uint8_t *__bidi_indexable d = NPDF_VIEW(uint8_t *, dst, n ? n : 1);
-  const uint8_t *__bidi_indexable s = NPDF_VIEW(const uint8_t *, src, n ? n : 1);
-  if (n > 0) npdf_memcpy_bytes(d, s, n);
-}
-
-__unsafe static const uint8_t *__bidi_indexable npdf_view(
-    const uint8_t *__counted_by(n) p, size_t n) {
-  return NPDF_VIEW(const uint8_t *, p, n ? n : 1);
-}
-
-__unsafe static void npdf_memcpy_single(void *dst, const void *_Nullable src, size_t n) {
+static void npdf_memcpy_single(void *dst, const void *_Nullable src, size_t n) {
   if (!src || n == 0) return;
-  const uint8_t *__bidi_indexable sd = NPDF_VIEW(const uint8_t *, src, n);
-  uint8_t *__bidi_indexable dd = NPDF_VIEW(uint8_t *, dst, n);
+  const uint8_t *__bidi_indexable sd = npdf_bytes_view(src, n);
+  uint8_t *__bidi_indexable dd = npdf_mut_bytes_view(dst, n);
   npdf_memcpy_bytes(dd, sd, n);
 }
 
 #define K_MAX_DECODED_SIZE (256 * 1024 * 1024)
 
-__unsafe static void npdf_make_result(npdf_decode_result *out,
-                             const uint8_t *_Nullable _Unchecked data, size_t len,
+static void npdf_make_result(npdf_decode_result *out,
+                             const uint8_t *_Nullable __counted_by_or_null(len) data, size_t len,
                              int success, const char *_Nullable _Unchecked error) {
   free(_Take(out->data));
   out->data = NULL;
@@ -47,8 +29,8 @@ __unsafe static void npdf_make_result(npdf_decode_result *out,
   if (data && len > 0) {
     uint8_t *_Owned buf = (uint8_t *)malloc(len);
     if (buf) {
-      const uint8_t *__bidi_indexable sd = NPDF_VIEW(const uint8_t *, data, len);
-      uint8_t *__bidi_indexable dd = NPDF_VIEW(uint8_t *, buf, len);
+      const uint8_t *__bidi_indexable sd = npdf_bytes_view(data, len);
+      uint8_t *__bidi_indexable dd = npdf_mut_bytes_view(buf, len);
       npdf_memcpy_bytes(dd, sd, len);
       out->data = buf;
       out->length = len;
@@ -145,7 +127,7 @@ int npdf_decode_ascii85(const uint8_t *__counted_by(size) data, size_t size,
 
     /* Process regular ASCII85 character */
     if (c < '!' || c > 'u') {
-      free(output);
+      free(_Take(output));
       npdf_make_result(out, NULL, 0, 0, "Invalid ASCII85 character"); return out->success;
     }
 
@@ -218,7 +200,7 @@ int npdf_decode_asciihex(const uint8_t *__counted_by(size) data, size_t size,
     else if (c >= 'A' && c <= 'F') value = c - 'A' + 10;
     else if (c >= 'a' && c <= 'f') value = c - 'a' + 10;
     else {
-      free(output);
+      free(_Take(output));
       npdf_make_result(out, NULL, 0, 0, "ASCIIHexDecode: invalid hex digit"); return out->success;
     }
 
@@ -279,12 +261,12 @@ int npdf_decode_runlength(const uint8_t *__counted_by(size) data, size_t size,
     } else if (length < 128) {
       size_t count = length + 1;
       if (pos + count > size) {
-        free(output);
+        free(_Take(output));
         npdf_make_result(out, NULL, 0, 0, "RunLengthDecode: Unexpected end of data"); return out->success;
       }
       while (out_pos + count > cap) {
         if (cap >= K_MAX_DECODED_SIZE) {
-          free(output);
+          free(_Take(output));
           npdf_make_result(out, NULL, 0, 0, "RunLengthDecode: output exceeds size limit"); return out->success;
         }
         cap = cap * 2;
@@ -297,14 +279,14 @@ int npdf_decode_runlength(const uint8_t *__counted_by(size) data, size_t size,
       pos += count;
     } else {
       if (pos >= size) {
-        free(output);
+        free(_Take(output));
         npdf_make_result(out, NULL, 0, 0, "RunLengthDecode: Unexpected end of data"); return out->success;
       }
       uint8_t byte = data[pos++];
       size_t count = 257 - length;
       while (out_pos + count > cap) {
         if (cap >= K_MAX_DECODED_SIZE) {
-          free(output);
+          free(_Take(output));
           npdf_make_result(out, NULL, 0, 0, "RunLengthDecode: output exceeds size limit"); return out->success;
         }
         cap = cap * 2;
@@ -326,26 +308,26 @@ int npdf_decode_runlength(const uint8_t *__counted_by(size) data, size_t size,
  * ============================================================ */
 
 typedef struct {
-  const uint8_t *_Unchecked data;
-  size_t size;
   size_t pos;
   int bit_pos;
   uint32_t bit_buffer;
 } LZWDecoder;
 
-__unsafe static int lzw_fill_buffer(LZWDecoder *dec) {
-  if (dec->pos >= dec->size) {
+static int lzw_fill_buffer(LZWDecoder *dec,
+                           const uint8_t *__counted_by(size) data, size_t size) {
+  if (dec->pos >= size) {
     return 0;
   }
-  const uint8_t *__bidi_indexable d = NPDF_VIEW(const uint8_t *, dec->data, dec->size);
-  dec->bit_buffer = (dec->bit_buffer << 8) | d[dec->pos++];
+  dec->bit_buffer = (dec->bit_buffer << 8) | data[dec->pos++];
   dec->bit_pos += 8;
   return 1;
 }
 
-static int lzw_get_code(LZWDecoder *dec, int code_size) {
+static int lzw_get_code(LZWDecoder *dec,
+                        const uint8_t *__counted_by(size) data, size_t size,
+                        int code_size) {
   while (dec->bit_pos < code_size) {
-    if (!lzw_fill_buffer(dec)) {
+    if (!lzw_fill_buffer(dec, data, size)) {
       return -1;
     }
   }
@@ -359,7 +341,7 @@ static int lzw_get_code(LZWDecoder *dec, int code_size) {
   return code;
 }
 
-__unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size,
+int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size,
                                    const npdf_decode_params *_Nullable params, npdf_decode_result *out) {
   npdf_decode_result error_result = {0};
   error_result.success = 0;
@@ -378,14 +360,14 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
   const int MAX_CODES = 4096;
 
   /* Dictionary: MAX_CODES entries, each a malloc'd byte string. */
-  uint8_t *_Owned _Nullable *dict = (uint8_t *_Owned _Nullable *)calloc(MAX_CODES, sizeof(uint8_t *));
+  uint8_t *_Owned _Nullable * _Nullable dict = (uint8_t *_Owned _Nullable *)calloc(MAX_CODES, sizeof(uint8_t *));
   if (!dict) {
     error_result.error = "out of memory";
     return npdf_move_result(out, &error_result);
   }
-  int *dict_len = (int *)calloc(MAX_CODES, sizeof(int));
+  int *_Owned _Nullable dict_len = calloc(MAX_CODES, sizeof(int));
   if (!dict_len) {
-    free(dict);
+    free(_Take(dict));
     error_result.error = "out of memory";
     return npdf_move_result(out, &error_result);
   }
@@ -394,8 +376,8 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
     dict[i] = (uint8_t *)malloc(1);
     if (!dict[i]) {
       for (int j = 0; j < i; ++j) free(_Take(dict[j]));
-      free(dict);
-      free(dict_len);
+      free(_Take(dict));
+      free(_Take(dict_len));
       error_result.error = "out of memory";
       return npdf_move_result(out, &error_result);
     }
@@ -407,16 +389,14 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
   uint8_t *_Owned _Nullable output = (uint8_t *)malloc(out_cap);
   if (!output) {
     for (int j = 0; j < 256; ++j) free(_Take(dict[j]));
-    free(dict);
-    free(dict_len);
+    free(_Take(dict));
+    free(_Take(dict_len));
     error_result.error = "out of memory";
     return npdf_move_result(out, &error_result);
   }
   size_t out_pos = 0;
 
   LZWDecoder dec;
-  dec.data = data;
-  dec.size = size;
   dec.pos = 0;
   dec.bit_pos = 0;
   dec.bit_buffer = 0;
@@ -426,12 +406,12 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
   int old_code = -1;
 
   while (1) {
-    int code = lzw_get_code(&dec, code_size);
+    int code = lzw_get_code(&dec, data, size, code_size);
     if (code < 0) {
       for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-      free(dict);
-      free(dict_len);
-      free(output);
+      free(_Take(dict));
+      free(_Take(dict_len));
+      free(_Take(output));
       error_result.error = "LZWDecode: truncated data";
       return npdf_move_result(out, &error_result);
     }
@@ -445,9 +425,9 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
         dict[j] = (uint8_t *)malloc(1);
         if (!dict[j]) {
           for (int k = 0; k < j; ++k) free(_Take(dict[k]));
-          free(dict);
-          free(dict_len);
-          free(output);
+          free(_Take(dict));
+          free(_Take(dict_len));
+          free(_Take(output));
           error_result.error = "out of memory";
           return npdf_move_result(out, &error_result);
         }
@@ -460,12 +440,10 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       continue;
     }
 
-    const uint8_t *_Nullable _Unchecked string_ptr;
     int string_len;
     uint8_t *_Owned _Nullable special_tmp = NULL;
 
     if (code < next_code) {
-      string_ptr = dict[code];
       string_len = dict_len[code];
     } else if (code == next_code && old_code != -1) {
       /* Special case: code == next_code */
@@ -473,9 +451,9 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       if (string_len + 1 >= MAX_CODES) {
         /* Extremely long string; treat as failure. */
         for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-        free(dict);
-        free(dict_len);
-        free(output);
+        free(_Take(dict));
+        free(_Take(dict_len));
+        free(_Take(output));
         error_result.error = "LZWDecode: invalid code";
         return npdf_move_result(out, &error_result);
       }
@@ -483,21 +461,20 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       special_tmp = (uint8_t *)malloc((size_t)string_len + 1);
       if (!special_tmp) {
         for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-        free(dict);
-        free(dict_len);
-        free(output);
+        free(_Take(dict));
+        free(_Take(dict_len));
+        free(_Take(output));
         error_result.error = "out of memory";
         return npdf_move_result(out, &error_result);
       }
       npdf_memcpy_single(special_tmp, dict[old_code], (size_t)string_len);
       special_tmp[string_len] = special_tmp[0];
-      string_ptr = special_tmp;
       string_len = string_len + 1;
     } else {
       for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-      free(dict);
-      free(dict_len);
-      free(output);
+      free(_Take(dict));
+      free(_Take(dict_len));
+      free(_Take(output));
       error_result.error = "LZWDecode: invalid code";
       return npdf_move_result(out, &error_result);
     }
@@ -505,9 +482,9 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
     while (out_pos + (size_t)string_len > out_cap) {
       if (out_cap >= K_MAX_DECODED_SIZE) {
         for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-        free(dict);
-        free(dict_len);
-        free(output);
+        free(_Take(dict));
+        free(_Take(dict_len));
+        free(_Take(output));
         { uint8_t *_Owned _Nullable t = _Take(special_tmp); free(t); }
         error_result.error = "LZWDecode: output exceeds size limit";
         return npdf_move_result(out, &error_result);
@@ -516,8 +493,8 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       uint8_t *_Owned tmp = (uint8_t *)realloc(output, new_cap);
       if (!tmp) {
         for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-        free(dict);
-        free(dict_len);
+        free(_Take(dict));
+        free(_Take(dict_len));
         { uint8_t *_Owned _Nullable t = _Take(special_tmp); free(t); }
         error_result.error = "out of memory";
         return npdf_move_result(out, &error_result);
@@ -525,26 +502,34 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
       output = tmp;
       out_cap = new_cap;
     }
-    { npdf_memcpy_single(&output[out_pos], string_ptr, (size_t)string_len); }
+    if (special_tmp) {
+      npdf_memcpy_single(&output[out_pos], special_tmp, (size_t)string_len);
+    } else if (dict[code]) {
+      npdf_memcpy_single(&output[out_pos], dict[code], (size_t)string_len);
+    }
     out_pos += (size_t)string_len;
 
     if (old_code != -1) {
       /* dict[next_code] = dict[old_code] + string[0] */
       if (next_code < MAX_CODES) {
         size_t base_len = (size_t)dict_len[old_code];
-        uint8_t *entry = (uint8_t *)malloc(base_len + 1);
+        uint8_t *_Owned _Nullable entry = malloc(base_len + 1);
         if (!entry) {
           for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
-          free(dict);
-          free(dict_len);
-          free(output);
+          free(_Take(dict));
+          free(_Take(dict_len));
+          free(_Take(output));
           { uint8_t *_Owned _Nullable t = _Take(special_tmp); free(t); }
           error_result.error = "out of memory";
           return npdf_move_result(out, &error_result);
         }
-        { uint8_t *_Unchecked dc = NULL; { dc = dict[old_code]; } npdf_memcpy_single(entry, dc, base_len); }
-        { if (string_ptr) { const uint8_t one = string_ptr[0]; entry[base_len] = one; } }
-        dict[next_code] = entry;
+        npdf_memcpy_single(entry, dict[old_code], base_len);
+        if (special_tmp) {
+          npdf_memcpy_single(&entry[base_len], special_tmp, 1);
+        } else if (dict[code]) {
+          npdf_memcpy_single(&entry[base_len], dict[code], 1);
+        }
+        dict[next_code] = _Take(entry);
         dict_len[next_code] = (int)(base_len + 1);
         next_code++;
 
@@ -559,9 +544,9 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
     { uint8_t *_Owned _Nullable t = _Take(special_tmp); free(t); }
   }
 
-  for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(dict[j]);
-  free(dict);
-  free(dict_len);
+  for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
+  free(_Take(dict));
+  free(_Take(dict_len));
 
   if (!params || params->predictor <= 1 ||
       !(params->predictor == 2 || (params->predictor >= 10 && params->predictor <= 15))) {
@@ -572,7 +557,7 @@ __unsafe int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size
   npdf_decode_result pred = {0};
   {
     const uint8_t *__bidi_indexable ov =
-        NPDF_VIEW(const uint8_t *, output, out_pos ? out_pos : 1);
+        npdf_bytes_view((const void* _Unchecked)output, out_pos ? out_pos : 1);
     if (params->predictor == 2)
       (void)npdf_decode_predictor_tiff(ov, out_pos, params, &pred);
     else
@@ -656,80 +641,6 @@ int npdf_decode_flate(const uint8_t *__counted_by(size) data, size_t size,
  * Filter chain dispatch
  * ============================================================ */
 
-/* Runs one filter over a raw cursor. Forges the counted view from the
- * (pointer, length) pair so the caller can carry a plain cursor. */
-__unsafe static void npdf_run_filter(const char *__null_terminated name,
-                                     const uint8_t *_Nullable _Unchecked cur,
-                                     size_t cur_len,
-                                     const npdf_decode_params *_Nullable params,
-                                     npdf_decode_result *step) {
-  const uint8_t *__bidi_indexable c =
-      NPDF_VIEW(const uint8_t *, cur, cur_len ? cur_len : 1);
-  if (strcmp(name, "FlateDecode") == 0 || strcmp(name, "Fl") == 0) {
-    (void)npdf_decode_flate(c, cur_len, params, step);
-  } else if (strcmp(name, "ASCII85Decode") == 0 || strcmp(name, "A85") == 0) {
-    (void)npdf_decode_ascii85(c, cur_len, params, step);
-  } else if (strcmp(name, "ASCIIHexDecode") == 0 || strcmp(name, "AHx") == 0) {
-    (void)npdf_decode_asciihex(c, cur_len, params, step);
-  } else if (strcmp(name, "LZWDecode") == 0 || strcmp(name, "LZW") == 0) {
-    (void)npdf_decode_lzw(c, cur_len, params, step);
-  } else if (strcmp(name, "RunLengthDecode") == 0 || strcmp(name, "RL") == 0) {
-    (void)npdf_decode_runlength(c, cur_len, params, step);
-  } else if (strcmp(name, "DCTDecode") == 0 || strcmp(name, "DCT") == 0 ||
-             strcmp(name, "JPXDecode") == 0 || strcmp(name, "Crypt") == 0) {
-    npdf_make_result(step, c, cur_len, 1, NULL);
-  } else {
-    step->success = 0;
-    step->error = "Unsupported filter type";
-  }
-}
-
-int npdf_decode_filter(const uint8_t *__counted_by(input_len) input, size_t input_len,
-                       const npdf_filter_chain *_Nullable filter_chain,
-                       const npdf_decode_params *_Nullable params, npdf_decode_result *out) {
-  npdf_decode_result result = {0};
-  size_t chain_count = filter_chain ? filter_chain->count : 0;
-  if (chain_count > 16) chain_count = 16;
-
-  if (chain_count == 0) {
-    npdf_make_result(&result, input, input_len, 1, NULL);
-    return npdf_move_result(out, &result);
-  }
-
-  /* Seed the chain buffer with an owned copy of the input so every iteration
-   * views the same owner (uniform pointer provenance). */
-  uint8_t *_Owned _Nullable seed = (uint8_t *)malloc(input_len ? input_len : 1);
-  if (!seed) {
-    result.success = 0;
-    result.error = "out of memory";
-    return npdf_move_result(out, &result);
-  }
-  npdf_seed_copy(seed, input, input_len);
-  result.data = seed;
-  result.length = input_len;
-
-  for (size_t fi = 0; fi < chain_count; ++fi) {
-    const char *__null_terminated name =
-        filter_chain ? npdf_name_nt(filter_chain->names[fi]) : NULL;
-    if (!name) break;
-    if (!result.data) break;
-    const uint8_t *__bidi_indexable current = npdf_view(result.data, result.length);
-    npdf_decode_result step = {0};
-    npdf_run_filter(name, current, result.length, params, &step);
-    if (!step.success) {
-      { npdf_decode_result _dummy = {0}; npdf_move_result(&_dummy, &result); uint8_t *_Owned _Nullable t = _Take(_dummy.data); free(t); }
-      return npdf_move_result(out, &step);
-    }
-    free(_Take(result.data));
-    result.data = _Take(step.data);
-    result.length = step.length;
-    result.success = step.success;
-    result.error = step.error;
-  }
-  result.success = 1;
-  return npdf_move_result(out, &result);
-}
-
 /* ============================================================
  * PNG/TIFF Predictor
  * ============================================================ */
@@ -753,13 +664,13 @@ int npdf_decode_predictor_tiff(const uint8_t *__counted_by(size) data, size_t si
   int bytes_per_row = (p->bits_per_component * p->colors * p->columns + 7) / 8;
 
   if (bytes_per_row <= 0) {
-    free(output);
+    free(_Take(output));
     npdf_make_result(out, NULL, 0, 0, "Predictor: invalid bytes_per_row"); return out->success;
   }
 
   int row_count = (int)(size / (size_t)bytes_per_row);
   if (row_count <= 0) {
-    free(output);
+    free(_Take(output));
     npdf_make_result(out, data, size, 1, NULL); return out->success;
   }
 
@@ -850,7 +761,7 @@ int npdf_decode_predictor_png(const uint8_t *__counted_by(size) data, size_t siz
           else val = row_data[col] + up_left;
         } break;
         default:
-          free(output);
+          free(_Take(output));
           npdf_make_result(out, NULL, 0, 0, "Predictor: unknown PNG filter"); return out->success;
       }
       output[(size_t)row * bytes_per_row + col] = val;

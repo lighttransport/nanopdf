@@ -54,7 +54,7 @@ Manual build:
 # 1) Build nanopdf WITHOUT ThorVG (the viewer links only the LightVG backend;
 #    a ThorVG-enabled libnanopdf.a fails to link on tvg:: symbols). A dedicated
 #    build dir avoids clobbering a ThorVG-enabled build/ you may already have.
-cmake -S ../.. -B ../../build-pdfview -DCMAKE_BUILD_TYPE=Release -DNANOPDF_USE_THORVG=OFF
+cmake -DNANOPDF_PURE_C=OFF -S ../.. -B ../../build-pdfview -DCMAKE_BUILD_TYPE=Release -DNANOPDF_USE_THORVG=OFF
 cmake --build ../../build-pdfview --target nanopdf -j
 
 # 2) Build the viewer, pointing at that nanopdf build dir

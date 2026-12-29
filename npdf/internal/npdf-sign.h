@@ -30,10 +30,10 @@ extern "C" {
 #define NPDF_SIGN_MAX_CONTENTS (256u * 1024u)
 
 /* What to sign with and where to show it. Unused entries stay 0 or NULL. */
-typedef struct {
+typedef struct _View {
   /* A new field, or an empty signature field of the form (its place on the page
    * is then used instead of page_index and rect). */
-  const char *_Nullable _Unchecked __null_terminated field_name;
+  const char *_Nullable __null_terminated field_name;
   uint32_t page_index;
   /* x0, y0, x1, y1 on the page; empty = invisible. In the page's own coordinates,
    * see npdf_document_page_view; the text is upright on a rotated page. */
@@ -42,11 +42,11 @@ typedef struct {
    * Helvetica, not embedded, which only has Latin-1 characters. */
   int font;
   /* Lines to show instead of the signer, date, reason and location. */
-  const char *_Nullable _Unchecked __null_terminated text;
-  const char *_Nullable _Unchecked __null_terminated reason;
-  const char *_Nullable _Unchecked __null_terminated location;
-  const char *_Nullable _Unchecked __null_terminated signer_name;
-  const char *_Nullable _Unchecked __null_terminated signing_time; /* "D:YYYYMMDDHHmmSSZ" */
+  const char *_Nullable __null_terminated text;
+  const char *_Nullable __null_terminated reason;
+  const char *_Nullable __null_terminated location;
+  const char *_Nullable __null_terminated signer_name;
+  const char *_Nullable __null_terminated signing_time; /* "D:YYYYMMDDHHmmSSZ" */
   size_t contents_capacity; /* CMS size to reserve, e.g. 8192 */
   /* Further room for a timestamp in the signature, e.g. 16384; it can be added after
    * signing, see npdf_signature_timestamp_request. */

@@ -689,8 +689,14 @@ nanopdf_status nanopdf__decode_jpx(
   if (!context) {
     return NANOPDF_STATUS_INVALID_ARGUMENT;
   }
-  status = nanopdf_jpx_decode(context, input, input_size, out_data, out_size,
-                              NULL, NULL, NULL, &error);
+  if (!out_data || !out_size) return NANOPDF_STATUS_INVALID_ARGUMENT;
+  jpx_out_bytes decoded = {0};
+  jpx_out_cstr diagnostic = {0};
+  status = nanopdf_jpx_decode(context, input, input_size, &decoded,
+                              NULL, NULL, NULL, &diagnostic);
+  *out_data = decoded.p;
+  *out_size = decoded.n;
+  error = diagnostic.s;
   switch (status) {
     case NPDF_JPX_STATUS_OK:
       nanopdf__clear_error(context);

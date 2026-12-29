@@ -166,12 +166,12 @@ static size_t cff_parse_dict(const uint8_t *__counted_by(size) data, size_t size
 
 /* Parse the Top DICT INDEX to extract charset/encoding/charstrings offsets,
  * FontMatrix, FontBBox and CID-ness. */
-__unsafe static void cff_parse_top_dict(const uint8_t *__counted_by(size) data, size_t size, size_t pos,
-                               npdf_cff_info *info, size_t *_Unchecked charstrings_off,
-                               size_t *_Unchecked string_index_off,
+static void cff_parse_top_dict(const uint8_t *__counted_by(size) data, size_t size, size_t pos,
+                               npdf_cff_info *info, size_t *charstrings_off,
+                               size_t *string_index_off,
                                const uint8_t *_Unchecked _Nullable *string_data,
-                               size_t *_Unchecked string_size,
-                               int *_Unchecked string_count) {
+                               size_t *string_size,
+                               int *string_count) {
   if (pos + 2 > size) return;
   uint16_t count = rd_u16(data + pos);
   if (count == 0) return;
@@ -561,8 +561,9 @@ static void put32(uint8_t *__counted_by(4) p, uint32_t x) {
 
 /* Minimal OTF wrapper: offset table + 1 table record ("CFF ") + CFF data.
  * Used when we cannot synthesize a loadable sfnt (e.g. no mappable names). */
-__unsafe uint8_t *_Nullable _Unchecked npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
-                                size_t *out_size) {
+uint8_t *_Nullable _Owned __counted_by_or_null(*out_size)
+npdf_cff_wrap_opentype(const uint8_t *cff_data, size_t cff_size,
+                       size_t *out_size) {
   size_t header_size = 12 + 16;
   uint8_t *_Owned _Nullable otf =
       (uint8_t *)calloc(header_size + cff_size, 1);
@@ -576,19 +577,18 @@ __unsafe uint8_t *_Nullable _Unchecked npdf_cff_wrap_opentype(const uint8_t *cff
   put32(otf + 20, (uint32_t)header_size);
   put32(otf + 24, (uint32_t)cff_size);
   npdf_memcpy_bytes(otf + header_size, cff_data, cff_size);
-  if (out_size) *out_size = header_size + cff_size;
+  *out_size = header_size + cff_size;
   return otf;
 }
 
 /* Build a fully loadable OpenType-CFF sfnt for a simple (non-CID) CFF font.
  * `uni_to_gid` maps Unicode code points to glyph indices; it becomes a
  * format-12 cmap so stb_truetype's normal code->GID path resolves. */
-__unsafe uint8_t *_Nullable _Unchecked npdf_cff_build_simple_opentype(const uint8_t *cff_data,
-                                        size_t cff_size,
-                                        const npdf_uni_gid *uni_to_gid,
-                                        size_t uni_count, uint16_t num_glyphs,
-                                        uint16_t units_per_em,
-                                        size_t *out_size) {
+uint8_t *_Nullable _Owned __counted_by_or_null(*out_size)
+npdf_cff_build_simple_opentype(const uint8_t *cff_data, size_t cff_size,
+                               const npdf_uni_gid *uni_to_gid,
+                               size_t uni_count, uint16_t num_glyphs,
+                               uint16_t units_per_em, size_t *out_size) {
   if (!cff_data || cff_size == 0 || num_glyphs == 0) return NULL;
   if (units_per_em == 0) units_per_em = 1000;
   if (uni_count == 0) return npdf_cff_wrap_opentype(cff_data, cff_size, out_size);
@@ -688,14 +688,14 @@ __unsafe uint8_t *_Nullable _Unchecked npdf_cff_build_simple_opentype(const uint
   }
 
   /* ---- assemble sfnt (tables in ascending tag order) ---- */
-  struct tbl { const char *_Static tag; const uint8_t *_Unchecked data; size_t len; };
+  struct tbl { const char *_Static tag; size_t len; };
   struct tbl tbls[6];
-  tbls[0].tag = "CFF "; tbls[0].data = cff_data; tbls[0].len = cff_size;
-  tbls[1].tag = "cmap"; tbls[1].data = cmap; tbls[1].len = cmap_len;
-  tbls[2].tag = "head"; tbls[2].data = head; tbls[2].len = 54;
-  tbls[3].tag = "hhea"; tbls[3].data = hhea; tbls[3].len = 36;
-  tbls[4].tag = "hmtx"; tbls[4].data = hmtx; tbls[4].len = (size_t)num_glyphs * 4;
-  tbls[5].tag = "maxp"; tbls[5].data = maxp; tbls[5].len = 6;
+  tbls[0].tag = "CFF "; tbls[0].len = cff_size;
+  tbls[1].tag = "cmap"; tbls[1].len = cmap_len;
+  tbls[2].tag = "head"; tbls[2].len = 54;
+  tbls[3].tag = "hhea"; tbls[3].len = 36;
+  tbls[4].tag = "hmtx"; tbls[4].len = (size_t)num_glyphs * 4;
+  tbls[5].tag = "maxp"; tbls[5].len = 6;
   const int nt = 6;
   size_t header_size = 12 + (size_t)nt * 16;
   size_t offs[6], lens[6];
@@ -724,12 +724,17 @@ __unsafe uint8_t *_Nullable _Unchecked npdf_cff_build_simple_opentype(const uint
     put32(otf + rec + 4, 0); /* checksum (unverified) */
     put32(otf + rec + 8, (uint32_t)offs[i]);
     put32(otf + rec + 12, (uint32_t)lens[i]);
-    npdf_memcpy_bytes(otf + offs[i], tbls[i].data, lens[i]);
   }
+  npdf_memcpy_bytes(otf + offs[0], cff_data, cff_size);
+  npdf_memcpy_bytes(otf + offs[1], cmap, cmap_len);
+  npdf_memcpy_bytes(otf + offs[2], head, 54);
+  npdf_memcpy_bytes(otf + offs[3], hhea, 36);
+  npdf_memcpy_bytes(otf + offs[4], hmtx, (size_t)num_glyphs * 4);
+  npdf_memcpy_bytes(otf + offs[5], maxp, 6);
   free(hmtx);
   free(cmap);
   free(groups);
   free(sorted);
-  if (out_size) *out_size = pos;
+  *out_size = pos;
   return otf;
 }

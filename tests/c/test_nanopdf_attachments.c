@@ -45,7 +45,7 @@ static int read_file(const char *path, uint8_t *_Owned _Nullable *out,
 }
 
 static void check_data(npdf_document *doc) {
-  npdf_decoded_stream d;
+  npdf_decoded_stream d = {0};
   CHECK(npdf_document_get_attachment_data(doc, 0, &d));
   const char *want = "hello attachment\nhello attachment\nhello attachment\n";
   CHECK(d.success && d.size == strlen(want) && d.data &&
@@ -114,6 +114,18 @@ int main(int argc, char **argv) {
   CHECK(info.has_data == 0);
   CHECK(!npdf_document_get_attachment_info(doc, 3, &info));
 
+  uint32_t index = 42;
+  CHECK(npdf_document_find_attachment(doc, "b.bin", &index) && index == 1);
+  CHECK(!npdf_document_find_attachment(doc, "B.bin", &index) && index == 1);
+  CHECK(!npdf_document_find_attachment(doc, "only.txt", &index));
+  CHECK(npdf_document_get_annotation_attachment_info(doc, 0, 0, &info));
+  CHECK(!info.key[0] && !strcmp(info.filename, "only.txt") && info.size == 51);
+  CHECK(!npdf_document_get_annotation_attachment_info(doc, 0, 1, &info));
+  CHECK(!npdf_document_get_annotation_attachment_info(doc, 0, 2, &info));
+  npdf_decoded_stream embedded = {0};
+  CHECK(npdf_document_get_annotation_attachment_data(doc, 0, 0, &embedded));
+  CHECK(embedded.size == 51 && embedded.data && embedded.data[0] == 'h');
+  npdf_decoded_stream_destroy(&embedded);
   check_data(doc);
 
   npdf_document_close(doc);

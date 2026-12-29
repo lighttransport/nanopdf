@@ -12,7 +12,7 @@ cd "$SCRIPT_DIR"
 if [ ! -f "../../build/libnanopdf.a" ]; then
     echo "Error: nanopdf library not found."
     echo "Please build nanopdf first:"
-    echo "  cd ../.. && mkdir -p build && cd build && cmake .. && make"
+    echo "  cd ../.. && mkdir -p build && cd build && cmake -DNANOPDF_PURE_C=OFF .. && make"
     exit 1
 fi
 

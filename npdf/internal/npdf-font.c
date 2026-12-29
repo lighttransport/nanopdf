@@ -39,16 +39,12 @@ static int npdf_tag_eq(const char *_Nullable opv, size_t len,
 static int npdf_tok_op_eq(const npdf_content_token *t,
                           const char *__null_terminated lit,
                           size_t litlen) {
-  int r = 0;
-  __unsafe { r = npdf_tag_eq(t->op, (size_t)t->op_len, lit, litlen); }
-  return r;
+  return npdf_tag_eq(t->op, (size_t)t->op_len, lit, litlen);
 }
 
 static int npdf_tok_name_eq(const npdf_content_token *t,
                             const char *__null_terminated lit) {
-  int r = 0;
-  __unsafe { r = t->name && strcmp(t->name, lit) == 0; }
-  return r;
+  return t->name && strcmp(t->name, lit) == 0;
 }
 
 static npdf_unicode_entry *_Nullable __bidi_indexable npdf_font_map(const npdf_font *f) {
@@ -94,13 +90,45 @@ __unsafe static int add_map(npdf_font* f, uint32_t code, unsigned len, const uin
   }
   return 1;
 }
-__unsafe static int cmp_map(const void* a, const void* b) {
-  const npdf_unicode_entry *x = (const npdf_unicode_entry *)a;
-  const npdf_unicode_entry *y = (const npdf_unicode_entry *)b;
-  if (x->len != y->len) return x->len < y->len ? -1 : 1;
-  return x->code < y->code ? -1 : x->code > y->code;
+static int map_cmp_values(unsigned len_a, uint32_t code_a,
+                          unsigned len_b, uint32_t code_b) {
+  if (len_a != len_b) return len_a < len_b ? -1 : 1;
+  return code_a < code_b ? -1 : code_a > code_b;
 }
-__unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, size_t size) {
+static void map_sort(npdf_unicode_entry *__bidi_indexable map, size_t n) {
+  for (size_t i = 1; i < n; i++) {
+    size_t j = i;
+    while (j > 0) {
+      if (map_cmp_values(map[j - 1].len, map[j - 1].code,
+                         map[j].len, map[j].code) <= 0)
+        break;
+      uint32_t tc = map[j].code;
+      unsigned tl = map[j].len;
+      char *_Nullable _Owned __null_terminated tt = _Take(map[j].text);
+      map[j].code = map[j - 1].code;
+      map[j].len = map[j - 1].len;
+      map[j].text = _Take(map[j - 1].text);
+      map[j - 1].code = tc;
+      map[j - 1].len = tl;
+      map[j - 1].text = _Take(tt);
+      j--;
+    }
+  }
+}
+static size_t map_find_index(const npdf_font *f, uint32_t code, unsigned len) {
+  const npdf_unicode_entry *_Nullable __bidi_indexable map = f->map;
+  if (!map) return SIZE_MAX;
+  size_t lo = 0, hi = f->map_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    int cmp = map_cmp_values(len, code, map[mid].len, map[mid].code);
+    if (cmp == 0) return mid;
+    if (cmp < 0) hi = mid;
+    else lo = mid + 1;
+  }
+  return SIZE_MAX;
+}
+static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, size_t size) {
   npdf_parser p;
   npdf_parser_init(&p, data, size);
   int mode = 0, ok = 1;
@@ -115,7 +143,7 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
         mode = 3;
       else
         mode = 0;
-    } else if (a.kind == NPDF_CTOK_NAME && !strcmp(a.name, "WMode")) {
+    } else if (a.kind == NPDF_CTOK_NAME && a.name && !strcmp(a.name, "WMode")) {
       if (npdf_content_next(&p, &b) && b.kind == NPDF_CTOK_NUMBER)
         f->vertical = b.number == 1;
       npdf_content_token_destroy(&b);
@@ -145,9 +173,14 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
         }
         if (b.str_len == a.str_len && hi >= lo && (uint64_t)hi - lo < 65536) {
           if (c.kind == NPDF_CTOK_ARRAY) {
+            npdf_content_element *_Nullable __bidi_indexable elems = npdf_ctok_elements(&c);
+            if (!elems) {
+              ok = 0;
+              break;
+            }
             for (uint64_t code = lo; code <= hi && code - lo < c.elem_count;
                  code++) {
-              npdf_content_element* e = &npdf_ctok_elements(&c)[code - lo];
+              npdf_content_element* e = &elems[code - lo];
               const uint8_t *_Nullable __bidi_indexable ev = e->str;
               if (e->kind == NPDF_CTOK_STRING && ev &&
                   !add_map(f, (uint32_t)code, (unsigned)a.str_len, ev,
@@ -181,8 +214,7 @@ __unsafe static int cmap(npdf_font* f, const uint8_t* __counted_by(size) data, s
   npdf_content_token_destroy(&b);
   npdf_content_token_destroy(&c);
   npdf_unicode_entry *_Nullable __bidi_indexable sorted = npdf_font_map(f);
-  if (f->map_count && sorted)
-    qsort(sorted, f->map_count, sizeof(*f->map), cmp_map);
+  if (f->map_count && sorted) map_sort(sorted, f->map_count);
   return ok;
 }
 static uint32_t glyph_unicode(const char* name) {
@@ -271,11 +303,8 @@ static void builtin_type1_encoding(npdf_document* doc,
           code = (int)t.integer;
           state = 2;
         } else if (state == 2 && t.kind == NPDF_CTOK_NAME) {
-          {
-            const char *__null_terminated nm = NULL;
-            __unsafe { nm = t.name; }
-            cp = nm ? glyph_unicode(nm) : 0xfffd;
-          }
+          const char *_Nullable __null_terminated nm = t.name;
+          cp = nm ? glyph_unicode(nm) : 0xfffd;
           state = 3;
         } else if (state == 3 && t.kind == NPDF_CTOK_OPERATOR &&
                    t.op_len == 3 && npdf_tok_op_eq(&t, "put", 3)) {
@@ -318,16 +347,21 @@ static void base_encoding(npdf_font* f, const char *_Nullable __null_terminated 
   const uint16_t *_Nullable __bidi_indexable own = NULL;
   const char *_Nullable __null_terminated base = NULL;
   const char *_Nullable __null_terminated kind = NULL;
-  __unsafe {
-    if (bf && bf->kind == NPDF_VALUE_NAME) base = bf->name;
-    if (sub && sub->kind == NPDF_VALUE_NAME) kind = sub->name;
-  }
+  if (bf && bf->kind == NPDF_VALUE_NAME) base = npdf_value_name(bf);
+  if (sub && sub->kind == NPDF_VALUE_NAME) kind = npdf_value_name(sub);
   if (base) {
-    const char *_Nullable __null_terminated plus = strchr(base, '+');
-    if (plus) base = plus + 1;
-    if (!strcmp(base, "Symbol") || !strcmp(base, "SymbolMT"))
+    const char *__bidi_indexable bi = __null_terminated_to_indexable(base);
+    size_t len = strlen(base), i = 0;
+    while (i < len && bi[i] != '+') ++i;
+    if (i < len) ++i;
+    size_t rem = len - i;
+    char suffix[64] = {0};
+    if (rem < sizeof(suffix)) {
+      for (size_t k = 0; k < rem; ++k) suffix[k] = bi[i + k];
+    }
+    if (!strcmp(suffix, "Symbol") || !strcmp(suffix, "SymbolMT"))
       own = npdf_enc_symbol;
-    else if (!strcmp(base, "ZapfDingbats"))
+    else if (!strcmp(suffix, "ZapfDingbats"))
       own = npdf_enc_zapf_dingbats;
   }
   if (own) { /* these fonts keep their built-in encoding */
@@ -356,12 +390,11 @@ static void base_encoding(npdf_font* f, const char *_Nullable __null_terminated 
 static void standard_widths(npdf_font* f, const npdf_value* descriptor) {
   const npdf_value* base = npdf_value_dict_get_const(&f->dictionary, "BaseFont");
   int face = NPDF_FACE_SANS;
-  __unsafe {
-    const char *__null_terminated name =
-        base && base->kind == NPDF_VALUE_NAME && base->name ? base->name : "";
-    face = npdf_fallback_font_match(name, (uint32_t)npdf_dict_number(descriptor, "Flags", 0),
-                                    (int)npdf_dict_number(descriptor, "FontWeight", 0), 0);
-  }
+  const char *_Nullable __null_terminated base_name =
+      base && base->kind == NPDF_VALUE_NAME ? base->name : NULL;
+  const char *__null_terminated name = base_name ? base_name : "";
+  face = npdf_fallback_font_match(name, (uint32_t)npdf_dict_number(descriptor, "Flags", 0),
+                                  (int)npdf_dict_number(descriptor, "FontWeight", 0), 0);
   if (face >= NPDF_FACE_MONO && face < NPDF_FACE_SYMBOL) {
     for (int i = 0; i < 256; ++i) f->simple_widths[i] = 600;
     return;
@@ -389,9 +422,10 @@ static int collection_of(npdf_document* doc, const npdf_value* cid) {
   npdf_value_init(&info);
   npdf_value_init(&ordering);
   int which = 0;
-  __unsafe {
-    if (npdf_resolve_copy(doc, npdf_value_dict_get_const(cid, "CIDSystemInfo"), &info) &&
-        npdf_resolve_copy(doc, npdf_value_dict_get_const(&info, "Ordering"), &ordering) &&
+  const npdf_value *_Nullable csi = npdf_value_dict_get_const(cid, "CIDSystemInfo");
+  if (csi && npdf_resolve_copy(doc, csi, &info)) {
+    const npdf_value *_Nullable ord = npdf_value_dict_get_const(&info, "Ordering");
+    if (ord && npdf_resolve_copy(doc, ord, &ordering) &&
         ordering.kind == NPDF_VALUE_STRING) {
       const size_t n = npdf_value_string_size(&ordering);
       which = npdf_collection_find(npdf_bytes_view(npdf_value_string_data(&ordering), n), n);
@@ -607,15 +641,12 @@ __unsafe npdf_decoded_char npdf_font_decode_view(const npdf_font* f,
     for (size_t k = 0; k < f->space_count; k++)
       if (f->spaces[k].len == j && v >= f->spaces[k].lo && v <= f->spaces[k].hi)
         valid = 1;
-    npdf_unicode_entry key = {v, j, NULL};
-    npdf_unicode_entry* e =
-        f->map_count ? (npdf_unicode_entry *)bsearch(
-                           &key, npdf_font_map(f), f->map_count,
-                           sizeof(*f->map), cmp_map)
-                     : NULL;
-    if (e) {
-      size_t z = e->text ? strlen(e->text) : 0;
-      const char* _Nullable t = z ? NPDF_VIEW(const char*, e->text, z) : NULL;
+    size_t mi = f->map_count ? map_find_index(f, v, j) : SIZE_MAX;
+    if (mi != SIZE_MAX) {
+      npdf_unicode_entry *_Nullable __bidi_indexable map = npdf_font_map(f);
+      if (!map) return out;
+      size_t z = map[mi].text ? strlen(map[mi].text) : 0;
+      const char* _Nullable t = z ? NPDF_VIEW(const char*, map[mi].text, z) : NULL;
       out.code = f->has_cmap ? cid : v;
       out.text = t;
       out.text_len = z;
@@ -640,7 +671,7 @@ __unsafe npdf_decoded_char npdf_font_decode_view(const npdf_font* f,
   if (cp == 0xfffd && f->composite) {
     const size_t z = npdf_collection_get(&f->characters, cid, scratch);
     if (z) {
-      const char* t = NPDF_VIEW(const char*, scratch, z);
+      const char* t = npdf_chars_view(scratch, z);
       out.text = t;
       out.text_len = z;
       out.used = len;
@@ -650,40 +681,38 @@ __unsafe npdf_decoded_char npdf_font_decode_view(const npdf_font* f,
   out.unmapped = cp == 0xfffd || cp == 0;
   size_t z = npdf_utf8_encode(cp ? cp : 0xfffd, scratch);
   scratch[z] = 0;
-  const char* t = NPDF_VIEW(const char*, scratch, z);
+  const char* t = npdf_chars_view(scratch, z);
   out.text = t;
   out.text_len = z;
   out.used = len;
   return out;
 }
 
-size_t npdf_font_decode(const npdf_font* f, const uint8_t* __counted_by(n) s, size_t n,
-                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
-                        int* unmapped, size_t *_Nullable text_len) {
-  npdf_decoded_char d = npdf_font_decode_view(f, s, n, scratch);
-  *code = d.code;
-  __unsafe { *text = d.text; }
-  *unmapped = d.unmapped;
-  if (text_len) *text_len = d.text_len;
-  return d.used;
-}
-__unsafe double npdf_font_width(const npdf_font* f, uint32_t code) {
+double npdf_font_width(const npdf_font* f, uint32_t code) {
   if (!f->composite)
     return code < 256 ? f->simple_widths[code] : f->default_width;
   const npdf_value* w = &f->widths;
-  if (w->kind == NPDF_VALUE_ARRAY)
-    for (size_t i = 0; i + 1 < w->array.count;) {
-      uint32_t lo = (uint32_t)npdf_value_as_integer(&npdf_array_items((npdf_value *)w)[i++]);
-      const npdf_value* v = &npdf_array_items((npdf_value *)w)[i++];
+  if (w->kind == NPDF_VALUE_ARRAY) {
+    size_t count = npdf_value_array_length(w);
+    for (size_t i = 0; i + 1 < count;) {
+      const npdf_value *lo_v = npdf_value_array_get_const(w, i++);
+      const npdf_value *v = npdf_value_array_get_const(w, i++);
+      if (!lo_v || !v) break;
+      uint32_t lo = (uint32_t)npdf_value_as_integer(lo_v);
       if (v->kind == NPDF_VALUE_ARRAY) {
-        if (code >= lo && (uint64_t)code - lo < v->array.count)
-          return npdf_value_as_real(&npdf_array_items((npdf_value *)v)[code - lo]);
-      } else if (i < w->array.count) {
+        size_t n = npdf_value_array_length(v);
+        if (code >= lo && (uint64_t)code - lo < n) {
+          const npdf_value *width_v = npdf_value_array_get_const(v, code - lo);
+          return width_v ? npdf_value_as_real(width_v) : f->default_width;
+        }
+      } else if (i < count) {
         uint32_t hi = (uint32_t)npdf_value_as_integer(v);
-        double width = npdf_value_as_real(&npdf_array_items((npdf_value *)w)[i++]);
+        const npdf_value *width_v = npdf_value_array_get_const(w, i++);
+        double width = width_v ? npdf_value_as_real(width_v) : 0.0;
         if (code >= lo && code <= hi) return width;
       }
     }
+  }
   return f->default_width;
 }
 void npdf_font_vertical_metrics(const npdf_font* f, uint32_t code, double* x, double* y,

@@ -28,7 +28,7 @@ typedef struct {
 
 #define ITEMS 11
 
-__unsafe static void check_item(uint32_t i, const npdf_outline_item *item) {
+static void check_item(uint32_t i, const npdf_outline_item *item) {
   static const expected kItems[ITEMS] = {
       {"Direct", 0, 1, NPDF_OUTLINE_GOTO, NULL},
       {"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe9\xa1\x8c\xe5\x90\x8d", 1, 2,
@@ -44,17 +44,30 @@ __unsafe static void check_item(uint32_t i, const npdf_outline_item *item) {
       {"Nothing", 0, NO_PAGE, NPDF_OUTLINE_NONE, NULL},
   };
   const expected *e = &kItems[i];
-  char *title = item->title
-      ? npdf_pdf_string(__null_terminated_to_indexable(item->title), item->title_len) : NULL;
-  if (!title || strcmp(title, e->title) || item->depth != e->depth || item->dest_page != e->page ||
-      item->action != e->action || !item->target != !e->target ||
-      (item->target && strcmp(item->target, e->target))) {
+  char *_Nullable _Owned __null_terminated title = NULL;
+  if (item->title) {
+    const uint8_t *__bidi_indexable tb =
+        (const uint8_t *)__null_terminated_to_indexable(item->title);
+    title = npdf_pdf_string(tb, item->title_len);
+  }
+  int title_bad = 1;
+  if (title) title_bad = strcmp(title, e->title) != 0;
+  const char *_Nullable __null_terminated target = item->target;
+  int target_bad = 0;
+  if (target) {
+    if (!e->target) target_bad = 1;
+    else if (strcmp(target, e->target)) target_bad = 1;
+  } else if (e->target) {
+    target_bad = 1;
+  }
+  if (title_bad || item->depth != e->depth || item->dest_page != e->page ||
+      item->action != e->action || target_bad) {
     failures++;
     fprintf(stderr, "FAIL item %u: \"%s\" depth %u page %d action %d target %s\n", i,
             title ? title : "", item->depth, (int)item->dest_page, (int)item->action,
-            item->target ? item->target : "-");
+            target ? target : "-");
   }
-  free(title);
+  free(_Take(title));
 }
 
 static void check_file(const char *__null_terminated path) {

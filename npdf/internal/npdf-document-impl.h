@@ -78,7 +78,7 @@ struct npdf_document {
   int layers_present;
   int layers_base_off; /* a group is off unless known otherwise */
   size_t layer_cap;
-  npdf_layer *_Nullable _Owned __counted_by_or_null(layer_cap) layers;
+  npdf_layer *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(layer_cap) layers;
   size_t layer_total;
   size_t layer_count;   /* without groups that are only in /ON or /OFF */
   npdf_imap layer_index; /* object number -> index */

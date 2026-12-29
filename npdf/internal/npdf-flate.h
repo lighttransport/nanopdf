@@ -23,7 +23,7 @@ typedef struct {
 /* Reusable decoder state. A context is single-threaded and may be NULL; the
  * inflate function then creates temporary state for compatibility. */
 npdf_flate_context *_Nullable _Owned npdf_flate_context_create(void);
-void npdf_flate_context_destroy(npdf_flate_context *_Nullable context);
+void npdf_flate_context_destroy(npdf_flate_context *_Nullable _Owned context);
 
 int npdf_flate_inflate_with_context(npdf_flate_context *_Nullable context,
                                     const uint8_t *__counted_by(size) data, size_t size,

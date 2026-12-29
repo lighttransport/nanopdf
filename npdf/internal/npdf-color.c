@@ -176,7 +176,7 @@ static int get_doubles(const npdf_value *v, double *__counted_by(maxn) out, int 
   return k;
 }
 
-__unsafe static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
+static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
                                        const npdf_value *_Nullable resources, int depth);
 
@@ -202,7 +202,7 @@ static npdf_color_space *_Owned _Nullable resolve_inner(npdf_document *_Nullable
   return NULL;
 }
 
-__unsafe static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
+static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
                                        const npdf_value *_Nullable resources, int depth) {
   if (npdf_value_array_length(arr) == 0) return NULL;
@@ -290,19 +290,29 @@ __unsafe static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *
       } else if (t->kind == NPDF_VALUE_STRING) {
         td = npdf_value_string_data(t);
         nbytes = npdf_value_string_size(t);
-      } else if (t->kind == NPDF_VALUE_STREAM) {
+      } else if (t->kind == NPDF_VALUE_STREAM && doc) {
         npdf_decoded_stream ds;
         npdf_document_decode_stream(
             doc, t, t->object_number, t->generation, &ds);
         if (ds.success && ds.size > 0) {
-          uint8_t *cp = (uint8_t *)malloc(ds.size);
-          if (cp && ds.data) { npdf_memcpy_bytes(cp, ds.data, ds.size); c->lookup = cp; c->lookup_size = ds.size; } else { free(cp); }
+          uint8_t *_Owned _Nullable cp = malloc(ds.size);
+          if (cp && ds.data) {
+            npdf_memcpy_bytes(cp, ds.data, ds.size);
+            free(_Take(c->lookup));
+            c->lookup_size = ds.size;
+            c->lookup = cp;
+          } else { free(cp); }
         }
         npdf_decoded_stream_destroy(&ds);
       }
       if (td && nbytes > 0 && !c->lookup) {
-        uint8_t *cp = (uint8_t *)malloc(nbytes);
-        if (cp) { npdf_memcpy_bytes(cp, td, nbytes); c->lookup_size = nbytes; c->lookup = cp; }
+        uint8_t *_Owned _Nullable cp = malloc(nbytes);
+        if (cp) {
+          npdf_memcpy_bytes(cp, td, nbytes);
+          free(_Take(c->lookup));
+          c->lookup_size = nbytes;
+          c->lookup = cp;
+        }
       }
       npdf_value_destroy(&scratch);
     }
@@ -429,13 +439,14 @@ npdf_color_space *_Nullable npdf_color_resolve(npdf_document *_Nullable doc, con
   return resolve_inner(doc, cs_obj, resources, 0);
 }
 
-__unsafe void npdf_color_space_destroy(npdf_color_space *_Owned cs) {
+void npdf_color_space_destroy(npdf_color_space *_Owned cs) {
   if (!cs) return;
-  npdf_color_space_destroy(cs->indexed_base);
-  npdf_color_space_destroy(cs->alt);
-  npdf_color_space_destroy(cs->icc_alt);
-  if (cs->tint) npdf_function_destroy(cs->tint);
-  free(cs->lookup);
+  npdf_color_space_destroy(_Take(cs->indexed_base));
+  npdf_color_space_destroy(_Take(cs->alt));
+  npdf_color_space_destroy(_Take(cs->icc_alt));
+  struct npdf_function *_Owned _Nullable tint = _Take(cs->tint);
+  if (tint) npdf_function_destroy(tint);
+  free(_Take(cs->lookup));
   free(cs);
 }
 

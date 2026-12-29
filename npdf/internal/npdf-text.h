@@ -37,7 +37,7 @@ typedef enum {
 } npdf_text_writing_mode;
 
 typedef struct {
-  char *_Owned text; /* UTF-8 (owned) */
+  char *_Owned __null_terminated text; /* UTF-8 (owned) */
   double x;   /* text-space x of the run's start */
   double y;   /* text-space baseline y */
   double size;

@@ -39,10 +39,11 @@ static void note(npdf_lost_font *f, const uint8_t *__counted_by(size) text, size
   }
 }
 
-__unsafe static int is_op(const npdf_content_token *t, const char *__null_terminated name) {
+static int is_op(const npdf_content_token *t, const char *__null_terminated name) {
   const size_t n = strlen(name);
   if (t->kind != NPDF_CTOK_OPERATOR || t->op_len != n || !t->op) return 0;
-  return npdf_memcmp_bytes(NPDF_VIEW(const char *, t->op, n), __null_terminated_to_indexable(name), n) == 0;
+  const char *__bidi_indexable op = __null_terminated_to_indexable(t->op);
+  return npdf_memcmp_bytes(op, __null_terminated_to_indexable(name), n) == 0;
 }
 
 static size_t find(npdf_lost_fonts *f, const char *__null_terminated _Noescape name) {
@@ -76,9 +77,7 @@ void npdf_lost_fonts_scan(npdf_lost_fonts *f, const uint8_t *__counted_by(size) 
     npdf_content_token t = {0};
     more = npdf_content_next(&p, &t) && t.kind != NPDF_CTOK_EOF;
     if (more && t.kind == NPDF_CTOK_NAME) {
-      __unsafe {
-        if (t.name) snprintf(name, sizeof(name), "%s", t.name);
-      }
+      if (t.name) snprintf(name, sizeof(name), "%s", t.name);
     } else if (more && is_op(&t, "Tf")) {
       font = find(f, name);
     } else if (more && is_op(&t, "q")) {

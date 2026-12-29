@@ -58,10 +58,11 @@ struct npdf_value {
   double real;
   int boolean;
   struct {
-    uint8_t *_Nullable _Unchecked data; /* owned (manual), NUL-terminated */
-    size_t size;
+    size_t alloc_size;
+    uint8_t *_Nullable _Owned __counted_by_or_null(alloc_size) data;
+    size_t size; /* owned (manual), NUL-terminated */
   } str; /* STRING */
-  char *_Nullable _Unchecked __null_terminated name; /* owned (manual) */
+  char *_Nullable _Owned __null_terminated name; /* owned */
   struct {
     size_t capacity;
     npdf_value *_Nullable _Owned __counted_by_or_null(capacity) items;
@@ -69,9 +70,9 @@ struct npdf_value {
   } array;
   npdf_dict dict; /* DICT */
   struct {
-    uint8_t *_Nullable _Unchecked __counted_by(size) data; /* owned raw stream bytes */
+    uint8_t *_Nullable _Unchecked __counted_by(size) data; /* owned (manual) raw stream bytes */
     size_t size;
-    npdf_value *_Nullable _Unchecked dict; /* owned (manual), kind == NPDF_VALUE_DICT */
+    npdf_value *_Nullable _Owned dict; /* owned, kind == NPDF_VALUE_DICT */
   } stream; /* STREAM */
   struct {
     uint32_t object_number;
@@ -82,7 +83,7 @@ struct npdf_value {
 #define NPDF_VALUE_FLAG_BORROWED_STREAM_DATA 0x0001u
 
 struct npdf_dict_entry {
-  char *_Nullable _Unchecked __null_terminated key;       /* owned (manual) */
+  char *_Nullable _Owned __null_terminated key;       /* owned */
   uint32_t key_hash; /* cached hash; strcmp is only needed on collisions */
   npdf_value value; /* owned */
 };
@@ -105,7 +106,7 @@ void npdf_value_set_integer(npdf_value *v, int64_t i);
 void npdf_value_set_real(npdf_value *v, double d);
 /* Sets a number value. is_integer selects integer vs real storage. */
 void npdf_value_set_number(npdf_value *v, double d, int is_integer);
-int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by(size) data, size_t size);
+int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by_or_null(size) data, size_t size);
 int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated _Noescape str);
 int npdf_value_set_name(npdf_value *v, const char *__null_terminated _Noescape name);
 /* Transfer an already-allocated NUL-terminated name into `v`. On failure the
@@ -116,7 +117,7 @@ void npdf_value_set_array(npdf_value *v);
 void npdf_value_set_dict(npdf_value *v);
 /* Sets v to a STREAM. Moves `dict` (must be a DICT value, may be NULL) into
  * the stream and takes ownership of `data` (may be NULL). */
-void npdf_value_set_stream(npdf_value *v, npdf_value *_Nullable _Owned dict, uint8_t *_Nullable _Owned data,
+void npdf_value_set_stream(npdf_value *v, npdf_value *_Nullable dict, uint8_t *_Nullable _Owned data,
                            size_t size);
 void npdf_value_set_reference(npdf_value *v, uint32_t object_number,
                               uint16_t generation);
@@ -159,6 +160,8 @@ double npdf_value_as_real(const npdf_value *v);
 
 /* String bytes (for STRING values). NULL-terminated, valid size. */
 const uint8_t *_Nullable npdf_value_string_data(const npdf_value *v);
+const uint8_t *_Nullable __counted_by_or_null(*out_size)
+npdf_value_string_bytes(const npdf_value *v, size_t *out_size);
 size_t npdf_value_string_size(const npdf_value *v);
 const char *_Nullable __null_terminated npdf_value_name(const npdf_value *v);
 

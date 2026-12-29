@@ -24,9 +24,17 @@
 #define FF_COMB (1u << 24)
 
 /* Formatted output; every number goes through num(). */
-#define EMIT(b, ...)                                \
-  do {                                              \
-    __unsafe { npdf_buffer_printf(b, __VA_ARGS__); } \
+#define EMIT(b, ...)                                                     \
+  do {                                                                   \
+    char _emit[160];                                                     \
+    int _emit_n = snprintf(_emit, sizeof(_emit), __VA_ARGS__);           \
+    if (_emit_n < 0) {                                                   \
+      (b)->failed = 1;                                                   \
+    } else {                                                             \
+      size_t _emit_used = (size_t)_emit_n < sizeof(_emit)                \
+                              ? (size_t)_emit_n : sizeof(_emit) - 1;     \
+      if (!npdf_buffer_append((b), _emit, _emit_used)) (b)->failed = 1;  \
+    }                                                                    \
   } while (0)
 
 static double num(double v) {
@@ -89,7 +97,7 @@ static int name_of(const npdf_value *v, char *__counted_by(size) out,
   if (!s) return 0;
   size_t n = strlen(s);
   if (!n || n >= size) return 0;
-  npdf_memcpy_bytes(out, __unsafe_null_terminated_to_indexable(s), n);
+  npdf_memcpy_bytes(out, __null_terminated_to_indexable(s), n);
   out[n] = 0;
   return 1;
 }
@@ -108,7 +116,7 @@ static int same(const char *__counted_by(n) a, size_t n,
                 const char *__null_terminated b) {
   size_t len = strlen(b);
   return len < n &&
-         npdf_memcmp_bytes(a, __unsafe_null_terminated_to_indexable(b), len) == 0 &&
+         npdf_memcmp_bytes(a, __null_terminated_to_indexable(b), len) == 0 &&
          a[len] == 0;
 }
 #define IS(buf, text) same(buf, sizeof(buf), text)
@@ -307,17 +315,22 @@ static uint8_t win_ansi(uint32_t cp) {
 }
 
 /* Strings of our own, viewed as other code needs them. */
-__unsafe static const uint8_t *__bidi_indexable string_bytes(
+static const uint8_t *__bidi_indexable string_bytes(
     const char *__null_terminated s, size_t n) {
-  return NPDF_VIEW(const uint8_t *, s, n ? n : 1);
+  static const uint8_t empty[1] = {0};
+  if (!n) return empty;
+  return npdf_bytes_view(__null_terminated_to_indexable(s), n);
 }
-__unsafe static double parse_number(const char *__counted_by(64) word) {
-  return strtod(__unsafe_forge_null_terminated(const char *, word), NULL);
+static double parse_number(const char *__counted_by(64) word) {
+  char buf[65] = {0};
+  for (size_t i = 0; i < 64 && word[i]; ++i) buf[i] = word[i];
+  return strtod(buf, NULL);
 }
-__unsafe static const npdf_value *_Nullable entry_named(
+static const npdf_value *_Nullable entry_named(
     const npdf_value *dict, const char *__counted_by(64) name) {
-  return npdf_value_dict_get_const(
-      dict, __unsafe_forge_null_terminated(const char *, name));
+  char buf[65] = {0};
+  for (size_t i = 0; i < 64 && name[i]; ++i) buf[i] = name[i];
+  return npdf_value_dict_get_const(dict, buf);
 }
 
 static stored_fonts *_Nullable stored_of(code_widths *w) {

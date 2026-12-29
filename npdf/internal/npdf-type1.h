@@ -37,14 +37,8 @@ typedef struct npdf_type1 npdf_type1;
 npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
                                             size_t size);
 
-void npdf_type1_destroy(npdf_type1* t1);
+void npdf_type1_destroy(npdf_type1* _Nullable _Owned t1);
 size_t npdf_type1_memory_size(const npdf_type1* t1);
-
-/* Map a character code to its glyph name via the font's Encoding.
- * Returns 1 and sets *name (borrowed pointer, valid until t1 destroyed) on
- * success, 0 if the code is unmapped (> .notdef). */
-int npdf_type1_glyph_name(const npdf_type1* t1, int code,
-                          const char* _Unchecked *name);
 
 /* Glyph name of a code in Adobe StandardEncoding, NULL if it has none. */
 const char *_Nullable _Static __null_terminated npdf_type1_standard_name(int code);

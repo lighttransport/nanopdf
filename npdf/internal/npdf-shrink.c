@@ -55,8 +55,28 @@ typedef struct {
 } shrink_object;
 
 typedef struct {
+  size_t *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t cap;
+} size_vec;
+
+typedef struct {
+  npdf_simple_text *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t cap;
+} simple_text_vec;
+
+typedef struct {
+  float *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t cap;
+} float_vec;
+
+typedef struct {
+  double *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t cap;
+} double_vec;
+
+typedef struct {
   npdf_document *_Nullable _Unchecked doc;
-  shrink_object *_Nullable _Unchecked objects;
+  shrink_object *_Owned _Nullable __counted_by_or_null(capacity) objects;
   size_t count, capacity;
   npdf_imap index;   /* key -> index + 1, 0 for objects that do not exist */
   npdf_imap defined; /* keys the file defines */
@@ -71,8 +91,8 @@ typedef struct {
   const char *_Nullable _Unchecked __null_terminated error;
 } shrink;
 
-__unsafe static shrink_object *__bidi_indexable objects_of(const shrink *s) {
-  return NPDF_VIEW(shrink_object *, s->objects, s->capacity);
+static shrink_object *__bidi_indexable objects_of(const shrink *s) {
+  __unsafe { return s->objects; }
 }
 
 static uint64_t key_of(const npdf_value *ref) {
@@ -90,7 +110,7 @@ static int has_name(const npdf_value *_Nullable v, const char *__null_terminated
 __unsafe static void set_data(npdf_value *v, void *_Nullable _Unchecked data, size_t size) {
   if (!(v->flags & NPDF_VALUE_FLAG_BORROWED_STREAM_DATA)) free(v->stream.data);
   v->flags &= (uint16_t)~NPDF_VALUE_FLAG_BORROWED_STREAM_DATA;
-  v->stream.data = NPDF_VIEW(uint8_t *, data, size);
+  v->stream.data = npdf_mut_bytes_view(data, size);
   v->stream.size = size;
 }
 
@@ -156,8 +176,8 @@ __unsafe static int add_object(shrink *s, uint64_t key) {
       npdf_resolved_object_destroy(&r);
       return 0;
     }
-    s->objects = p;
     s->capacity = grown;
+    s->objects = p;
   }
   shrink_object *o = &objects_of(s)[s->count];
   npdf_memset_bytes(o, 0, sizeof(*o));
@@ -281,9 +301,7 @@ static int object_digest(const shrink *s, const shrink_object *o, npdf_buffer *b
   if (stream) npdf_buffer_append(b, o->digest, sizeof(o->digest));
   const npdf_value *v = stream ? npdf_value_stream_dict_const(&o->value) : &o->value;
   if (!v || !npdf_value_serialize_renumbered(v, &s->index, b)) return 0;
-  __unsafe {
-    nc_sha256(npdf_bytes_view(b->data, b->size), b->size, out);
-  }
+  nc_sha256(npdf_bytes_view(b->data, b->size), b->size, out);
   return 1;
 }
 
@@ -297,8 +315,7 @@ __unsafe static int merge(shrink *s, size_t *merged) {
   npdf_buffer b = {0};
   int ok = 1, more = 1;
   for (int pass = 0; ok && more && pass < SHRINK_MERGE_PASSES; ++pass) {
-    npdf_imap seen;
-    npdf_imap_init(&seen);
+    npdf_imap seen = {0};
     more = 0;
     for (size_t i = 0; ok && i < s->count; ++i) {
       if (o[i].same_as != i || !can_merge(&o[i].value)) continue;
@@ -491,10 +508,13 @@ static void multiply(const double a[6], const double b[6], double out[6]) {
   for (int i = 0; i < 6; ++i) out[i] = m[i];
 }
 
-__unsafe static int is_op(const npdf_content_token *t,
-                          const char *__counted_by(n) _Noescape name, size_t n) {
-  return t->op && t->op_len == n &&
-         memcmp(NPDF_VIEW(const char *, t->op, n), name, n) == 0;
+static int is_op(const npdf_content_token *t,
+                 const char *__counted_by(n) _Noescape name, size_t n) {
+  if (!t->op || t->op_len != n) return 0;
+  const char *__bidi_indexable opv = npdf_chars_view(__null_terminated_to_indexable(t->op), t->op_len);
+  for (size_t i = 0; i < n; ++i)
+    if (opv[i] != name[i]) return 0;
+  return 1;
 }
 
 static void scan_content(shrink *s, const uint8_t *__counted_by(size) data, size_t size,
@@ -568,10 +588,8 @@ static void scan_content(shrink *s, const uint8_t *__counted_by(size) data, size
       for (int i = 0; i < 5; ++i) args[i] = args[i + 1];
       args[5] = t.number;
     } else if (t.kind == NPDF_CTOK_NAME) {
-      __unsafe {
-        if (t.name && strlen(t.name) >= sizeof(name)) s->scan_failed = 1;
-        if (t.name) snprintf(name, sizeof(name), "%s", t.name);
-      }
+      if (t.name && strlen(t.name) >= sizeof(name)) s->scan_failed = 1;
+      if (t.name) snprintf(name, sizeof(name), "%s", t.name);
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
       if (is_op(&t, "q", 1)) {
         if (states == SCAN_STATES)
@@ -679,8 +697,8 @@ static int plain_colors(const shrink *s, const npdf_value *_Nullable cs) {
 }
 
 /* One row of `from`, `step` values per pixel, averaged to `columns` pixels. */
-static void average_row(const uint8_t *__counted_by(width * step) from, size_t width, size_t step,
-                        float *__counted_by(columns * step) to, size_t columns) {
+static void average_row(const uint8_t *__bidi_indexable from, size_t width, size_t step,
+                        float *__bidi_indexable to, size_t columns) {
   for (size_t x = 0; x < columns; ++x) {
     double x0 = (double)x * (double)width / (double)columns;
     double x1 = (double)(x + 1) * (double)width / (double)columns;
@@ -699,35 +717,38 @@ __unsafe static int reduce(const uint8_t *__counted_by(width * height * step) fr
                            npdf_flate_out *out) {
   size_t line = columns * step, total = line * rows;
   uint8_t *buf = (uint8_t *)malloc(total);
-  float *row = (float *)malloc(line * sizeof(float));
-  double *sums = (double *)malloc(line * sizeof(double));
-  if (!buf || !row || !sums) {
+  float *rraw = (float *)malloc(line * sizeof(float));
+  double *sraw = (double *)malloc(line * sizeof(double));
+  if (!buf || !rraw || !sraw) {
     free(buf);
-    free(row);
-    free(sums);
+    free(rraw);
+    free(sraw);
     return 0;
   }
+  float_vec row = {0};
+  row.cap = line;
+  row.items = rraw;
+  double_vec sums = {0};
+  sums.cap = line;
+  sums.items = sraw;
   uint8_t *__bidi_indexable to = npdf_mut_bytes_view(buf, total);
-  float *__bidi_indexable r = NPDF_VIEW(float *, row, line);
-  double *__bidi_indexable sum = NPDF_VIEW(double *, sums, line);
   const uint8_t *__bidi_indexable src = from;
   for (size_t y = 0; y < rows; ++y) {
     double y0 = (double)y * (double)height / (double)rows;
     double y1 = (double)(y + 1) * (double)height / (double)rows;
-    for (size_t i = 0; i < line; ++i) sum[i] = 0;
+    for (size_t i = 0; i < line; ++i) sums.items[i] = 0;
     for (size_t j = (size_t)y0; j < height && (double)j < y1; ++j) {
       double part = fmin((double)j + 1, y1) - fmax((double)j, y0);
-      average_row(NPDF_VIEW(const uint8_t *, src + j * width * step, width * step), width, step,
-                  NPDF_VIEW(float *, r, line), columns);
-      for (size_t i = 0; i < line; ++i) sum[i] += r[i] * part;
+      average_row(src + j * width * step, width, step, row.items, columns);
+      for (size_t i = 0; i < line; ++i) sums.items[i] += row.items[i] * part;
     }
     for (size_t i = 0; i < line; ++i) {
-      double v = sum[i] / (y1 - y0) + 0.5;
+      double v = sums.items[i] / (y1 - y0) + 0.5;
       to[y * line + i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
     }
   }
-  free(row);
-  free(sums);
+  free(_Take(row.items));
+  free(_Take(sums.items));
   drop(out);
   out->size = total;
   out->data = buf;
@@ -840,13 +861,13 @@ typedef struct {
 } font_use;
 
 typedef struct {
-  font_use *_Nullable _Unchecked uses;
+  font_use *_Owned _Nullable __counted_by_or_null(capacity) uses;
   size_t count, capacity;
   int failed; /* some text may show glyphs we do not know of */
 } font_scan;
 
-__unsafe static font_use *__bidi_indexable uses_of(const font_scan *f) {
-  return NPDF_VIEW(font_use *, f->uses, f->capacity);
+static font_use *__bidi_indexable uses_of(const font_scan *f) {
+  __unsafe { return f->uses; }
 }
 
 static const npdf_value *_Nullable entry(const shrink *s, const npdf_value *_Nullable v,
@@ -889,8 +910,8 @@ __unsafe static size_t set_font(shrink *s, font_scan *f, const npdf_value *_Null
       f->failed = 1;
       return FONT_NONE;
     }
-    f->uses = p;
     f->capacity = grown;
+    f->uses = p;
   }
   font_use *u = &uses_of(f)[f->count];
   npdf_memset_bytes(u, 0, sizeof(*u));
@@ -936,7 +957,7 @@ static void note_text(font_scan *f, size_t font, const uint8_t *_Nullable text, 
 }
 
 /* Note the text that content shows itself; forms are looked at on their own. */
-__unsafe static void scan_text(shrink *s, font_scan *f, const uint8_t *__counted_by(size) data,
+static void scan_text(shrink *s, font_scan *f, const uint8_t *__counted_by(size) data,
                                size_t size, const npdf_value *_Nullable resources) {
   if (size > s->scan_budget) f->failed = 1;
   if (f->failed) return;
@@ -963,8 +984,7 @@ __unsafe static void scan_text(shrink *s, font_scan *f, const uint8_t *__counted
     } else if (t.kind == NPDF_CTOK_STRING) {
       note_text(f, font, t.str, t.str_len);
     } else if (t.kind == NPDF_CTOK_ARRAY && t.elements) {
-      npdf_content_element *__bidi_indexable e =
-          NPDF_VIEW(npdf_content_element *, t.elements, t.elem_cap);
+      npdf_content_element *__bidi_indexable e = t.elements;
       for (size_t i = 0; i < t.elem_count; ++i)
         if (e[i].kind == NPDF_CTOK_STRING) note_text(f, font, e[i].str, e[i].str_len);
     } else if (t.kind == NPDF_CTOK_OPERATOR) {
@@ -979,9 +999,13 @@ __unsafe static void scan_text(shrink *s, font_scan *f, const uint8_t *__counted
         font = set_font(s, f, resources, name);
       } else if (is_op(&t, "gs", 2)) {
         /* can set a font as well */
-        if (!resources ||
-            entry(s, entry(s, entry(s, resources, "ExtGState", NULL), name, NULL), "Font", NULL))
-          f->failed = 1;
+        int missing;
+        __unsafe {
+          missing = !resources ||
+                    entry(s, entry(s, entry(s, resources, "ExtGState", NULL), name, NULL),
+                          "Font", NULL);
+        }
+        if (missing) f->failed = 1;
       } else if (is_op(&t, "BI", 2)) {
         npdf_value skipped;
         npdf_value_init(&skipped);
@@ -1209,9 +1233,8 @@ static void name_codes(const shrink *s, const font_use *u, const npdf_value *_Nu
   }
 }
 
-__unsafe static int set_name(npdf_value *v, const char *__counted_by(size) text, size_t size) {
-  (void)size;
-  return npdf_value_set_name(v, __unsafe_forge_null_terminated(const char *, text));
+static int set_name(npdf_value *v, const char *__null_terminated text) {
+  return npdf_value_set_name(v, text);
 }
 
 /* Mark the names of a font that is no longer complete with a tag. */
@@ -1226,7 +1249,7 @@ static int tag_name(npdf_value *_Nullable dict, const char *__null_terminated _N
   snprintf(text, sizeof(text), "%.6s+%s", tag, name);
   npdf_value v;
   npdf_value_init(&v);
-  int ok = set_name(&v, text, sizeof(text)) && npdf_value_dict_set(dict, key, &v);
+  int ok = set_name(&v, text) && npdf_value_dict_set(dict, key, &v);
   npdf_value_destroy(&v);
   return ok;
 }
@@ -1278,14 +1301,19 @@ __unsafe static int trim_font(shrink *s, const font_scan *f, size_t file, int pd
   if (good)
     good = npdf_document_decode_stream(s->doc, &o->value, 0, 0, &d) && d.size > 0;
   if (good && named) {
-    npdf_simple_text *texts = (npdf_simple_text *)calloc(named, sizeof(npdf_simple_text));
-    ok = good = texts != NULL;
-    npdf_simple_text *__bidi_indexable t = NPDF_VIEW(npdf_simple_text *, texts, texts ? named : 0);
-    for (size_t i = 0, k = 0; good && i < f->count && k < named; ++i)
-      if (uses_of(f)[i].file == file) name_codes(s, &uses_of(f)[i], uses_of(f)[i].font, &t[k++]);
-    good = good && npdf_font_trim_names(npdf_bytes_view(d.data, d.size), d.size, t, named,
-                                        &small, &list, lengths);
-    free(texts);
+    npdf_simple_text *traw = (npdf_simple_text *)calloc(named, sizeof(npdf_simple_text));
+    ok = good = traw != NULL;
+    if (traw) {
+      simple_text_vec texts = {0};
+      texts.cap = named;
+      texts.items = traw;
+      for (size_t i = 0, k = 0; good && i < f->count && k < named; ++i)
+        if (uses_of(f)[i].file == file)
+          name_codes(s, &uses_of(f)[i], uses_of(f)[i].font, &texts.items[k++]);
+      good = good && npdf_font_trim_names(npdf_bytes_view(d.data, d.size), d.size,
+                                          texts.items, named, &small, &list, lengths);
+      free(_Take(texts.items));
+    }
   } else if (good) {
     const uint8_t *__bidi_indexable data = npdf_bytes_view(d.data, d.size);
     uint8_t *__bidi_indexable used = npdf_mut_bytes_view(marks, NPDF_FONT_MARKS);
@@ -1438,7 +1466,7 @@ __unsafe static int put_object_stream(shrink *s, npdf_buffer *b,
                                packed.size, number, 0, "", 0, &secret, &n) && secret;
     if (ok) {
       free(packed.data);
-      packed.data = NPDF_VIEW(uint8_t *, secret, n);
+      packed.data = npdf_mut_bytes_view(secret, n);
       packed.size = n;
     } else {
       free(secret);
@@ -1522,23 +1550,26 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
   put_number(b, "%PDF-", (uint64_t)major, ".");
   put_number(b, "", (uint64_t)minor, "\n%\xE2\xE3\xCF\xD3\n");
 
-  size_t *small = (size_t *)malloc(count * sizeof(size_t));
+  size_t *sraw = (size_t *)malloc(count * sizeof(size_t));
   size_t blocks = count / SHRINK_PER_STREAM + 1;
-  size_t *block_offsets = (size_t *)calloc(blocks, sizeof(size_t));
-  if (!small || !block_offsets) {
-    free(small);
-    free(block_offsets);
+  size_t *braw = (size_t *)calloc(blocks, sizeof(size_t));
+  if (!sraw || !braw) {
+    free(sraw);
+    free(braw);
     return 0;
   }
-  size_t *__bidi_indexable sm = NPDF_VIEW(size_t *, small, count);
-  size_t *__bidi_indexable bo = NPDF_VIEW(size_t *, block_offsets, blocks);
+  size_vec small = {0}, block_offsets = {0};
+  small.cap = count;
+  small.items = sraw;
+  block_offsets.cap = blocks;
+  block_offsets.items = braw;
   size_t small_count = 0;
   int ok = 1;
   for (size_t i = 0; ok && i < count; ++i) {
     shrink_object *x = &o[list[i]];
     int stream = x->value.kind == NPDF_VALUE_STREAM;
     if (!stream && !classic) {
-      sm[small_count++] = list[i];
+      small.items[small_count++] = list[i];
       continue;
     }
     x->offset = b->size;
@@ -1577,8 +1608,8 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
   size_t block_count = 0;
   for (size_t from = 0; ok && from < small_count; from += SHRINK_PER_STREAM) {
     size_t to = small_count - from > SHRINK_PER_STREAM ? from + SHRINK_PER_STREAM : small_count;
-    bo[block_count++] = b->size;
-    ok = put_object_stream(s, b, sm, from, to, next++, numbers);
+    block_offsets.items[block_count++] = b->size;
+    ok = put_object_stream(s, b, small.items, from, to, next++, numbers);
   }
   size_t xref = b->size;
   if (ok && classic) {
@@ -1622,7 +1653,7 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
     }
     for (size_t i = 0; i < block_count; ++i) {
       put_be(&rows, 1, 1);
-      put_be(&rows, bo[i], wide);
+      put_be(&rows, block_offsets.items[i], wide);
       put_be(&rows, 0, 2);
     }
     put_be(&rows, 1, 1); /* itself */
@@ -1647,8 +1678,8 @@ __unsafe static int write_file(shrink *s, npdf_buffer *b, const size_t *__counte
     free(rows.data);
   }
   put_number(b, "startxref\n", xref, "\n%%EOF\n");
-  free(small);
-  free(block_offsets);
+  free(_Take(small.items));
+  free(_Take(block_offsets.items));
   return ok && !b->failed;
 }
 
@@ -1789,22 +1820,24 @@ __unsafe static int run(shrink *s, const uint8_t *__counted_by(size) data, size_
     if (o[i].packed.data) ++report->streams_packed;
   }
 
-  size_t *list = (size_t *)malloc(s->count * sizeof(size_t));
-  if (!list) return 0;
-  npdf_imap numbers;
-  npdf_imap_init(&numbers);
+  size_t *lraw = (size_t *)malloc(s->count * sizeof(size_t));
+  if (!lraw) return 0;
+  size_vec list = {0};
+  list.cap = s->count;
+  list.items = lraw;
+  npdf_imap numbers = {0};
   uint8_t digest[NC_SHA256_LEN];
   nc_sha256(data, size, digest);
   size_t count = 0;
-  ok = number_objects(s, &numbers, NPDF_VIEW(size_t *, list, s->count), s->count, &count);
+  ok = number_objects(s, &numbers, list.items, s->count, &count);
   uint32_t info = 0;
   const npdf_imap_entry *e = info_key ? npdf_imap_get(&numbers, info_key) : NULL;
   if (e) info = (uint32_t)e->v0;
-  ok = ok && write_file(s, b, NPDF_VIEW(const size_t *, list, s->count), count, &numbers, classic,
+  ok = ok && write_file(s, b, list.items, count, &numbers, classic,
                         digest, info);
   report->objects_out = count;
   npdf_imap_destroy(&numbers);
-  free(list);
+  free(_Take(list.items));
   return ok;
 }
 
@@ -1828,8 +1861,6 @@ __unsafe int npdf_shrink_password(const uint8_t *__counted_by(size) data, size_t
   *out_size = 0;
   shrink s;
   npdf_memset_bytes(&s, 0, sizeof(s));
-  npdf_imap_init(&s.index);
-  npdf_imap_init(&s.defined);
   s.file_size = size;
   s.scan_budget = SHRINK_SCAN_BYTES;
   npdf_buffer b = {0};

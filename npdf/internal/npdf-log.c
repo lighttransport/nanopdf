@@ -35,27 +35,32 @@ static void default_handler(npdf_log_level level,
   }
 }
 
-static _Thread_local uintptr_t global_handler_bits = 0;
-
-__unsafe static npdf_log_handler npdf_log__get_handler(void) {
-#if defined(__SAFE_C__)
-  npdf_log_handler h = __unsafe_forge_single(npdf_log_handler, (void *)global_handler_bits);
-#else
-  npdf_log_handler h = (npdf_log_handler)global_handler_bits; /* no object-pointer hop */
-#endif
-  return h ? h : default_handler;
-}
+/* Safe-C disallows mutable pointer globals, including thread locals.
+ * Preserve the callback's representation without converting it to an integer. */
+static _Thread_local unsigned char callback[sizeof(npdf_log_handler)];
+static _Thread_local int has_callback;
 
 npdf_log_level npdf_log_get_level(void) { return global_level; }
-
 void npdf_log_set_level(npdf_log_level level) { global_level = level; }
 
-void npdf_log_set_handler(npdf_log_handler _Nullable handler) {
-  if (handler) {
-    global_handler_bits = (uintptr_t)handler;
-  } else {
-    global_handler_bits = (uintptr_t)default_handler;
-  }
+__unsafe void npdf_log_set_handler(npdf_log_handler _Nullable handler) {
+  has_callback = handler != NULL;
+  if (handler) memcpy(callback, &handler, sizeof(handler));
+}
+
+/* Only npdf_log_set_handler writes callback, from a typed function pointer
+ * on this same thread. Keep the representation copy inside this boundary. */
+__unsafe static void dispatch(npdf_log_level level, const char *__null_terminated tag,
+                              const char *__null_terminated message) {
+  npdf_log_handler handler = default_handler;
+  if (has_callback) memcpy(&handler, callback, sizeof(handler));
+  handler(level, tag, message);
+}
+
+void npdf_log_message(npdf_log_level level, const char *__null_terminated tag,
+                      const char *__null_terminated message) {
+  if (level > global_level) return;
+  dispatch(level, tag, message);
 }
 
 __unsafe void npdf_log(npdf_log_level level,
@@ -69,7 +74,7 @@ __unsafe void npdf_log(npdf_log_level level,
   vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
 
-  npdf_log__get_handler()(level, tag, buffer);
+  npdf_log_message(level, tag, buffer);
 }
 
 static int str_ci_equal(const char *__null_terminated a,

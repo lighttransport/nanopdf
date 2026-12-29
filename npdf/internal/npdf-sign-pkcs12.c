@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "ncrypto/nc_pkcs12_sign.h"
+#include "npdf-text-util.h"
 
 /* The signature of `content`; its length, 0 on failure. */
 __unsafe static size_t p12_sign(const uint8_t *__counted_by(p12_size) p12, size_t p12_size,
@@ -17,8 +18,9 @@ __unsafe static size_t p12_sign(const uint8_t *__counted_by(p12_size) p12, size_
                                 const char *__counted_by(14) time_utc,
                                 uint8_t *__counted_by(cap) out, size_t cap,
                                 char *__counted_by(256) name) {
-  return nc_pkcs12_sign(p12, p12_size, password, content, size,
-                        __unsafe_forge_null_terminated(const char *, time_utc), out, cap,
+  const char *__bidi_indexable t = __null_terminated_to_indexable(
+      __unsafe_forge_null_terminated(const char *, time_utc));
+  return nc_pkcs12_sign(p12, p12_size, password, content, size, t, out, cap,
                         name, 256);
 }
 
@@ -94,9 +96,17 @@ __unsafe npdf_sign_status npdf_writer_sign_pkcs12(
     return NPDF_SIGN_BAD_CERTIFICATE_FILE;
   }
   npdf_signature_options o = *options;
-  o.signing_time = __unsafe_forge_null_terminated(const char *, when);
+  char *_Nullable _Owned __null_terminated when_owned = npdf_strdup(when);
+  char *_Nullable _Owned __null_terminated name_owned = npdf_strdup(name);
+  if (!when_owned || !name_owned) {
+    free(when_owned);
+    free(name_owned);
+    free(cms);
+    return NPDF_SIGN_BAD_OPTIONS;
+  }
+  o.signing_time = when_owned;
   if (!o.signer_name || !o.signer_name[0])
-    o.signer_name = __unsafe_forge_null_terminated(const char *, name);
+    o.signer_name = name_owned;
   if (!o.contents_capacity) o.contents_capacity = cms_size + 256;
   if (o.contents_capacity > NPDF_SIGN_MAX_CONTENTS)
     o.contents_capacity = NPDF_SIGN_MAX_CONTENTS;
@@ -107,20 +117,22 @@ __unsafe npdf_sign_status npdf_writer_sign_pkcs12(
   uint8_t *content = NULL;
   if (ok && pdf) content = (uint8_t *)malloc(range[1] + range[3]);
   if (content) {
-    const uint8_t *__bidi_indexable from = NPDF_VIEW(const uint8_t *, pdf, size);
-    uint8_t *__bidi_indexable to = NPDF_VIEW(uint8_t *, content, range[1] + range[3]);
+    const uint8_t *__bidi_indexable from = npdf_bytes_view(pdf, size);
+    uint8_t *__bidi_indexable to = npdf_mut_bytes_view(content, range[1] + range[3]);
     npdf_memcpy_bytes(to, from, range[1]);
     npdf_memcpy_bytes(to + range[1], from + range[2], range[3]);
     cms_size = p12_sign(p12, p12_size, password, to, range[1] + range[3], &when[4], cms,
                         NPDF_SIGN_MAX_CONTENTS, name);
     ok = 0;
     if (cms_size)
-      ok = npdf_signature_embed(NPDF_VIEW(uint8_t *, pdf, size), size, range, cms, cms_size);
+      ok = npdf_signature_embed(npdf_mut_bytes_view(pdf, size), size, range, cms, cms_size);
   } else {
     ok = 0;
   }
   free(content);
   free(cms);
+  free(when_owned);
+  free(name_owned);
   if (!ok) {
     free(pdf);
     return NPDF_SIGN_BAD_OPTIONS;

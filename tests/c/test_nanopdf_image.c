@@ -72,9 +72,9 @@ int main(int argc, char **argv) {
   npdf_value_init(&page);
   CHECK(npdf_document_get_page(doc, 0, &page));
 
-  npdf_image *__single _Owned _Nullable imgs = NULL;
   uint32_t n = 0;
-  CHECK(npdf_page_collect_images(doc, &page, &imgs, &n));
+  npdf_image *__single _Owned _Nullable imgs = npdf_page_collect_images(doc, &page, &n);
+  CHECK(imgs != NULL);
   printf("images on page 0: %u\n", n);
   CHECK(n == 4);
   if (imgs) {

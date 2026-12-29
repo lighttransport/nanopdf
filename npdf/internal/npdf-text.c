@@ -42,7 +42,7 @@ typedef struct {
   uint64_t scope, next_scope;
   struct {
     size_t first;
-    char* _Nullable _Unchecked text;
+    char *_Owned _Nullable __null_terminated text;
   } marked[64];
   size_t marked_count;
   size_t hidden_from; /* the marked_count at which a layer that is off began */
@@ -54,18 +54,34 @@ typedef struct {
   size_t content_size;
   npdf_lost_fonts* _Nullable _Unchecked lost_fonts;
 } text_context;
-/* Returns the (possibly reallocated) buffer, or NULL on failure. The caller
- * assigns it back, which keeps the pointer typed at the call site instead of
- * passing a void** out parameter. */
-__unsafe static void *_Nullable grow(void *_Nullable data, size_t *cap,
-                                      size_t count, size_t elem) {
-  if (count < *cap) return data;
-  size_t next = *cap ? *cap * 2 : 64;
-  if (next < *cap || next > SIZE_MAX / elem) return NULL;
-  void *p = realloc(data, next * elem);
-  if (!p) return NULL;
-  *cap = next;
-  return p;
+typedef struct {
+  npdf_rule *_Owned _Nullable __counted_by_or_null(cap) items;
+  size_t count, cap;
+} rule_vec;
+static npdf_rule *_Nullable rule_push(rule_vec *v) {
+  if (v->count >= v->cap) {
+    size_t next = v->cap ? v->cap * 2 : 64;
+    if (next < v->cap || next > SIZE_MAX / sizeof(npdf_rule)) return NULL;
+    npdf_rule *old = _Take(v->items);
+    const size_t old_cap = v->cap;
+    npdf_rule *p = (npdf_rule *)malloc(next * sizeof(*p));
+    if (!p) {
+      v->cap = old_cap;
+      v->items = old;
+      return NULL;
+    }
+    if (v->count) npdf_memcpy_bytes(p, old, v->count * sizeof(*p));
+    free(old);
+    v->cap = next;
+    v->items = p;
+  }
+  npdf_rule *items = v->items;
+  if (!items) return NULL;
+  return &items[v->count++];
+}
+static npdf_rule *__bidi_indexable rules_of(rule_vec *v) {
+  if (!v->items) abort();
+  return v->items;
 }
 
 static int npdf_tag_eq(const char *_Nullable __null_terminated opv, size_t len,
@@ -77,35 +93,21 @@ static int npdf_tag_eq(const char *_Nullable __null_terminated opv, size_t len,
   return 1;
 }
 
-__unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
-  return NPDF_VIEW(char *, b->data, b->capacity ? b->capacity : 1);
+static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
+  if (!b->data) abort();
+  return b->data;
 }
 
-__unsafe static npdf_value *__bidi_indexable npdf_array_items(npdf_value *v) {
-  return NPDF_VIEW(npdf_value *, v->array.items,
-                                       v->array.capacity ? v->array.capacity : 1);
+static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
+  return v->array.items;
 }
 
-__unsafe static npdf_content_element *__bidi_indexable npdf_ctok_elements(
+static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
     npdf_content_token *t) {
-  return NPDF_VIEW(npdf_content_element *, t->elements,
-                                       t->elem_cap ? t->elem_cap : 1);
+  return t->elements;
 }
 
-__unsafe static npdf_text_glyph *__bidi_indexable npdf_glyphs(
-    npdf_text_page_data *d) {
-  return NPDF_VIEW(npdf_text_glyph *, d->glyphs,
-                                       d->capacity ? d->capacity : 1);
-}
-__unsafe static npdf_rule *__bidi_indexable npdf_rules_view(npdf_rule *p,
-                                                            size_t n) {
-  return NPDF_VIEW(npdf_rule *, p, n ? n : 1);
-}
 
-__unsafe static npdf_rule *__bidi_indexable npdf_rules(npdf_text_page_data *d) {
-  return NPDF_VIEW(npdf_rule *, d->rules,
-                                       d->rule_capacity ? d->rule_capacity : 1);
-}
 /* What `v` is or refers to, in `copy` if it had to be loaded. NULL if there is none. */
 __unsafe static const npdf_value* _Nullable resolved(text_context* c, const npdf_value* _Nullable v,
                                                      npdf_value* copy) {
@@ -212,21 +214,29 @@ __unsafe static int show(text_context* c, const uint8_t* __counted_by(n) s, size
       shift_text(c, advance);
       continue;
     }
-    if (c->out->count >= 4000000 ||
-        !(c->out->glyphs = (npdf_text_glyph *)grow(
-              c->out->glyphs, &c->out->capacity, c->out->count,
-              sizeof(npdf_text_glyph))))
-      return 0;
-    npdf_text_glyph* g = &npdf_glyphs(c->out)[c->out->count];
+    if (c->out->count >= 4000000) return 0;
+    if (c->out->count >= c->out->capacity) {
+      size_t next = c->out->capacity ? c->out->capacity * 2 : 64;
+      if (next < c->out->capacity || next > SIZE_MAX / sizeof(npdf_text_glyph))
+        return 0;
+      npdf_text_glyph *grown =
+          (npdf_text_glyph *)realloc(c->out->glyphs, next * sizeof(*grown));
+      if (!grown) return 0;
+      c->out->capacity = next;
+      c->out->glyphs = grown;
+    }
+    if (!c->out->glyphs) return 0;
+    npdf_text_glyph* g = &c->out->glyphs[c->out->count];
     npdf_memset_bytes(g, 0, sizeof(*g));
     size_t z = d.text_len;
-    g->text = malloc(z + 1);
-    if (!g->text) return 0;
-    char* _Unchecked text_buf = NPDF_VIEW(char *, g->text, z + 1);
+    char *text = (char *)malloc(z + 1);
+    if (!text) return 0;
+    char* _Nullable text_buf = npdf_mut_chars_view(text, z + 1);
     if (z) {
       npdf_memcpy_bytes(text_buf, npdf_bytes_view(d.text, z), z);
     }
     text_buf[z] = 0;
+    g->text = text;
     double m[6];
     npdf_memcpy_bytes(m, c->gs.ctm, sizeof(m));
     npdf_matrix_concat(m, c->tm);
@@ -262,44 +272,53 @@ __unsafe static int add_rule(text_context* c, double x0, double y0, double x1,
     return 1;
   if (hypot(x1 - x0, y1 - y0) < 2) return 1;
   if (fabs(x0 - x1) > .5 && fabs(y0 - y1) > .5) return 1;
-  if (c->out->rule_count >= 1000000 ||
-      !(c->out->rules = (npdf_rule *)grow(
-            c->out->rules, &c->out->rule_capacity, c->out->rule_count,
-            sizeof(npdf_rule))))
-    return 0;
-  npdf_rules(c->out)[c->out->rule_count++] = (npdf_rule){x0, y0, x1, y1};
+  if (c->out->rule_count >= 1000000) return 0;
+  if (c->out->rule_count >= c->out->rule_capacity) {
+    size_t next = c->out->rule_capacity ? c->out->rule_capacity * 2 : 64;
+    if (next < c->out->rule_capacity || next > SIZE_MAX / sizeof(npdf_rule))
+      return 0;
+    npdf_rule *grown = (npdf_rule *)realloc(c->out->rules, next * sizeof(*grown));
+    if (!grown) return 0;
+    c->out->rule_capacity = next;
+    c->out->rules = grown;
+  }
+  if (!c->out->rules) return 0;
+  c->out->rules[c->out->rule_count++] = (npdf_rule){x0, y0, x1, y1};
   return 1;
 }
 __unsafe static void end_marked(text_context* c) {
   if (!c->marked_count) return;
   if (c->hidden_from == c->marked_count) c->hidden_from = 0;
   size_t index = --c->marked_count, first = c->marked[index].first;
-  char* text = c->marked[index].text;
+  char *_Nullable text = _Take(c->marked[index].text);
   if (text && first < c->out->count) {
-    npdf_text_glyph* g = &npdf_glyphs(c->out)[first];
+    if (!c->out->glyphs) {
+      free(_Take(text));
+      return;
+    }
+    npdf_text_glyph* g = &c->out->glyphs[first];
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     for (size_t i = first; i < c->out->count; i++) {
       for (int k = 0; k < 4; k++) {
-        double x = npdf_glyphs(c->out)[i].quad[k * 2],
-               y = npdf_glyphs(c->out)[i].quad[k * 2 + 1];
+        double x = c->out->glyphs[i].quad[k * 2],
+               y = c->out->glyphs[i].quad[k * 2 + 1];
         x0 = fmin(x0, x);
         y0 = fmin(y0, y);
         x1 = fmax(x1, x);
         y1 = fmax(y1, y);
       }
-      free(npdf_glyphs(c->out)[i].text);
+      free(_Take(c->out->glyphs[i].text));
     }
-    const npdf_text_glyph* end = &npdf_glyphs(c->out)[c->out->count - 1];
+    const npdf_text_glyph* end = &c->out->glyphs[c->out->count - 1];
     const double end_x = end->x + end->advance_x, end_y = end->y + end->advance_y;
     g->advance_x = end_x - g->x;
     g->advance_y = end_y - g->y;
-    g->text = text;
-    text = NULL;
+    g->text = _Take(text);
     double q[8] = {x0, y0, x1, y0, x1, y1, x0, y1};
     npdf_memcpy_bytes(g->quad, q, sizeof(q));
     c->out->count = first + 1;
   }
-  free(text);
+  free(_Take(text));
 }
 static int process(text_context*, const uint8_t *_Nullable __counted_by(size), size_t size,
                    const npdf_value*,
@@ -374,7 +393,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
                    const npdf_value* res, unsigned depth) {
   npdf_parser p;
   const uint8_t *__bidi_indexable data_view =
-      NPDF_VIEW(const uint8_t *, data, size ? size : 1);
+      npdf_bytes_view(data, size ? size : 1);
   npdf_parser_init(&p, data_view, size);
   double args[8] = {0};
   size_t argc = 0;
@@ -388,8 +407,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
   c->content = data;
   c->content_size = size;
   c->lost_fonts = NULL;
-  npdf_rule* path = NULL;
-  size_t path_count = 0, path_cap = 0;
+  rule_vec path = {0};
   double px = 0, py = 0, sx = 0, sy = 0;
   int have_path = 0, ok = 1;
   unsigned stack_base = c->stack_count;
@@ -413,8 +431,8 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
       name[63] = 0;
     } else if (t.kind == NPDF_CTOK_DICT) {
       npdf_parser q;
-      const uint8_t *__bidi_indexable dict_view = NPDF_VIEW(
-          const uint8_t *, t.dict_data, t.dict_size ? t.dict_size : 1);
+      const uint8_t *__bidi_indexable dict_view =
+          npdf_bytes_view(t.dict_data, t.dict_size ? t.dict_size : 1);
       npdf_parser_init(&q, dict_view, t.dict_size);
       npdf_value_destroy(&props);
       npdf_parse_object(&q, &props);
@@ -485,7 +503,7 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
         if (c->marked_count == 64) {
           ok = 0;
         } else {
-          char *__null_terminated actual = NULL;
+          char *_Nullable __null_terminated actual = NULL;
           npdf_value named, properties;
           npdf_value_init(&named);
           npdf_value_init(&properties);
@@ -500,17 +518,10 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
               props.kind == NPDF_VALUE_DICT ? &props : &named, "ActualText");
           if (v && v->kind == NPDF_VALUE_STRING)
             actual = npdf_pdf_string(
-                NPDF_VIEW(const uint8_t *, v->str.data,
-                          v->str.size ? v->str.size : 1),
+                npdf_bytes_view(v->str.data, v->str.size ? v->str.size : 1),
                 v->str.size);
           c->marked[c->marked_count].first = c->out->count;
-          {
-            char *__single _Nullable _Unchecked _ta = NULL;
-            __unsafe {
-              _ta = actual ? __unsafe_forge_single(char *, actual) : NULL;
-            }
-            c->marked[c->marked_count++].text = _ta;
-          }
+          c->marked[c->marked_count++].text = _Take(actual);
           if (!c->hidden_from && OP("BDC") && strcmp(tag, "OC") == 0 &&
               !npdf_layers_named_visible(c->doc, res, name))
             c->hidden_from = c->marked_count;
@@ -528,11 +539,9 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
         double x = sx, y = sy;
         if (OP("l")) npdf_matrix_point(c->gs.ctm, args[0], args[1], &x, &y);
         if (have_path) {
-          if (!(path = (npdf_rule *)grow(path, &path_cap, path_count, sizeof(npdf_rule))))
-            ok = 0;
-          else
-            npdf_rules_view(path, path_cap)[path_count++] =
-                (npdf_rule){px, py, x, y};
+          npdf_rule *r = rule_push(&path);
+          if (!r) ok = 0;
+          else *r = (npdf_rule){px, py, x, y};
         }
         px = x;
         py = y;
@@ -544,37 +553,39 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
           npdf_matrix_point(c->gs.ctm, x[j], y[j], &x0, &y0);
           npdf_matrix_point(c->gs.ctm, x[(j + 1) % 4], y[(j + 1) % 4], &x1,
                             &y1);
-          if (!(path = (npdf_rule *)grow(path, &path_cap, path_count, sizeof(npdf_rule)))) {
+          npdf_rule *r = rule_push(&path);
+          if (!r) {
             ok = 0;
             break;
           }
-          npdf_rules_view(path, path_cap)[path_count++] =
-              (npdf_rule){x0, y0, x1, y1};
+          *r = (npdf_rule){x0, y0, x1, y1};
         }
       } else if (OP("S") || OP("s") || OP("B") || OP("B*") || OP("b") ||
                  OP("b*") || OP("f") || OP("f*") || OP("F")) {
-        if (OP("f") || OP("f*") || OP("F")) {
-          double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-          npdf_rule *__bidi_indexable pv = npdf_rules_view(path, path_cap);
-          for (size_t j = 0; j < path_count; j++) {
-            x0 = fmin(x0, fmin(pv[j].x0, pv[j].x1));
-            x1 = fmax(x1, fmax(pv[j].x0, pv[j].x1));
-            y0 = fmin(y0, fmin(pv[j].y0, pv[j].y1));
-            y1 = fmax(y1, fmax(pv[j].y0, pv[j].y1));
+        if (path.count) {
+          if (OP("f") || OP("f*") || OP("F")) {
+            double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+            npdf_rule *__bidi_indexable pv = rules_of(&path);
+            for (size_t j = 0; j < path.count; j++) {
+              x0 = fmin(x0, fmin(pv[j].x0, pv[j].x1));
+              x1 = fmax(x1, fmax(pv[j].x0, pv[j].x1));
+              y0 = fmin(y0, fmin(pv[j].y0, pv[j].y1));
+              y1 = fmax(y1, fmax(pv[j].y0, pv[j].y1));
+            }
+            if (y1 - y0 <= 3)
+              ok = add_rule(c, x0, (y0 + y1) / 2, x1, (y0 + y1) / 2);
+            else if (x1 - x0 <= 3)
+              ok = add_rule(c, (x0 + x1) / 2, y0, (x0 + x1) / 2, y1);
+          } else {
+            npdf_rule *__bidi_indexable pv2 = rules_of(&path);
+            for (size_t j = 0; j < path.count && ok; j++)
+              ok = add_rule(c, pv2[j].x0, pv2[j].y0, pv2[j].x1, pv2[j].y1);
           }
-          if (y1 - y0 <= 3)
-            ok = add_rule(c, x0, (y0 + y1) / 2, x1, (y0 + y1) / 2);
-          else if (x1 - x0 <= 3)
-            ok = add_rule(c, (x0 + x1) / 2, y0, (x0 + x1) / 2, y1);
-        } else {
-          npdf_rule *__bidi_indexable pv2 = npdf_rules_view(path, path_cap);
-          for (size_t j = 0; j < path_count && ok; j++)
-            ok = add_rule(c, pv2[j].x0, pv2[j].y0, pv2[j].x1, pv2[j].y1);
         }
-        path_count = 0;
+        path.count = 0;
         have_path = 0;
       } else if (OP("n")) {
-        path_count = 0;
+        path.count = 0;
         have_path = 0;
       }
       argc = 0;
@@ -589,7 +600,9 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
       break;
     }
   }
-  free(path);
+  free(_Take(path.items));
+  path.cap = 0;
+  path.items = NULL;
   free(c->lost_fonts);
   c->lost_fonts = outer_lost;
   c->content = outer;
@@ -598,11 +611,12 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
   npdf_value_destroy(&props);
   return ok;
 }
-__unsafe void npdf_text_page_data_destroy(npdf_text_page_data* d) {
+__unsafe void npdf_text_page_data_destroy(npdf_text_page_data* _Empties d) {
   if (!d) return;
-  for (size_t i = 0; i < d->count; i++) free(npdf_glyphs(d)[i].text);
-  free(d->glyphs);
-  free(d->rules);
+  if (d->glyphs)
+    for (size_t i = 0; i < d->count; i++) free(_Take(d->glyphs[i].text));
+  free(_Take(d->glyphs));
+  free(_Take(d->rules));
   npdf_memset_bytes(d, 0, sizeof(*d));
 }
 __unsafe static int contents(text_context* c, const npdf_value* page,
@@ -647,15 +661,15 @@ __unsafe int npdf_text_collect(npdf_document* doc, const npdf_value* page,
 __unsafe int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
                            char *_Owned _Nullable *out, size_t* len) {
   if (!out || !len) return 0;
-  *out = NULL;
+  free(_Take(*out));
   *len = 0;
   npdf_text_page_data d;
   if (!npdf_text_collect(doc, page, &d)) return 0;
   npdf_buffer b = {0};
-  for (size_t i = 0; i < d.count; i++) {
-    npdf_text_glyph* g = &npdf_glyphs(&d)[i];
+  for (size_t i = 0; d.glyphs && i < d.count; i++) {
+    npdf_text_glyph* g = &d.glyphs[i];
     if (i) {
-      npdf_text_glyph* p = &npdf_glyphs(&d)[i - 1];
+      npdf_text_glyph* p = &d.glyphs[i - 1];
       double threshold = fmax(.5, fmin(g->size, p->size) * .35);
       double dx = g->x - p->x, dy = g->y - p->y;
       double adv = hypot(p->advance_x, p->advance_y);
@@ -686,14 +700,17 @@ __unsafe int npdf_page_extract_text(npdf_document* doc, const npdf_value* page,
   *out = __unsafe_null_terminated_to_indexable(npdf_buffer_take(&b));
   return *out != NULL;
 }
-__unsafe int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
+int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
                                     char *_Owned _Nullable *out, size_t* len) {
   if (!out || !len) return 0;
-  *out = NULL;
+  free(_Take(*out));
   *len = 0;
-  npdf_value p;
+  npdf_value p = {0};
   npdf_value_init(&p);
-  if (!npdf_document_get_page(doc, index, &p)) return 0;
+  if (!npdf_document_get_page(doc, index, &p)) {
+    npdf_value_destroy(&p);
+    return 0;
+  }
   int ok = npdf_page_extract_text(doc, &p, out, len);
   npdf_value_destroy(&p);
   return ok;
@@ -707,7 +724,7 @@ __unsafe void npdf_text_run_destroy(npdf_text_run* r) {
 __unsafe int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* page,
                                 npdf_text_run* _Owned _Nullable *out, uint32_t* count) {
   if (!out || !count) return 0;
-  *out = NULL;
+  free(_Take(*out));
   *count = 0;
   npdf_text_page_data d;
   if (!npdf_text_collect(doc, page, &d)) return 0;
@@ -716,13 +733,12 @@ __unsafe int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* p
     npdf_text_page_data_destroy(&d);
     return 0;
   }
-  for (size_t i = 0; i < d.count; i++) {
-    r[i].text = npdf_glyphs(&d)[i].text;
-    npdf_glyphs(&d)[i].text = NULL;
-    r[i].x = npdf_glyphs(&d)[i].x;
-    r[i].y = npdf_glyphs(&d)[i].y;
-    r[i].size = npdf_glyphs(&d)[i].size;
-    r[i].writing_mode = npdf_glyphs(&d)[i].vertical ? NPDF_TEXT_WRITING_VERTICAL
+  for (size_t i = 0; d.glyphs && i < d.count; i++) {
+    r[i].text = _Take(d.glyphs[i].text);
+    r[i].x = d.glyphs[i].x;
+    r[i].y = d.glyphs[i].y;
+    r[i].size = d.glyphs[i].size;
+    r[i].writing_mode = d.glyphs[i].vertical ? NPDF_TEXT_WRITING_VERTICAL
                                              : NPDF_TEXT_WRITING_HORIZONTAL;
   }
   *count = (uint32_t)d.count;

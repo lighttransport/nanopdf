@@ -71,7 +71,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     npdf_resolved_object ro;
     npdf_document_load_object(doc, i, 0, &ro);
     if (ro.success && ro.value.kind == NPDF_VALUE_STREAM) {
-      npdf_decoded_stream ds;
+      npdf_decoded_stream ds = {0};
       npdf_document_decode_stream(doc, &ro.value, i, 0, &ds);
       npdf_decoded_stream_destroy(&ds);
     }
@@ -118,7 +118,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   for (uint32_t i = 0; i < attachments; i++) {
     npdf_attachment_info info;
     npdf_document_get_attachment_info(doc, i, &info);
-    npdf_decoded_stream ds;
+    npdf_decoded_stream ds = {0};
     npdf_document_get_attachment_data(doc, i, &ds);
     npdf_decoded_stream_destroy(&ds);
   }
@@ -266,9 +266,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
     npdf_value page;
     npdf_value_init(&page);
     if (npdf_document_get_page(doc, p, &page)) {
-      npdf_image *__single _Owned _Nullable imgs = NULL;
       uint32_t n = 0;
-      npdf_page_collect_images(doc, &page, &imgs, &n);
+      npdf_image *__single _Owned _Nullable imgs = npdf_page_collect_images(doc, &page, &n);
       if (imgs) free_images(_Take(imgs), n);
     }
     npdf_value_destroy(&page);

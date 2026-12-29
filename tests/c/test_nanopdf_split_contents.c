@@ -125,9 +125,9 @@ static void check(npdf_document *doc) {
   npdf_value page;
   npdf_value_init(&page);
   CHECK(npdf_document_get_page(doc, 0, &page));
-  npdf_image *__single _Owned _Nullable images = NULL;
   uint32_t count = 0;
-  CHECK(npdf_page_collect_images(doc, &page, &images, &count));
+  npdf_image *__single _Owned _Nullable images = npdf_page_collect_images(doc, &page, &count);
+  CHECK(images != NULL);
   CHECK(count == 1);
   if (images) destroy_images(images, count);
   npdf_value_destroy(&page);

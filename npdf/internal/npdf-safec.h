@@ -101,6 +101,14 @@
 #ifndef _Empties
 #define _Empties
 #endif
+#ifndef _Set
+#define _Set(ptr, count, new_ptr, new_count) \
+  ((void)((ptr) = (new_ptr), (count) = (new_count)))
+#endif
+#ifndef _Slice
+#define _Slice(T, name, base, offset, count) \
+  T *name = (base) + (offset)
+#endif
 #ifndef __null_terminated_to_indexable
 #define __null_terminated_to_indexable(P) (P)
 #endif
@@ -137,25 +145,35 @@ __unsafe static inline uint8_t *__bidi_indexable npdf_mut_bytes_view(
     void *_Nullable p, size_t n) {
   return NPDF_VIEW(uint8_t *, p, n ? n : 1);
 }
-__unsafe static inline void npdf_memcpy_bytes(void *dst, const void *src,
-                                              size_t n) {
-  if (n == 0) return;
-  memcpy(NPDF_VIEW(char *, dst, n), NPDF_VIEW(const char *, src, n), n);
+static inline const char *__bidi_indexable npdf_chars_view(
+    const void *_Nullable p, size_t n) {
+  return (const char *)npdf_bytes_view(p, n);
 }
-__unsafe static inline void npdf_memmove_bytes(void *dst, const void *src,
-                                              size_t n) {
-  if (n == 0) return;
-  memmove(NPDF_VIEW(char *, dst, n), NPDF_VIEW(const char *, src, n), n);
+static inline char *__bidi_indexable npdf_mut_chars_view(
+    void *_Nullable p, size_t n) {
+  return (char *)npdf_mut_bytes_view(p, n);
 }
-__unsafe static inline void npdf_memset_bytes(void *dst, int c, size_t n) {
+static inline void npdf_memcpy_bytes(void *dst, const void *src, size_t n) {
   if (n == 0) return;
-  memset(NPDF_VIEW(char *, dst, n), c, n);
+  uint8_t *__bidi_indexable d = npdf_mut_bytes_view(dst, n);
+  const uint8_t *__bidi_indexable s = npdf_bytes_view(src, n);
+  memcpy(d, s, n);
 }
-__unsafe static inline int npdf_memcmp_bytes(const void *a, const void *b,
-                                             size_t n) {
+static inline void npdf_memmove_bytes(void *dst, const void *src, size_t n) {
+  if (n == 0) return;
+  uint8_t *__bidi_indexable d = npdf_mut_bytes_view(dst, n);
+  const uint8_t *__bidi_indexable s = npdf_bytes_view(src, n);
+  memmove(d, s, n);
+}
+static inline void npdf_memset_bytes(void *dst, int c, size_t n) {
+  if (n == 0) return;
+  memset(npdf_mut_bytes_view(dst, n), c, n);
+}
+static inline int npdf_memcmp_bytes(const void *a, const void *b, size_t n) {
   if (n == 0) return 0;
-  return memcmp(NPDF_VIEW(const char *, a, n), NPDF_VIEW(const char *, b, n),
-                n);
+  const uint8_t *__bidi_indexable av = npdf_bytes_view(a, n);
+  const uint8_t *__bidi_indexable bv = npdf_bytes_view(b, n);
+  return memcmp(av, bv, n);
 }
 #else
 static inline const uint8_t *npdf_bytes_view(const void *p, size_t n) {
@@ -165,6 +183,14 @@ static inline const uint8_t *npdf_bytes_view(const void *p, size_t n) {
 static inline uint8_t *npdf_mut_bytes_view(void *p, size_t n) {
   (void)n;
   return (uint8_t *)p;
+}
+static inline const char *npdf_chars_view(const void *p, size_t n) {
+  (void)n;
+  return (const char *)p;
+}
+static inline char *npdf_mut_chars_view(void *p, size_t n) {
+  (void)n;
+  return (char *)p;
 }
 static inline void npdf_memcpy_bytes(void *dst, const void *src, size_t n) {
   memcpy(dst, src, n);

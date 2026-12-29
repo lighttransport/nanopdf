@@ -138,21 +138,17 @@ static void test_content_number_fast_path(void) {
   npdf_parser parser;
   npdf_parser_init(&parser, (const uint8_t *)source, sizeof(source) - 1);
   for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
-    npdf_content_token token;
+    npdf_content_token token = {0};
     CHECK(npdf_content_next(&parser, &token));
     CHECK(token.kind == NPDF_CTOK_NUMBER);
     CHECK(token.number == expected[i]);
     npdf_content_token_destroy(&token);
   }
-  npdf_content_token op;
+  npdf_content_token op = {0};
   CHECK(npdf_content_next(&parser, &op));
   CHECK(op.kind == NPDF_CTOK_OPERATOR && op.op_len == 2);
-  __unsafe {
-    CHECK(op.op != NULL);
-    if (op.op) {
-      CHECK(strncmp(op.op, "cm", 2) == 0);
-    }
-  }
+  CHECK(op.op != NULL);
+  if (op.op) CHECK(strcmp(op.op, "cm") == 0);
   npdf_content_token_destroy(&op);
 }
 
@@ -163,26 +159,20 @@ static void test_content_name_inline_and_long_fallback(void) {
   npdf_parser parser;
   npdf_parser_init(&parser, (const uint8_t *)source, sizeof(source) - 1);
 
-  npdf_content_token token;
+  npdf_content_token token = {0};
   CHECK(npdf_content_next(&parser, &token));
   CHECK(token.kind == NPDF_CTOK_NAME);
-  __unsafe {
-    CHECK(token.name != NULL);
-    if (token.name) {
-      CHECK(strcmp(token.name, "Short Name") == 0);
-    }
-    CHECK(!token.name_owned);
+  CHECK(token.name != NULL);
+  if (token.name) {
+    CHECK(strcmp(token.name, "Short Name") == 0);
   }
   npdf_content_token_destroy(&token);
 
   CHECK(npdf_content_next(&parser, &token));
   CHECK(token.kind == NPDF_CTOK_NAME);
-  __unsafe {
-    CHECK(token.name != NULL);
-    if (token.name) {
-      CHECK(strlen(token.name) > sizeof(token.name_inline) - 1);
-    }
-    CHECK(token.name_owned);
+  CHECK(token.name != NULL);
+  if (token.name) {
+    CHECK(strlen(token.name) > 63);
   }
   npdf_content_token_destroy(&token);
 }

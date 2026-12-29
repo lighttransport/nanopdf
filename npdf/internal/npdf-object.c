@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "npdf-safemath.h"
+#include "npdf-text-util.h"
 
 /* Checked views of the counted value-tree arrays (bounds = capacity). */
 static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
@@ -63,8 +64,8 @@ __unsafe static int npdf_dict_reserve(npdf_dict *d, size_t extra) {
   }
   if (d->entries && d->count > 0) {
     size_t copy_bytes = d->count * sizeof(npdf_dict_entry);
-    npdf_memcpy_bytes(NPDF_VIEW(char *, tmp, copy_bytes),
-           NPDF_VIEW(const char *, d->entries, copy_bytes), copy_bytes);
+    npdf_memcpy_bytes(npdf_mut_chars_view(tmp, copy_bytes),
+           npdf_chars_view(d->entries, copy_bytes), copy_bytes);
   }
   free(d->entries);
   d->entries = tmp;
@@ -81,6 +82,7 @@ __unsafe static void npdf_value_destroy_impl(npdf_value *_Empties v, int depth) 
   switch (v->kind) {
     case NPDF_VALUE_STRING:
       free(v->str.data);
+      v->str.alloc_size = 0;
       v->str.data = NULL;
       v->str.size = 0;
       break;
@@ -144,6 +146,7 @@ __unsafe void npdf_value_init(npdf_value *_Empties v) {
   v->integer = 0;
   v->real = 0.0;
   v->boolean = 0;
+  v->str.alloc_size = 0;
   v->str.data = NULL;
   v->str.size = 0;
   v->name = NULL;
@@ -184,11 +187,7 @@ __unsafe static int npdf_value_copy_payload(npdf_value *dst, const npdf_value *s
                                     int depth) {
   switch (src->kind) {
     case NPDF_VALUE_STRING:
-      if (!npdf_value_set_string(
-              dst,
-              NPDF_VIEW(const uint8_t *, src->str.data,
-                        src->str.size ? src->str.size : 1),
-              src->str.size)) {
+      if (!npdf_value_set_string(dst, src->str.data, src->str.size)) {
         return 0;
       }
       break;
@@ -360,45 +359,45 @@ void npdf_value_set_number(npdf_value *v, double d, int is_integer) {
   }
 }
 
-__unsafe int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by(size) data, size_t size) {
+int npdf_value_set_string(npdf_value *v, const uint8_t *__counted_by_or_null(size) data, size_t size) {
   npdf_value_destroy_payload(v);
-  v->str.data = (uint8_t *)malloc(size + 1);
-  if (!v->str.data) {
+  uint8_t *storage = (uint8_t *)malloc(size + 1);
+  if (!storage) {
     v->kind = NPDF_VALUE_UNDEFINED;
     return 0;
   }
-  uint8_t *sd = NPDF_VIEW(uint8_t *, v->str.data, size + 1);
-  if (size > 0 && data) {
-    npdf_memcpy_bytes((void *)sd, (const void *)data, size);
-  }
-  sd[size] = '\0';
+  v->str.alloc_size = size + 1;
+  v->str.data = storage;
   v->str.size = size;
+  if (size > 0 && data) {
+    for (size_t i = 0; i < size; ++i) v->str.data[i] = data[i];
+  }
+  v->str.data[size] = '\0';
   v->kind = NPDF_VALUE_STRING;
   v->is_integer = 0;
   return 1;
 }
 
-__unsafe int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated _Noescape str) {
+int npdf_value_set_string_literal(npdf_value *v, const char *__null_terminated _Noescape str) {
   size_t n = strlen(str);
-  const uint8_t *p = NPDF_VIEW(const uint8_t *, (const uint8_t *)str, n);
-  return npdf_value_set_string(v, p, n);
+  return npdf_value_set_string(
+      v, npdf_bytes_view((const void * _Unchecked)str, n), n);
 }
 
-__unsafe int npdf_value_set_name(npdf_value *v, const char *__null_terminated _Noescape name) {
+int npdf_value_set_name(npdf_value *v, const char *__null_terminated _Noescape name) {
   npdf_value_destroy_payload(v);
-  size_t nlen = strlen(name);
-  v->name = (char *)malloc(nlen + 1);
-  if (!v->name) {
+  char *_Owned _Nullable __null_terminated copy = npdf_strdup(name);
+  if (!copy) {
     v->kind = NPDF_VALUE_UNDEFINED;
     return 0;
   }
-  npdf_memcpy_bytes((void *)v->name, (const void *)name, nlen + 1);
+  v->name = _Take(copy);
   v->kind = NPDF_VALUE_NAME;
   v->is_integer = 0;
   return 1;
 }
 
-__unsafe int npdf_value_set_name_owned(npdf_value *v, char *_Nullable _Owned __null_terminated name) {
+int npdf_value_set_name_owned(npdf_value *v, char *_Nullable _Owned __null_terminated name) {
   if (!v || !name) { free(name); return 0; }
   npdf_value_destroy_payload(v);
   v->name = name;
@@ -425,7 +424,7 @@ void npdf_value_set_dict(npdf_value *v) {
   v->dict.entries = NULL;
 }
 
-__unsafe void npdf_value_set_stream(npdf_value *v, npdf_value *_Nullable _Owned dict, uint8_t *_Nullable _Owned data,
+__unsafe void npdf_value_set_stream(npdf_value *v, npdf_value *_Nullable dict, uint8_t *_Nullable _Owned data,
                            size_t size) {
   npdf_value_destroy_payload(v);
   v->kind = NPDF_VALUE_STREAM;
@@ -507,31 +506,36 @@ size_t npdf_value_array_length(const npdf_value *v) {
   return v->array.count;
 }
 
-__unsafe int npdf_value_dict_set(npdf_value *v, const char *__null_terminated _Noescape key, npdf_value *value) {
+int npdf_value_dict_set(npdf_value *v, const char *__null_terminated _Noescape key, npdf_value *value) {
   if (v->kind != NPDF_VALUE_DICT) {
     return 0;
   }
   uint32_t key_hash = npdf_dict_key_hash(key);
-  for (size_t i = 0; i < v->dict.count; ++i) {
-    npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[i];
-    int match = 0;
-    { match = (e->key && strcmp(e->key, key) == 0); }
-    if (e->key_hash == key_hash && match) {
-      npdf_value_destroy(&e->value);
-      npdf_value_move(&e->value, value);
-      return 1;
+  npdf_dict_entry *_Nullable __bidi_indexable entries = npdf_dict_entries_ptr(v);
+  if (entries) {
+    for (size_t i = 0; i < v->dict.count; ++i) {
+      npdf_dict_entry *e = &entries[i];
+      int match = 0;
+      { match = (e->key && strcmp(e->key, key) == 0); }
+      if (e->key_hash == key_hash && match) {
+        npdf_value_destroy(&e->value);
+        npdf_value_move(&e->value, value);
+        return 1;
+      }
     }
   }
   if (!npdf_dict_reserve(&v->dict, 1)) {
     return 0;
   }
-  npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[v->dict.count];
-  size_t klen = strlen(key);
-  e->key = (char *)malloc(klen + 1);
-  if (!e->key) {
+  entries = npdf_dict_entries_ptr(v);
+  if (!entries) return 0;
+  npdf_dict_entry *e = &entries[v->dict.count];
+  char *_Owned _Nullable __null_terminated copy = npdf_strdup(key);
+  if (!copy) {
     return 0;
   }
-  npdf_memcpy_bytes((void *)e->key, (const void *)key, klen + 1);
+  free(_Take(e->key));
+  e->key = _Take(copy);
   e->key_hash = key_hash;
   npdf_value_init(&e->value);
   npdf_value_move(&e->value, value);
@@ -539,22 +543,37 @@ __unsafe int npdf_value_dict_set(npdf_value *v, const char *__null_terminated _N
   return 1;
 }
 
-__unsafe int npdf_value_dict_set_owned(npdf_value *v, char *_Owned __null_terminated key, npdf_value *value) {
-  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) return 0;
+int npdf_value_dict_set_owned(npdf_value *v, char *_Owned __null_terminated key, npdf_value *value) {
+  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) {
+    if (key) free(key);
+    return 0;
+  }
   uint32_t key_hash = npdf_dict_key_hash(key);
-  for (size_t i = 0; i < v->dict.count; ++i) {
-    npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[i];
-    int match = 0;
-    { match = (e->key && strcmp(e->key, key) == 0); }
-    if (e->key_hash == key_hash && match) {
-      npdf_value_destroy(&e->value);
-      npdf_value_move(&e->value, value);
-      free(key);
-      return 1;
+  npdf_dict_entry *_Nullable __bidi_indexable entries = npdf_dict_entries_ptr(v);
+  if (entries) {
+    for (size_t i = 0; i < v->dict.count; ++i) {
+      npdf_dict_entry *e = &entries[i];
+      int match = 0;
+      { match = (e->key && strcmp(e->key, key) == 0); }
+      if (e->key_hash == key_hash && match) {
+        npdf_value_destroy(&e->value);
+        npdf_value_move(&e->value, value);
+        free(key);
+        return 1;
+      }
     }
   }
-  if (!npdf_dict_reserve(&v->dict, 1)) return 0;
-  npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[v->dict.count];
+  if (!npdf_dict_reserve(&v->dict, 1)) {
+    free(key);
+    return 0;
+  }
+  entries = npdf_dict_entries_ptr(v);
+  if (!entries) {
+    free(key);
+    return 0;
+  }
+  npdf_dict_entry *e = &entries[v->dict.count];
+  free(_Take(e->key));
   e->key = key;
   e->key_hash = key_hash;
   npdf_value_init(&e->value);
@@ -563,13 +582,26 @@ __unsafe int npdf_value_dict_set_owned(npdf_value *v, char *_Owned __null_termin
   return 1;
 }
 
-__unsafe int npdf_value_dict_append_owned(npdf_value *v, char *_Owned __null_terminated key,
+int npdf_value_dict_append_owned(npdf_value *v, char *_Owned __null_terminated key,
                                  npdf_value *value) {
-  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) return 0;
-  if (!npdf_dict_reserve(&v->dict, 1)) return 0;
-  npdf_dict_entry *e = &npdf_dict_entries_ptr(v)[v->dict.count];
+  if (!v || v->kind != NPDF_VALUE_DICT || !key || !value) {
+    if (key) free(key);
+    return 0;
+  }
+  if (!npdf_dict_reserve(&v->dict, 1)) {
+    free(key);
+    return 0;
+  }
+  npdf_dict_entry *__bidi_indexable entries = npdf_dict_entries_ptr(v);
+  if (!entries) {
+    free(key);
+    return 0;
+  }
+  npdf_dict_entry *e = &entries[v->dict.count];
+  const uint32_t key_hash = npdf_dict_key_hash(key);
+  free(_Take(e->key));
   e->key = key;
-  e->key_hash = npdf_dict_key_hash(key);
+  e->key_hash = key_hash;
   npdf_value_init(&e->value);
   npdf_value_move(&e->value, value);
   v->dict.count++;
@@ -586,7 +618,7 @@ npdf_value *_Nullable npdf_value_dict_get(npdf_value *v, const char *__null_term
   for (size_t i = 0; i < v->dict.count; ++i) {
     npdf_dict_entry *e = &entries[i];
     int match = 0;
-    __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
+    match = (e->key && strcmp(e->key, key) == 0);
     if (e->key_hash == key_hash && match) {
       return &e->value;
     }
@@ -605,7 +637,7 @@ const npdf_value *_Nullable npdf_value_dict_get_const(const npdf_value *v,
   for (size_t i = 0; i < v->dict.count; ++i) {
     const npdf_dict_entry *e = &entries[i];
     int match = 0;
-    __unsafe { match = (e->key && strcmp(e->key, key) == 0); }
+    match = (e->key && strcmp(e->key, key) == 0);
     if (e->key_hash == key_hash && match) {
       return &e->value;
     }
@@ -655,7 +687,15 @@ const uint8_t *_Nullable npdf_value_string_data(const npdf_value *v) {
   if (v->kind != NPDF_VALUE_STRING) {
     return NULL;
   }
-  __unsafe { return v->str.data; }
+  return v->str.data;
+}
+
+const uint8_t *_Nullable __counted_by_or_null(*out_size)
+npdf_value_string_bytes(const npdf_value *v, size_t *out_size) {
+  *out_size = 0;
+  if (v->kind != NPDF_VALUE_STRING) return NULL;
+  *out_size = v->str.size;
+  return v->str.data;
 }
 
 size_t npdf_value_string_size(const npdf_value *v) {
@@ -669,7 +709,7 @@ const char *_Nullable __null_terminated npdf_value_name(const npdf_value *v) {
   if (v->kind != NPDF_VALUE_NAME) {
     return NULL;
   }
-  __unsafe { return v->name; }
+  return v->name;
 }
 
 const uint8_t *_Nullable npdf_value_stream_data(const npdf_value *v) {
@@ -693,12 +733,12 @@ npdf_value *_Nullable npdf_value_stream_dict(npdf_value *v) {
   if (v->kind != NPDF_VALUE_STREAM) {
     return NULL;
   }
-  __unsafe { return v->stream.dict; }
+  return v->stream.dict;
 }
 
 const npdf_value *_Nullable npdf_value_stream_dict_const(const npdf_value *v) {
   if (v->kind != NPDF_VALUE_STREAM) {
     return NULL;
   }
-  __unsafe { return v->stream.dict; }
+  return v->stream.dict;
 }

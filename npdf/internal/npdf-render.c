@@ -18,6 +18,7 @@
 #include "npdf-color.h"
 #include "npdf-jpeg-write.h"
 #include "npdf-content.h"
+#include "npdf-jpx-samples.h"
 #include "npdf-font-subset.h"
 #include "npdf-font.h"
 #include "npdf-function.h"
@@ -96,11 +97,6 @@ typedef struct {
 static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
     npdf_content_token *t) {
   return t->elements;
-}
-
-static npdf_dict_entry *_Nullable __bidi_indexable npdf_dict_entries_v(
-    npdf_value *v) {
-  return v->dict.entries;
 }
 
 static npdf_value *_Nullable __bidi_indexable npdf_array_items(npdf_value *v) {
@@ -648,25 +644,31 @@ __unsafe void npdf_render_context_destroy(npdf_render_context* _Owned c) {
 size_t npdf_render_context_cache_bytes(const npdf_render_context* c) {
   return c ? c->bytes : 0;
 }
-__unsafe static size_t value_bytes(const npdf_value* v) {
+static size_t value_bytes(const npdf_value* v) {
   size_t n = 0;
   switch (v->kind) {
     case NPDF_VALUE_STRING:
       return v->str.size + 1;
     case NPDF_VALUE_NAME:
-      return strlen(v->name) + 1;
-    case NPDF_VALUE_ARRAY:
+      return v->name ? strlen(v->name) + 1 : 0;
+    case NPDF_VALUE_ARRAY: {
       n = v->array.capacity * sizeof(npdf_value);
-      for (size_t i = 0; i < v->array.count; i++)
-        n += value_bytes(&npdf_array_items((npdf_value *)v)[i]);
+      const npdf_value *_Nullable __bidi_indexable items = v->array.items;
+      if (items) {
+        for (size_t i = 0; i < v->array.count; i++)
+          n += value_bytes(&items[i]);
+      }
       break;
+    }
     case NPDF_VALUE_DICT:
       n = v->dict.capacity * sizeof(npdf_dict_entry);
       {
-        npdf_dict_entry *__bidi_indexable de = npdf_dict_entries_v((npdf_value *)v);
-        for (size_t i = 0; i < v->dict.count; i++)
-          if (de[i].key)
-            n += strlen(de[i].key) + 1 + value_bytes(&de[i].value);
+        const npdf_dict_entry *_Nullable __bidi_indexable de = v->dict.entries;
+        if (de) {
+          for (size_t i = 0; i < v->dict.count; i++)
+            if (de[i].key)
+              n += strlen(de[i].key) + 1 + value_bytes(&de[i].value);
+        }
       }
       break;
     case NPDF_VALUE_STREAM:
@@ -698,12 +700,13 @@ __unsafe static size_t font_bytes(const npdf_cached_font* f) {
 }
 
 
-__unsafe static npdf_clip_mask* npdf_clip_create(size_t pixel_count) {
+static npdf_clip_mask *_Owned _Nullable npdf_clip_create(size_t pixel_count) {
   size_t allocation_size = 0;
   if (!npdf_size_add(sizeof(npdf_clip_mask), pixel_count, &allocation_size)) {
     return NULL;
   }
-  npdf_clip_mask* clip = (npdf_clip_mask*)calloc(1, allocation_size);
+  npdf_clip_mask *_Owned _Nullable clip =
+      (npdf_clip_mask *)calloc(1, allocation_size);
   if (clip) {
     clip->refs = 1;
     clip->pixel_count = pixel_count;
@@ -1390,7 +1393,7 @@ __unsafe int npdf_export_page(npdf_document* doc, uint32_t index,
                               const npdf_export_options* _Nullable options,
                               npdf_flate_out* out) {
   npdf_value page;
-  npdf_vector vec;
+  npdf_vector vec = {0};
   npdf_memset_bytes(&vec, 0, sizeof(vec));
   npdf_value_init(&page);
   if (!doc || !out || !npdf_document_get_page(doc, index, &page)) return 0;
@@ -1438,16 +1441,16 @@ static uint32_t npdf_image_sample(const uint8_t* __counted_by(size) d,
 }
 
 
-/* Compare a content-stream operator token against a literal. Tokens live in
- * _Unchecked storage; the Safe-C checker rejects direct memcmp with a
- * terminated literal. */
-__unsafe static int npdf_tok_op_eq(const npdf_content_token* t,
-                                   const char* _Noescape __counted_by(litlen) lit,
-                                   size_t litlen) {
+/* Compare a content-stream operator token against a literal. */
+static int npdf_tok_op_eq(const npdf_content_token* t,
+                          const char* _Noescape __counted_by(litlen) lit,
+                          size_t litlen) {
   if (!t || !t->op || (size_t)t->op_len != litlen) return 0;
-  const char* _Unchecked a = NPDF_VIEW(const char*, t->op, litlen);
+  if (strlen(t->op) < litlen) return 0;
+  const char *__bidi_indexable a = __null_terminated_to_indexable(t->op);
+  const char *__bidi_indexable b = npdf_chars_view(lit, litlen);
   for (size_t i = 0; i < litlen; i++)
-    if (a[i] != lit[i]) return 0;
+    if (a[i] != b[i]) return 0;
   return 1;
 }
 #define NPDF_IMAGE_DECODE_CACHE_MAX_SOURCE (256u * 1024u)
@@ -1564,20 +1567,33 @@ __unsafe static int npdf_stream_last_filter_is(const npdf_value* dict, const cha
          strcmp(npdf_value_name(f), name) == 0;
 }
 
-/* Keep the first `keep` of `channels` interleaved 8-bit channels (drops a
- * JPEG 2000 alpha channel or components the colour space does not use).
+/* Split interleaved JPX samples into color and optional soft mask planes.
  * Returns 0 if the data is too short or allocation fails. */
 __unsafe static int npdf_render_keep_channels(npdf_decoded_stream* dec, int* owned,
-                                              size_t pixels, int channels, int keep) {
+                                              size_t pixels, int channels, int keep,
+                                              int mode, npdf_decoded_stream *mask) {
   size_t out_size = pixels * (size_t)keep;
   if (keep <= 0 || channels <= keep || dec->size / (size_t)channels < pixels) return 0;
   uint8_t* _Owned _Nullable packed = (uint8_t*)malloc(out_size ? out_size : 1);
   if (!packed) return 0;
+  uint8_t *_Owned _Nullable alpha = mode ? malloc(pixels ? pixels : 1) : NULL;
+  if (mode && !alpha) {
+    free(packed);
+    return 0;
+  }
   const uint8_t* src = dec->data;
   for (size_t i = 0; i < pixels; ++i) {
+    size_t base = i * (size_t)channels;
+    if (alpha) alpha[i] = src[base + keep];
     for (int c = 0; c < keep; ++c) {
-      packed[i * (size_t)keep + (size_t)c] = src[i * (size_t)channels + (size_t)c];
+      uint8_t v = src[base + c];
+      packed[i * (size_t)keep + c] = mode == 2 ? npdf_jpx_straight(v, src[base + keep]) : v;
     }
+  }
+  if (alpha) {
+    mask->size = pixels;
+    mask->data = alpha;
+    mask->success = 1;
   }
   if (*owned) npdf_decoded_stream_destroy(dec);
   dec->size = out_size;
@@ -1652,9 +1668,8 @@ static void npdf_soft_draw(npdf_renderer* r, const npdf_value* group_ref,
 /* Pictures larger than this are thinned out. */
 #define NPDF_VEC_IMAGE_PIXELS_MAX ((size_t)16 << 20)
 
-__unsafe static void npdf_vec_buffer_free(npdf_buffer* b) {
-  free(b->data);
-  npdf_memset_bytes(b, 0, sizeof(*b));
+static void npdf_vec_buffer_free(npdf_buffer *_Empties b) {
+  npdf_buffer_destroy(b);
 }
 
 /* User space, or what `m` maps to it, to device space. */
@@ -2771,13 +2786,15 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
   npdf_render_decode_image_stream(
       r, xo, dct_reduction, &decoded_width, &decoded_height, &decoded_channels,
       0, &dec_owned, &dec);
+  npdf_decoded_stream smdec = {0};
   /* JPXDecode: samples are always 8-bit, and the component count comes from
    * the codestream; /ColorSpace may be absent (PDF 32000-1 7.4.9). */
   if (dec.success && decoded_channels > 0 && npdf_stream_last_filter_is(dict, "JPXDecode")) {
     bpc = 8;
+    int mode = npdf_jpx_alpha_mode(dict, decoded_channels);
     if (!cs_obj) {
       npdf_color_space_destroy(cs);
-      n = decoded_channels >= 4 ? 4 : (decoded_channels == 2 ? 1 : decoded_channels);
+      n = mode ? decoded_channels - 1 : (decoded_channels >= 4 ? 4 : (decoded_channels == 2 ? 1 : decoded_channels));
       cs = npdf_color_resolve_name(
           r->doc, n == 4 ? "DeviceCMYK" : (n == 1 ? "DeviceGray" : "DeviceRGB"));
       if (!cs) {
@@ -2785,16 +2802,18 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
         return;
       }
     }
+    if (decoded_channels != n + 1 || npdf_value_dict_get_const(dict, "SMask") ||
+        npdf_value_dict_get_const(dict, "Mask")) mode = 0;
     if (decoded_channels > n) {
       if (!npdf_render_keep_channels(&dec, &dec_owned,
                                      (size_t)decoded_width * (size_t)decoded_height,
-                                     decoded_channels, n)) {
+                                     decoded_channels, n, mode, &smdec)) {
         npdf_color_space_destroy(cs);
         if (dec_owned) npdf_decoded_stream_destroy(&dec);
         return;
       }
     }
-    decoded_channels = n;
+    if (decoded_channels > n) decoded_channels = n;
   }
   uint32_t sample_iw = iw;
   uint32_t sample_ih = ih;
@@ -2808,12 +2827,14 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
       stride > 0 && npdf_size_mul(stride, (size_t)sample_ih, &need);
   if (!valid_size || !dec.success || dec.size < need ||
       (decoded_channels > 0 && decoded_channels != n)) {
+    npdf_decoded_stream_destroy(&smdec);
     npdf_color_space_destroy(cs);
     if (dec_owned) npdf_decoded_stream_destroy(&dec);
     return;
   }
   const uint8_t* _Nullable __bidi_indexable px = dec.data;
   if (!px) {
+    npdf_decoded_stream_destroy(&smdec);
     npdf_color_space_destroy(cs);
     if (dec_owned) npdf_decoded_stream_destroy(&dec);
     return;
@@ -2860,12 +2881,10 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
   }
   /* /SMask: soft-mask alpha (single-component, 8-bit assumed). */
   const npdf_value* smask = npdf_value_dict_get_const(dict, "SMask");
-  npdf_decoded_stream smdec;
-  npdf_memset_bytes(&smdec, 0, sizeof(smdec));
   int smdec_owned = 1;
-  int have_smask = 0;
-  uint32_t smask_iw = iw;
-  uint32_t smask_ih = ih;
+  int have_smask = smdec.success;
+  uint32_t smask_iw = have_smask ? sample_iw : iw;
+  uint32_t smask_ih = have_smask ? sample_ih : ih;
   int smask_bpc = 8;
   int smask_stencil = 0, smask_inverted = 0;
   if (!smask && mask && mask->kind == NPDF_VALUE_STREAM) {
@@ -2962,7 +2981,7 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
       src.mask_stencil = smask_stencil;
       src.mask_inverted = smask_inverted;
     }
-    if (have_smask && smask_bpc == 8 &&
+    if (smask && have_smask && smask_bpc == 8 &&
         npdf_vec_plain_png(r, &sm, smask_iw, smask_ih, smdec.size)) {
       src.mask_png = npdf_value_stream_data(&sm);
       src.mask_png_size = npdf_value_stream_size(&sm);
@@ -6682,10 +6701,10 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
   r->lost_fonts = NULL;
 
   for (;;) {
-    npdf_content_token tok;
+    npdf_content_token tok = {0};
     if (r->vec && r->vec->failed) break;
-    if (!npdf_content_next(&p, &tok)) break;
-    if (tok.kind == NPDF_CTOK_EOF) {
+    if (!npdf_content_next(&p, &tok) || tok.kind == NPDF_CTOK_EOF) {
+      npdf_content_token_destroy(&tok);
       break;
     }
     if (tok.kind == NPDF_CTOK_NUMBER) {
@@ -6759,10 +6778,13 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
       continue;
     }
     if (tok.kind == NPDF_CTOK_OPERATOR) {
-      const char* op = tok.op;
       size_t ol = tok.op_len;
+      const char *__bidi_indexable op = tok.op
+          ? npdf_chars_view(__null_terminated_to_indexable(tok.op), ol)
+          : npdf_chars_view("", 0);
 
       if ((r->in_type3 == 2 || r->fixed_color) && npdf_op_sets_color(&tok)) {
+        npdf_content_token_destroy(&tok);
         arg_count = 0;
         continue;
       }
@@ -7148,8 +7170,8 @@ __unsafe static int npdf_render_process(npdf_renderer* r, const uint8_t* content
       }
       arg_count = 0;
     }
-    /* Number/operator/dictionary tokens do not own storage. Names, strings,
-     * and arrays are released in their dedicated branches above. */
+    /* Operators and inline dictionaries own their token bytes. */
+    npdf_content_token_destroy(&tok);
   }
   free(r->lost_fonts);
   r->lost_fonts = outer_lost;

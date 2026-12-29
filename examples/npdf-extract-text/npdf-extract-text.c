@@ -190,7 +190,7 @@ int main(int argc, char **argv) {
   opened = npdf_document_open(npdf_bytes_view(data, size), size, &_doc_out);
   doc = _Take(_doc_out.doc);
   if (!opened) {
-    char *_Owned _Nullable err = NULL;
+    char *_Owned _Nullable __null_terminated err = NULL;
     if (doc) err = npdf_document_last_error(doc);
     fprintf(stderr, "failed to open %s: %s\n", path,
             err ? err : "unknown");
@@ -235,28 +235,26 @@ int main(int argc, char **argv) {
         npdf_value_destroy(&page_dict);
         continue;
       }
-      npdf_image *__single _Owned _Nullable imgs = NULL;
       uint32_t n = 0;
-      if (npdf_page_collect_images(doc, &page_dict, &imgs, &n)) {
-        if (imgs) {
-          npdf_image *__bidi_indexable iv = images_view(imgs, n);
-          for (uint32_t i = 0; i < n; ++i) {
-            if (!iv[i].pixels || iv[i].pixel_size == 0) continue;
-            char fname[512];
-            snprintf(fname, sizeof(fname), "%s/page_%u_img%u.ppm", outdir,
-                     p + 1, i);
-            FILE *f = fopen(fname, "wb");
-            if (f) {
-              fprintf(f, "P6\n%u %u\n255\n", iv[i].width, iv[i].height);
-              write_bytes(f, iv[i].pixels, iv[i].pixel_size);
-              fclose(f);
-              printf("wrote %s\n", fname);
-              total++;
-            }
+      npdf_image *__single _Owned _Nullable imgs = npdf_page_collect_images(doc, &page_dict, &n);
+      if (imgs) {
+        npdf_image *__bidi_indexable iv = images_view(imgs, n);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (!iv[i].pixels || iv[i].pixel_size == 0) continue;
+          char fname[512];
+          snprintf(fname, sizeof(fname), "%s/page_%u_img%u.ppm", outdir,
+                   p + 1, i);
+          FILE *f = fopen(fname, "wb");
+          if (f) {
+            fprintf(f, "P6\n%u %u\n255\n", iv[i].width, iv[i].height);
+            write_bytes(f, iv[i].pixels, iv[i].pixel_size);
+            fclose(f);
+            printf("wrote %s\n", fname);
+            total++;
           }
         }
+        destroy_images(_Take(imgs), n);
       }
-      if (imgs) destroy_images(_Take(imgs), n);
       npdf_value_destroy(&page_dict);
     }
     printf("%u image(s) written\n", total);

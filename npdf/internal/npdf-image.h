@@ -29,14 +29,14 @@ typedef struct {
   size_t pixel_size;
 } npdf_image;
 
-__unsafe void npdf_image_destroy(npdf_image *_Empties img);
+void npdf_image_destroy(npdf_image *_Empties img);
 
-/* Collect all image XObjects reachable from the page (including inside Form
- * XObjects), decoding each to 8-bit RGB. `out` receives a malloc'd array of
- * npdf_image (caller destroys each and frees the array); `count` receives the
- * number collected. Returns 1 on success. */
-int npdf_page_collect_images(npdf_document *doc, const npdf_value *page_dict,
-                             npdf_image *_Owned _Nullable *out, uint32_t *count);
+/* Decode inline images and image XObjects in drawing order, including
+ * nested forms. Returns NULL for no images. Destroy each of the count
+ * entries with npdf_image_destroy and free the array. */
+npdf_image *_Owned _Nullable npdf_page_collect_images(npdf_document *doc,
+                                                      const npdf_value *page_dict,
+                                                      uint32_t *count);
 
 #ifdef __cplusplus
 }

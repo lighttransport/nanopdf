@@ -92,6 +92,12 @@ typedef struct {
 int npdf_document_new_objects(npdf_document *_Nullable before, npdf_document *after,
                               npdf_revision_objects *out);
 
+/* Keys present in before and no longer defined in after, in numeric order.
+ * Includes the previous generation in the low 32 bits. Zero-initialize out
+ * and free out->keys when finished. */
+int npdf_document_deleted_objects(npdf_document *before, npdf_document *after,
+                                  npdf_object_list *out);
+
 #ifdef __cplusplus
 }
 #endif

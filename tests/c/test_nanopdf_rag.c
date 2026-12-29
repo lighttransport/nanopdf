@@ -31,9 +31,6 @@ static void stream(npdf_buffer* b, size_t* __counted_by(11) offset, int id,
   npdf_buffer_puts(b, body);
   npdf_buffer_puts(b, "\nendstream\nendobj\n");
 }
-__unsafe static npdf_chunk *__bidi_indexable chunk_view(npdf_chunk *p, size_t n) {
-  return NPDF_VIEW(npdf_chunk *, p, n ? n : 1);
-}
 static char* _Nullable _Owned __null_terminated fixture(size_t* size, int columns) {
   npdf_buffer b = {0};
   size_t off[11] = {0};
@@ -352,31 +349,35 @@ int main(void) {
     npdf_rag_options_init(&o);
     o.chunk_characters = 10;
     o.overlap_characters = 2;
-    npdf_chunk* __single _Owned _Nullable chunks = NULL;
-    size_t count = 0;
-    CHECK(npdf_page_make_chunks(p, m, &o, &chunks, &count));
-    CHECK(count > 0);
+    npdf_chunks *__single _Owned _Nullable chunks = NULL;
+    CHECK(npdf_page_make_chunk_list(p, m, &o, &chunks));
+    CHECK(chunks && chunks->count > 0);
     if (chunks) {
-      npdf_chunk *__bidi_indexable cv = chunk_view(chunks, count);
+      size_t count = chunks->count;
       for (size_t i = 0; i < count; i++) {
-        CHECK(cv[i].id && cv[i].document_id);
-        CHECK(cv[i].page_index == 0);
-        CHECK(cv[i].block_index < p->block_count);
-        if (i) CHECK(cv[i - 1].block_index <= cv[i].block_index);
-        if (cv[i].is_table && cv[i].block_index < p->block_count)
-          CHECK(p->blocks[cv[i].block_index].kind == NPDF_BLOCK_TABLE);
+        const npdf_chunk *_Nullable ch = chunks->items ? chunks->items[i] : NULL;
+        CHECK(ch && ch->id && ch->document_id);
+        if (!ch) continue;
+        CHECK(ch->page_index == 0);
+        CHECK(ch->block_index < p->block_count);
+        if (i && chunks->items) {
+          const npdf_chunk *_Nullable prev = chunks->items[i - 1];
+          if (prev) CHECK(prev->block_index <= ch->block_index);
+        }
+        if (ch->is_table && ch->block_index < p->block_count)
+          CHECK(p->blocks[ch->block_index].kind == NPDF_BLOCK_TABLE);
       }
-      npdf_chunks_destroy(chunks, count);
+      npdf_chunk_list_destroy(chunks);
     }
     npdf_page_layout_destroy(_Take(p));
   }
   npdf_rag_session* __single _Owned _Nullable session = NULL;
   CHECK(npdf_rag_session_create(doc, NULL, &session));
   if (session) {
-    CHECK(npdf_rag_next_page(session, &p) == 1);
+    CHECK(npdf_rag_next_page_for_document(session, doc, &p) == 1);
     if (p) npdf_page_layout_destroy(p);
     npdf_page_layout* __single _Owned _Nullable p2 = NULL;
-    CHECK(npdf_rag_next_page(session, &p2) == 0);
+    CHECK(npdf_rag_next_page_for_document(session, doc, &p2) == 0);
     if (p2) npdf_page_layout_destroy(p2);
     npdf_rag_session_destroy(session);
   }

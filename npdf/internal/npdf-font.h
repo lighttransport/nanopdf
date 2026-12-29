@@ -43,10 +43,6 @@ typedef struct _View {
 npdf_decoded_char npdf_font_decode_view(const npdf_font* font,
                                         const uint8_t *__counted_by(n) s, size_t n,
                                         char scratch[64]);
-/* Returns consumed source bytes; text is borrowed or placed in scratch. */
-size_t npdf_font_decode(const npdf_font* font, const uint8_t *__counted_by(n) s, size_t n,
-                        uint32_t* code, const char *_Nullable _Unchecked *text, char scratch[64],
-                        int* unmapped, size_t *_Nullable text_len);
 double npdf_font_width(const npdf_font* font, uint32_t code);
 /* For vertical text, in thousandths: from the point where a glyph is placed at the top
  * of its column to the glyph's own origin (x, y), and how far the text goes on, which is

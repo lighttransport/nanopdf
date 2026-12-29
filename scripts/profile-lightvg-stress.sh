@@ -29,7 +29,7 @@ download_pdf "pdfjs-gradientfill" "https://raw.githubusercontent.com/mozilla/pdf
 download_pdf "pdfjs-highlights" "https://raw.githubusercontent.com/mozilla/pdf.js/master/test/pdfs/highlights.pdf"
 download_pdf "pdfjs-tracemonkey" "https://raw.githubusercontent.com/mozilla/pdf.js/master/web/compressed.tracemonkey-pldi-09.pdf"
 
-cmake -S "${PROJECT_DIR}" -B "${BUILD_DIR}" \
+cmake -DNANOPDF_PURE_C=OFF -S "${PROJECT_DIR}" -B "${BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DNANOPDF_USE_LIGHTVG=ON \
   -DNANOPDF_USE_THORVG=OFF \

@@ -33,24 +33,26 @@ static int ser_is_delim(unsigned char c) {
 static void ser_name(npdf_buffer *b, const char *__null_terminated _Noescape s) {
   static const char hex[] = "0123456789ABCDEF";
   npdf_buffer_puts(b, "/");
-  const char *__bidi_indexable p = __unsafe_null_terminated_to_indexable(s);
-  for (; *p; p++) {
-    unsigned char c = (unsigned char)*p;
+  const char *__bidi_indexable p = __null_terminated_to_indexable(s);
+  const size_t n = strlen(s);
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)p[i];
     if (c < 0x21 || c > 0x7E || ser_is_delim(c)) {
       char esc[3] = {'#', hex[c >> 4], hex[c & 15]};
       npdf_buffer_append(b, esc, 3);
     } else {
-      npdf_buffer_append(b, p, 1);
+      npdf_buffer_append(b, p + i, 1);
     }
   }
 }
 
-__unsafe static void ser_string(npdf_buffer *b, const npdf_value *v) {
+static void ser_string(npdf_buffer *b, const npdf_value *v) {
   static const char hex[] = "0123456789ABCDEF";
   size_t n = npdf_value_string_size(v);
   npdf_buffer_puts(b, "<");
   if (n) {
-    const uint8_t *__bidi_indexable d = NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+    const uint8_t *__bidi_indexable d =
+        npdf_bytes_view(npdf_value_string_data(v), n);
     for (size_t i = 0; i < n; i++) {
       char h[2] = {hex[d[i] >> 4], hex[d[i] & 15]};
       npdf_buffer_append(b, h, 2);
@@ -60,11 +62,12 @@ __unsafe static void ser_string(npdf_buffer *b, const npdf_value *v) {
 }
 
 /* As bytes in parentheses, which takes less space than hex. */
-__unsafe static void ser_string_literal(npdf_buffer *b, const npdf_value *v) {
+static void ser_string_literal(npdf_buffer *b, const npdf_value *v) {
   size_t n = npdf_value_string_size(v);
   npdf_buffer_puts(b, "(");
   if (n) {
-    const uint8_t *__bidi_indexable d = NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+    const uint8_t *__bidi_indexable d =
+        npdf_bytes_view(npdf_value_string_data(v), n);
     for (size_t i = 0; i < n; i++) {
       if (d[i] == '\r') {
         npdf_buffer_puts(b, "\\r");
@@ -138,7 +141,7 @@ static int ser_value(const npdf_value *v, npdf_buffer *b, int depth,
       const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
       for (size_t i = 0; i < n && e; i++) {
         const char *_Nullable __null_terminated key = NULL;
-        __unsafe { key = e[i].key; }
+        key = e[i].key;
         if (!key || (numbers && e[i].value.kind == NPDF_VALUE_NULL)) continue;
         if (i) npdf_buffer_puts(b, " ");
         ser_name(b, key);
@@ -186,7 +189,7 @@ int npdf_value_serialize_renumbered(const npdf_value *v, const npdf_imap *number
 /* ------------------------------------------------------------------ */
 
 /* Copy a PDF text string as UTF-8 into a fixed buffer. */
-__unsafe static void form_text(const npdf_value *_Nullable v, char *__counted_by(cap) out,
+static void form_text(const npdf_value *_Nullable v, char *__counted_by(cap) out,
                                size_t cap) {
   if (cap == 0) return;
   out[0] = '\0';
@@ -199,7 +202,8 @@ __unsafe static void form_text(const npdf_value *_Nullable v, char *__counted_by
   if (v->kind != NPDF_VALUE_STRING) return;
   size_t n = npdf_value_string_size(v);
   if (n == 0) return;
-  const uint8_t *__bidi_indexable bytes = NPDF_VIEW(const uint8_t *, npdf_value_string_data(v), n);
+  const uint8_t *__bidi_indexable bytes =
+      npdf_bytes_view(npdf_value_string_data(v), n);
   char *_Nullable _Owned __null_terminated s = npdf_pdf_string(bytes, n);
   if (!s) return;
   snprintf(out, cap, "%s", s);
@@ -251,7 +255,6 @@ typedef struct {
 typedef struct {
   /* query: index (UINT32_MAX = count only) or name (NULL = by index) */
   uint32_t target;
-  const char *_Nullable _Unchecked __null_terminated want_name;
   uint32_t counter;
   int found;
   npdf_form_field_info info;
@@ -260,11 +263,9 @@ typedef struct {
   int exporting; /* 1 FDF, 2 XFDF */
   npdf_buffer fdf;
   char open[512]; /* the field whose element is not closed yet, for XFDF */
-  npdf_writer *_Nullable _Unchecked writer;
-  const form_values *_Nullable _Unchecked entries;
-  form_look *_Nullable _Unchecked look;
   uint32_t filled;
 } form_walk;
+
 
 static void form_export(npdf_document *doc, const npdf_value *node,
                         const char *__null_terminated _Noescape name,
@@ -278,7 +279,11 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
 static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
                        const char *__null_terminated _Noescape parent,
                        const char *__null_terminated _Noescape ft,
-                       uint32_t ff, int depth, npdf_imap *visited, form_walk *w) {
+                       uint32_t ff, int depth, npdf_imap *visited, form_walk *w,
+                       npdf_writer *_Nullable writer,
+                       const form_values *_Nullable entries,
+                       form_look *_Nullable look,
+                       const char *_Nullable __null_terminated want) {
   if (!node || node->kind != NPDF_VALUE_DICT || depth > NPDF_FORM_MAX_DEPTH || w->found) return;
   char name[512];
   char partial[256];
@@ -318,7 +323,7 @@ static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
         if (!npdf_imap_contains(visited, key)) {
           npdf_imap_set(visited, key, 0, 0);
           form_visit(doc, &ro.value, kid->ref.object_number, name, my_ft, my_ff, depth + 1,
-                     visited, w);
+                     visited, w, writer, entries, look, want);
         }
       }
       npdf_resolved_object_destroy(&ro);
@@ -329,29 +334,29 @@ static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
     form_export(doc, node, name, my_ft, my_ff, w);
     return;
   }
-  __unsafe {
-    if (w->entries && w->writer && w->look) {
-      const npdf_value *value = form_values_get(w->entries, name);
-      if (value && num && form_fill_object(w->writer, doc, num, my_ft, my_ff, value, w->look))
-        w->filled++;
-      return;
-    }
+  if (entries && writer && look) {
+    const npdf_value *value = form_values_get(entries, name);
+    if (value && num && form_fill_object(writer, doc, num, my_ft, my_ff, value, look))
+      w->filled++;
+    return;
   }
 
   int match = 0;
   if (w->target == UINT32_MAX - 1) {
-    const char *_Nullable __null_terminated want = NULL;
-    __unsafe { want = w->want_name; }
     match = want && strcmp(want, name) == 0;
   } else {
     match = w->counter == w->target;
   }
   if (match) {
-    __unsafe {
-      snprintf(w->info.name, sizeof(w->info.name), "%s", name);
-      snprintf(w->info.type, sizeof(w->info.type), "%s", my_ft);
-      form_text(npdf_value_dict_get_const(node, "V"), w->info.value, sizeof(w->info.value));
-    }
+    size_t nl = strlen(name);
+    if (nl >= sizeof(w->info.name)) nl = sizeof(w->info.name) - 1;
+    for (size_t k = 0; k < nl; ++k) w->info.name[k] = name[k];
+    w->info.name[nl] = 0;
+    size_t tl = strlen(my_ft);
+    if (tl >= sizeof(w->info.type)) tl = sizeof(w->info.type) - 1;
+    for (size_t k = 0; k < tl; ++k) w->info.type[k] = my_ft[k];
+    w->info.type[tl] = 0;
+    form_text(npdf_value_dict_get_const(node, "V"), w->info.value, sizeof(w->info.value));
     w->info.object_number = num;
     w->info.flags = my_ff;
     w->found = 1;
@@ -379,7 +384,11 @@ static int form_acroform(npdf_document *doc, npdf_value *out, uint32_t *acro_num
   return ok;
 }
 
-static void form_run(npdf_document *doc, form_walk *w) {
+static void form_run(npdf_document *doc, form_walk *w,
+                     npdf_writer *_Nullable writer,
+                     const form_values *_Nullable entries,
+                     form_look *_Nullable look,
+                     const char *_Nullable __null_terminated want) {
   npdf_value acro;
   npdf_value_init(&acro);
   uint32_t acro_num = 0;
@@ -388,8 +397,7 @@ static void form_run(npdf_document *doc, form_walk *w) {
     npdf_value_init(&fields);
     const npdf_value *f = npdf_value_dict_get_const(&acro, "Fields");
     if (f && npdf_resolve_copy(doc, f, &fields) && fields.kind == NPDF_VALUE_ARRAY) {
-      npdf_imap visited;
-      npdf_imap_init(&visited);
+      npdf_imap visited = {0};
       size_t n = npdf_value_array_length(&fields);
       for (size_t i = 0; i < n && !w->found; i++) {
         const npdf_value *ref = npdf_value_array_get_const(&fields, i);
@@ -400,7 +408,8 @@ static void form_run(npdf_document *doc, form_walk *w) {
         npdf_resolved_object ro;
         npdf_document_load_object(doc, ref->ref.object_number, ref->ref.generation, &ro);
         if (ro.success)
-          form_visit(doc, &ro.value, ref->ref.object_number, "", "", 0, 0, &visited, w);
+          form_visit(doc, &ro.value, ref->ref.object_number, "", "", 0, 0, &visited, w,
+                     writer, entries, look, want);
         npdf_resolved_object_destroy(&ro);
       }
       npdf_imap_destroy(&visited);
@@ -410,9 +419,11 @@ static void form_run(npdf_document *doc, form_walk *w) {
   npdf_value_destroy(&acro);
 }
 
+static void form_walk_destroy(form_walk *_Empties w) {
+  npdf_buffer_destroy(&w->fdf);
+}
 static void form_walk_init(form_walk *w, uint32_t target) {
   w->target = target;
-  w->want_name = NULL;
   w->counter = 0;
   w->found = 0;
   w->info.name[0] = '\0';
@@ -422,9 +433,6 @@ static void form_walk_init(form_walk *w, uint32_t target) {
   w->info.flags = 0;
   w->exporting = 0;
   w->open[0] = '\0';
-  w->writer = NULL;
-  w->entries = NULL;
-  w->look = NULL;
   w->filled = 0;
 }
 
@@ -432,8 +440,10 @@ uint32_t npdf_document_form_field_count(npdf_document *doc) {
   if (!doc) return 0;
   form_walk w = {0};
   form_walk_init(&w, UINT32_MAX);
-  form_run(doc, &w);
-  return w.counter;
+  form_run(doc, &w, NULL, NULL, NULL, NULL);
+  uint32_t counter = w.counter;
+  form_walk_destroy(&w);
+  return counter;
 }
 
 int npdf_document_get_form_field(npdf_document *doc, uint32_t index,
@@ -441,9 +451,13 @@ int npdf_document_get_form_field(npdf_document *doc, uint32_t index,
   if (!doc || !out || index >= UINT32_MAX - 2) return 0;
   form_walk w = {0};
   form_walk_init(&w, index);
-  form_run(doc, &w);
-  if (!w.found) return 0;
+  form_run(doc, &w, NULL, NULL, NULL, NULL);
+  if (!w.found) {
+    form_walk_destroy(&w);
+    return 0;
+  }
   *out = w.info;
+  form_walk_destroy(&w);
   return 1;
 }
 
@@ -451,40 +465,50 @@ int npdf_document_get_form_field(npdf_document *doc, uint32_t index,
 /* fill                                                                */
 /* ------------------------------------------------------------------ */
 
-__unsafe int npdf_writer_replace_value(npdf_writer *wr, uint32_t num, const npdf_value *v) {
+int npdf_writer_replace_value(npdf_writer *wr, uint32_t num, const npdf_value *v) {
   npdf_buffer b = {0};
   int ok = npdf_value_serialize(v, &b) && b.data;
   if (ok)
-    ok = npdf_writer_replace_object(wr, num, 0, NPDF_VIEW(const uint8_t *, b.data, b.size),
+    ok = npdf_writer_replace_object(wr, num, 0, npdf_bytes_view(b.data, b.size),
                                     b.size);
-  free(b.data);
+  npdf_buffer_destroy(&b);
   return ok;
 }
 
-__unsafe uint32_t npdf_writer_add_value(npdf_writer *wr, const npdf_value *v) {
+uint32_t npdf_writer_add_value(npdf_writer *wr, const npdf_value *v) {
   npdf_buffer b = {0};
   uint32_t num = 0;
   if (npdf_value_serialize(v, &b) && b.data)
-    num = npdf_writer_add_object(wr, NPDF_VIEW(const uint8_t *, b.data, b.size), b.size);
-  free(b.data);
+    num = npdf_writer_add_object(wr, npdf_bytes_view(b.data, b.size), b.size);
+  npdf_buffer_destroy(&b);
   return num;
 }
 
-__unsafe int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated _Noescape key,
-                                  const char *__null_terminated _Noescape utf8) {
+int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated _Noescape key,
+                       const char *__null_terminated _Noescape utf8) {
   size_t len = strlen(utf8);
-  const uint8_t *__bidi_indexable p = NPDF_VIEW(const uint8_t *, utf8, len ? len : 1);
+  npdf_value s = {0};
+  npdf_value_init(&s);
+  if (!len) {
+    int ok = npdf_value_set_string(&s, npdf_bytes_view("", 0), 0) &&
+             npdf_value_dict_set(dict, key, &s);
+    npdf_value_destroy(&s);
+    return ok;
+  }
+  const char *__bidi_indexable ui = __null_terminated_to_indexable(utf8);
+  const uint8_t *__bidi_indexable p = npdf_bytes_view(ui, len);
   int ascii = 1;
   for (size_t i = 0; i < len; i++)
     if (p[i] >= 0x80) ascii = 0;
-  npdf_value s;
-  npdf_value_init(&s);
   if (ascii) {
-    if (!npdf_value_set_string(&s, p, len)) return 0;
+    if (!npdf_value_set_string(&s, p, len)) { npdf_value_destroy(&s); return 0; }
   } else {
     /* UTF-8 -> UTF-16BE with BOM (surrogate pairs for > U+FFFF). */
-    uint8_t *u = (uint8_t *)malloc(2 + len * 4);
-    if (!u) return 0;
+    uint8_t *_Owned _Nullable u = malloc(2 + len * 4);
+    if (!u) {
+      npdf_value_destroy(&s);
+      return 0;
+    }
     size_t o = 0;
     u[o++] = 0xFE;
     u[o++] = 0xFF;
@@ -509,9 +533,12 @@ __unsafe int npdf_dict_set_text(npdf_value *dict, const char *__null_terminated 
         u[o++] = (uint8_t)cp;
       }
     }
-    int ok = npdf_value_set_string(&s, u, o);
-    free(u);
-    if (!ok) return 0;
+    int ok = npdf_value_set_string(&s, npdf_bytes_view(u, o), o);
+    free(_Take(u));
+    if (!ok) {
+      npdf_value_destroy(&s);
+      return 0;
+    }
   }
   int ok = npdf_value_dict_set(dict, key, &s);
   npdf_value_destroy(&s);
@@ -599,15 +626,15 @@ static int form_drop(npdf_value *dict, const char *__null_terminated key) {
   return ok;
 }
 
-__unsafe static uint32_t form_add_body(npdf_writer *wr, const npdf_buffer *b) {
+static uint32_t form_add_body(npdf_writer *wr, const npdf_buffer *b) {
   if (b->failed || !b->data) return 0;
-  return npdf_writer_add_object(wr, NPDF_VIEW(const uint8_t *, b->data, b->size), b->size);
+  return npdf_writer_add_object(wr, npdf_bytes_view(b->data, b->size), b->size);
 }
-__unsafe static void form_free(npdf_buffer *b) { free(b->data); }
-__unsafe static void form_append(npdf_buffer *to, const npdf_buffer *from) {
+static void form_free(npdf_buffer *_Empties b) { npdf_buffer_destroy(b); }
+static void form_append(npdf_buffer *to, const npdf_buffer *from) {
   if (from->failed) to->failed = 1;
   if (from->data && from->size)
-    npdf_buffer_append(to, NPDF_VIEW(const uint8_t *, from->data, from->size), from->size);
+    npdf_buffer_append(to, npdf_bytes_view(from->data, from->size), from->size);
 }
 
 /* Draw the widget `shown` as an object of its own. Returns its number, or 0 if there is
@@ -825,18 +852,22 @@ static int form_fill(npdf_writer *wr, npdf_document *doc, const char *__null_ter
                      const char *__null_terminated value, form_look *look) {
   form_walk w = {0};
   form_walk_init(&w, UINT32_MAX - 1);
-  w.want_name = name;
-  form_run(doc, &w);
-  if (!w.found || w.info.object_number == 0) return 0;
+  form_run(doc, &w, NULL, NULL, NULL, name);
+  if (!w.found || w.info.object_number == 0) {
+    form_walk_destroy(&w);
+    return 0;
+  }
   npdf_value holder;
   npdf_value_init(&holder);
   npdf_value_set_dict(&holder);
   int ok = npdf_dict_set_text(&holder, "V", value);
   const npdf_value *v = npdf_value_dict_get_const(&holder, "V");
-  char type[8];
-  __unsafe { snprintf(type, sizeof(type), "%s", w.info.type); }
+  char type[8] = {0};
+  for (size_t ti = 0; ti + 1 < sizeof(type) && w.info.type[ti]; ++ti)
+    type[ti] = w.info.type[ti];
   ok = ok && v && form_fill_object(wr, doc, w.info.object_number, type, w.info.flags, v, look);
   npdf_value_destroy(&holder);
+  form_walk_destroy(&w);
   return ok;
 }
 
@@ -919,7 +950,7 @@ static int form_draw_button(npdf_writer *wr, npdf_document *doc, npdf_value *wid
   for (size_t i = 0; ok && i < count; ++i) {
     const npdf_dict_entry *_Nullable __bidi_indexable entries = npdf_value_dict_entries(&states);
     const char *_Nullable __null_terminated state = NULL;
-    __unsafe { state = entries ? entries[i].key : NULL; }
+    state = entries ? entries[i].key : NULL;
     if (!state || strcmp(state, "Off") == 0 || form_has_picture(doc, widget, state)) continue;
     ok = form_draw_state(wr, doc, widget, state, look);
     *changed = 1;
@@ -1003,8 +1034,7 @@ static int form_draw_all(npdf_writer *wr, npdf_document *doc, form_look *look,
                                : NULL;
   const int all = flag && flag->kind == NPDF_VALUE_BOOL && flag->boolean;
   int ok = 1;
-  npdf_imap seen;
-  npdf_imap_init(&seen);
+  npdf_imap seen = {0};
   const uint32_t pages = npdf_document_page_count(doc);
   for (uint32_t p = 0; ok && p < pages; ++p)
     ok = form_draw_page(wr, doc, p, all, look, &seen, drawn);
@@ -1035,12 +1065,10 @@ static int form_edit(npdf_writer *w, const char *_Nullable __null_terminated _No
     if (ok && entries) {
       form_walk walk = {0};
       form_walk_init(&walk, UINT32_MAX);
-      walk.writer = w;
-      walk.entries = entries;
-      walk.look = &look;
-      form_run(doc, &walk);
+      form_run(doc, &walk, w, entries, &look, NULL);
       *filled = walk.filled;
       ok = walk.filled > 0;
+      form_walk_destroy(&walk);
     } else if (ok && name) {
       ok = value && form_fill(w, doc, name, value, &look);
     } else if (ok) {
@@ -1216,7 +1244,7 @@ char *_Nullable _Owned __null_terminated npdf_document_export_fdf(
   }
   npdf_value_destroy(&head);
   npdf_buffer_puts(&w.fdf, " /Fields [\n");
-  form_run(doc, &w);
+  form_run(doc, &w, NULL, NULL, NULL, NULL);
   npdf_buffer_puts(&w.fdf, "]>>>>\nendobj\ntrailer\n<</Root 1 0 R>>\n%%EOF\n");
   return npdf_buffer_take(&w.fdf);
 }
@@ -1237,7 +1265,7 @@ char *_Nullable _Owned __null_terminated npdf_document_export_xfdf(
     npdf_buffer_puts(&w.fdf, "\"/>\n");
   }
   npdf_buffer_puts(&w.fdf, "<fields>\n");
-  form_run(doc, &w);
+  form_run(doc, &w, NULL, NULL, NULL, NULL);
   xfdf_open(&w, "");
   npdf_buffer_puts(&w.fdf, "</fields>\n</xfdf>\n");
   return npdf_buffer_take(&w.fdf);
@@ -1278,7 +1306,7 @@ static int fdf_int_before(const uint8_t *__counted_by(size) d, size_t size, size
 
 static int fdf_word(const uint8_t *__counted_by(size) d, size_t size, size_t at,
                     const char *__null_terminated _Noescape word) {
-  const char *__bidi_indexable w = __unsafe_null_terminated_to_indexable(word);
+  const char *__bidi_indexable w = __null_terminated_to_indexable(word);
   size_t n = strlen(word);
   if (at > size || size - at < n) return 0;
   for (size_t i = 0; i < n; ++i)
@@ -1365,7 +1393,6 @@ static void fdf_collect(const uint8_t *__counted_by(size) d, size_t size, fdf_re
  * refer to each other without end. */
 static int fdf_read(const uint8_t *__counted_by(size) d, size_t size, form_values *entries) {
   fdf_reader r = {0};
-  npdf_imap_init(&r.objects);
   /* Each object is needed about once. */
   r.budget = size > SIZE_MAX / 8 ? size : size * 4 + 65536;
   npdf_value root, trailer;
@@ -1480,7 +1507,6 @@ int npdf_writer_import_fdf(npdf_writer *w, const uint8_t *__counted_by(size) fdf
   form_values entries = {0};
   npdf_value_init(&entries.list);
   npdf_value_set_array(&entries.list);
-  npdf_imap_init(&entries.index);
   uint32_t done = 0;
   /* FDF starts with "%FDF"; XFDF is XML. */
   size_t at = 0;

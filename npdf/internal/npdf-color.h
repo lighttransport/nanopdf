@@ -52,8 +52,8 @@ struct npdf_color_space {
   /* Indexed */
   npdf_color_space *_Nullable _Owned indexed_base; /* owned (NULL = DeviceRGB) */
   int hival;
-  uint8_t *_Nullable _Owned __counted_by(lookup_size) lookup; /* owned, (hival+1)*base_n bytes */
   size_t lookup_size;
+  uint8_t *_Nullable _Owned __counted_by_or_null(lookup_size) lookup; /* owned, (hival+1)*base_n bytes */
   int base_n;
 
   /* Separation / DeviceN */

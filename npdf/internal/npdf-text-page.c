@@ -155,7 +155,7 @@ static int separate(npdf_text_page *p, text_pen *pen, const npdf_text_char *next
   return push(p, &c);
 }
 
-__unsafe static int add_glyph(npdf_text_page *p, text_pen *pen, const npdf_page_view *view,
+static int add_glyph(npdf_text_page *p, text_pen *pen, const npdf_page_view *view,
                               const npdf_text_glyph *g) {
   if (!g->text) return 1;
   double q[8];
@@ -187,17 +187,17 @@ __unsafe static int add_glyph(npdf_text_page *p, text_pen *pen, const npdf_page_
   const double unit = hypot(view->to_page[0], view->to_page[1]);
 
   const size_t bytes = strlen(g->text);
-  const uint8_t *__bidi_indexable text = NPDF_VIEW(const uint8_t *, g->text, bytes + 1);
+  const char *__bidi_indexable text = __null_terminated_to_indexable(g->text);
   size_t total = 0, at = 0;
   while (at < bytes) {
     uint32_t l[3];
-    total += letters(npdf_utf8_next(text, bytes, &at), l);
+    total += letters(npdf_utf8_next_chars(text, bytes, &at), l);
   }
   size_t k = 0;
   at = 0;
   while (at < bytes) {
     uint32_t l[3];
-    const size_t n = letters(npdf_utf8_next(text, bytes, &at), l);
+    const size_t n = letters(npdf_utf8_next_chars(text, bytes, &at), l);
     for (size_t j = 0; j < n; ++j, ++k) {
       npdf_text_char c = {0};
       c.unicode = is_space(l[j]) ? ' ' : l[j];
@@ -236,25 +236,22 @@ __unsafe static int add_glyph(npdf_text_page *p, text_pen *pen, const npdf_page_
   return 1;
 }
 
-__unsafe int npdf_document_text_page(npdf_document *doc, uint32_t index, npdf_text_page *out) {
-  npdf_memset_bytes(out, 0, sizeof(*out));
+int npdf_document_text_page(npdf_document *doc, uint32_t index, npdf_text_page *out) {
   npdf_page_view view;
   if (!doc || !npdf_document_page_view(doc, index, &view)) return 0;
   out->width = view.width;
   out->height = view.height;
   npdf_value page;
   npdf_value_init(&page);
-  npdf_text_page_data d;
-  npdf_memset_bytes(&d, 0, sizeof(d));
+  npdf_text_page_data d = {0};
   int ok = npdf_document_get_page(doc, index, &page) && npdf_text_collect(doc, &page, &d);
   npdf_value_destroy(&page);
   if (ok) {
-    const npdf_text_glyph *__bidi_indexable glyphs =
-        NPDF_VIEW(const npdf_text_glyph *, d.glyphs, d.capacity ? d.capacity : 1);
     text_pen pen = {0};
-    for (size_t i = 0; ok && i < d.count; ++i) ok = add_glyph(out, &pen, &view, &glyphs[i]);
-    npdf_text_page_data_destroy(&d);
+    if (d.glyphs)
+      for (size_t i = 0; ok && i < d.count; ++i) ok = add_glyph(out, &pen, &view, &d.glyphs[i]);
   }
+  npdf_text_page_data_destroy(&d);
   if (!ok) npdf_text_page_destroy(out);
   return ok;
 }
@@ -300,21 +297,16 @@ static size_t match(const npdf_text_page *p, size_t at, const uint32_t *__counte
   return i;
 }
 
-__unsafe static const uint8_t *__bidi_indexable query_bytes(const char *__null_terminated query,
-                                                            size_t n) {
-  return NPDF_VIEW(const uint8_t *, query, n + 1);
-}
-
 int npdf_text_page_find(const npdf_text_page *p, const char *__null_terminated query,
                         int case_sensitive, size_t from, size_t *first, size_t *last) {
   uint32_t wanted[NPDF_QUERY_MAX];
   size_t n = 0;
   const size_t bytes = strlen(query);
-  const uint8_t *__bidi_indexable text = query_bytes(query, bytes);
+  const char *__bidi_indexable text = __null_terminated_to_indexable(query);
   size_t at = 0;
   while (at < bytes) {
     uint32_t l[3];
-    const size_t count = letters(npdf_utf8_next(text, bytes, &at), l);
+    const size_t count = letters(npdf_utf8_next_chars(text, bytes, &at), l);
     for (size_t j = 0; j < count; ++j) {
       const uint32_t c = fold(l[j], case_sensitive);
       if (c == ' ' && n && wanted[n - 1] == ' ') continue;

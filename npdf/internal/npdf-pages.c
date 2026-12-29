@@ -79,17 +79,17 @@ typedef struct {
 } bookmark;
 
 typedef struct {
-  source *_Nullable _Unchecked sources;
+  source *_Owned _Nullable __counted_by_or_null(source_cap) sources;
   size_t source_count, source_cap;
-  scope *_Nullable _Unchecked scopes;
+  scope *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(scope_cap) scopes;
   size_t scope_count, scope_cap;
-  todo *_Nullable _Unchecked todos;
+  todo *_Owned _Nullable __counted_by_or_null(todo_cap) todos;
   size_t todo_count, todo_cap, done;
-  node *_Nullable _Unchecked nodes;
+  node *_Owned _Nullable __counted_by_or_null(node_cap) nodes;
   size_t node_count, node_cap;
-  bookmark *_Nullable _Unchecked marks;
+  bookmark *_Owned _Nullable __counted_by_or_null(mark_cap) marks;
   size_t mark_count, mark_cap;
-  uint64_t *_Nullable _Unchecked offsets; /* by number */
+  uint64_t *_Owned _Nullable __counted_by_or_null(offset_cap) offsets; /* by number */
   size_t offset_cap;
   uint32_t next; /* number to give out */
   int known_only; /* give out no numbers: what has none is null */
@@ -99,43 +99,51 @@ typedef struct {
   npdf_copy_pages_report report;
 } copier;
 
-__unsafe static source *__bidi_indexable sources_of(const copier *c) {
-  return NPDF_VIEW(source *, c->sources, c->source_cap);
+static source *__bidi_indexable sources_of(const copier *c) {
+  if (!c->sources) abort();
+  return c->sources;
 }
-__unsafe static scope *__bidi_indexable scopes_of(const copier *c) {
-  return NPDF_VIEW(scope *, c->scopes, c->scope_cap);
+static scope *scope_at(const copier *c, size_t i) {
+  if (!c->scopes || i >= c->scope_count) abort();
+  scope *_Nullable s = c->scopes[i];
+  if (!s) abort();
+  return s;
 }
-__unsafe static todo *__bidi_indexable todos_of(const copier *c) {
-  return NPDF_VIEW(todo *, c->todos, c->todo_cap);
+static todo *__bidi_indexable todos_of(const copier *c) {
+  if (!c->todos) abort();
+  return c->todos;
 }
-__unsafe static node *__bidi_indexable nodes_of(const copier *c) {
-  return NPDF_VIEW(node *, c->nodes, c->node_cap);
+static node *__bidi_indexable nodes_of(const copier *c) {
+  if (!c->nodes) abort();
+  return c->nodes;
 }
-__unsafe static bookmark *__bidi_indexable marks_of(const copier *c) {
-  return NPDF_VIEW(bookmark *, c->marks, c->mark_cap);
+static bookmark *__bidi_indexable marks_of(const copier *c) {
+  if (!c->marks) abort();
+  return c->marks;
 }
-__unsafe static uint64_t *__bidi_indexable offsets_of(const copier *c) {
-  return NPDF_VIEW(uint64_t *, c->offsets, c->offset_cap);
+static uint64_t *__bidi_indexable offsets_of(const copier *c) {
+  if (!c->offsets) abort();
+  return c->offsets;
 }
 static npdf_document *doc_of(const source *s) {
   __unsafe { return s->doc; }
 }
 static source *source_of(const copier *c, size_t in) {
-  return &sources_of(c)[scopes_of(c)[in].source];
+  return &sources_of(c)[scope_at(c, in)->source];
 }
 /* The scope of the first copies of a source's pages. */
 static size_t first_scope(const copier *c, size_t i) {
   const npdf_imap_entry *e = npdf_imap_get(&sources_of(c)[i].scopes, 0);
   return e ? (size_t)e->v0 - 1 : 0;
 }
-__unsafe static npdf_value *value_at(npdf_value *dict, size_t i) {
-  npdf_dict_entry *e = NPDF_VIEW(npdf_dict_entry *, dict->dict.entries, dict->dict.count);
-  return &e[i].value;
+static npdf_value *value_at(npdf_value *dict, size_t i) {
+  if (!dict->dict.entries) abort();
+  return &dict->dict.entries[i].value;
 }
 static const char *_Nullable __null_terminated key_at(const npdf_value *dict, size_t i) {
   const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(dict);
   if (!e) return NULL;
-  __unsafe { return e[i].key; }
+  return e[i].key;
 }
 static int copy_at(const npdf_value *dict, size_t i, npdf_value *out) {
   const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(dict);
@@ -146,21 +154,18 @@ static int copy_at(const npdf_value *dict, size_t i, npdf_value *out) {
 static int resolve(const source *s, const npdf_value *v, npdf_value *out) {
   __unsafe { return npdf_resolve_copy(s->doc, v, out); }
 }
-__unsafe static void drop_buffer(npdf_buffer *b) {
-  free(b->data);
-  npdf_memset_bytes(b, 0, sizeof(*b));
+static void drop_buffer(npdf_buffer *_Empties b) {
+  npdf_buffer_destroy(b);
 }
 static int same_buffers(const npdf_buffer *a, const npdf_buffer *b) {
   if (a->failed || b->failed || a->size != b->size) return 0;
-  __unsafe {
-    return !a->size || memcmp(npdf_bytes_view(a->data, a->size), npdf_bytes_view(b->data, b->size),
-                              a->size) == 0;
-  }
+  return !a->size || memcmp(npdf_bytes_view(a->data, a->size), npdf_bytes_view(b->data, b->size),
+                            a->size) == 0;
 }
 /* Make `v` a string of what is in the buffer. */
 static int take_string(npdf_value *v, npdf_buffer *b) {
   int ok = !b->failed;
-  __unsafe { ok = ok && npdf_value_set_string(v, npdf_bytes_view(b->data, b->size), b->size); }
+  ok = ok && npdf_value_set_string(v, npdf_bytes_view(b->data, b->size), b->size);
   drop_buffer(b);
   return ok;
 }
@@ -170,15 +175,93 @@ static int fail(copier *c, const char *__null_terminated why) {
   return 0;
 }
 
-/* Room for one more element of `size` bytes. */
-__unsafe static int grow(void *_Nullable _Unchecked *items, size_t count, size_t *cap, size_t size) {
-  if (count < *cap) return 1;
-  size_t n = *cap ? *cap * 2 : 16;
-  if (n > SIZE_MAX / size) return 0;
-  void *p = realloc(*items, n * size);
+__unsafe static int grow_sources(copier *c) {
+  if (c->source_count < c->source_cap) return 1;
+  size_t n = c->source_cap ? c->source_cap * 2 : 16;
+  if (n > SIZE_MAX / sizeof(source)) return 0;
+  source *p = (source *)realloc(c->sources, n * sizeof(*p));
   if (!p) return 0;
-  *items = p;
-  *cap = n;
+  c->source_cap = n;
+  c->sources = p;
+  return 1;
+}
+static void scope_array_free(
+    scope *_Owned _Nullable *_Owned _Nullable __counted_by_or_null(n) items,
+    size_t n) {
+  if (!items) return;
+  for (size_t i = 0; i < n; i++) {
+    scope *_Owned _Nullable s = _Take(items[i]);
+    if (!s) continue;
+    npdf_imap_destroy(&s->pages);
+    npdf_imap_destroy(&s->own);
+    free(s);
+  }
+  free(items);
+}
+
+static int grow_scopes(copier *c) {
+  if (c->scope_count < c->scope_cap) return 1;
+  size_t n = c->scope_cap ? c->scope_cap * 2 : 16;
+  if (n > SIZE_MAX / sizeof(scope *)) return 0;
+  scope *_Owned _Nullable *_Owned _Nullable p = calloc(n, sizeof(*p));
+  if (!p) return 0;
+  if (c->scopes) {
+    for (size_t i = 0; i < c->scope_count; i++) p[i] = _Take(c->scopes[i]);
+    free(_Take(c->scopes));
+  }
+  _Set(c->scopes, c->scope_cap, p, n);
+  return 1;
+}
+static int grow_todos(copier *c) {
+  if (c->todo_count < c->todo_cap) return 1;
+  size_t n = c->todo_cap ? c->todo_cap * 2 : 16;
+  if (n > SIZE_MAX / sizeof(todo)) return 0;
+  todo *_Owned _Nullable p = calloc(n, sizeof(*p));
+  if (!p) return 0;
+  if (c->todos) {
+    for (size_t i = 0; i < c->todo_count; ++i) p[i] = c->todos[i];
+    free(_Take(c->todos));
+  }
+  _Set(c->todos, c->todo_cap, _Take(p), n);
+  return 1;
+}
+static int grow_nodes(copier *c) {
+  if (c->node_count < c->node_cap) return 1;
+  size_t n = c->node_cap ? c->node_cap * 2 : 16;
+  if (n > SIZE_MAX / sizeof(node)) return 0;
+  node *_Owned _Nullable p = calloc(n, sizeof(*p));
+  if (!p) return 0;
+  if (c->nodes) {
+    for (size_t i = 0; i < c->node_count; ++i) p[i] = c->nodes[i];
+    free(_Take(c->nodes));
+  }
+  _Set(c->nodes, c->node_cap, _Take(p), n);
+  return 1;
+}
+__unsafe static int grow_marks(copier *c) {
+  if (c->mark_count < c->mark_cap) return 1;
+  size_t n = c->mark_cap ? c->mark_cap * 2 : 16;
+  if (n > SIZE_MAX / sizeof(bookmark)) return 0;
+  bookmark *p = (bookmark *)realloc(c->marks, n * sizeof(*p));
+  if (!p) return 0;
+  c->mark_cap = n;
+  c->marks = p;
+  return 1;
+}
+static int grow_offsets(copier *c, size_t number) {
+  size_t n = c->offset_cap ? c->offset_cap : 256;
+  while (n <= number) {
+    if (n > SIZE_MAX / 2) return 0;
+    n *= 2;
+  }
+  if (n > SIZE_MAX / sizeof(uint64_t)) return 0;
+  uint64_t *_Owned _Nullable p = calloc(n, sizeof(*p));
+  if (!p) return 0;
+  if (c->offsets) {
+    for (size_t i = 0; i < c->offset_cap; ++i) p[i] = c->offsets[i];
+    free(_Take(c->offsets));
+  }
+  _Set(c->offsets, c->offset_cap, _Take(p), n);
   return 1;
 }
 
@@ -335,7 +418,7 @@ __unsafe static int decrypt(const source *s, npdf_value *v, uint32_t number) {
   }
   if (!(v->flags & NPDF_VALUE_FLAG_BORROWED_STREAM_DATA)) free(v->stream.data);
   v->flags &= (uint16_t)~NPDF_VALUE_FLAG_BORROWED_STREAM_DATA;
-  v->stream.data = NPDF_VIEW(uint8_t *, plain, size);
+  v->stream.data = npdf_mut_bytes_view((void* _Unchecked)plain, size);
   v->stream.size = size;
   return 1;
 }
@@ -408,8 +491,7 @@ static int read_dest_names(source *s) {
   if (s->names_read) return 1;
   s->names_read = 1;
   npdf_value catalog, names, dests, old;
-  npdf_imap seen;
-  npdf_imap_init(&seen);
+  npdf_imap seen = {0};
   read_catalog(s, &catalog);
   entry(s, &catalog, "Names", &names);
   entry(s, &names, "Dests", &dests);
@@ -419,7 +501,7 @@ static int read_dest_names(source *s) {
   const npdf_dict_entry *__bidi_indexable e = n ? npdf_value_dict_entries(&old) : NULL;
   for (size_t i = 0; ok && e && i < n; ++i) {
     const char *_Nullable __null_terminated name = NULL;
-    __unsafe { name = e[i].key; }
+    name = e[i].key;
     if (name) ok = add_dest(s, hash_of_text(name), &e[i].value);
   }
   npdf_value_destroy(&old);
@@ -496,17 +578,17 @@ static int copy_target(const source *s, const npdf_value *dict, npdf_value *to) 
 
 /* The new number of a page: of the copy in the same scope, or else the first. */
 static uint32_t page_number(const copier *c, size_t in, size_t page) {
-  const npdf_imap_entry *e = npdf_imap_get(&scopes_of(c)[in].pages, page);
+  const npdf_imap_entry *e = npdf_imap_get(&scope_at(c, in)->pages, page);
   if (!e) {
     const source *s = source_of(c, in);
     e = npdf_imap_get(&s->scopes, 0);
-    if (e) e = npdf_imap_get(&scopes_of(c)[(size_t)e->v0 - 1].pages, page);
+    if (e) e = npdf_imap_get(&scope_at(c, (size_t)e->v0 - 1)->pages, page);
   }
   return e ? (uint32_t)e->v0 : 0;
 }
 
-__unsafe static int add_todo(copier *c, size_t in, uint64_t key, uint32_t *number) {
-  if (c->next >= INT32_MAX || !grow((void **)&c->todos, c->todo_count, &c->todo_cap, sizeof(todo)))
+static int add_todo(copier *c, size_t in, uint64_t key, uint32_t *number) {
+  if (c->next >= INT32_MAX || !grow_todos(c))
     return 0;
   todo *t = &todos_of(c)[c->todo_count++];
   t->key = key;
@@ -524,7 +606,7 @@ static int new_number(copier *c, size_t in, uint64_t key, uint32_t *number) {
     *number = page_number(c, in, (size_t)e->v0);
     return 1;
   }
-  e = npdf_imap_get(&scopes_of(c)[in].own, key);
+  e = npdf_imap_get(&scope_at(c, in)->own, key);
   if (!e) e = npdf_imap_get(&s->shared, key);
   if (e) {
     *number = (uint32_t)e->v0;
@@ -534,7 +616,7 @@ static int new_number(copier *c, size_t in, uint64_t key, uint32_t *number) {
   /* What all copies of a page have in common sees the first ones. */
   e = npdf_imap_get(&s->scopes, 0);
   return add_todo(c, e ? (size_t)e->v0 - 1 : in, key, number) &&
-         npdf_imap_set(&sources_of(c)[scopes_of(c)[in].source].shared, key, *number, 0);
+         npdf_imap_set(&sources_of(c)[scope_at(c, in)->source].shared, key, *number, 0);
 }
 
 /* Give the references in a value their new numbers, and spell out destinations. */
@@ -613,16 +695,11 @@ static void put_number(npdf_buffer *b, const char *__null_terminated _Noescape b
 }
 
 /* Write a value, whose references are new ones, as object `number`. */
-__unsafe static int write_object(copier *c, uint32_t number, npdf_value *v) {
+static int write_object(copier *c, uint32_t number, npdf_value *v) {
   if (number >= c->offset_cap) {
-    size_t n = c->offset_cap ? c->offset_cap : 256;
-    while (n <= number) n *= 2;
-    uint64_t *p = (uint64_t *)realloc(c->offsets, n * sizeof(*p));
-    if (!p) return 0;
-    c->offsets = p;
-    size_t from = c->offset_cap;
-    c->offset_cap = n;
-    for (size_t i = from; i < n; ++i) offsets_of(c)[i] = 0;
+    const size_t from = c->offset_cap;
+    if (!grow_offsets(c, number)) return 0;
+    for (size_t i = from; i < c->offset_cap; ++i) offsets_of(c)[i] = 0;
   }
   offsets_of(c)[number] = c->b.size;
   put_number(&c->b, "", number, " 0 obj\n");
@@ -660,10 +737,10 @@ static int leads_out(copier *c, size_t in, const npdf_value *annot, int *out) {
   return ok;
 }
 
-__unsafe static int add_node(copier *c, size_t in, uint64_t key, uint32_t number,
-                             const npdf_value *v, size_t *index) {
+static int add_node(copier *c, size_t in, uint64_t key, uint32_t number,
+                    const npdf_value *v, size_t *index) {
+  if (!grow_nodes(c)) return 0;
   const source *s = source_of(c, in);
-  if (!grow((void **)&c->nodes, c->node_count, &c->node_cap, sizeof(node))) return 0;
   node *n = &nodes_of(c)[*index = c->node_count++];
   n->parent = NONE;
   n->scope = in;
@@ -689,7 +766,7 @@ static int add_widget(copier *c, size_t in, uint64_t key, const npdf_value *widg
   int ok = 1;
   s->has_fields = 1;
   for (int depth = 0; ok && depth < PAGES_MAX_DEPTH; ++depth) {
-    const npdf_imap_entry *e = npdf_imap_get(&scopes_of(c)[in].own, key);
+    const npdf_imap_entry *e = npdf_imap_get(&scope_at(c, in)->own, key);
     if (e && e->v1) { /* a field that is there already */
       size_t here = (size_t)e->v1 - 1, up = here;
       for (int i = 0; up != NONE && up != below && i < PAGES_MAX_DEPTH; ++i) up = nodes_of(c)[up].parent;
@@ -701,7 +778,7 @@ static int add_widget(copier *c, size_t in, uint64_t key, const npdf_value *widg
     uint32_t number = e ? (uint32_t)e->v0 : 0;
     size_t here = NONE;
     ok = (number || add_todo(c, in, key, &number)) && add_node(c, in, key, number, &v, &here) &&
-         npdf_imap_set(&scopes_of(c)[in].own, key, number, here + 1);
+         npdf_imap_set(&scope_at(c, in)->own, key, number, here + 1);
     if (!ok) break;
     if (below != NONE) {
       nodes_of(c)[below].parent = here;
@@ -735,7 +812,7 @@ static int add_annotations(copier *c, size_t in, const npdf_value *page) {
   for (size_t i = 0; ok && i < n; ++i) {
     const npdf_value *ref = npdf_value_array_get_const(&annots, i);
     if (!ref || ref->kind != NPDF_VALUE_REFERENCE ||
-        npdf_imap_contains(&scopes_of(c)[in].own, key_of(ref)) ||
+        npdf_imap_contains(&scope_at(c, in)->own, key_of(ref)) ||
         npdf_imap_contains(&source_of(c, in)->page_of, ref->ref.object_number))
       continue;
     npdf_value v;
@@ -750,7 +827,7 @@ static int add_annotations(copier *c, size_t in, const npdf_value *page) {
         ok = add_widget(c, in, key_of(ref), &v);
       } else if (ok) {
         ok = add_todo(c, in, key_of(ref), &number) &&
-             npdf_imap_set(&scopes_of(c)[in].own, key_of(ref), number, 0);
+             npdf_imap_set(&scope_at(c, in)->own, key_of(ref), number, 0);
       }
     }
     npdf_value_destroy(&v);
@@ -856,7 +933,7 @@ static int place_buttons(copier *c) {
   for (size_t n = 0; n < count; ++n) {
     const node field = nodes_of(c)[n];
     if (!field.key) continue;
-    source *s = &sources_of(c)[scopes_of(c)[field.scope].source];
+    source *s = &sources_of(c)[scope_at(c, field.scope)->source];
     npdf_value v, kids, opt;
     load(s, field.key, &v);
     entry(s, &v, "Kids", &kids);
@@ -870,7 +947,7 @@ static int place_buttons(copier *c) {
         const npdf_value *kid = npdf_value_array_get_const(&kids, i);
         const npdf_imap_entry *e =
             kid && kid->kind == NPDF_VALUE_REFERENCE
-                ? npdf_imap_get(&scopes_of(c)[field.scope].own, key_of(kid)) : NULL;
+                ? npdf_imap_get(&scope_at(c, field.scope)->own, key_of(kid)) : NULL;
         if (!e || !e->v1 || nodes_of(c)[(size_t)e->v1 - 1].parent != n) continue;
         node *k = &nodes_of(c)[(size_t)e->v1 - 1];
         if (pass) {
@@ -933,7 +1010,7 @@ static int rename_value(const copier *c, size_t in, npdf_value *field, const npd
   for (size_t i = 0; i < total; ++i) {
     const npdf_value *kid = npdf_value_array_get_const(kids, i);
     const npdf_imap_entry *e = kid && kid->kind == NPDF_VALUE_REFERENCE
-                                   ? npdf_imap_get(&scopes_of(c)[in].own, key_of(kid)) : NULL;
+                                   ? npdf_imap_get(&scope_at(c, in)->own, key_of(kid)) : NULL;
     if (!e || !e->v1) continue;
     const node k = nodes_of(c)[(size_t)e->v1 - 1];
     if (k.old_place != (int)i) continue;
@@ -976,7 +1053,7 @@ static int fit_field(copier *c, size_t in, size_t n, npdf_value *v) {
       npdf_value *kid = npdf_value_array_get(&kids, i);
       if (!kid) continue;
       const npdf_imap_entry *e =
-          kid->kind == NPDF_VALUE_REFERENCE ? npdf_imap_get(&scopes_of(c)[in].own, key_of(kid)) : NULL;
+          kid->kind == NPDF_VALUE_REFERENCE ? npdf_imap_get(&scope_at(c, in)->own, key_of(kid)) : NULL;
       if (e && e->v1 && nodes_of(c)[(size_t)e->v1 - 1].parent == n) continue;
       make_null(kid);
       npdf_value *choice = paired ? npdf_value_array_get(&opt, i) : NULL;
@@ -1140,8 +1217,7 @@ static int trim_resources(source *s, npdf_value *page) {
   if (npdf_imap_count(&s->copies) == npdf_document_page_count(doc_of(s))) return 1;
   npdf_decoded_stream d = {0};
   uint32_t failed = 0;
-  npdf_imap names;
-  npdf_imap_init(&names);
+  npdf_imap names = {0};
   npdf_value all;
   entry(s, page, "Resources", &all);
   int ok = 1;
@@ -1184,7 +1260,7 @@ static int write_page(copier *c, const npdf_page_pick *pick, size_t in, uint32_t
     npdf_value *a = npdf_value_array_get(&annots, i);
     if (!a) continue;
     if (a->kind == NPDF_VALUE_REFERENCE) {
-      if (!npdf_imap_contains(&scopes_of(c)[in].own, key_of(a))) make_null(a);
+      if (!npdf_imap_contains(&scope_at(c, in)->own, key_of(a))) make_null(a);
       continue;
     }
     int out = 0;
@@ -1271,8 +1347,8 @@ static int stays_behind(const source *s, const npdf_value *v) {
 static int copy_objects(copier *c) {
   while (c->done < c->todo_count) {
     const todo t = todos_of(c)[c->done++];
-    source *s = &sources_of(c)[scopes_of(c)[t.scope].source];
-    const npdf_imap_entry *e = npdf_imap_get(&scopes_of(c)[t.scope].own, t.key);
+    source *s = &sources_of(c)[scope_at(c, t.scope)->source];
+    const npdf_imap_entry *e = npdf_imap_get(&scope_at(c, t.scope)->own, t.key);
     const int own = e && e->v0 == t.number;
     const size_t place = own && e->v1 ? (size_t)e->v1 - 1 : NONE;
     npdf_value v;
@@ -1339,7 +1415,7 @@ static int merge_resources(copier *c, size_t i, npdf_value *all, npdf_value *fro
   int ok = 1;
   for (size_t a = 0; ok && k && a < kinds; ++a) {
     const char *_Nullable __null_terminated kind = NULL;
-    __unsafe { kind = k[a].key; }
+    kind = k[a].key;
     if (!kind) continue;
     npdf_value group, copy;
     npdf_value_init(&group);
@@ -1359,7 +1435,7 @@ static int merge_resources(copier *c, size_t i, npdf_value *all, npdf_value *fro
     const npdf_dict_entry *__bidi_indexable e = n ? npdf_value_dict_entries(&group) : NULL;
     for (size_t j = 0; ok && to && e && j < n; ++j) {
       const char *_Nullable __null_terminated name = NULL;
-      __unsafe { name = e[j].key; }
+      name = e[j].key;
       if (!name || e[j].value.kind == NPDF_VALUE_NULL) continue;
       char fresh[160];
       snprintf(fresh, sizeof(fresh), "%s", name);
@@ -1395,8 +1471,7 @@ static int merge_resources(copier *c, size_t i, npdf_value *all, npdf_value *fro
 /* The interactive form, without its fields: resources and the like. */
 static int start_form(copier *c, npdf_value *form) {
   npdf_value resources, from;
-  npdf_imap origin;
-  npdf_imap_init(&origin);
+  npdf_imap origin = {0};
   npdf_value_init(&resources);
   npdf_value_init(&from);
   npdf_value_set_dict(&resources);
@@ -1546,7 +1621,7 @@ __unsafe static int read_bookmarks(copier *c, size_t in, const npdf_value *_Null
   while (key && !npdf_imap_contains(seen, key)) {
     npdf_value v, dest, count;
     if (!npdf_imap_set(seen, key, 0, 0) ||
-        !grow((void **)&c->marks, c->mark_count, &c->mark_cap, sizeof(bookmark)))
+        !grow_marks(c))
       return 0;
     load(s, key, &v);
     if (v.kind != NPDF_VALUE_DICT) {
@@ -1619,8 +1694,7 @@ static int write_bookmarks(copier *c, npdf_value *catalog) {
   for (size_t i = 0; ok && i < c->source_count; ++i) {
     source *s = &sources_of(c)[i];
     npdf_value root, outlines;
-    npdf_imap seen;
-    npdf_imap_init(&seen);
+    npdf_imap seen = {0};
     read_catalog(s, &root);
     entry(s, &root, "Outlines", &outlines);
     const int whole = npdf_imap_count(&s->copies) == npdf_document_page_count(doc_of(s));
@@ -1631,6 +1705,7 @@ static int write_bookmarks(copier *c, npdf_value *catalog) {
     npdf_imap_destroy(&seen);
   }
   if (!ok) return 0;
+  if (!c->mark_count) return 1;
   bookmark *__bidi_indexable m = marks_of(c);
   size_t first = NONE, last = NONE, shown = 0;
   uint32_t top = 0;
@@ -1674,8 +1749,7 @@ static int write_bookmarks(copier *c, npdf_value *catalog) {
 /* Look up once which label each page has. */
 static int read_labels(source *s, uint32_t pages) {
   npdf_document *doc = doc_of(s);
-  npdf_imap starts;
-  npdf_imap_init(&starts);
+  npdf_imap starts = {0};
   const uint32_t n = npdf_document_page_label_count(doc);
   int ok = 1;
   for (uint32_t i = 0; ok && i < n; ++i) {
@@ -1741,7 +1815,7 @@ static int write_labels(copier *c, const npdf_page_pick *__counted_by(count) pic
   size_t last_index = NONE;
   uint64_t last_value = 0;
   for (size_t i = 0; ok && i < count; ++i) {
-    const size_t source_index = scopes_of(c)[in[i]].source;
+    const size_t source_index = scope_at(c, in[i])->source;
     source *s = &sources_of(c)[source_index];
     const npdf_imap_entry *e = npdf_imap_get(&s->labels, picks[i].page);
     const uint64_t value = e ? e->v1 : npdf_imap_count(&s->labels) ? picks[i].page + 1 : i + 1;
@@ -1784,13 +1858,10 @@ __unsafe static int add_source(copier *c, npdf_document *doc, size_t *index) {
       return 1;
     }
   if (npdf_document_is_encrypted(doc)) return fail(c, "a file needs a password");
-  if (!grow((void **)&c->sources, c->source_count, &c->source_cap, sizeof(source))) return 0;
+  if (!grow_sources(c)) return 0;
   source *s = &sources_of(c)[*index = c->source_count++];
   npdf_memset_bytes(s, 0, sizeof(*s));
   s->doc = doc;
-  npdf_imap *const maps[] = {&s->defined, &s->page_of, &s->shared,
-                             &s->copies,  &s->scopes,  &s->dest_names, &s->labels};
-  for (size_t i = 0; i < 7; ++i) npdf_imap_init(maps[i]);
   npdf_value_init(&s->dests);
   npdf_value_set_array(&s->dests);
   npdf_value_init(&s->form);
@@ -1825,14 +1896,16 @@ __unsafe static int add_page(copier *c, size_t in, uint32_t page, uint32_t numbe
   if (e) {
     *index = (size_t)e->v0 - 1;
   } else {
-    if (!grow((void **)&c->scopes, c->scope_count, &c->scope_cap, sizeof(scope))) return 0;
-    scope *p = &scopes_of(c)[*index = c->scope_count++];
-    p->source = in;
-    npdf_imap_init(&p->pages);
-    npdf_imap_init(&p->own);
+    if (!grow_scopes(c)) return 0;
+    size_t si = c->scope_count;
+    scope *_Owned _Nullable fresh = calloc(1, sizeof(*fresh));
+    if (!fresh) return 0;
+    c->scopes[si] = _Take(fresh);
+    *index = c->scope_count++;
+    scope_at(c, *index)->source = in;
     if (!npdf_imap_set(&s->scopes, copy, c->scope_count, 0)) return 0;
   }
-  return npdf_imap_set(&scopes_of(c)[*index].pages, page, number, 0);
+  return npdf_imap_set(&scope_at(c, *index)->pages, page, number, 0);
 }
 
 static int write_catalog(copier *c, npdf_value *catalog, uint32_t *info) {
@@ -1858,9 +1931,7 @@ static int write_catalog(copier *c, npdf_value *catalog, uint32_t *info) {
 }
 
 static void digest_buffer(const npdf_buffer *b, uint8_t digest[NC_SHA256_LEN]) {
-  __unsafe {
-    nc_sha256(npdf_bytes_view(b->data, b->size), b->size, digest);
-  }
+  nc_sha256(npdf_bytes_view(b->data, b->size), b->size, digest);
 }
 
 static int write_trailer(copier *c, uint32_t info) {
@@ -1965,18 +2036,14 @@ __unsafe static void destroy(copier *c) {
     npdf_value_destroy(&s->form);
     npdf_value_destroy(&s->fonts);
   }
-  for (size_t i = 0; i < c->scope_count; ++i) {
-    npdf_imap_destroy(&scopes_of(c)[i].pages);
-    npdf_imap_destroy(&scopes_of(c)[i].own);
-  }
+  scope_array_free(_Take(c->scopes), c->scope_count);
   for (size_t i = 0; i < c->mark_count; ++i) npdf_value_destroy(&marks_of(c)[i].value);
-  free(c->sources);
-  free(c->scopes);
-  free(c->todos);
-  free(c->nodes);
-  free(c->marks);
-  free(c->offsets);
-  free(c->b.data);
+  free(_Take(c->sources));
+  free(_Take(c->todos));
+  free(_Take(c->nodes));
+  free(_Take(c->marks));
+  free(_Take(c->offsets));
+  npdf_buffer_destroy(&c->b);
   npdf_imap_destroy(&c->names);
   npdf_value_destroy(&c->roots);
 }
@@ -1987,9 +2054,7 @@ __unsafe int npdf_copy_pages(const npdf_page_pick *__counted_by(count) picks, si
                              npdf_copy_pages_report *_Nullable report) {
   *out = NULL;
   *out_size = 0;
-  copier c;
-  npdf_memset_bytes(&c, 0, sizeof(c));
-  npdf_imap_init(&c.names);
+  copier c = {0};
   npdf_value_init(&c.roots);
   npdf_value_set_array(&c.roots);
   int ok = count > 0 && count < INT32_MAX / 2 ? 1 : fail(&c, "there are no pages to copy");

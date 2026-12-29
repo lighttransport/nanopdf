@@ -13,9 +13,9 @@
 
 static void put(npdf_buffer *b, const char *__null_terminated s) { npdf_buffer_puts(b, s); }
 
-__unsafe static void put_buffer(npdf_buffer *b, const npdf_buffer *from) {
+static void put_buffer(npdf_buffer *b, const npdf_buffer *from) {
   if (from->failed) b->failed = 1;
-  if (from->size) npdf_buffer_append(b, NPDF_VIEW(const char *, from->data, from->size), from->size);
+  if (from->size) npdf_buffer_append(b, npdf_chars_view(from->data, from->size), from->size);
 }
 
 static void put_uint(npdf_buffer *b, uint64_t n) {
@@ -101,13 +101,14 @@ static void put_base64(npdf_buffer *b, const uint8_t *__counted_by(size) data, s
   if (n) npdf_buffer_append(b, chunk, n);
 }
 
-__unsafe static void buffer_free(npdf_buffer *b) {
-  free(b->data);
-  npdf_memset_bytes(b, 0, sizeof(*b));
+static void buffer_free(npdf_buffer *_Empties b) {
+  npdf_buffer_destroy(b);
 }
 
-__unsafe static void put_name(npdf_buffer *b, npdf_vector_name name) {
-  put(b, __unsafe_forge_null_terminated(const char *, name.s));
+static void put_name(npdf_buffer *b, npdf_vector_name name) {
+  size_t n = 0;
+  while (n < sizeof(name.s) && name.s[n]) ++n;
+  npdf_buffer_append(b, name.s, n);
 }
 
 static int is_svg(const npdf_vector *v) { return v->format == NPDF_EXPORT_SVG; }
@@ -137,7 +138,7 @@ static void put_url(npdf_buffer *b, npdf_vector_name prefix,
 /* --- things defined once and used by number --- */
 
 static const uint8_t *__bidi_indexable buffer_bytes(const npdf_buffer *b) {
-  __unsafe { return npdf_bytes_view(b->data, b->size); }
+  return npdf_bytes_view(b->data, b->size);
 }
 
 static uint64_t hash_buffer(const npdf_buffer *b) {
@@ -592,8 +593,8 @@ int npdf_vector_run_add(npdf_vector_run *run, uint32_t glyph, const double m[6])
 }
 
 /* "id,x,y,id,x,y" as <use> elements. */
-__unsafe static void put_uses(npdf_vector *v, const npdf_buffer *glyphs) {
-  const char *__bidi_indexable p = NPDF_VIEW(const char *, glyphs->data, glyphs->size);
+static void put_uses(npdf_vector *v, const npdf_buffer *glyphs) {
+  const char *__bidi_indexable p = npdf_chars_view(glyphs->data, glyphs->size);
   static const char *__null_terminated const before[3] = {"<use href=\"#", "\" x=\"", "\" y=\""};
   size_t field = 0;
   for (size_t i = 0; i < glyphs->size;) {
@@ -765,17 +766,22 @@ static void png_chunk(npdf_buffer *b, const uint8_t type[4], const uint8_t *__co
 }
 
 /* Hand over the bytes of a buffer. */
-__unsafe static int buffer_to_out(npdf_buffer *b, npdf_flate_out *out) {
+static int buffer_to_out(npdf_buffer *_Empties b, npdf_flate_out *out) {
   if (b->failed || !b->data) {
     buffer_free(b);
     return 0;
   }
   size_t size = b->size;
-  uint8_t *__bidi_indexable data = npdf_mut_bytes_view(b->data, size);
-  npdf_memset_bytes(b, 0, sizeof(*b));
+  uint8_t *_Owned _Nullable data = malloc(size ? size : 1);
+  if (!data) {
+    buffer_free(b);
+    return 0;
+  }
+  if (size) memcpy(data, b->data, size);
+  buffer_free(b);
   free(_Take(out->data));
-  out->size = size;
   out->data = data;
+  out->size = size;
   return 1;
 }
 
@@ -1064,10 +1070,10 @@ void npdf_vector_mask_end(npdf_vector *v, const npdf_vector_scope *outside) {
 
 /* --- selectable text --- */
 
-__unsafe static void flush_line(npdf_vector *v) {
+static void flush_line(npdf_vector *v) {
   npdf_buffer *line = &v->line;
   size_t shown = 0;
-  const char *__bidi_indexable p = NPDF_VIEW(const char *, line->data, line->size);
+  const char *__bidi_indexable p = npdf_chars_view(line->data, line->size);
   for (size_t i = 0; i < line->size; ++i) shown += p[i] != ' ';
   const double size = hypot(v->line_up[0], v->line_up[1]);
   const double unit = hypot(v->line_dir[0], v->line_dir[1]);
@@ -1158,9 +1164,8 @@ static int set_name(npdf_vector *v, const char *__null_terminated name) {
   return n > 0;
 }
 
-__unsafe int npdf_vector_init(npdf_vector *v, const npdf_export_options *_Nullable options,
-                              double width, double height) {
-  npdf_memset_bytes(v, 0, sizeof(*v));
+int npdf_vector_init(npdf_vector *v, const npdf_export_options *_Nullable options,
+                     double width, double height) {
   const char *_Nullable __null_terminated name = NULL;
   v->max_size = MAX_SIZE_DEFAULT;
   v->width = width;

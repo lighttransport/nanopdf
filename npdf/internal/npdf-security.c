@@ -245,14 +245,10 @@ typedef struct {
 } npdf_sec_rc4;
 
 static void npdf_rc4_init(npdf_sec_rc4 *ctx, const uint8_t *__counted_by(keylen) key, size_t keylen) {
-  if (keylen == 0) {
-    keylen = 1;
-    key = key;
-  }
   for (int i = 0; i < 256; i++) ctx->s[i] = (uint8_t)i;
   int j = 0;
   for (int i = 0; i < 256; i++) {
-    j = (j + ctx->s[i] + key[i % keylen]) & 255;
+    j = (j + ctx->s[i] + (keylen ? key[i % keylen] : 0)) & 255;
     uint8_t tmp = ctx->s[i];
     ctx->s[i] = ctx->s[j];
     ctx->s[j] = tmp;
@@ -284,19 +280,18 @@ static const uint8_t PDF_PADDING[32] = {
     0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
 
 /* Pad a password to 32 bytes with PDF_PADDING. */
-__unsafe static void npdf_memcpy_str(void *__sized_by(n) dst,
-                                    const uint8_t *_Nullable _Unchecked src,
-                                    size_t n) {
+static void npdf_memcpy_str(void *__sized_by(n) dst,
+                            const uint8_t *_Nullable __bidi_indexable src,
+                            size_t n) {
   if (!src || n == 0) return;
-  const uint8_t *__bidi_indexable s = NPDF_VIEW(const uint8_t *, src, n);
-  uint8_t *__bidi_indexable d = NPDF_VIEW(uint8_t *, dst, n);
-  npdf_memcpy_bytes(d, s, n);
+  memcpy(dst, src, n);
 }
 
-__unsafe static const npdf_dict_entry *__bidi_indexable npdf_dict_entries_bidi(
-    const npdf_value *v, size_t count) {
-  const npdf_dict_entry *e = npdf_value_dict_entries(v);
-  return NPDF_VIEW(const npdf_dict_entry *, e, count ? count : 1);
+static const npdf_dict_entry *__bidi_indexable npdf_dict_entries_bidi(
+    const npdf_value *v) {
+  const npdf_dict_entry *_Nullable __bidi_indexable e = npdf_value_dict_entries(v);
+  if (!e) abort();
+  return e;
 }
 
 /* Copy the first n bytes of a terminated string (n <= strlen(src)). */
@@ -757,7 +752,7 @@ static void copy_string_field(const npdf_value *dict, const char *key,
   if (v && v->kind == NPDF_VALUE_STRING) {
     size_t n = npdf_value_string_size(v);
     if (n > out_cap) n = out_cap;
-    npdf_memcpy_str(out, npdf_value_string_data(v), n);
+    npdf_memcpy_str(out, npdf_bytes_view(npdf_value_string_data(v), n), n);
     *out_len = n;
   }
 }
@@ -803,14 +798,14 @@ static void parse_encrypt_dict(npdf_security *sec, const npdf_value *encrypt_dic
     if (cf && cf->kind == NPDF_VALUE_DICT) {
       size_t count = npdf_value_dict_length(cf);
       const npdf_dict_entry *__bidi_indexable entries =
-          npdf_dict_entries_bidi(cf, count);
+          npdf_dict_entries_bidi(cf);
       for (size_t i = 0; i < count && sec->dict.cf_count < NPDF_SECURITY_MAX_CF;
            ++i) {
         const npdf_value *entry = &entries[i].value;
         if (entry->kind != NPDF_VALUE_DICT) continue;
         npdf_crypt_filter *cf_out = &sec->dict.cf[sec->dict.cf_count];
         const char *__null_terminated key = "";
-        __unsafe { key = entries[i].key ? entries[i].key : ""; }
+        key = entries[i].key ? entries[i].key : "";
         snprintf(cf_out->name, sizeof(cf_out->name), "%s", key);
         const npdf_value *cfm = npdf_value_dict_get_const(entry, "CFM");
         if (cfm && cfm->kind == NPDF_VALUE_NAME) {
@@ -863,7 +858,7 @@ int npdf_security_init(npdf_security *sec, npdf_document *doc,
       if (id0 && id0->kind == NPDF_VALUE_STRING) {
         size_t n = npdf_value_string_size(id0);
         if (n > NPDF_SECURITY_MAX_ID) n = NPDF_SECURITY_MAX_ID;
-        npdf_memcpy_str(sec->file_id, npdf_value_string_data(id0), n);
+        npdf_memcpy_str(sec->file_id, npdf_bytes_view(npdf_value_string_data(id0), n), n);
         sec->file_id_len = n;
       }
     }
@@ -1234,10 +1229,7 @@ static int crypt_strings(const npdf_security *sec, npdf_value *v, uint32_t obj_n
   if (!entries) return 1;
   for (size_t i = 0; i < v->dict.count; ++i) {
     if (signature) {
-      int contents = 0;
-      __unsafe {
-        contents = entries[i].key && strcmp(entries[i].key, "Contents") == 0;
-      }
+      int contents = entries[i].key && strcmp(entries[i].key, "Contents") == 0;
       if (contents) continue;
     }
     if (!crypt_strings(sec, &entries[i].value, obj_num, gen, depth + 1, serial))

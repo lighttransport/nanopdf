@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "npdf-safemath.h"
+#include "npdf-text-util.h"
 
 static npdf_content_element *_Nullable __bidi_indexable npdf_ctok_elements(
     npdf_content_token *t) {
@@ -22,29 +23,33 @@ static int npdf_ctok_is_delim(uint8_t c) {
          c == '{' || c == '}' || c == '/' || c == '%';
 }
 
-__unsafe void npdf_content_token_destroy(npdf_content_token *_Empties t) {
-  if (!t) {
-    return;
+/* Release an array of parsed elements (each owns an optional string). */
+__unsafe static void npdf_content_elements_free(
+    npdf_content_element *_Owned _Nullable __counted_by_or_null(n) elems,
+    size_t n) {
+  if (!elems) return;
+  for (size_t i = 0; i < n; ++i) free(elems[i].str);
+  free(elems);
+}
+
+void npdf_content_token_destroy(npdf_content_token *_Empties t) {
+  free(_Take(t->name));
+  free(_Take(t->op));
+  if (t->elements) {
+    npdf_content_elements_free(_Take(t->elements), t->elem_cap);
+    _Set(t->elements, t->elem_cap, NULL, 0);
   }
-  if (t->kind == NPDF_CTOK_NAME) {
-    if (t->name_owned) free(t->name);
-  } else if (t->kind == NPDF_CTOK_STRING) {
-    free(t->str);
-  } else if (t->kind == NPDF_CTOK_ARRAY) {
-    npdf_content_element *elems = npdf_ctok_elements(t);
-    for (size_t i = 0; i < t->elem_count; ++i) {
-      free(elems[i].str);
-    }
-    free(t->elements);
-  }
-  /* The next tokenizer call initializes the payload selected by `kind`.
-   * Resetting the whole, relatively large token for every numeric operand and
-   * operator was a measurable content-stream hot path. */
+  free(_Take(t->str));
+  free(_Take(t->dict_data));
+  _Set(t->elements, t->elem_cap, NULL, 0);
+  _Set(t->str, t->str_len, NULL, 0);
+  t->op_len = 0;
+  _Set(t->dict_data, t->dict_size, NULL, 0);
   t->kind = NPDF_CTOK_EOF;
 }
 
 /* Takes ownership of `str`, also on failure. */
-__unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
+static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind kind,
                                 double num,
                                 uint8_t *_Owned _Nullable __counted_by_or_null(str_len) str,
                                 size_t str_len) {
@@ -56,34 +61,45 @@ __unsafe static int npdf_array_push_elem(npdf_content_token *t, npdf_ctok_kind k
       free(str);
       return 0;
     }
-    npdf_content_element *grown =
+    npdf_content_element *_Owned _Nullable grown =
         (npdf_content_element *)calloc(new_cap, sizeof(npdf_content_element));
     if (!grown) {
       free(str);
       return 0;
     }
     if (t->elements && t->elem_count > 0) {
-      npdf_memcpy_bytes(grown, t->elements, t->elem_count * sizeof(npdf_content_element));
+      for (size_t i = 0; i < t->elem_cap; ++i) {
+        npdf_content_element *old = &t->elements[i];
+        npdf_content_element *dst = &grown[i];
+        dst->kind = old->kind;
+        dst->number = old->number;
+        uint8_t *_Owned _Nullable moved = _Take(old->str);
+        free(_Take(dst->str));
+        _Set(dst->str, dst->str_len, moved, old->str_len);
+      }
     }
-    free(t->elements);
-    t->elem_cap = new_cap;
-    t->elements = grown;
+    npdf_content_elements_free(_Take(t->elements), t->elem_cap);
+    npdf_content_element *_Owned _Nullable ng = _Take(grown);
+    _Set(t->elements, t->elem_cap, ng, new_cap);
   }
   npdf_content_element *elems = npdf_ctok_elements(t);
+  if (!elems) {
+    free(str);
+    return 0;
+  }
   size_t i = t->elem_count++;
-  elems[i].kind = kind;
-  elems[i].number = num;
-  elems[i].str_len = str_len;
-  elems[i].str = str;
+  npdf_content_element *dst = &elems[i];
+  dst->kind = kind;
+  dst->number = num;
+  uint8_t *_Owned _Nullable moved = _Take(str);
+  free(_Take(dst->str));
+  _Set(dst->str, dst->str_len, moved, str_len);
   return 1;
 }
 
 /* Read a name token starting at '/'. */
-__unsafe static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
-  t->name_owned = 0;
-  size_t cap = sizeof(t->name_inline);
-  size_t len = 0;
-  char *buf = t->name_inline;
+static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
+  npdf_buffer b = {0};
   for (;;) {
     uint8_t c;
     if (!npdf_parser_read(p, &c)) {
@@ -93,10 +109,11 @@ __unsafe static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
       npdf_parser_unread(p, 1);
       break;
     }
+    char ch;
     if (c == '#') {
       uint8_t h1, h2;
       if (!npdf_parser_read(p, &h1) || !npdf_parser_read(p, &h2)) {
-        if (t->name_owned) free(buf);
+        npdf_buffer_destroy(&b);
         return 0;
       }
       int hv1 = (h1 >= '0' && h1 <= '9') ? h1 - '0'
@@ -106,144 +123,88 @@ __unsafe static int npdf_ctok_name(npdf_parser *p, npdf_content_token *t) {
                  : (h2 >= 'A' && h2 <= 'F') ? h2 - 'A' + 10
                  : (h2 >= 'a' && h2 <= 'f') ? h2 - 'a' + 10 : -1;
       if (hv1 < 0 || hv2 < 0) {
-        if (t->name_owned) free(buf);
+        npdf_buffer_destroy(&b);
         return 0;
       }
-      if (len + 1 >= cap) {
-        if (cap > SIZE_MAX / 2) {
-          if (t->name_owned) free(buf);
-          return 0;
-        }
-        size_t new_cap = cap * 2;
-        char *tmp = (char *)malloc(new_cap);
-        if (!tmp) {
-          if (t->name_owned) free(buf);
-          return 0;
-        }
-        npdf_memcpy_bytes(tmp, buf, len);
-        if (t->name_owned) free(buf);
-        buf = tmp;
-        cap = new_cap;
-        t->name_owned = 1;
-      }
-      buf[len++] = (char)((hv1 << 4) | hv2);
-      continue;
+      ch = (char)((hv1 << 4) | hv2);
+    } else {
+      ch = (char)c;
     }
-    if (len + 1 >= cap) {
-      if (cap > SIZE_MAX / 2) {
-        if (t->name_owned) free(buf);
-        return 0;
-      }
-      size_t new_cap = cap * 2;
-      char *tmp = (char *)malloc(new_cap);
-      if (!tmp) {
-        if (t->name_owned) free(buf);
-        return 0;
-      }
-      npdf_memcpy_bytes(tmp, buf, len);
-      if (t->name_owned) free(buf);
-      buf = tmp;
-      cap = new_cap;
-      t->name_owned = 1;
+    if (!npdf_buffer_append(&b, &ch, 1)) {
+      npdf_buffer_destroy(&b);
+      return 0;
     }
-    buf[len++] = (char)c;
   }
-  buf[len] = '\0';
+  char *_Owned _Nullable __null_terminated name = npdf_buffer_take(&b);
+  if (!name) {
+    npdf_buffer_destroy(&b);
+    return 0;
+  }
+  free(_Take(t->name));
   t->kind = NPDF_CTOK_NAME;
-  t->name = buf;
+  t->name = _Take(name);
   return 1;
 }
 
 /* Read a string token starting at '(' (literal) or '<' (hex). */
-__unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
+static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
   uint8_t first;
-  if (!npdf_parser_read(p, &first)) {
-    return 0;
-  }
-  npdf_value sv;
-  npdf_value_init(&sv);
+  if (!npdf_parser_read(p, &first)) return 0;
+  npdf_buffer b = {0};
   if (first == '<') {
-    /* hex string: parse until '>' */
-    size_t cap = 16;
-    size_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-      return 0;
-    }
+    int nibble = -1;
     for (;;) {
       uint8_t c;
       if (!npdf_parser_read(p, &c)) {
-        free(buf);
+        npdf_buffer_destroy(&b);
         return 0;
       }
-      if (c == '>') {
-        break;
-      }
-      if (npdf_ctok_is_ws(c)) {
-        continue;
-      }
+      if (c == '>') break;
+      if (npdf_ctok_is_ws(c)) continue;
       int hv = (c >= '0' && c <= '9') ? c - '0'
                : (c >= 'A' && c <= 'F') ? c - 'A' + 10
                : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
       if (hv < 0) {
-        free(buf);
+        npdf_buffer_destroy(&b);
         return 0;
       }
-      if (len + 1 >= cap) {
-        cap *= 2;
-        uint8_t *tmp = (uint8_t *)realloc(buf, cap);
-        if (!tmp) {
-          free(buf);
+      if (nibble < 0) {
+        nibble = hv;
+      } else {
+        uint8_t byte = (uint8_t)((nibble << 4) | hv);
+        if (!npdf_buffer_append(&b, &byte, 1)) {
+          npdf_buffer_destroy(&b);
           return 0;
         }
-        buf = tmp;
+        nibble = -1;
       }
-      buf[len++] = (uint8_t)hv;
     }
-    size_t bytes = (len + 1) / 2; /* a missing last digit is 0 (7.3.4.3) */
-    uint8_t *out = (uint8_t *)malloc(bytes > 0 ? bytes : 1);
-    if (!out) {
-      free(buf);
-      return 0;
+    if (nibble >= 0) {
+      uint8_t byte = (uint8_t)(nibble << 4);
+      if (!npdf_buffer_append(&b, &byte, 1)) {
+        npdf_buffer_destroy(&b);
+        return 0;
+      }
     }
-    for (size_t i = 0; i < bytes; ++i) {
-      uint8_t hi = buf[i * 2];
-      uint8_t lo = (i * 2 + 1 < len) ? buf[i * 2 + 1] : 0;
-      out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    free(buf);
-    t->kind = NPDF_CTOK_STRING;
-    t->str_len = bytes;
-    t->str = out;
-    return 1;
   } else {
-    /* literal string with escapes, ported from the object string parser */
-    size_t cap = 16;
-    size_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-      return 0;
-    }
     int depth = 1;
     for (;;) {
       uint8_t raw;
       if (!npdf_parser_read(p, &raw)) {
-        free(buf);
+        npdf_buffer_destroy(&b);
         return 0;
       }
       if (raw == '\\') {
         uint8_t esc;
         if (!npdf_parser_read(p, &esc)) {
-          free(buf);
+          npdf_buffer_destroy(&b);
           return 0;
         }
         if (esc == '\r' || esc == '\n') {
           if (esc == '\r') {
             uint8_t next;
             if (npdf_parser_read(p, &next)) {
-              if (next != '\n') {
-                npdf_parser_unread(p, 1);
-              }
+              if (next != '\n') npdf_parser_unread(p, 1);
             }
           }
           continue;
@@ -274,73 +235,58 @@ __unsafe static int npdf_ctok_string(npdf_parser *p, npdf_content_token *t) {
             }
             break;
         }
-        if (len + 1 >= cap) {
-          cap *= 2;
-          uint8_t *tmp = (uint8_t *)realloc(buf, cap);
-          if (!tmp) {
-            free(buf);
-            return 0;
-          }
-          buf = tmp;
+        if (!npdf_buffer_append(&b, &out, 1)) {
+          npdf_buffer_destroy(&b);
+          return 0;
         }
-        buf[len++] = out;
         continue;
       }
       if (raw == '(') {
         depth++;
-        if (len + 1 >= cap) {
-          cap *= 2;
-          uint8_t *tmp = (uint8_t *)realloc(buf, cap);
-          if (!tmp) {
-            free(buf);
-            return 0;
-          }
-          buf = tmp;
+        if (!npdf_buffer_append(&b, &raw, 1)) {
+          npdf_buffer_destroy(&b);
+          return 0;
         }
-        buf[len++] = raw;
         continue;
       }
       if (raw == ')') {
         depth--;
-        if (depth == 0) {
-          break;
-        }
-        if (len + 1 >= cap) {
-          cap *= 2;
-          uint8_t *tmp = (uint8_t *)realloc(buf, cap);
-          if (!tmp) {
-            free(buf);
-            return 0;
-          }
-          buf = tmp;
-        }
-        buf[len++] = raw;
-        continue;
-      }
-      if (len + 1 >= cap) {
-        cap *= 2;
-        uint8_t *tmp = (uint8_t *)realloc(buf, cap);
-        if (!tmp) {
-          free(buf);
+        if (depth == 0) break;
+        if (!npdf_buffer_append(&b, &raw, 1)) {
+          npdf_buffer_destroy(&b);
           return 0;
         }
-        buf = tmp;
+        continue;
       }
-      buf[len++] = raw;
+      if (!npdf_buffer_append(&b, &raw, 1)) {
+        npdf_buffer_destroy(&b);
+        return 0;
+      }
     }
-    (void)sv;
-    t->kind = NPDF_CTOK_STRING;
-    t->str_len = len;
-    t->str = buf;
-    return 1;
   }
+  size_t len = b.size;
+  uint8_t *_Owned _Nullable out = malloc(len ? len : 1);
+  if (!out) {
+    npdf_buffer_destroy(&b);
+    return 0;
+  }
+  if (len) {
+    const uint8_t *__bidi_indexable src = npdf_bytes_view(b.data, len);
+    uint8_t *__bidi_indexable dst = npdf_mut_bytes_view(out, len);
+    npdf_memcpy_bytes(dst, src, len);
+  }
+  npdf_buffer_destroy(&b);
+  free(_Take(t->str));
+  t->kind = NPDF_CTOK_STRING;
+  _Set(t->str, t->str_len, _Take(out), len);
+  return 1;
 }
 
 /* Content operators consume all numeric operands as doubles.  Keep their
  * overwhelmingly common short integer/fixed-point form on a single-pass path;
  * the general object parser also tracks exact int64 overflow and therefore
  * does substantially more work per coordinate. */
-__unsafe static int npdf_ctok_number(npdf_parser *p, double *out_value,
+static int npdf_ctok_number(npdf_parser *p, double *out_value,
                             int *out_is_integer, int64_t *out_integer) {
   size_t start = p->pos;
   size_t len = 0;
@@ -352,8 +298,8 @@ __unsafe static int npdf_ctok_number(npdf_parser *p, double *out_value,
   int saw_dot = 0;
   int simple = 1;
 
+  const uint8_t *__bidi_indexable pd = npdf_parser_bytes(p);
   while (p->pos < p->size) {
-    const uint8_t *pd = NPDF_VIEW(const uint8_t *, p->data, p->size);
     uint8_t c = pd[p->pos];
     if (npdf_ctok_is_ws(c) || npdf_ctok_is_delim(c)) break;
     ++p->pos;
@@ -395,11 +341,10 @@ __unsafe static int npdf_ctok_number(npdf_parser *p, double *out_value,
   return npdf_parse_number_scalar(p, out_value, out_is_integer, out_integer);
 }
 
-__unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
+static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
+  npdf_content_token_destroy(t);
   t->kind = NPDF_CTOK_ARRAY;
   t->elem_count = 0;
-  t->elem_cap = 0;
-  t->elements = NULL;
   for (;;) {
     /* skip whitespace */
     for (;;) {
@@ -430,16 +375,17 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
     }
     if (ch == '(' || ch == '<') {
       npdf_parser_unread(p, 1);
-      npdf_content_token sub;
-      npdf_memset_bytes(&sub, 0, sizeof(sub));
+      npdf_content_token sub = {0};
       if (!npdf_ctok_string(p, &sub)) {
         npdf_content_token_destroy(&sub);
         goto fail;
       }
       if (!npdf_array_push_elem(t, NPDF_CTOK_STRING, 0, _Take(sub.str),
                                 sub.str_len)) {
+        npdf_content_token_destroy(&sub);
         goto fail;
       }
+      npdf_content_token_destroy(&sub);
       continue;
     }
     if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {
@@ -457,8 +403,7 @@ __unsafe static int npdf_ctok_array(npdf_parser *p, npdf_content_token *t) {
     }
     /* Unknown element: skip to keep the array well-formed. */
     npdf_parser_unread(p, 1);
-    npdf_content_token skip;
-    npdf_memset_bytes(&skip, 0, sizeof(skip));
+    npdf_content_token skip = {0};
     if (!npdf_content_next(p, &skip)) {
       npdf_content_token_destroy(&skip);
       return 1;
@@ -472,12 +417,11 @@ fail:
   /* Free the elements parsed so far: callers drop the token on failure. */
   npdf_content_token_destroy(t);
   t->elem_count = 0;
-  t->elem_cap = 0;
-  t->elements = NULL;
+  _Set(t->elements, t->elem_cap, NULL, 0);
   return 0;
 }
 
-__unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
+int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
   out->kind = NPDF_CTOK_EOF;
 
   /* skip whitespace and comments */
@@ -547,9 +491,19 @@ __unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
         }
       }
       out->kind = NPDF_CTOK_DICT;
-      const uint8_t *pd2 = NPDF_VIEW(const uint8_t *, p->data, p->size);
-      out->dict_data = pd2 + dict_start;
-      out->dict_size = p->pos - dict_start;
+      if (depth == 0) {
+        size_t ds = p->pos - dict_start;
+        uint8_t *_Owned _Nullable copy = malloc(ds);
+        if (!copy) {
+          npdf_content_token_destroy(out);
+          return 0;
+        }
+        const uint8_t *__bidi_indexable pd2 = npdf_parser_bytes(p);
+        npdf_memcpy_bytes(copy, npdf_bytes_view(pd2 + dict_start, ds), ds);
+        free(_Take(out->dict_data));
+        uint8_t *_Owned _Nullable moved = _Take(copy);
+        _Set(out->dict_data, out->dict_size, moved, ds);
+      }
       return depth == 0;
     }
     npdf_parser_unread(p, 1);
@@ -583,9 +537,20 @@ __unsafe int npdf_content_next(npdf_parser *p, npdf_content_token *out) {
     p->pos++;
     len++;
   }
+  npdf_buffer ob = {0};
+  const uint8_t *__bidi_indexable pd3 = npdf_parser_bytes(p);
+  if (!npdf_buffer_append(&ob, npdf_bytes_view(pd3 + start, len), len)) {
+    npdf_buffer_destroy(&ob);
+    return 0;
+  }
+  char *_Owned _Nullable __null_terminated op = npdf_buffer_take(&ob);
+  if (!op) {
+    npdf_buffer_destroy(&ob);
+    return 0;
+  }
+  free(_Take(out->op));
   out->kind = NPDF_CTOK_OPERATOR;
-  const uint8_t *pd3 = NPDF_VIEW(const uint8_t *, p->data, p->size);
-  out->op = (const char *)(pd3 + start);
+  out->op = _Take(op);
   out->op_len = len;
   return 1;
 }
@@ -726,20 +691,8 @@ static size_t npdf_inline_data_end(const uint8_t *__counted_by(size) d,
   return size;
 }
 
-/* Copy `size` bytes into a stream value that takes over `dict`. */
-__unsafe static int npdf_inline_make_stream(const uint8_t *__counted_by(size) d,
-                                            size_t size, npdf_value *dict,
-                                            npdf_value *out) {
-  uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
-  if (!copy) return 0;
-  if (size) npdf_memcpy_bytes(copy, d, size);
-  npdf_value_set_stream(out, dict, copy, size);
-  return out->kind == NPDF_VALUE_STREAM;
-}
 
-__unsafe int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
-  const uint8_t *__bidi_indexable d =
-      NPDF_VIEW(const uint8_t *, p->data, p->size);
+int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
   npdf_value dict;
   npdf_value_init(out);
   npdf_value_init(&dict);
@@ -768,11 +721,12 @@ __unsafe int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
         npdf_expand_value(&value, NPDF_INLINE_FILTER);
       parsed = npdf_value_dict_set(&dict, full, &value);
     }
-    free(key.name);
+    free(_Take(key.name));
     npdf_value_destroy(&value);
     if (!parsed) break;
   }
   if (ok) {
+    const uint8_t *__bidi_indexable d = npdf_parser_bytes(p);
     size_t start = p->pos;
     if (start < p->size && npdf_ctok_is_ws(d[start])) {
       start++;
@@ -783,7 +737,19 @@ __unsafe int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
     if (!raw) npdf_inline_dimension(&dict, "Length", &raw); /* since PDF 2.0 */
     size_t end = npdf_inline_data_end(d, p->size, start, raw, &next);
     p->pos = next;
-    ok = npdf_inline_make_stream(d + start, end - start, &dict, out);
+    size_t len = end - start;
+    uint8_t *_Owned _Nullable copy = malloc(len ? len : 1);
+    if (!copy) {
+      ok = 0;
+    } else {
+      if (len) {
+        const uint8_t *__bidi_indexable src = npdf_bytes_view(d + start, len);
+        uint8_t *__bidi_indexable dst = npdf_mut_bytes_view(copy, len);
+        npdf_memcpy_bytes(dst, src, len);
+      }
+      npdf_value_set_stream(out, &dict, _Take(copy), len);
+      ok = out->kind == NPDF_VALUE_STREAM;
+    }
   }
   npdf_value_destroy(&dict);
   return ok;

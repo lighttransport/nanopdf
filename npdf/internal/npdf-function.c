@@ -48,21 +48,13 @@ struct npdf_function {
 };
 
 /* Copy n bytes between unchecked buffers (audited: callers bound-check). */
-__unsafe static void npdf_dup_bytes(uint8_t *_Nullable _Unchecked dst,
+static void npdf_dup_bytes(uint8_t *_Nullable _Unchecked dst,
                                     const uint8_t *_Nullable _Unchecked src,
                                     size_t n) {
   if (!dst || !src || n == 0) return;
-  uint8_t *__bidi_indexable d = NPDF_VIEW(uint8_t *, dst, n);
-  const uint8_t *__bidi_indexable s =
-      NPDF_VIEW(const uint8_t *, src, n);
-  npdf_memcpy_bytes(d, s, n);
-}
-
-/* Store a parsed sub-function into a plain (void*-viewed) array; used by
- * npdf_function_parse's self-recursive type-3 branch, whose call sites the
- * checker otherwise degrades. */
-__unsafe static void npdf_zero_decoded_stream_ds(npdf_decoded_stream *_Empties p) {
-  npdf_memset_bytes(p, 0, sizeof(*p));
+  __unsafe {
+    npdf_memcpy_bytes(npdf_mut_bytes_view(dst, n), npdf_bytes_view(src, n), n);
+  }
 }
 
 /* ---- helpers ---- */
@@ -103,7 +95,7 @@ static npdf_function *_Nullable _Owned alloc_fn(void) {
 
 /* `budget` counts the functions still allowed: stitching functions may refer
  * to themselves, many times over. */
-__unsafe static npdf_function *_Nullable _Owned npdf_function_parse_nested(
+static npdf_function *_Nullable _Owned npdf_function_parse_nested(
     npdf_document *_Nullable doc, const npdf_value *fn, int depth, int *budget) {
   if (!fn || depth > NPDF_FUNCTION_MAX_DEPTH || --*budget < 0) return NULL;
   npdf_value scratch;
@@ -323,7 +315,10 @@ __unsafe static npdf_function *_Nullable _Owned npdf_function_parse_nested(
     /* decode sample table (may be filtered) */
     if (v->kind == NPDF_VALUE_STREAM) {
       npdf_decoded_stream ds;
-      npdf_zero_decoded_stream_ds(&ds);
+      ds.data = NULL;
+      ds.size = 0;
+      ds.success = 0;
+      ds.error = NULL;
       if (doc) {
         npdf_document_decode_stream(doc, v,
                                     v->object_number, v->generation, &ds);
@@ -364,15 +359,13 @@ __unsafe static npdf_function *_Nullable _Owned npdf_function_parse_nested(
     const npdf_value *funcs = npdf_value_dict_get_const(dict, "Functions");
     if (funcs && funcs->kind == NPDF_VALUE_ARRAY) {
       int ns = (int)npdf_value_array_length(funcs);
-      npdf_function *_Nullable _Owned *ss =
-          (npdf_function **)calloc((size_t)ns, sizeof(npdf_function *));
-      if (!ss) goto parse_fail;
-      subs = ss;
+      subs = (npdf_function **)calloc((size_t)ns, sizeof(npdf_function *));
+      if (!subs) goto parse_fail;
       n_subs = ns;
       for (int i = 0; i < ns; ++i) {
         const npdf_value *sf = npdf_value_array_get_const(funcs, (size_t)i);
-        ss[i] = npdf_function_parse_nested(doc, sf, depth + 1, budget);
-        if (!ss[i]) goto parse_fail;
+        subs[i] = npdf_function_parse_nested(doc, sf, depth + 1, budget);
+        if (!subs[i]) goto parse_fail;
       }
     }
     double bbuf[64];
@@ -428,27 +421,36 @@ __unsafe static npdf_function *_Nullable _Owned npdf_function_parse_nested(
     }
   } else if (type == 4) {
     if (v->kind == NPDF_VALUE_STREAM) {
-      const uint8_t *d = NULL;
-      size_t sz = 0;
-      npdf_decoded_stream ds;
-      npdf_zero_decoded_stream_ds(&ds);
       if (doc) {
+        npdf_decoded_stream ds;
+        ds.data = NULL;
+        ds.size = 0;
+        ds.success = 0;
+        ds.error = NULL;
         npdf_document_decode_stream(doc, v, v->object_number, v->generation, &ds);
-        if (ds.success) { d = ds.data; sz = ds.size; }
+        if (ds.success && ds.data && ds.size > 0) {
+          char *_Owned _Nullable prog = (char *)malloc(ds.size + 1);
+          if (prog) {
+            npdf_memcpy_bytes(prog, ds.data, ds.size);
+            prog[ds.size] = '\0';
+            ps = prog;
+            ps_len = ds.size;
+          }
+        }
+        npdf_decoded_stream_destroy(&ds);
       } else {
-        d = npdf_value_stream_data(v);
-        sz = npdf_value_stream_size(v);
-      }
-      if (d && sz > 0) {
-        char *_Owned _Nullable prog = (char *)malloc(sz + 1);
-        if (prog) {
-          npdf_memcpy_bytes(prog, d, sz);
-          prog[sz] = '\0';
-          ps = prog;
-          ps_len = sz;
+        const uint8_t *d = npdf_value_stream_data(v);
+        size_t sz = npdf_value_stream_size(v);
+        if (d && sz > 0) {
+          char *_Owned _Nullable prog = (char *)malloc(sz + 1);
+          if (prog) {
+            npdf_memcpy_bytes(prog, d, sz);
+            prog[sz] = '\0';
+            ps = prog;
+            ps_len = sz;
+          }
         }
       }
-      if (doc) npdf_decoded_stream_destroy(&ds);
     }
     if (!ps) goto parse_fail; /* (frees the parsed Domain/Range too) */
     if (n_in <= 0) {
@@ -508,11 +510,11 @@ parse_fail:
   free(samples);
   if (subs) {
     for (int i = 0; i < n_subs; ++i) {
-      npdf_function *_Nullable sf2 = subs[i];
+      npdf_function *_Nullable _Owned sf2 = _Take(subs[i]);
       if (sf2) npdf_function_destroy(sf2);
     }
   }
-  free(subs);
+  free(_Take(subs));
   free(bounds);
   free(encode3);
   free(ps);
@@ -604,7 +606,8 @@ static double sampled_interp(const npdf_function *f,
                              double *__counted_by(n_in) coords,
                              size_t n_in, int out_comp) {
   (void)n_in;
-  __unsafe {
+  const int *_Nullable __bidi_indexable sizes = f->size;
+  if (!sizes) return 0;
   int m = f->n_in;
   if (f->order == 3) {
     int combinations = 1 << (2 * m); /* four taps per dimension */
@@ -623,7 +626,7 @@ static double sampled_interp(const npdf_function *f,
             -0.5 * t2 + 0.5 * t3};
         int tap = (c >> (2 * i)) & 3;
         int coord = base + tap - 1;
-        int dim_size = f->size[i];
+        int dim_size = sizes[i];
         if (coord < 0) coord = 0;
         if (coord >= dim_size) coord = dim_size - 1;
         weight *= weights[tap];
@@ -642,7 +645,7 @@ static double sampled_interp(const npdf_function *f,
     size_t idx = 0;
     size_t stride = 1;
     for (int i = 0; i < m; ++i) {
-      int dim_size = f->size[i] > 0 ? f->size[i] : 1;
+      int dim_size = sizes[i] > 0 ? sizes[i] : 1;
       int lo = (int)floor(coords[i]);
       if (lo < 0) lo = 0;
       if (lo > dim_size - 1) lo = dim_size - 1;
@@ -658,7 +661,6 @@ static double sampled_interp(const npdf_function *f,
     acc += weight * sampled_lookup(f, idx, out_comp);
   }
   return acc;
-  }
 }
 
 static void eval_type0(const npdf_function *f,
@@ -666,18 +668,21 @@ static void eval_type0(const npdf_function *f,
                        double *__counted_by(n_out) out, size_t n_out) {
   (void)n_in;
   (void)n_out;
-  __unsafe {
+  const double *_Nullable __bidi_indexable domain = f->domain;
+  const double *_Nullable __bidi_indexable encode = f->encode;
+  const int *_Nullable __bidi_indexable sizes = f->size;
+  if (!domain || !encode || !sizes) return;
   double coords[8];
   int m = f->n_in < 8 ? f->n_in : 8;
   for (int i = 0; i < m; ++i) {
     double x = in[i];
-    double dmin = f->domain[2 * i], dmax = f->domain[2 * i + 1];
-    double decmin = f->encode[2 * i], decmax = f->encode[2 * i + 1];
+    double dmin = domain[2 * i], dmax = domain[2 * i + 1];
+    double decmin = encode[2 * i], decmax = encode[2 * i + 1];
     if (x < dmin) x = dmin;
     if (x > dmax) x = dmax;
     double t = (dmax > dmin) ? (x - dmin) / (dmax - dmin) : 0.0;
     double e = decmin + t * (decmax - decmin);
-    int sz = f->size[i];
+    int sz = sizes[i];
     if (e < 0) e = 0;
     if (e > sz - 1) e = (double)(sz - 1);
     coords[i] = e;
@@ -685,7 +690,6 @@ static void eval_type0(const npdf_function *f,
   for (int j = 0; j < f->n_out; ++j) {
     double v = sampled_interp(f, coords, n_in < 8 ? n_in : 8, j);
     out[j] = clamp_range(f, j, v);
-  }
   }
 }
 
@@ -712,29 +716,33 @@ static void eval_type3(const npdf_function *f,
                        double *__counted_by(n_out) out, size_t n_out) {
   (void)n_in;
   (void)n_out;
-  __unsafe {
   double x = in[0];
-  if (f->domain) {
-    if (x < f->domain[0]) x = f->domain[0];
-    if (x > f->domain[1]) x = f->domain[1];
+  const double *_Nullable __bidi_indexable domain = f->domain;
+  const double *_Nullable __bidi_indexable bounds = f->bounds;
+  const double *_Nullable __bidi_indexable encode3 = f->encode3;
+  if (domain) {
+    if (x < domain[0]) x = domain[0];
+    if (x > domain[1]) x = domain[1];
   }
   int k = f->n_subs;
   if (k <= 0) return;
-  int idx = 0;
+  if (!f->subs) return;
   if (k == 1) {
-    npdf_function_eval(f->subs[0], &x, out);
+    if (f->subs[0]) npdf_function_eval(f->subs[0], &x, out);
     return;
   }
-  while (idx < k - 1 && idx < f->n_bounds && x >= f->bounds[idx]) idx++;
-  double lo = (idx == 0) ? f->domain[0] : f->bounds[idx - 1];
-  double hi = (idx == k - 1) ? f->domain[1] : f->bounds[idx];
+  if (!domain) return;
+  if (!bounds) return;
+  int idx = 0;
+  while (idx < k - 1 && idx < f->n_bounds && x >= bounds[idx]) idx++;
+  double lo = (idx == 0) ? domain[0] : bounds[idx - 1];
+  double hi = (idx == k - 1) ? domain[1] : bounds[idx];
   double xn = (hi > lo) ? (x - lo) / (hi - lo) : 0.0;
-  if (f->encode3) {
-    double e0 = f->encode3[2 * idx], e1 = f->encode3[2 * idx + 1];
+  if (encode3) {
+    double e0 = encode3[2 * idx], e1 = encode3[2 * idx + 1];
     xn = e0 + xn * (e1 - e0);
   }
   if (f->subs[idx]) npdf_function_eval(f->subs[idx], &xn, out);
-  }
 }
 
 /* ---- PostScript calculator (type 4) ---- */
@@ -745,7 +753,7 @@ typedef struct {
   int cap;
 } ps_stack;
 
-__unsafe static void ps_push(ps_stack *st, double v) {
+static void ps_push(ps_stack *st, double v) {
   if (st->top >= st->cap) {
     int nc = st->cap ? st->cap * 2 : 16;
     /* ps_stack holds an owned buffer: grow with calloc and move, not realloc. */
@@ -753,14 +761,23 @@ __unsafe static void ps_push(ps_stack *st, double v) {
         (double *)calloc((size_t)nc, sizeof(double));
     if (!ns) return;
     if (st->s) {
-      for (int i = 0; i < st->top && i < st->cap; ++i) ns[i] = st->s[i];
+      double *_Nullable __bidi_indexable old = st->s;
+      for (int i = 0; i < st->top && i < st->cap; ++i) ns[i] = old[i];
     }
-    free(st->s);
-    st->cap = nc;
-    st->s = ns;
+    free(_Take(st->s));
+    _Set(st->s, st->cap, _Take(ns), nc);
   }
   if (!st->s) return;
-  st->s[st->top++] = v;
+  double *_Nullable __bidi_indexable sv = st->s;
+  sv[st->top++] = v;
+}
+static double ps_peek(const ps_stack *st, int idx) {
+  if (!st->s || idx < 0 || idx >= st->top) return 0.0;
+  return st->s[idx];
+}
+static void ps_set(ps_stack *st, int idx, double v) {
+  if (!st->s || idx < 0 || idx >= st->top) return;
+  st->s[idx] = v;
 }
 static double ps_pop(ps_stack *st) {
   if (st->top <= 0) return 0.0;
@@ -782,11 +799,11 @@ typedef struct {
   int is_proc; /* text points at body between { } (exclusive) */
 } ps_token;
 
-__unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
+static int ps_tokenize(const char *__counted_by(src_len) src,
                                 size_t src_len,
                                 ps_token *__counted_by(max) toks, int max) {
   const char *__bidi_indexable src_v =
-      NPDF_VIEW(const char *, src, src_len ? src_len : 1);
+      npdf_chars_view((const void * _Unchecked)src, src_len ? src_len : 1);
   int n = 0;
   const char *__bidi_indexable p = src_v;
   const char *__bidi_indexable end_src = src_v + src_len;
@@ -809,7 +826,7 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
         }
         q++;
       }
-      toks[n].text = (char *)(p + 1);
+      __unsafe { toks[n].text = (char *)(p + 1); }
       toks[n].len = (int)(q - p - 1);
       toks[n].is_proc = 1;
       toks[n].is_num = 0;
@@ -842,7 +859,7 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
     if (len == 0) break;
     char buf[64];
     if (len > 63) len = 63;
-    npdf_memcpy_bytes(buf, NPDF_VIEW(const char *, start, (size_t)len ? (size_t)len : 1), (size_t)len);
+    npdf_memcpy_bytes(buf, npdf_chars_view((const void * _Unchecked)start, (size_t)len), (size_t)len);
     buf[len] = '\0';
     ps_token *t = &toks[n];
     char *__single end = NULL;
@@ -853,7 +870,7 @@ __unsafe static int ps_tokenize(const char *__counted_by(src_len) src,
       t->num = d;
     } else {
       t->is_num = 0;
-      t->text = (char *)start;
+      __unsafe { t->text = (char *)start; }
       t->len = len;
     }
     t->is_proc = 0;
@@ -868,16 +885,16 @@ __unsafe static int ps_name_is(const void *_Noescape _Unchecked name, int len,
                                const char *__counted_by(litlen) lit, int litlen) {
   if (!name || !lit || len != litlen) return 0;
   const char *__bidi_indexable a =
-      NPDF_VIEW(const char *, name, (size_t)(len > 0 ? len : 1));
+      npdf_chars_view((const void * _Unchecked)name, (size_t)(len > 0 ? len : 1));
   for (int i = 0; i < len; i++)
     if (a[i] != lit[i]) return 0;
   return 1;
 }
 
-__unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
+static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
                                   int start, ps_stack *st, int depth);
 
-__unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
+static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
                                   int start, ps_stack *st, int depth) {
   if (depth > 32) return count;
   int i = start;
@@ -897,18 +914,21 @@ __unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int 
       continue;
     }
     int len = t->len;
-    const char *name = t->text;
+    const char *name;
+    __unsafe { name = t->text; }
     /* Procedure literals precede if/ifelse in calculator-function syntax. */
     if (len == 2 && ps_name_is(name, len, "if", (int)sizeof("if") - 1)) {
       int cond = (int)ps_pop(st);
       if (cond != 0 && proc_false >= 0) {
-        ps_token body = toks[proc_false];
+        const ps_token *body = &toks[proc_false];
+        const char *body_text;
+        __unsafe { body_text = body->text; }
         int nc = 0;
-        if (body.len > 0)
+        if (body->len > 0)
           nc = ps_tokenize(
-              NPDF_VIEW(const char *, body.text,
-                        (size_t)body.len ? (size_t)body.len : 1),
-              (size_t)body.len, tmp, 256);
+              npdf_chars_view((const void * _Unchecked)body_text,
+                              (size_t)body->len),
+              (size_t)body->len, tmp, 256);
         ps_eval_block(tmp, nc, 0, st, depth + 1);
       }
       proc_true = proc_false = -1;
@@ -919,13 +939,15 @@ __unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int 
       int cond = (int)ps_pop(st);
       int chosen = cond != 0 ? proc_true : proc_false;
       if (chosen >= 0) {
-        ps_token body = toks[chosen];
+        const ps_token *body = &toks[chosen];
+        const char *body_text;
+        __unsafe { body_text = body->text; }
         int nc =
-            body.len > 0
+            body->len > 0
                 ? ps_tokenize(
-                      NPDF_VIEW(const char *, body.text,
-                                (size_t)body.len ? (size_t)body.len : 1),
-                      (size_t)body.len, tmp, 256)
+                      npdf_chars_view((const void * _Unchecked)body_text,
+                                      (size_t)body->len),
+                      (size_t)body->len, tmp, 256)
                 : 0;
         ps_eval_block(tmp, nc, 0, st, depth + 1);
       }
@@ -1043,11 +1065,11 @@ __unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int 
       if (n > 0 && n <= st->top) {
         /* ps_push moves top, so index from a fixed base. */
         int base = st->top - n;
-        for (int k = 0; k < n; ++k) ps_push(st, st->s[base + k]);
+        for (int k = 0; k < n; ++k) ps_push(st, ps_peek(st, base + k));
       }
     } else if (len == 5 && ps_name_is(name, len, "index", (int)sizeof("index") - 1)) {
       int n = (int)ps_pop(st);
-      if (n >= 0 && n < st->top) ps_push(st, st->s[st->top - 1 - n]);
+      if (n >= 0 && n < st->top) ps_push(st, ps_peek(st, st->top - 1 - n));
     } else if (len == 4 && ps_name_is(name, len, "roll", (int)sizeof("roll") - 1)) {
       int j = (int)ps_pop(st);
       int n = (int)ps_pop(st);
@@ -1056,9 +1078,10 @@ __unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int 
         /* One step of `n 1 roll`: the top element moves to the bottom of
          * the n window and the others move up (a b c 3 1 roll -> c a b). */
         for (int r = 0; r < j; ++r) {
-          double t = st->s[st->top - 1];
-          for (int k = st->top - 1; k > st->top - n; --k) st->s[k] = st->s[k - 1];
-          st->s[st->top - n] = t;
+          double t = ps_peek(st, st->top - 1);
+          for (int k = st->top - 1; k > st->top - n; --k)
+            ps_set(st, k, ps_peek(st, k - 1));
+          ps_set(st, st->top - n, t);
         }
       }
     } else if (len == 4 && ps_name_is(name, len, "true", (int)sizeof("true") - 1)) {
@@ -1073,14 +1096,13 @@ __unsafe static int ps_eval_block(const ps_token *__counted_by(count) toks, int 
   return count;
 }
 
-__unsafe static void eval_type4(const npdf_function *f,
+static void eval_type4(const npdf_function *f,
                                 const double *__counted_by(n_in) in, size_t n_in,
                                 double *__counted_by(n_out) out, size_t n_out) {
   (void)n_in;
   (void)n_out;
   ps_token toks[512];
-  int n = ps_tokenize(NPDF_VIEW(const char *, f->ps,
-                                f->ps_len ? f->ps_len : 1),
+  int n = ps_tokenize(npdf_chars_view(f->ps, f->ps_len ? f->ps_len : 1),
                       f->ps_len, toks, 512);
   ps_stack st;
   st.s = NULL;
@@ -1096,22 +1118,27 @@ __unsafe static void eval_type4(const npdf_function *f,
   }
   if (n == 1 && toks[0].is_proc) {
     ps_token body[512];
-    int bn = ps_tokenize(NPDF_VIEW(const char *, toks[0].text,
-                                   (size_t)toks[0].len ? (size_t)toks[0].len : 1),
-                         (size_t)toks[0].len, body, 512);
+    const char *body_text;
+    __unsafe { body_text = toks[0].text; }
+    int bn = ps_tokenize(
+        npdf_chars_view((const void * _Unchecked)body_text,
+                        (size_t)toks[0].len ? (size_t)toks[0].len : 1),
+        (size_t)toks[0].len, body, 512);
     ps_eval_block(body, bn, 0, &st, 0);
   } else {
     ps_eval_block(toks, n, 0, &st, 0);
   }
-  double *__bidi_indexable sbuf =
-      NPDF_VIEW(double *, st.s, st.cap ? st.cap : 1);
+  double *sbuf = st.s;
   for (int j = 0; j < f->n_out; ++j) {
     int base = st.top >= f->n_out ? st.top - f->n_out : 0;
-    double v = (base + j < st.top) ? sbuf[base + j]
-                                   : (st.top > 0 ? sbuf[st.top - 1] : 0.0);
+    double v = 0.0;
+    if (sbuf) {
+      v = (base + j < st.top) ? sbuf[base + j]
+                              : (st.top > 0 ? sbuf[st.top - 1] : 0.0);
+    }
     out[j] = clamp_range(f, j, v);
   }
-  free(st.s);
+  free(_Take(st.s));
 }
 
 __unsafe void npdf_function_eval(const npdf_function *fn, const double *in,

@@ -78,8 +78,7 @@ __unsafe static void pick(const file *f, uint32_t page, npdf_page_pick *p) {
 /* Everything in a file as text: all objects, and all streams decoded. */
 __unsafe static int contains(const file *f, const char *__null_terminated what) {
   npdf_buffer b = {0};
-  npdf_imap none; /* references do not matter */
-  npdf_imap_init(&none);
+  npdf_imap none = {0}; /* references do not matter */
   for (uint32_t i = 1; i < npdf_document_size(f->doc); ++i) {
     npdf_resolved_object r;
     if (npdf_document_load_object(f->doc, i, 0, &r) && r.success) {

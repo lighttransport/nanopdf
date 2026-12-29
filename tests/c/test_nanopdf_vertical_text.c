@@ -71,7 +71,6 @@ int main(int argc, char **argv) {
   uint32_t count = 0;
   uint32_t vertical_count = 0;
   uint32_t horizontal_count = 0;
-  uint32_t i;
   int ok = 0;
 
   npdf_value_init(&page);
@@ -97,7 +96,6 @@ int main(int argc, char **argv) {
   }
   if (runs) {
     count_runs(runs, count, &vertical_count, &horizontal_count);
-    i = count;
   }
   if (vertical_count == 0 || horizontal_count == 0) {
     fprintf(stderr, "expected mixed writing modes, got horizontal=%u vertical=%u\n",

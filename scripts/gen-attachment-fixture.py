@@ -36,7 +36,7 @@ md5 = hashlib.md5(text).hexdigest().upper().encode()
 objs = [
     b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 5 0 R >> >>",
     b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [14 0 R 15 0 R] >>",
     stream(b"", b""),
     b"<< /Kids [6 0 R 7 0 R] >>",                                  # 5 root
     b"<< /Limits [(a.txt) (b.bin)] /Names [(a.txt) 8 0 R (b.bin) 9 0 R] >>",  # 6
@@ -55,5 +55,8 @@ objs = [
 objs[6] = b"<< /Limits [(c.lnk) (c.lnk)] /Names [(c.lnk) 12 0 R] >>"
 objs[4] = b"<< /Kids [6 0 R 7 0 R 13 0 R] >>"
 objs.append(b"<< /Kids [5 0 R] >>")                               # 13: cycle back to root
+objs.append(b"<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] "
+            b"/FS << /Type /Filespec /F (only.txt) /EF << /F 10 0 R >> >> >>")
+objs.append(b"<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /FS 8 0 R >>")
 path = sys.argv[1] if len(sys.argv) > 1 else "tests/fixtures/attachments/attachments.pdf"
 open(path, "wb").write(pdf(objs))

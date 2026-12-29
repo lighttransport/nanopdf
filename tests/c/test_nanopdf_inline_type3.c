@@ -91,6 +91,23 @@ static size_t ink(const image *im, int x0, int y0, int x1, int y1) {
 #define WHITE 0xffffffu
 #define TEAL 0x00ccccu
 
+__unsafe static void check_images(npdf_image *_Owned array, uint32_t count) {
+  npdf_image *__bidi_indexable images = NPDF_VIEW(npdf_image *, array, count);
+  CHECK(count == 6);
+  if (count == 6) {
+    for (size_t i = 0; i < count; ++i) {
+      CHECK(images[i].width == 2 && images[i].pixel_size >= 6);
+      const uint8_t *__bidi_indexable data = images[i].pixels;
+      if (!data || images[i].pixel_size < 6) continue;
+      if (i < 3) CHECK(data[0] == 255 && data[5] == 255);
+      if (i == 3 || i == 5) CHECK(data[2] == 255 && data[3] == 255);
+      if (i == 4) CHECK(data[0] == 0 && data[3] == 200);
+    }
+  }
+  for (uint32_t i = 0; i < count; i++) npdf_image_destroy(&images[i]);
+  free(array);
+}
+
 int main(void) {
   npdf_font_blob pdf = {0};
   npdf_document_out opened = {0};
@@ -103,6 +120,13 @@ int main(void) {
   npdf_document *_Owned _Nullable doc = _Take(opened.doc);
   CHECK(ok && doc);
   if (doc) {
+    npdf_value first = {0};
+    CHECK(npdf_document_get_page(doc, 0, &first));
+    uint32_t count = 0;
+    npdf_image *_Owned _Nullable images = npdf_page_collect_images(doc, &first, &count);
+    CHECK(images != NULL);
+    if (images) check_images(images, count);
+    npdf_value_destroy(&first);
     image p = {0};
     render(doc, 0, &p); /* inline images: raw, Flate, hex, indexed, gray, named */
     CHECK(at(&p, 20, 80) == RED && at(&p, 40, 80) == BLUE);

@@ -28,7 +28,7 @@ jobs:
       - name: Build with ThorVG
         run: |
           mkdir build && cd build
-          cmake .. -DNANOPDF_USE_THORVG=ON -DNANOPDF_BUILD_TESTS=ON
+          cmake -DNANOPDF_PURE_C=OFF .. -DNANOPDF_USE_THORVG=ON -DNANOPDF_BUILD_TESTS=ON
           make -j$(nproc)
 
       - name: Generate reference images

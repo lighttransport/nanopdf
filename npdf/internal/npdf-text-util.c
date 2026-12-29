@@ -8,11 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-__unsafe static char *__bidi_indexable npdf_buf_data(npdf_buffer *b) {
-  return NPDF_VIEW(char *, b->data, b->capacity ? b->capacity : 0);
-}
-
-__unsafe int npdf_buffer_append(npdf_buffer* b, const void *__sized_by(size) data, size_t size) {
+int npdf_buffer_append(npdf_buffer* b, const void *__sized_by(size) data, size_t size) {
   if (b->failed || size > SIZE_MAX - b->size - 1) {
     b->failed = 1;
     return 0;
@@ -27,34 +23,31 @@ __unsafe int npdf_buffer_append(npdf_buffer* b, const void *__sized_by(size) dat
       }
       cap *= 2;
     }
-    char *p = (char *)malloc(cap);
+    char *_Owned _Nullable p = malloc(cap);
     if (!p) {
       b->failed = 1;
       return 0;
     }
-    if (b->data && b->size > 0) {
-      npdf_memcpy_bytes(p, b->data, b->size);
-    }
-    free(b->data);
-    b->data = p;
-    b->capacity = cap;
+    if (b->data && b->size > 0) memcpy(p, b->data, b->size);
+    free(_Take(b->data));
+    _Set(b->data, b->capacity, p, cap);
+  }
+  if (!b->data) {
+    b->failed = 1;
+    return 0;
   }
   if (size) {
-    char *bd = npdf_buf_data(b);
-    npdf_memcpy_bytes((void *)(bd + b->size), data, size);
+    _Slice(char, dst, b->data, b->size, size);
+    memcpy(dst, data, size);
   }
   b->size += size;
-  {
-    char *bd = npdf_buf_data(b);
-    bd[b->size] = 0;
-  }
+  b->data[b->size] = 0;
   return 1;
 }
-__unsafe int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable _Noescape s) {
+int npdf_buffer_puts(npdf_buffer* b, const char *__null_terminated _Nullable _Noescape s) {
   const char *__null_terminated use = s ? s : "";
   size_t n = strlen(use);
-  const char *p = NPDF_VIEW(const char *, use, n);
-  return npdf_buffer_append(b, p, n);
+  return npdf_buffer_append(b, __null_terminated_to_indexable(use), n);
 }
 __unsafe int npdf_buffer_printf(npdf_buffer* b, const char *__null_terminated fmt, ...) {
   va_list ap, copy;
@@ -97,7 +90,7 @@ int npdf_buffer_json(npdf_buffer* b,
   }
   return npdf_buffer_puts(b, "\"");
 }
-__unsafe char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* b) {
+__unsafe char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* _Empties b) {
   if (!b->data && !b->failed) npdf_buffer_puts(b, "");
   char* p = b->data;
   if (b->failed) {
@@ -109,6 +102,29 @@ __unsafe char *_Nullable _Owned __null_terminated npdf_buffer_take(npdf_buffer* 
   b->capacity = 0;
   b->failed = 0;
   return p;
+}
+char *_Nullable _Owned __null_terminated npdf_strdup(
+    const char *__null_terminated _Noescape s) {
+  npdf_buffer b = {0};
+  if (!s) return NULL;
+  size_t n = strlen(s);
+  const char *__bidi_indexable sv = __null_terminated_to_indexable(s);
+  npdf_buffer_append(&b, sv, n);
+  return npdf_buffer_take(&b);
+}
+char *_Nullable _Owned __null_terminated npdf_strndup(
+    const char *__counted_by(n) s, size_t n) {
+  npdf_buffer b = {0};
+  if (!s) return NULL;
+  npdf_buffer_append(&b, s, n);
+  return npdf_buffer_take(&b);
+}
+void npdf_buffer_destroy(npdf_buffer* _Empties b) {
+  free(_Take(b->data));
+  b->capacity = 0;
+  b->data = NULL;
+  b->size = 0;
+  b->failed = 0;
 }
 size_t npdf_utf8_encode(uint32_t cp, char out[4]) {
   if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
@@ -133,9 +149,9 @@ size_t npdf_utf8_encode(uint32_t cp, char out[4]) {
   out[3] = (char)(0x80 | (cp & 63));
   return 4;
 }
-__unsafe char *_Nullable _Owned __null_terminated npdf_utf8_clean(const uint8_t *__counted_by(n) s, size_t n) {
+char *_Nullable _Owned __null_terminated npdf_utf8_clean(const uint8_t *__counted_by(n) s, size_t n) {
   npdf_buffer b = {0};
-  const uint8_t *__bidi_indexable sp = NPDF_VIEW(const uint8_t *, s, n);
+  const uint8_t *__bidi_indexable sp = s;
   for (size_t i = 0; i < n;) {
     uint32_t cp = sp[i];
     size_t length = 1;
@@ -176,9 +192,9 @@ __unsafe char *_Nullable _Owned __null_terminated npdf_utf8_clean(const uint8_t 
 static uint32_t u16(const uint8_t *__bidi_indexable p, int le) {
   return le ? ((uint32_t)p[1] << 8) | p[0] : ((uint32_t)p[0] << 8) | p[1];
 }
-__unsafe char *_Nullable _Owned __null_terminated npdf_utf16(const uint8_t *__counted_by(n) s, size_t n, int le) {
+char *_Nullable _Owned __null_terminated npdf_utf16(const uint8_t *__counted_by(n) s, size_t n, int le) {
   npdf_buffer b = {0};
-  const uint8_t *__bidi_indexable sp = NPDF_VIEW(const uint8_t *, s, n);
+  const uint8_t *__bidi_indexable sp = s;
   size_t i = 0;
   while (i + 1 < n) {
     uint32_t cp = u16(sp + i, le);
@@ -212,15 +228,15 @@ int npdf_pdfdoc_byte(uint32_t cp) {
   return -1;
 }
 
-__unsafe char *_Nullable _Owned __null_terminated npdf_pdf_string(const uint8_t *__counted_by(n) s, size_t n) {
-  const uint8_t *__bidi_indexable sp = NPDF_VIEW(const uint8_t *, s, n);
+char *_Nullable _Owned __null_terminated npdf_pdf_string(const uint8_t *__counted_by(n) s, size_t n) {
+  const uint8_t *__bidi_indexable sp = s;
   if (n >= 2 && sp[0] == 0xfe && sp[1] == 0xff)
-    return npdf_utf16(sp + 2, n - 2, 0);
+    return npdf_utf16(s + 2, n - 2, 0);
   if (n >= 2 && sp[0] == 0xff && sp[1] == 0xfe)
-    return npdf_utf16(sp + 2, n - 2, 1);
+    return npdf_utf16(s + 2, n - 2, 1);
   npdf_buffer b = {0};
-  if (n >= 3 && npdf_memcmp_bytes(sp, "\xef\xbb\xbf", 3) == 0) {
-    return npdf_utf8_clean(sp + 3, n - 3);
+  if (n >= 3 && sp[0] == 0xef && sp[1] == 0xbb && sp[2] == 0xbf) {
+    return npdf_utf8_clean(s + 3, n - 3);
   }
   for (size_t i = 0; i < n; i++) {
     uint32_t cp = sp[i];
@@ -295,6 +311,22 @@ uint32_t npdf_utf8_next(const uint8_t *__counted_by(n) s, size_t n, size_t *pos)
   for (size_t i = 0; i < more; ++i) {
     if (*pos >= n || (s[*pos] & 0xc0) != 0x80) return 0xfffd;
     c = c << 6 | (s[(*pos)++] & 0x3fu);
+  }
+  return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
+}
+
+uint32_t npdf_utf8_next_chars(const char *__counted_by(n) s, size_t n, size_t *pos) {
+  if (*pos >= n) return 0;
+  uint32_t c = (uint8_t)s[(*pos)++];
+  if (c < 0x80) return c;
+  size_t more = c >= 0xf0 && c < 0xf5 ? 3 : c >= 0xe0 && c < 0xf0 ? 2
+                                        : c >= 0xc2 && c < 0xe0 ? 1 : 0;
+  if (!more) return 0xfffd;
+  uint32_t least = more == 3 ? 0x10000 : more == 2 ? 0x800 : 0x80;
+  c &= 0x3fu >> more;
+  for (size_t i = 0; i < more; ++i) {
+    if (*pos >= n || ((uint8_t)s[*pos] & 0xc0) != 0x80) return 0xfffd;
+    c = c << 6 | ((uint8_t)s[(*pos)++] & 0x3fu);
   }
   return c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ? 0xfffd : c;
 }

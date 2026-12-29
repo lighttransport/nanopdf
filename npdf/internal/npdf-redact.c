@@ -58,7 +58,7 @@ typedef struct {
 } step;
 
 typedef struct {
-  step *_Nullable _Unchecked at;
+  step *_Owned _Nullable __counted_by_or_null(cap) at;
   size_t count, cap;
 } path;
 
@@ -75,12 +75,12 @@ typedef struct {
 typedef struct {
   npdf_document *_Unchecked doc;
   npdf_writer *_Unchecked writer;
-  box *_Nullable _Unchecked areas; /* of the page */
+  box *_Owned _Nullable __counted_by_or_null(area_cap) areas; /* of the page */
   size_t area_count, area_cap;
   font_slot *_Nullable _Unchecked fonts[MAX_FONTS];
   size_t font_count;
   state gs;
-  state *_Unchecked states; /* MAX_STATES */
+  state states[MAX_STATES];
   size_t state_count;
   double tm[6], tlm[6];
   mark marks[MAX_MARKS];
@@ -106,41 +106,74 @@ typedef struct {
   int changed;
 } target;
 
-__unsafe static box *__bidi_indexable areas_of(const redactor *c) {
-  return NPDF_VIEW(box *, c->areas, c->area_cap);
+static npdf_document *doc_of(const redactor *c) {
+  __unsafe { return c->doc; }
 }
-__unsafe static step *__bidi_indexable steps_of(const path *p) {
-  return NPDF_VIEW(step *, p->at, p->cap);
+static npdf_writer *writer_of(const redactor *c) {
+  __unsafe { return c->writer; }
 }
-__unsafe static state *__bidi_indexable states_of(const redactor *c) {
-  return NPDF_VIEW(state *, c->states, MAX_STATES);
+static npdf_font *state_font_of(const state *s) {
+  __unsafe { return s->font; }
 }
-__unsafe static int grow(void *_Nullable _Unchecked *items, size_t count, size_t *cap, size_t size) {
-  if (count < *cap) return 1;
-  size_t n = *cap ? *cap * 2 : 32;
-  if (n > SIZE_MAX / size) return 0;
-  void *p = realloc(*items, n * size);
-  if (!p) return 0;
-  *items = p;
-  *cap = n;
+static box *__bidi_indexable areas_of(const redactor *c) {
+  if (!c->areas) abort();
+  return c->areas;
+}
+static step *__bidi_indexable steps_of(const path *p) {
+  if (!p->at) abort();
+  return p->at;
+}
+static state *__bidi_indexable states_of(redactor *c) {
+  return c->states;
+}
+static int grow_areas(redactor *c) {
+  if (c->area_count < c->area_cap) return 1;
+  size_t n = c->area_cap ? c->area_cap * 2 : 32;
+  if (n > SIZE_MAX / sizeof(box)) return 0;
+  box *old = _Take(c->areas);
+  const size_t old_cap = c->area_cap;
+  box *p = (box *)malloc(n * sizeof(*p));
+  if (!p) {
+    c->area_cap = old_cap;
+    c->areas = old;
+    return 0;
+  }
+  if (c->area_count)
+    npdf_memcpy_bytes(p, old, c->area_count * sizeof(*p));
+  free(old);
+  c->area_cap = n;
+  c->areas = p;
   return 1;
 }
-__unsafe static int grow_path(path *p) {
-  return grow((void **)&p->at, p->count, &p->cap, sizeof(step));
+static int grow_path(path *p) {
+  if (p->count < p->cap) return 1;
+  size_t n = p->cap ? p->cap * 2 : 32;
+  if (n > SIZE_MAX / sizeof(step)) return 0;
+  step *old = _Take(p->at);
+  const size_t old_cap = p->cap;
+  step *next = (step *)malloc(n * sizeof(*next));
+  if (!next) {
+    p->cap = old_cap;
+    p->at = old;
+    return 0;
+  }
+  if (p->count) npdf_memcpy_bytes(next, old, p->count * sizeof(*next));
+  free(old);
+  p->cap = n;
+  p->at = next;
+  return 1;
 }
-__unsafe static void drop_path(path *p) {
-  free(p->at);
-  npdf_memset_bytes(p, 0, sizeof(*p));
+static void drop_path(path *_Empties p) {
+  free(_Take(p->at));
+  p->cap = p->count = 0;
+  p->at = NULL;
 }
-__unsafe static void drop_buffer(npdf_buffer *b) {
-  free(b->data);
-  npdf_memset_bytes(b, 0, sizeof(*b));
+static void drop_buffer(npdf_buffer *_Empties b) {
+  npdf_buffer_destroy(b);
 }
 static int append(npdf_buffer *to, const npdf_buffer *from) {
   if (from->failed) to->failed = 1;
-  __unsafe {
-    if (from->size) npdf_buffer_append(to, npdf_bytes_view(from->data, from->size), from->size);
-  }
+  if (from->size) npdf_buffer_append(to, npdf_bytes_view(from->data, from->size), from->size);
   return !to->failed;
 }
 
@@ -152,18 +185,18 @@ static int fail(redactor *c, const char *__null_terminated why) {
 /* --- the file --- */
 
 static int resolve(redactor *c, const npdf_value *v, npdf_value *out) {
-  __unsafe { return npdf_resolve_copy(c->doc, v, out); }
+  return npdf_resolve_copy(doc_of(c), v, out);
 }
 static void load(redactor *c, uint32_t number, uint16_t generation,
-                          npdf_resolved_object *out) {
-  __unsafe { npdf_document_load_object(c->doc, number, generation, out); }
+                 npdf_resolved_object *out) {
+  npdf_document_load_object(doc_of(c), number, generation, out);
 }
 static int decode_data(redactor *c, const npdf_value *stream, uint32_t number,
-                                uint16_t generation, npdf_decoded_stream *out) {
-  __unsafe { return npdf_document_decode_stream(c->doc, stream, number, generation, out); }
+                       uint16_t generation, npdf_decoded_stream *out) {
+  return npdf_document_decode_stream(doc_of(c), stream, number, generation, out);
 }
 static int replace_object(redactor *c, uint32_t number, const npdf_value *v) {
-  __unsafe { return npdf_writer_replace_value(c->writer, number, v); }
+  return npdf_writer_replace_value(writer_of(c), number, v);
 }
 
 /* --- values --- */
@@ -253,7 +286,7 @@ static size_t numbers_of(redactor *c, const npdf_value *dict,
 
 /* Add a stream, or replace object `number`; `dict` loses what described the old data. Returns
  * its number, or 0. */
-__unsafe static uint32_t add_stream(redactor *c, uint32_t number, npdf_value *dict, const uint8_t *__counted_by(size) data,
+static uint32_t add_stream(redactor *c, uint32_t number, npdf_value *dict, const uint8_t *__counted_by(size) data,
                                     size_t size) {
   npdf_buffer b = {0};
   uint32_t done = 0;
@@ -264,14 +297,16 @@ __unsafe static uint32_t add_stream(redactor *c, uint32_t number, npdf_value *di
     npdf_buffer_puts(&b, "\nendstream");
     const uint8_t *__bidi_indexable all = npdf_bytes_view(b.data, b.size);
     if (b.failed) done = 0;
-    else if (!number) done = npdf_writer_add_object(c->writer, all, b.size);
-    else if (npdf_writer_replace_object(c->writer, number, 0, all, b.size)) done = number;
+    else {
+      if (!number) done = npdf_writer_add_object(writer_of(c), all, b.size);
+      else if (npdf_writer_replace_object(writer_of(c), number, 0, all, b.size)) done = number;
+    }
   }
-  free(b.data);
+  npdf_buffer_destroy(&b);
   return done;
 }
 
-__unsafe static uint32_t add_packed(redactor *c, uint32_t number, npdf_value *dict,
+static uint32_t add_packed(redactor *c, uint32_t number, npdf_value *dict,
                                     const npdf_buffer *content) {
   npdf_flate_out z = {0};
   uint32_t done = 0;
@@ -282,7 +317,7 @@ __unsafe static uint32_t add_packed(redactor *c, uint32_t number, npdf_value *di
   else if (!content->failed && !content->size && take_out(dict, "Filter") &&
            take_out(dict, "DecodeParms"))
     done = add_stream(c, number, dict, (const uint8_t *)" ", 1);
-  free(z.data);
+  free(_Take(z.data));
   return done;
 }
 
@@ -445,12 +480,12 @@ __unsafe static int select_font(redactor *c, const npdf_value *resources, const 
 }
 
 /* Bytes of the next character, 0 if there is none; its code goes to `code`. */
-__unsafe static size_t next_code(const npdf_font *f, const uint8_t *__counted_by(n) s, size_t n,
-                                 uint32_t *code) {
+static size_t next_code(const npdf_font *f, const uint8_t *__counted_by(n) s, size_t n,
+                        uint32_t *code) {
   char scratch[64];
-  const char *text = NULL;
-  int unmapped = 0;
-  return npdf_font_decode(f, s, n, code, &text, scratch, &unmapped, NULL);
+  npdf_decoded_char d = npdf_font_decode_view(f, s, n, scratch);
+  *code = d.code;
+  return d.used;
 }
 
 static void move_pen(redactor *c, double distance, int down) {
@@ -467,14 +502,15 @@ static void next_line(redactor *c, double tx, double ty) {
  * TJ, and count what is not in `hits`. */
 static int show(redactor *c, const uint8_t *__counted_by(n) s, size_t n, npdf_buffer *tj,
                          size_t *hits) {
-  const npdf_font *_Nullable f = NULL;
-  __unsafe { f = c->gs.font; }
+  const npdf_font *_Nullable f = state_font_of(&c->gs);
   if (!n) return 1;
   if (!f) return fail(c, "text without a font");
   if (f->dictionary.kind != NPDF_VALUE_DICT || f->no_metrics)
     return fail(c, "the widths of a font are not known");
   int open = 0;
   for (size_t i = 0; i < n;) {
+    f = state_font_of(&c->gs);
+    if (!f) return fail(c, "text without a font");
     uint32_t code = 0;
     size_t used = next_code(f, s + i, n - i, &code);
     if (!used || used > n - i) return fail(c, "text cannot be read");
@@ -577,8 +613,10 @@ static int add_corner(redactor *c, path *p, double x, double y) {
 }
 
 /* 0 after the end. */
-__unsafe static char op_char(const npdf_content_token *t, size_t i) {
-  return i < t->op_len ? NPDF_VIEW(const char *, t->op, t->op_len)[i] : 0;
+static char op_char(const npdf_content_token *t, size_t i) {
+  if (i >= t->op_len || !t->op) return 0;
+  const char *__bidi_indexable opv = npdf_chars_view(__null_terminated_to_indexable(t->op), t->op_len);
+  return opv[i];
 }
 
 /* The end of the subpath that begins at `from`. */
@@ -913,7 +951,7 @@ static int color_count(redactor *c, npdf_value *dict, const npdf_value *resource
   int n = 0;
   if (get(c, dict, "ColorSpace", &space)) {
     npdf_color_space *_Owned _Nullable cs = NULL;
-    __unsafe { cs = npdf_color_resolve(c->doc, &space, resources); }
+    cs = npdf_color_resolve(doc_of(c), &space, resources);
     if (cs) {
       n = cs->n_comps;
       *mixed = cs->kind != NPDF_CS_INDEXED && cs->kind != NPDF_CS_SEPARATION &&
@@ -977,7 +1015,7 @@ static size_t blank(const redactor *c, uint8_t *__counted_by(row * h) data, size
   return left;
 }
 
-__unsafe static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t number, uint16_t gen,
+static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t number, uint16_t gen,
                                     const double m[6], const npdf_value *resources, size_t *left,
                                     int is_mask);
 
@@ -1004,14 +1042,14 @@ static int copy_mask(redactor *c, npdf_value *dict, const char *__null_terminate
 
 /* Add a copy of an image without the pixels in the areas. Returns its number, 0 if that
  * failed. `left` receives how many pixels stay. */
-__unsafe static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t number, uint16_t gen,
+static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t number, uint16_t gen,
                                     const double m[6], const npdf_value *resources, size_t *left,
                                     int is_mask) {
   npdf_value *dict = npdf_value_stream_dict(image);
   npdf_value stencil_value;
   npdf_decoded_stream d = {0};
   npdf_flate_out packed = {0}, rows = {0};
-  uint8_t *data = NULL;
+  uint8_t *_Owned _Nullable data = NULL;
   uint32_t result = 0;
   const char *__null_terminated why = "an image cannot be decoded";
   if (!dict) return 0;
@@ -1046,7 +1084,8 @@ __unsafe static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t num
   why = "out of memory";
   data = calloc(row * (size_t)h, 1); /* data that is too short ends in zeros */
   if (!data) goto done;
-  npdf_memcpy_bytes(data, d.data, d.size < row * (size_t)h ? d.size : row * (size_t)h);
+  if (d.data)
+    npdf_memcpy_bytes(data, d.data, d.size < row * (size_t)h ? d.size : row * (size_t)h);
   /* Nothing for masks, and white for images if that is easy. */
   uint8_t fill = !is_mask && mixed && (colors == 1 || colors == 3) ? 0xff : 0;
   if (stencil) {
@@ -1086,20 +1125,22 @@ __unsafe static uint32_t copy_image(redactor *c, npdf_value *image, uint32_t num
   if (ok) result = add_stream(c, 0, dict, npdf_bytes_view(packed.data, packed.size), packed.size);
 done:
   if (!result) fail(c, why);
-  free(data);
-  free(packed.data);
-  free(rows.data);
+  free(_Take(data));
+  free(_Take(packed.data));
+  free(_Take(rows.data));
   npdf_decoded_stream_destroy(&d);
   return result;
 }
 
 /* Draw an image. Returns 1 if it can stay as it is, 2 if it was dealt with, 0 on failure. */
-__unsafe static int draw_image(redactor *c, target *t, npdf_value *image, uint32_t number,
-                               uint16_t gen) {
+static int draw_image(redactor *c, target *t, npdf_value *image, uint32_t number,
+                      uint16_t gen) {
   const double unit[4] = {0, 0, 1, 1};
   if (!any_area(c, placed(c->gs.ctm, unit))) return 1;
   size_t left = 0;
-  uint32_t copy = copy_image(c, image, number, gen, c->gs.ctm, &t->resources, &left, 0);
+  double m[6];
+  npdf_memcpy_bytes(m, c->gs.ctm, sizeof(m));
+  uint32_t copy = copy_image(c, image, number, gen, m, &t->resources, &left, 0);
   if (!copy) return 0;
   if (number && !npdf_imap_set(&c->replaced, number, 0, 0)) return fail(c, "out of memory");
   t->changed = 1;
@@ -1110,7 +1151,9 @@ __unsafe static int draw_image(redactor *c, target *t, npdf_value *image, uint32
   npdf_value ref;
   npdf_value_init(&ref);
   npdf_value_set_reference(&ref, copy, 0);
-  if (!add_resource(c, t, "XObject", &ref, name)) return 0;
+  int added = add_resource(c, t, "XObject", &ref, name);
+  npdf_value_destroy(&ref);
+  if (!added) return 0;
   /* Large pixels reach into the areas, so cut these out of the image as well. */
   double back[6];
   path square = {0};
@@ -1147,8 +1190,19 @@ typedef struct {
   size_t states, marks;
 } surroundings;
 
+static void copy_state(state *dst, const state *src) {
+  for (size_t i = 0; i < 6; i++) dst->ctm[i] = src->ctm[i];
+  dst->size = src->size;
+  dst->spacing = src->spacing;
+  dst->word = src->word;
+  dst->hscale = src->hscale;
+  dst->leading = src->leading;
+  dst->rise = src->rise;
+  dst->font = src->font;
+}
+
 static void keep(const redactor *c, surroundings *to) {
-  __unsafe { to->gs = c->gs; }
+  copy_state(&to->gs, &c->gs);
   npdf_memcpy_bytes(to->tm, c->tm, sizeof(to->tm));
   npdf_memcpy_bytes(to->tlm, c->tlm, sizeof(to->tlm));
   to->scope = c->scope;
@@ -1156,7 +1210,7 @@ static void keep(const redactor *c, surroundings *to) {
   to->marks = c->mark_count;
 }
 static void restore(redactor *c, const surroundings *from) {
-  __unsafe { c->gs = from->gs; }
+  copy_state(&c->gs, &from->gs);
   npdf_memcpy_bytes(c->tm, from->tm, sizeof(c->tm));
   npdf_memcpy_bytes(c->tlm, from->tlm, sizeof(c->tlm));
   c->scope = from->scope;
@@ -1229,8 +1283,7 @@ static int is_noted(const npdf_buffer *names, char kind,
                     const char *__null_terminated _Noescape name) {
   const size_t n = strlen(name);
   if (names->failed) return 1;
-  const uint8_t *__bidi_indexable at = NULL;
-  __unsafe { at = npdf_bytes_view(names->data, names->size); }
+  const uint8_t *__bidi_indexable at = npdf_bytes_view(names->data, names->size);
   for (size_t i = 0; i + n + 2 <= names->size; ++i)
     if (at[i] == (uint8_t)kind && (!i || at[i - 1] == ' ') && at[i + n + 1] == ' ' &&
         !memcmp(at + i + 1, __null_terminated_to_indexable(name), n))
@@ -1252,7 +1305,7 @@ static void find_names(redactor *c, const uint8_t *_Nullable __counted_by(size) 
       return;
     }
     if (k.kind == NPDF_CTOK_NAME) {
-      __unsafe { snprintf(name, sizeof(name), "%s", k.name ? k.name : ""); }
+      snprintf(name, sizeof(name), "%s", k.name ? k.name : "");
     }
     if (k.kind == NPDF_CTOK_OPERATOR) {
       const char a = op_char(&k, 0), b = op_char(&k, 1);
@@ -1317,14 +1370,18 @@ static int prune(redactor *c, npdf_value *resources, const npdf_buffer *_Nullabl
         const npdf_dict_entry *_Nullable e = npdf_value_dict_entries(&list);
         if (!e) break;
         e += k;
-        const char *_Nullable __null_terminated key = NULL;
-        __unsafe { key = e->key; }
+        const char *_Nullable __null_terminated key = e->key;
         if (!key) continue;
         if (e->value.kind == NPDF_VALUE_NULL || (!all && (i == 2 || !is_replaced(c, &e->value))))
           continue;
         if (names && is_noted(names, "XGP"[i], key)) continue;
         ++here;
-        if (names && !take_out(&list, key)) here = -1000000;
+        if (names) {
+          char *_Nullable _Owned __null_terminated kdup = npdf_strdup(key);
+          int removed = kdup && take_out(&list, kdup);
+          free(_Take(kdup));
+          if (!removed) here = -1000000;
+        }
       }
       count += here;
       if (names && here > 0 && !put(resources, kinds[i], &list)) count = -1000000;
@@ -1335,23 +1392,23 @@ static int prune(redactor *c, npdf_value *resources, const npdf_buffer *_Nullabl
 }
 
 /* Leave only what a new content uses. */
-__unsafe static int tidy_resources(redactor *c, target *t) {
+static int tidy_resources(redactor *c, target *t) {
   npdf_buffer names = {0};
   find_names(c, npdf_bytes_view(t->out.data, t->out.size), t->out.size, &t->resources, &names, 0);
   int ok = !names.failed && prune(c, &t->resources, &names, 1) >= 0;
-  free(names.data);
+  npdf_buffer_destroy(&names);
   return ok;
 }
 
 /* The Do operator. Returns 1 if it can stay as it is, 2 if it was dealt with, 0 on failure. */
-__unsafe static int draw_object(redactor *c, target *t, const char *name, unsigned depth) {
+static int draw_object(redactor *c, target *t, const char *name, unsigned depth) {
   npdf_value ref, object;
   npdf_value_init(&object);
   int done = 1;
   if (resource(c, &t->resources, "XObject", name, &ref) &&
       resolve(c, &ref, &object) && object.kind == NPDF_VALUE_STREAM) {
     const npdf_value *dict = npdf_value_stream_dict_const(&object);
-    const npdf_value *sub = npdf_value_dict_get_const(dict, "Subtype");
+    const npdf_value *sub = dict ? npdf_value_dict_get_const(dict, "Subtype") : NULL;
     if (is_name(sub, "Image")) {
       done = draw_image(c, t, &object, object.object_number, object.generation);
     } else if (is_name(sub, "Form")) {
@@ -1363,6 +1420,7 @@ __unsafe static int draw_object(redactor *c, target *t, const char *name, unsign
         npdf_value_init(&v);
         npdf_value_set_reference(&v, copy, 0);
         done = add_resource(c, t, "XObject", &v, fresh) ? 2 : 0;
+        npdf_value_destroy(&v);
         npdf_buffer_printf(&t->out, "/%s Do\n", fresh);
         t->changed = 1;
       }
@@ -1409,7 +1467,7 @@ static int set_state(redactor *c, target *t, const char *__null_terminated name,
 }
 
 /* Patterns are not cut. One that shows text or pictures could hold what is to be removed. */
-__unsafe static int check_pattern(redactor *c, const npdf_value *resources, const char *name) {
+static int check_pattern(redactor *c, const npdf_value *resources, const char *name) {
   npdf_value ref, pattern;
   npdf_value_init(&pattern);
   int ok = 1;
@@ -1422,7 +1480,10 @@ __unsafe static int check_pattern(redactor *c, const npdf_value *resources, cons
     npdf_parser_init(&p, npdf_bytes_view(d.data, d.size), d.size);
     while (ok) {
       npdf_content_token k = {0};
-      if (!npdf_content_next(&p, &k) || k.kind == NPDF_CTOK_EOF) break;
+      if (!npdf_content_next(&p, &k) || k.kind == NPDF_CTOK_EOF) {
+        npdf_content_token_destroy(&k);
+        break;
+      }
       if (k.kind == NPDF_CTOK_OPERATOR && k.op_len <= 2) {
         const char a = op_char(&k, 0), b = op_char(&k, 1);
         ok = !((a == 'T' && (b == 'j' || b == 'J')) || (a == 'D' && b == 'o') ||
@@ -1465,15 +1526,21 @@ static int has_replacement(const npdf_value *dict) {
 }
 
 /* The end of marked content: if something in it was removed, its replacement text goes. */
-__unsafe static int end_mark(redactor *c, target *t) {
+static int end_mark(redactor *c, target *t) {
   if (!c->mark_count) return 1;
   const mark *m = &c->marks[--c->mark_count];
   if (!m->has_text || m->removed == c->removed) return 1;
   if (m->properties && !npdf_imap_set(&c->texts, m->properties, 0, 0)) return fail(c, "out of memory");
-  npdf_buffer b = {0};
+  npdf_buffer b;
+  _Set(b.data, b.capacity, NULL, 0);
+  b.size = 0;
+  b.failed = 0;
   npdf_value tag;
   npdf_value_init(&tag);
-  int ok = m->from <= m->to && m->to <= t->out.size && npdf_value_set_name(&tag, m->tag);
+  char tag_name[65];
+  npdf_memcpy_bytes(tag_name, m->tag, 64);
+  tag_name[64] = 0;
+  int ok = m->from <= m->to && m->to <= t->out.size && npdf_value_set_name(&tag, tag_name);
   if (ok) {
     npdf_buffer_append(&b, npdf_bytes_view(t->out.data, t->out.size), m->from);
     npdf_value_serialize(&tag, &b);
@@ -1484,21 +1551,35 @@ __unsafe static int end_mark(redactor *c, target *t) {
   }
   npdf_value_destroy(&tag);
   if (!ok || b.failed) {
-    free(b.data);
+    npdf_buffer_destroy(&b);
     return fail(c, "out of memory");
   }
-  free(t->out.data);
-  t->out = b;
+  npdf_buffer_destroy(&t->out);
+  {
+    char *_Owned _Nullable moved = _Take(b.data);
+    size_t cap = b.capacity;
+    _Set(t->out.data, t->out.capacity, _Take(moved), cap);
+    t->out.size = b.size;
+    t->out.failed = b.failed;
+    _Set(b.data, b.capacity, NULL, 0);
+    b.size = 0;
+    b.failed = 0;
+  }
   t->changed = 1;
   return 1;
 }
 
 /* --- the content --- */
 
-__unsafe static int op_is(const npdf_content_token *t, const char *__null_terminated _Noescape name) {
+static int op_is(const npdf_content_token *t, const char *__null_terminated _Noescape name) {
   size_t n = strlen(name);
-  return t->op_len == n &&
-         memcmp(NPDF_VIEW(const char *, t->op, n), __null_terminated_to_indexable(name), n) == 0;
+  if (!t->op || t->op_len != n) return 0;
+  const char *__bidi_indexable opv =
+      npdf_chars_view(__null_terminated_to_indexable(t->op), t->op_len);
+  const char *__bidi_indexable nm = __null_terminated_to_indexable(name);
+  for (size_t i = 0; i < n; ++i)
+    if (opv[i] != nm[i]) return 0;
+  return 1;
 }
 
 __unsafe static int process(redactor *c, const uint8_t *_Nullable __counted_by(size) data, size_t size,
@@ -1593,8 +1674,7 @@ __unsafe static int process(redactor *c, const uint8_t *_Nullable __counted_by(s
         }
         if (line) next_line(c, 0, -c->gs.leading);
         if (OP("TJ") && pending.kind == NPDF_CTOK_ARRAY) {
-          const npdf_content_element *__bidi_indexable e =
-              NPDF_VIEW(const npdf_content_element *, pending.elements, pending.elem_count);
+          const npdf_content_element *__bidi_indexable e = pending.elements;
           const int down = c->gs.font && c->gs.font->vertical;
           for (size_t i = 0; ok && i < pending.elem_count; ++i) {
             if (e[i].kind == NPDF_CTOK_STRING && e[i].str) {
@@ -1623,7 +1703,7 @@ __unsafe static int process(redactor *c, const uint8_t *_Nullable __counted_by(s
           c->report.glyphs += hits;
           c->removed += hits;
         }
-        free(tj.data);
+        npdf_buffer_destroy(&tj);
       } else if (OP("q")) {
         shape.moved |= shape.steps.count > 0;
         if (c->state_count < MAX_STATES) states_of(c)[c->state_count++] = c->gs;
@@ -1897,7 +1977,7 @@ static int drop_parts(redactor *c, npdf_value *v, unsigned depth) {
 
 /* Clean an object that is not one of the changed pages: replacement texts for screen readers
  * on these pages, or without a page, and resources that are not used. */
-__unsafe static int tidy_object(redactor *c, uint32_t number, npdf_value *v) {
+static int tidy_object(redactor *c, uint32_t number, npdf_value *v) {
   npdf_value *dict = v->kind == NPDF_VALUE_STREAM ? npdf_value_stream_dict(v) : v;
   npdf_value resources;
   npdf_decoded_stream d = {0};
@@ -1920,7 +2000,7 @@ __unsafe static int tidy_object(redactor *c, uint32_t number, npdf_value *v) {
         find_names(c, npdf_bytes_view(d.data, d.size), d.size, &resources, &names, 0);
       ok = ok && prune(c, &resources, &names, 0) >= 0 && put(dict, "Resources", &resources);
       changed = 1;
-      free(names.data);
+      npdf_buffer_destroy(&names);
     }
     npdf_value_destroy(&resources);
   }
@@ -1930,7 +2010,7 @@ __unsafe static int tidy_object(redactor *c, uint32_t number, npdf_value *v) {
       if (!d.data) ok = decode_data(c, v, number, v->generation, &d);
       if (d.size) npdf_buffer_append(&content, npdf_bytes_view(d.data, d.size), d.size);
       ok = ok && add_packed(c, number, dict, &content);
-      free(content.data);
+      npdf_buffer_destroy(&content);
     } else {
       ok = replace_object(c, number, v);
     }
@@ -1940,23 +2020,23 @@ __unsafe static int tidy_object(redactor *c, uint32_t number, npdf_value *v) {
 }
 
 /* Pages with resources in common: give each its own, without what only others use. */
-__unsafe static int tidy_page(redactor *c, uint32_t index, uint32_t number) {
+static int tidy_page(redactor *c, uint32_t index, uint32_t number) {
   npdf_value page, resources;
   npdf_resolved_object ro = {0};
   npdf_decoded_stream d = {0};
   int ok = 1;
   npdf_value_init(&page);
   npdf_value_init(&resources);
-  if (npdf_document_get_page(c->doc, index, &page) && get(c, &page, "Resources", &resources) &&
+  if (npdf_document_get_page(doc_of(c), index, &page) && get(c, &page, "Resources", &resources) &&
       prune(c, &resources, NULL, 0) > 0) {
     npdf_buffer names = {0};
     uint32_t failed = 0;
-    if (npdf_page_decode_contents(c->doc, &page, &d, &failed))
+    if (npdf_page_decode_contents(doc_of(c), &page, &d, &failed))
       find_names(c, npdf_bytes_view(d.data, d.size), d.size, &resources, &names, 0);
     load(c, number, 0, &ro);
     ok = prune(c, &resources, &names, 0) >= 0 && ro.success && ro.value.kind == NPDF_VALUE_DICT &&
          put(&ro.value, "Resources", &resources) && replace_object(c, number, &ro.value);
-    free(names.data);
+    npdf_buffer_destroy(&names);
   }
   npdf_decoded_stream_destroy(&d);
   npdf_resolved_object_destroy(&ro);
@@ -1966,21 +2046,20 @@ __unsafe static int tidy_page(redactor *c, uint32_t index, uint32_t number) {
 }
 
 /* Go through the rest of the document for what still holds something that was removed. */
-__unsafe static int tidy(redactor *c) {
+static int tidy(redactor *c) {
   npdf_object_list all = {0};
-  npdf_imap pages;
-  npdf_imap_init(&pages);
+  npdf_imap pages = {0};
   int ok = 1;
-  const uint32_t count = npdf_document_page_count(c->doc);
+  const uint32_t count = npdf_document_page_count(doc_of(c));
   for (uint32_t i = 0; ok && i < count; ++i) {
-    const uint32_t number = npdf_document_object_of_page(c->doc, i);
+    const uint32_t number = npdf_document_object_of_page(doc_of(c), i);
     if (!number || npdf_imap_contains(&pages, number)) continue;
     ok = npdf_imap_set(&pages, number, 0, 0);
     if (ok && npdf_imap_count(&c->replaced) && !npdf_imap_contains(&c->pages, number))
       ok = tidy_page(c, i, number);
   }
-  ok = ok && npdf_document_objects(c->doc, &all);
-  for (size_t i = 0; ok && i < all.count; ++i) {
+  ok = ok && npdf_document_objects(doc_of(c), &all);
+  for (size_t i = 0; ok && all.keys && i < all.count; ++i) {
     const uint32_t number = (uint32_t)(all.keys[i] >> 32);
     npdf_resolved_object ro = {0};
     if (npdf_imap_contains(&pages, number) || npdf_imap_contains(&c->gone, number)) continue;
@@ -1988,7 +2067,7 @@ __unsafe static int tidy(redactor *c) {
     if (ro.success) ok = tidy_object(c, number, &ro.value);
     npdf_resolved_object_destroy(&ro);
   }
-  free(all.keys);
+  free(_Take(all.keys));
   npdf_imap_destroy(&pages);
   return ok || fail(c, "out of memory");
 }
@@ -1998,8 +2077,7 @@ static int drop_xfa(redactor *c) {
   npdf_resolved_object root = {0};
   npdf_value form;
   npdf_value_init(&form);
-  uint32_t number = 0;
-  __unsafe { number = npdf_document_root_object(c->doc); }
+  uint32_t number = npdf_document_root_object(doc_of(c));
   load(c, number, 0, &root);
   int ok = 1;
   if (root.success && get(c, &root.value, "AcroForm", &form) && form.kind == NPDF_VALUE_DICT &&
@@ -2020,7 +2098,7 @@ static int drop_xfa(redactor *c) {
 static int same_page(const npdf_redact_area *a, uint32_t page) { return a->page == page; }
 
 /* Replace a page. Nothing is written if that is refused. */
-__unsafe static int redact_page(redactor *c, uint32_t index,
+static int redact_page(redactor *c, uint32_t index,
                                 const npdf_redact_area *__counted_by(count) areas, size_t count) {
   npdf_value page, contents;
   npdf_resolved_object ro = {0};
@@ -2028,18 +2106,21 @@ __unsafe static int redact_page(redactor *c, uint32_t index,
   target t = {0};
   npdf_value_init(&page);
   npdf_value_init(&contents);
-  const uint32_t number = npdf_document_object_of_page(c->doc, index);
+  const uint32_t number = npdf_document_object_of_page(doc_of(c), index);
   uint32_t failed = 0;
   int ok = 1;
   c->area_count = c->state_count = c->mark_count = 0;
   c->error = NULL;
   c->scope = (UINT64_C(1) << 32) | ++c->next_scope;
-  npdf_memset_bytes(&c->gs, 0, sizeof(c->gs));
+  {
+    const state fresh = {0};
+    copy_state(&c->gs, &fresh);
+  }
   npdf_matrix_identity(c->gs.ctm);
   c->gs.hscale = 1;
   for (size_t i = 0; ok && i < count; ++i) {
     if (!same_page(&areas[i], index)) continue;
-    ok = grow((void **)&c->areas, c->area_count, &c->area_cap, sizeof(box));
+    ok = grow_areas(c);
     box b = bounds(areas[i].rect, 2);
     if (ok && isfinite(areas[i].rect[0]) && isfinite(areas[i].rect[1]) &&
         isfinite(areas[i].rect[2]) && isfinite(areas[i].rect[3]))
@@ -2048,7 +2129,7 @@ __unsafe static int redact_page(redactor *c, uint32_t index,
   }
   if (ok && !number) ok = fail(c, "the page is not an object of its own");
   if (ok) {
-    npdf_document_get_page(c->doc, index, &page); /* with what it inherits */
+    npdf_document_get_page(doc_of(c), index, &page); /* with what it inherits */
     load(c, number, 0, &ro);
     ok = ro.success && ro.value.kind == NPDF_VALUE_DICT;
     if (!ok) fail(c, "the page cannot be read");
@@ -2059,7 +2140,7 @@ __unsafe static int redact_page(redactor *c, uint32_t index,
       npdf_value_set_dict(&t.resources);
     }
     npdf_buffer_puts(&t.out, "q\n");
-    if (npdf_page_decode_contents(c->doc, &page, &d, &failed) && !failed)
+    if (npdf_page_decode_contents(doc_of(c), &page, &d, &failed) && !failed)
       ok = process(c, npdf_bytes_view(d.data, d.size), d.size, &t, 0);
     else if (failed)
       ok = fail(c, "the content cannot be read");
@@ -2118,10 +2199,8 @@ static int finish(redactor *c) {
 
 static int run(redactor *c, npdf_redact_area *__counted_by(count) areas, size_t count,
                         int allow_refusal) {
-  uint32_t pages = 0;
-  __unsafe { pages = npdf_document_page_count(c->doc); }
-  npdf_imap done;
-  npdf_imap_init(&done);
+  uint32_t pages = npdf_document_page_count(doc_of(c));
+  npdf_imap done = {0};
   int ok = 1;
   for (size_t i = 0; ok && i < count; ++i) {
     areas[i].refused = 0;
@@ -2163,17 +2242,10 @@ __unsafe int npdf_redact(const uint8_t *__counted_by(size) data, size_t size,
   int ok = 0, nothing = 0;
   const char *_Nullable __null_terminated error = "out of memory";
   if (c) {
-    npdf_imap_init(&c->checked);
-    npdf_imap_init(&c->pages);
-    npdf_imap_init(&c->gone);
-    npdf_imap_init(&c->replaced);
-    npdf_imap_init(&c->texts);
-    npdf_imap_init(&c->fields);
-    c->states = calloc(MAX_STATES, sizeof(state));
     c->writer = npdf_writer_create();
     npdf_document_out opened = {0};
     size_t base_size = 0;
-    if (c->states && c->writer) {
+    if (c->writer) {
       error = "the file cannot be opened";
       /* A damaged file has other numbers in the writer, so read what that has. */
       if (npdf_writer_load_existing_password(c->writer, data, size, password)) {
@@ -2202,8 +2274,9 @@ __unsafe int npdf_redact(const uint8_t *__counted_by(size) data, size_t size,
     npdf_imap_destroy(&c->replaced);
     npdf_imap_destroy(&c->texts);
     npdf_imap_destroy(&c->fields);
-    free(c->areas);
-    free(c->states);
+    free(_Take(c->areas));
+    c->area_cap = 0;
+    c->areas = NULL;
   }
   if (ok) {
     /* The update still has all that was replaced: write the file without it. */

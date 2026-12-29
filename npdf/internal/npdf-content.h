@@ -41,9 +41,7 @@ typedef struct {
   double number;
   int is_integer;
   int64_t integer;
-  char *_Nullable _Unchecked __null_terminated name; /* NAME; normally points to the inline buffer below */
-  char name_inline[64];
-  int name_owned;
+  char *_Nullable _Owned __null_terminated name; /* NAME (owned) */
   /* STRING raw bytes */
   size_t str_len;
   uint8_t *_Owned _Nullable __counted_by_or_null(str_len) str;
@@ -51,9 +49,9 @@ typedef struct {
   size_t elem_cap;
   npdf_content_element *_Owned _Nullable __counted_by_or_null(elem_cap) elements;
   size_t elem_count;
-  const char *_Nullable _Unchecked op; /* OPERATOR text, NUL-terminated view into the input */
+  char *_Nullable _Owned __null_terminated op; /* OPERATOR text (owned) */
   size_t op_len;
-  const uint8_t *_Nullable _Unchecked dict_data; /* borrowed, includes << >> */
+  uint8_t *_Nullable _Owned __counted_by_or_null(dict_size) dict_data; /* owned copy, includes << >> */
   size_t dict_size;
 } npdf_content_token;
 

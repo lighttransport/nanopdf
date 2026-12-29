@@ -24,27 +24,60 @@ typedef struct {
   xml_binding bindings[XML_MAX_BINDINGS];
 } xml_reader;
 
+static int xml_string_grow(npdf_xml *x) {
+  if (x->string_count < x->string_cap) return 1;
+  size_t cap = x->string_cap ? x->string_cap * 2 : 64;
+  if (cap > UINT32_MAX) return 0;
+  char *_Owned _Nullable __null_terminated *_Owned _Nullable grown = calloc(cap, sizeof(*grown));
+  if (!grown) return 0;
+  if (x->strings) {
+    for (size_t i = 0; i < x->string_count; i++) grown[i] = _Take(x->strings[i]);
+    free(_Take(x->strings));
+  }
+  _Set(x->strings, x->string_cap, grown, cap);
+  return 1;
+}
+
+static const char xml_empty[1] = {0};
+
+static int xml_append_slice(npdf_buffer *b, const char *__bidi_indexable p,
+                            size_t off, size_t len) {
+  if (!len) return npdf_buffer_append(b, xml_empty, 0);
+  return npdf_buffer_append(b, npdf_bytes_view(p + off, len), len);
+}
+
+static uint32_t xml_push_string(npdf_xml *x, char *_Owned _Nullable __null_terminated s) {
+  if (!s || x->string_count > UINT32_MAX / 2 || !xml_string_grow(x) || !x->strings) {
+    free(s);
+    return 0;
+  }
+  uint32_t id = (uint32_t)x->string_count;
+  x->strings[x->string_count++] = _Take(s);
+  return id;
+}
+
 static uint32_t xml_add_string(npdf_xml *x, const uint8_t *__counted_by(n) s, size_t n) {
-  size_t at = x->strings.size;
-  if (at > UINT32_MAX / 2 || n > UINT32_MAX / 2) return 0;
-  if (!npdf_buffer_append(&x->strings, s, n) || !npdf_buffer_append(&x->strings, "", 1)) return 0;
-  return (uint32_t)at;
+  if (x->string_count > UINT32_MAX / 2 || n > UINT32_MAX / 2) return 0;
+  npdf_buffer tmp = {0};
+  if (!npdf_buffer_append(&tmp, s, n)) {
+    npdf_buffer_destroy(&tmp);
+    return 0;
+  }
+  return xml_push_string(x, npdf_buffer_take(&tmp));
 }
 
-__unsafe const char *__null_terminated npdf_xml_text(const npdf_xml *xml, uint32_t string) {
-  if (!xml->strings.data || string >= xml->strings.size) return "";
-  const char *__bidi_indexable all = NPDF_VIEW(const char *, xml->strings.data, xml->strings.size);
-  return __unsafe_forge_null_terminated(const char *, all + string);
+const char *__null_terminated npdf_xml_text(const npdf_xml *xml, uint32_t string) {
+  if (!xml || !xml->strings || string >= xml->string_count) return "";
+  const char *_Nullable __null_terminated s = xml->strings[string];
+  return s ? s : "";
 }
 
-__unsafe void npdf_xml_destroy(npdf_xml *_Empties xml) {
+void npdf_xml_destroy(npdf_xml *_Empties xml) {
+  if (xml->strings) {
+    for (size_t i = 0; i < xml->string_count; i++) free(_Take(xml->strings[i]));
+    free(_Take(xml->strings));
+  }
   free(_Take(xml->nodes));
-  xml->capacity = 0;
-  xml->nodes = NULL;
-  xml->count = 0;
-  free(xml->strings.data);
-  xml->strings.data = NULL;
-  xml->strings.size = xml->strings.capacity = 0;
 }
 
 npdf_xml_node npdf_xml_at(const npdf_xml *xml, uint32_t index) {
@@ -70,13 +103,15 @@ uint32_t npdf_xml_find(const npdf_xml *xml, uint32_t parent,
   return i;
 }
 
-__unsafe static int xml_grow(npdf_xml *x) {
+static int xml_grow(npdf_xml *x) {
   if (x->count < x->capacity) return 1;
   size_t cap = x->capacity ? x->capacity * 2 : 64;
-  npdf_xml_node *nodes = (npdf_xml_node *)realloc(x->nodes, cap * sizeof(npdf_xml_node));
+  npdf_xml_node *_Owned _Nullable nodes = calloc(cap, sizeof(*nodes));
   if (!nodes) return 0;
-  x->nodes = nodes;
-  x->capacity = cap;
+  if (x->nodes)
+    for (size_t i = 0; i < x->count; i++) nodes[i] = x->nodes[i];
+  free(_Take(x->nodes));
+  _Set(x->nodes, x->capacity, nodes, cap);
   return 1;
 }
 
@@ -170,20 +205,24 @@ static int xml_decode(const uint8_t *__counted_by(n) d, size_t n, npdf_buffer *o
 }
 
 static uint32_t xml_add_decoded(npdf_xml *x, const uint8_t *__counted_by(n) d, size_t n) {
-  size_t at = x->strings.size;
-  if (at > UINT32_MAX / 2 || n > UINT32_MAX / 2 || !xml_decode(d, n, &x->strings)) return 0;
-  if (!npdf_buffer_append(&x->strings, "", 1)) return 0;
-  return (uint32_t)at;
+  if (x->string_count > UINT32_MAX / 2 || n > UINT32_MAX / 2) return 0;
+  npdf_buffer tmp = {0};
+  if (!xml_decode(d, n, &tmp)) {
+    npdf_buffer_destroy(&tmp);
+    return 0;
+  }
+  return xml_push_string(x, npdf_buffer_take(&tmp));
 }
 
 /* Add text to the open element, as long as that has no child elements. */
-__unsafe static int xml_add_text(npdf_xml *x, uint32_t element, const uint8_t *__counted_by(n) d,
-                                 size_t n, int raw) {
+static int xml_add_text(npdf_xml *x, uint32_t element, const uint8_t *__counted_by(n) d,
+                        size_t n, int raw) {
   if (element == NPDF_XML_NONE) {
     for (size_t i = 0; i < n; ++i)
       if (!xml_space(d[i])) return 0;
     return 1;
   }
+  if (!x->nodes || element >= x->count) return 0;
   uint32_t last = x->nodes[element].last;
   if (last != NPDF_XML_NONE && !x->nodes[last].attribute) return 1;
   uint32_t text = raw ? xml_add_string(x, d, n) : xml_add_decoded(x, d, n);
@@ -193,12 +232,13 @@ __unsafe static int xml_add_text(npdf_xml *x, uint32_t element, const uint8_t *_
     npdf_buffer joined = {0};
     npdf_buffer_puts(&joined, npdf_xml_text(x, before));
     npdf_buffer_puts(&joined, npdf_xml_text(x, text));
-    text = joined.failed || !joined.data
-               ? before
-               : xml_add_string(x, NPDF_VIEW(const uint8_t *, joined.data, joined.size),
-                                joined.size);
-    free(joined.data);
-    if (!text) return 0;
+    uint32_t merged = joined.failed || !joined.data
+                          ? before
+                          : xml_add_string(x, npdf_bytes_view(joined.data, joined.size),
+                                           joined.size);
+    npdf_buffer_destroy(&joined);
+    if (!merged) return 0;
+    text = merged;
   }
   x->nodes[element].text = text;
   return 1;
@@ -213,8 +253,19 @@ static int xml_resolve(npdf_xml *x, const xml_reader *r, uint32_t index) {
   const char *colon = strchr(whole, ':');
   size_t n = colon ? (size_t)(colon - whole) : 0;
   if (!colon && node.attribute) return 1; /* in no namespace */
+  size_t whole_len = strlen(whole);
+  const char *__bidi_indexable wi = __null_terminated_to_indexable(whole);
   if (colon && n == 3 && strncmp(whole, "xml", 3) == 0) {
-    x->nodes[index].name = name + 4;
+    npdf_buffer suffix = {0};
+    if (!xml_append_slice(&suffix, wi, 4, whole_len - 4)) {
+      npdf_buffer_destroy(&suffix);
+      return 0;
+    }
+    uint32_t stripped = xml_add_string(x, npdf_bytes_view(suffix.data, suffix.size),
+                                       suffix.size);
+    npdf_buffer_destroy(&suffix);
+    if (!stripped) return 0;
+    x->nodes[index].name = stripped;
     uint32_t uri = xml_add_string(
         x, npdf_bytes_view("http://www.w3.org/XML/1998/namespace", 36), 36);
     x->nodes[index].ns = uri;
@@ -224,7 +275,18 @@ static int xml_resolve(npdf_xml *x, const xml_reader *r, uint32_t index) {
     const char *prefix = npdf_xml_text(x, r->bindings[i].prefix);
     if (strlen(prefix) != n || strncmp(prefix, whole, n) != 0) continue;
     x->nodes[index].ns = r->bindings[i].uri;
-    if (colon) x->nodes[index].name = name + (uint32_t)n + 1;
+    if (colon) {
+      npdf_buffer suffix = {0};
+      if (!xml_append_slice(&suffix, wi, n + 1, whole_len - n - 1)) {
+        npdf_buffer_destroy(&suffix);
+        return 0;
+      }
+      uint32_t stripped = xml_add_string(x, npdf_bytes_view(suffix.data, suffix.size),
+                                         suffix.size);
+      npdf_buffer_destroy(&suffix);
+      if (!stripped) return 0;
+      x->nodes[index].name = stripped;
+    }
     return 1;
   }
   return !colon;
@@ -236,7 +298,20 @@ static int xml_bind(npdf_xml *x, xml_reader *r, uint32_t name, uint32_t uri) {
   int prefixed = strncmp(s, "xmlns:", 6) == 0;
   if (!prefixed && strcmp(s, "xmlns") != 0) return 0;
   if (r->binding_count >= XML_MAX_BINDINGS) return -1;
-  r->bindings[r->binding_count].prefix = name + (prefixed ? 6 : 5);
+  size_t off = prefixed ? 6 : 5;
+  size_t slen = strlen(s);
+  if (slen < off) return 0;
+  size_t len = slen - off;
+  const char *__bidi_indexable si = __null_terminated_to_indexable(s);
+  npdf_buffer tmp = {0};
+  if (!xml_append_slice(&tmp, si, off, len)) {
+    npdf_buffer_destroy(&tmp);
+    return 0;
+  }
+  uint32_t prefix = xml_add_string(x, npdf_bytes_view(tmp.data, tmp.size), tmp.size);
+  npdf_buffer_destroy(&tmp);
+  if (!prefix) return 0;
+  r->bindings[r->binding_count].prefix = prefix;
   r->bindings[r->binding_count].uri = uri;
   r->bindings[r->binding_count].depth = r->depth;
   r->binding_count++;
