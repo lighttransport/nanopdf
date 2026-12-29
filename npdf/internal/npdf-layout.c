@@ -153,6 +153,23 @@ static int push_line(line_vec *lv,
   lv->count = old + 1;
   return 1;
 }
+/* Kana, Han and their punctuation do not need a synthetic word space. */
+static int cjk_character(uint32_t cp) {
+  return (cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff) ||
+         (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+         (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff61 && cp <= 0xff9f) ||
+         (cp >= 0x20000 && cp <= 0x2fa1f) || (cp >= 0x30000 && cp <= 0x323af);
+}
+static int cjk_boundary(const npdf_buffer *left, const char *__null_terminated right) {
+  if (!left->size || !left->data || (uint8_t)right[0] < 0x80) return 0;
+  size_t pos = left->size - 1;
+  while (pos && ((uint8_t)left->data[pos] & 0xc0) == 0x80) pos--;
+  if (!cjk_character(npdf_utf8_next_chars(left->data, left->size, &pos))) return 0;
+  pos = 0;
+  return cjk_character(npdf_utf8_next_chars(__null_terminated_to_indexable(right),
+                                             strlen(right), &pos));
+}
+
 static char* _Nullable _Owned __null_terminated line_text(const npdf_page_layout* p,
                        const uint32_t* _Nullable __counted_by(count) ids,
                        size_t count) {
@@ -164,7 +181,8 @@ static char* _Nullable _Owned __null_terminated line_text(const npdf_page_layout
         const npdf_layout_span* prev = &npdf_spans(p)[ids[i - 1]];
         double gap = s->bounds.x0 - prev->bounds.x1;
         if (gap > fmax(.5, s->font_size * .12) && b.size && b.data &&
-            b.data[b.size - 1] != ' ' && s->text && s->text[0] != ' ')
+            b.data[b.size - 1] != ' ' && s->text && s->text[0] != ' ' &&
+            (gap > s->font_size * .5 || !cjk_boundary(&b, s->text)))
           npdf_buffer_puts(&b, " ");
       }
       npdf_buffer_puts(&b, s->text);
@@ -771,6 +789,27 @@ __unsafe static void reading_order(npdf_page_layout* p, int columns, double spli
   qsort(npdf_blocks(p) + start, p->block_count - start, sizeof(*p->blocks),
         block_order);
 }
+static int table_span_indices(const npdf_page_layout *p, npdf_layout_block *b) {
+  /* Allocate once per table, keeping source span order for provenance. */
+  size_t count = 0;
+  for (size_t i = 0; i < p->span_count; i++) {
+    npdf_rect r = npdf_spans(p)[i].bounds;
+    if (inside(b->bounds, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)) count++;
+  }
+  if (!count) return 1;
+  uint32_t *_Owned _Nullable ids = calloc(count, sizeof(*ids));
+  if (!ids) return 0;
+  size_t next = 0;
+  for (size_t i = 0; i < p->span_count; i++) {
+    npdf_rect r = npdf_spans(p)[i].bounds;
+    if (inside(b->bounds, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
+      ids[next++] = (uint32_t)i;
+  }
+  free(_Take(b->span_indices));
+  _Set(b->span_indices, b->span_count, _Take(ids), count);
+  return 1;
+}
+
 __unsafe static int table_blocks(npdf_page_layout* p, int columns, double split) {
   for (size_t i = 0; i < p->table_count; i++) {
     npdf_table* t = &npdf_tables(p)[i];
@@ -804,20 +843,23 @@ __unsafe static int table_blocks(npdf_page_layout* p, int columns, double split)
     b->bounds = t->bounds;
     b->text = value;
     b->column = columns && t->bounds.x0 > split ? 1 : 0;
-    for (size_t j = 0; j < p->span_count; j++) {
-      npdf_rect r = npdf_spans(p)[j].bounds;
-      if (!inside(t->bounds, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)) continue;
-      size_t new_count = b->span_count + 1;
-      uint32_t *ids =
-          (uint32_t *)realloc(b->span_indices, new_count * sizeof(uint32_t));
-      if (!ids) return 0;
-      b->span_count = new_count;
-      b->span_indices = ids;
-      b->span_indices[new_count - 1] = (uint32_t)j;
-    }
+    if (!table_span_indices(p, b)) return 0;
   }
   return 1;
 }
+static void move_block(npdf_layout_block *dst, npdf_layout_block *src) {
+  dst->bounds = src->bounds;
+  dst->kind = src->kind;
+  dst->column = src->column;
+  dst->table_index = src->table_index;
+  free(_Take(dst->text));
+  dst->text = _Take(src->text);
+  free(_Take(dst->span_indices));
+  size_t count = src->span_count;
+  _Set(dst->span_indices, dst->span_count, _Take(src->span_indices), count);
+  _Set(src->span_indices, src->span_count, NULL, 0);
+}
+
 __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) lines, size_t nl,
                        const npdf_rag_options* opts) {
   double body = 0;
@@ -827,18 +869,32 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
     chars += lines[i].count;
   }
   body = chars ? body / chars : 12;
-  /* Split lines across a persistent central gutter, not arbitrary indentations.
-   */
-  size_t gutter_rows = 0;
-  double split = p->width / 2;
-  for (size_t i = 0; i < nl; i++)
-    if (!lines[i].used)
-      for (size_t j = 1; j < lines[i].count; j++) {
-        npdf_rect a = npdf_spans(p)[npdf_ids(&lines[i])[j - 1]].bounds,
-                  b = npdf_spans(p)[npdf_ids(&lines[i])[j]].bounds;
-        if (a.x1 < split && b.x0 > split && b.x0 - a.x1 > body * 1.5)
-          gutter_rows++;
+  /* Count distinct rows supporting each possible gutter. Prefer the
+   * midpoint on ties and ignore rows already assigned to ruled tables. */
+  static const int percent[] = {50, 45, 55, 40, 60, 35, 65, 30, 70};
+  enum { candidates = sizeof(percent) / sizeof(percent[0]) };
+  size_t votes[candidates] = {0};
+  for (size_t i = 0; i < nl; i++) {
+    if (lines[i].used) continue;
+    unsigned seen = 0;
+    for (size_t j = 1; j < lines[i].count; j++) {
+      double end = npdf_spans(p)[npdf_ids(&lines[i])[j - 1]].bounds.x1;
+      double start = npdf_spans(p)[npdf_ids(&lines[i])[j]].bounds.x0;
+      if (start - end <= body * 1.5) continue;
+      for (size_t k = 0; k < candidates; k++) {
+        double x = p->width * percent[k] / 100;
+        if (end < x && x < start && !(seen & (1u << k))) {
+          votes[k]++;
+          seen |= 1u << k;
+        }
       }
+    }
+  }
+  size_t best = 0;
+  for (size_t k = 1; k < candidates; k++)
+    if (votes[k] > votes[best]) best = k;
+  double split = p->width * percent[best] / 100;
+  size_t gutter_rows = votes[best];
   int columns = gutter_rows >= 5;
   for (size_t i = 0; i < nl; i++) {
     line* l = &lines[i];
@@ -887,8 +943,9 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
   if (!table_blocks(p, columns, split)) return 0;
   reading_order(p, columns, split, body);
   /* Join adjacent prose lines conservatively; source spans remain available. */
-  for (size_t i = 1; i < p->block_count;) {
-    npdf_layout_block *a = &npdf_blocks(p)[i - 1], *b = &npdf_blocks(p)[i];
+  size_t kept = p->block_count ? 1 : 0;
+  for (size_t i = 1; i < p->block_count; i++) {
+    npdf_layout_block *a = &npdf_blocks(p)[kept - 1], *b = &npdf_blocks(p)[i];
     double gap = b->bounds.y0 - a->bounds.y1;
     if (a->kind == NPDF_BLOCK_PARAGRAPH && b->kind == NPDF_BLOCK_PARAGRAPH &&
         a->column == b->column && gap >= -body * .25 && gap < body * .65 &&
@@ -906,7 +963,7 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
         text.size--; text.data[text.size] = 0;
         join = 1;
       }
-      if (!join) npdf_buffer_puts(&text, " ");
+      if (!join && !cjk_boundary(&text, b->text)) npdf_buffer_puts(&text, " ");
       npdf_buffer_puts(&text, b->text);
       char* s = npdf_buffer_take(&text);
       if (!s) return 0;
@@ -925,14 +982,18 @@ __unsafe static int reconstruct(npdf_page_layout* p, line* __counted_by(nl) line
       free(a->text);
       a->text = s;
       unite(&a->bounds, b->bounds);
-      free(b->text);
+      free(_Take(b->text));
       free(_Take(b->span_indices));
-      npdf_memmove_bytes(b, b + 1, (p->block_count - i - 1) * sizeof(*b));
-      p->block_count--;
-      p->blocks = p->blocks;
-    } else
-      i++;
+      _Set(b->span_indices, b->span_count, NULL, 0);
+    } else {
+      /* Keep the original count until success. Empty slots remain safe to
+       * destroy if a later merge fails. */
+      if (kept != i) move_block(&npdf_blocks(p)[kept], b);
+      kept++;
+    }
   }
+  p->block_count = kept;
+  p->blocks = p->blocks;
   npdf_buffer text = {0};
   for (size_t i = 0; i < p->block_count; i++) {
     if (i) npdf_buffer_puts(&text, "\n\n");

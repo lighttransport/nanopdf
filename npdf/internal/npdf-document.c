@@ -91,11 +91,6 @@ __unsafe static char *_Owned _Nullable __null_terminated npdf_new_bytes(
   return npdf_buffer_take(&b);
 }
 
-__unsafe static size_t npdf_unchecked_strlen(const void *_Nullable _Unchecked s) {
-  if (!s) return 0;
-  return strlen((const char *)s);
-}
-
 static const uint8_t *__bidi_indexable npdf_stream_bytes(
     const uint8_t *_Nullable _Unchecked data, size_t len) {
   const uint8_t *__bidi_indexable v;
@@ -3633,33 +3628,26 @@ uint32_t npdf_document_outline_count(npdf_document *doc) {
     npdf_resolved_object_destroy(&root);
     return 0;
   }
-  const npdf_value *ov = npdf_value_dict_get_const(&root.value, "Outlines");
-  if (!ov || ov->kind != NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object_destroy(&root);
+  npdf_value outlines;
+  npdf_outline_entry(doc, &root.value, "Outlines", &outlines);
+  npdf_resolved_object_destroy(&root);
+  if (outlines.kind != NPDF_VALUE_DICT) {
+    npdf_value_destroy(&outlines);
     return 0;
   }
-  npdf_resolved_object outlines;
-  npdf_document_load_object(doc, ov->ref.object_number, 0, &outlines);
-  if (!outlines.success || outlines.value.kind != NPDF_VALUE_DICT) {
-    npdf_resolved_object_destroy(&outlines);
-    npdf_resolved_object_destroy(&root);
-    return 0;
-  }
-  const npdf_value *type_v = npdf_value_dict_get_const(&outlines.value, "Type");
+  const npdf_value *type_v = npdf_value_dict_get_const(&outlines, "Type");
   if (type_v && type_v->kind == NPDF_VALUE_NAME &&
       strcmp(npdf_name_cstr(type_v), "Outlines") != 0) {
-    npdf_resolved_object_destroy(&outlines);
-    npdf_resolved_object_destroy(&root);
+    npdf_value_destroy(&outlines);
     return 0;
   }
-  const npdf_value *first = npdf_value_dict_get_const(&outlines.value, "First");
+  const npdf_value *first = npdf_value_dict_get_const(&outlines, "First");
   if (first && first->kind == NPDF_VALUE_REFERENCE) {
     npdf_imap seen = {0};
     npdf_outline_walk_siblings(doc, first, 0, &seen);
     npdf_imap_destroy(&seen);
   }
-  npdf_resolved_object_destroy(&outlines);
-  npdf_resolved_object_destroy(&root);
+  npdf_value_destroy(&outlines);
   return doc->outline_count;
 }
 
@@ -3895,7 +3883,7 @@ int npdf_document_get_named_destination(npdf_document *doc, uint32_t index,
     out->page_index = src->page_index;
     return 1;
   }
-  size_t nlen = npdf_unchecked_strlen(__null_terminated_to_indexable(src->name));
+  size_t nlen = strlen(src->name);
   out->name = npdf_new_string(__null_terminated_to_indexable(src->name), nlen);
   if (!out->name) {
     return 0;
@@ -4068,7 +4056,7 @@ int npdf_document_get_page_label(npdf_document *doc, uint32_t index,
   out->start_value = src->start_value;
   out->page_index = src->page_index;
   if (src->prefix) {
-    size_t plen = npdf_unchecked_strlen(__null_terminated_to_indexable(src->prefix));
+    size_t plen = strlen(src->prefix);
     out->prefix = npdf_new_string(__null_terminated_to_indexable(src->prefix), plen);
     if (!out->prefix) {
       return 0;

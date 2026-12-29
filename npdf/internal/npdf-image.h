@@ -31,12 +31,24 @@ typedef struct {
 
 void npdf_image_destroy(npdf_image *_Empties img);
 
+void npdf_images_destroy(npdf_image *_Owned _Nullable images,
+                         uint32_t count);
+
 /* Decode inline images and image XObjects in drawing order, including
- * nested forms. Returns NULL for no images. Destroy each of the count
- * entries with npdf_image_destroy and free the array. */
+ * nested forms. Returns NULL for no images. Release the returned array
+ * with npdf_images_destroy(images, count). */
 npdf_image *_Owned _Nullable npdf_page_collect_images(npdf_document *doc,
                                                       const npdf_value *page_dict,
                                                       uint32_t *count);
+
+/* Source compatibility for the former four-argument call. A valid page
+ * with no images succeeds and returns NULL and count zero. */
+int npdf_page_collect_images_into(npdf_document *doc, const npdf_value *page_dict,
+                                  npdf_image *_Owned _Nullable *out, uint32_t *count);
+#define NPDF_IMAGE_CALL(_1, _2, _3, _4, FN, ...) FN
+#define npdf_page_collect_images(...) \
+  NPDF_IMAGE_CALL(__VA_ARGS__, npdf_page_collect_images_into, \
+                  npdf_page_collect_images, unused)(__VA_ARGS__)
 
 #ifdef __cplusplus
 }

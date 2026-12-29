@@ -47,17 +47,6 @@ __unsafe static void count_runs(npdf_text_run *runs, uint32_t count,
   }
 }
 
-__unsafe static void destroy_runs(npdf_text_run *_Owned _Nullable runs,
-                                  uint32_t count) {
-  if (runs) {
-    npdf_text_run *__bidi_indexable rv = NPDF_VIEW(
-        npdf_text_run *, runs, count ? count : 1);
-    for (uint32_t i = 0; i < count; ++i) {
-      npdf_text_run_destroy(&rv[i]);
-    }
-  }
-  free(runs);
-}
 
 int main(int argc, char **argv) {
   const char *path = argc > 1 ? argv[1]
@@ -108,7 +97,7 @@ int main(int argc, char **argv) {
 
 cleanup:
   if (runs) {
-    destroy_runs(_Take(runs), count);
+    npdf_text_runs_destroy(_Take(runs), count);
   } else {
     free(_Take(runs));
   }

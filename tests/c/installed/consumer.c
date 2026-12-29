@@ -31,6 +31,16 @@ int main(void) {
   npdf_document_out open = {0};
   if (!npdf_document_open(pdf, size, &open)) return 3;
   npdf_document *doc = open.doc;
+  npdf_value dict = {0};
+  npdf_image *images = NULL;
+  uint32_t image_count = 0;
+  if (!npdf_document_get_page(doc, 0, &dict) ||
+      !npdf_page_collect_images(doc, &dict, &images, &image_count) ||
+      images || image_count) return 10;
+  images = npdf_page_collect_images(doc, &dict, &image_count);
+  if (images || image_count) return 11;
+  npdf_images_destroy(images, image_count);
+  npdf_value_destroy(&dict);
   npdf_render_context *context = npdf_render_context_create(doc, 0);
   uint32_t width = 0, height = 0;
   if (!context || !npdf_render_context_page(context, 0, 1, 0, NPDF_PIXEL_FORMAT_RGB,

@@ -29,15 +29,6 @@ __unsafe static npdf_image *__bidi_indexable image_view(npdf_image *p,
                                                         size_t n) {
   return NPDF_VIEW(npdf_image *, p, n ? n : 1);
 }
-__unsafe static void destroy_images(npdf_image *_Owned _Nullable imgs,
-                                    size_t n) {
-  if (!imgs) return;
-  npdf_image *__bidi_indexable v = image_view(imgs, n);
-  for (size_t i = 0; i < n; i++) {
-    if (v[i].pixels) free(v[i].pixels);
-  }
-  free(imgs);
-}
 static int read_file(const char *path, uint8_t *_Owned _Nullable *out,
                      size_t *out_size) {
   FILE *f = fopen(path, "rb");
@@ -124,7 +115,7 @@ static void check_alpha(const char *dir) {
         CHECK(images[i].pixels && images[i].pixel_size == 144 && images[i].pixels[18] == 255);
       }
     }
-    destroy_images(list, count);
+    npdf_images_destroy(list, count);
     npdf_value_destroy(&page);
     npdf_document_close(doc);
   }
@@ -197,7 +188,7 @@ int main(int argc, char **argv) {
       CHECK(strcmp(imgs_v[2].colorspace, "DeviceRGB") == 0);
       check_samples(&imgs_v[3], lossy_v, lossy_size, 3, 1, "Im4 rgb lossy");
     }
-    destroy_images(_Take(imgs), n);
+    npdf_images_destroy(_Take(imgs), n);
   }
   npdf_value_destroy(&page);
   npdf_document_close(doc);

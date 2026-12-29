@@ -37,17 +37,19 @@ typedef enum {
 } npdf_text_writing_mode;
 
 typedef struct {
-  char *_Owned __null_terminated text; /* UTF-8 (owned) */
+  char *_Nullable _Owned __null_terminated text; /* UTF-8 (owned) */
   double x;   /* text-space x of the run's start */
   double y;   /* text-space baseline y */
   double size;
   npdf_text_writing_mode writing_mode;
 } npdf_text_run;
 
-void npdf_text_run_destroy(npdf_text_run *run);
+void npdf_text_run_destroy(npdf_text_run *_Nullable run);
+void npdf_text_runs_destroy(npdf_text_run *_Owned _Nullable runs,
+                            uint32_t count);
 
-/* Extract position-aware text runs for a page (owned array; caller destroys
- * each run and frees the array). Returns 1 on success. */
+/* Initialize *out to NULL and *count to zero. Reusing the same pair releases
+ * its previous runs. On success return 1. Release with npdf_text_runs_destroy. */
 int npdf_page_extract_text_runs(npdf_document *doc, const npdf_value *page_dict,
                                 npdf_text_run *_Owned _Nullable *out, uint32_t *count);
 

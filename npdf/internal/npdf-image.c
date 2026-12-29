@@ -682,13 +682,12 @@ static int npdf_page_resources_owned(npdf_document *doc,
   return out->kind == NPDF_VALUE_DICT;
 }
 
-npdf_image *_Owned _Nullable npdf_page_collect_images(npdf_document *doc,
-                                                      const npdf_value *page_dict,
-                                                      uint32_t *count) {
+static npdf_image *_Owned _Nullable collect_images(npdf_document *doc,
+    const npdf_value *page_dict, uint32_t *count, int *ok) {
   *count = 0;
-  if (!page_dict || page_dict->kind != NPDF_VALUE_DICT) {
-    return NULL;
-  }
+  *ok = 0;
+  if (!page_dict || page_dict->kind != NPDF_VALUE_DICT) return NULL;
+  *ok = 1;
   npdf_value resources_owned;
   npdf_page_resources_owned(doc, page_dict, &resources_owned);
   const npdf_value *resources = NULL;
@@ -732,6 +731,7 @@ npdf_image *_Owned _Nullable npdf_page_collect_images(npdf_document *doc,
   }
   npdf_image *_Owned _Nullable result = calloc(keep, sizeof(*result));
   if (!result) {
+    *ok = 0;
     for (uint32_t i = 0; i < keep; ++i) {
       npdf_image *_Owned dead = _Take(items[i]);
       if (dead) {
@@ -766,6 +766,30 @@ npdf_image *_Owned _Nullable npdf_page_collect_images(npdf_document *doc,
   return _Take(result);
 }
 
+npdf_image *_Owned _Nullable (npdf_page_collect_images)(npdf_document *doc,
+    const npdf_value *page_dict, uint32_t *count) {
+  int ok;
+  return collect_images(doc, page_dict, count, &ok);
+}
+
+/* The old API accepts uninitialized output storage. Do not read *out. */
+__unsafe int npdf_page_collect_images_into(npdf_document *doc, const npdf_value *page_dict,
+                                  npdf_image *_Owned _Nullable *out, uint32_t *count) {
+  int ok;
+  *out = collect_images(doc, page_dict, count, &ok);
+  return ok;
+}
+
 void npdf_image_destroy(npdf_image * _Empties img) {
   free(_Take(img->pixels));
+  _Set(img->pixels, img->pixel_size, NULL, 0);
+}
+
+/* The flat C API returns the allocation and its element count separately. */
+__unsafe void npdf_images_destroy(npdf_image *_Owned _Nullable images,
+                         uint32_t count) {
+  if (!images) return;
+  npdf_image *__bidi_indexable items = NPDF_VIEW(npdf_image *, images, count);
+  for (uint32_t i = 0; i < count; i++) npdf_image_destroy(&items[i]);
+  free(images);
 }

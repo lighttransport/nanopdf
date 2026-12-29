@@ -104,6 +104,12 @@ typedef struct npdf_rag_session npdf_rag_session;
 void npdf_rag_options_init(npdf_rag_options* options);
 int npdf_document_get_metadata(npdf_document* doc,
                                npdf_metadata* _Owned _Nullable *out);
+/* Borrowed until metadata is destroyed. Missing entries and invalid indexes
+ * return NULL. Metadata outline titles are decoded UTF-8. */
+const npdf_outline_item *_Nullable npdf_metadata_outline_at(
+    const npdf_metadata *_Nullable metadata, size_t index);
+const npdf_page_label *_Nullable npdf_metadata_page_label_at(
+    const npdf_metadata *_Nullable metadata, size_t index);
 void npdf_metadata_destroy(npdf_metadata* _Owned metadata);
 int npdf_document_extract_page_layout(npdf_document* doc, uint32_t page,
                                       const npdf_rag_options* _Nullable options,
@@ -114,7 +120,9 @@ void npdf_page_layout_destroy(npdf_page_layout* _Owned page);
 int npdf_rag_session_create(npdf_document* doc,
                             const npdf_rag_options* _Nullable options,
                             npdf_rag_session* _Owned _Nullable *out);
-/* 1 = page returned, 0 = end of document, -1 = error. */
+/* Initialize *out to NULL. With the original document, advancing releases
+ * the previous page in this slot. A different document leaves it unchanged.
+ * 1 = page returned, 0 = end of document, -1 = error. */
 int npdf_rag_next_page_for_document(npdf_rag_session* session, npdf_document* doc,
                        npdf_page_layout* _Owned _Nullable *out);
 void npdf_rag_session_destroy(npdf_rag_session* _Owned session);

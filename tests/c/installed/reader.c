@@ -30,6 +30,18 @@ int main(int argc, char **argv) {
   CHECK(length >= strlen(expected) && text && strstr(text, expected));
   free(text);
 
+  npdf_value dict = {0};
+  npdf_text_run *runs = NULL;
+  uint32_t run_count = 0;
+  CHECK(npdf_document_get_page(doc, 0, &dict));
+  CHECK(npdf_page_extract_text_runs(doc, &dict, &runs, &run_count));
+  CHECK(run_count && runs && runs[0].text);
+  uint32_t first_count = run_count;
+  CHECK(npdf_page_extract_text_runs(doc, &dict, &runs, &run_count));
+  CHECK(run_count == first_count);
+  npdf_text_runs_destroy(runs, run_count);
+  npdf_value_destroy(&dict);
+
   npdf_metadata *metadata = NULL;
   npdf_rag_session *session = NULL;
   npdf_page_layout *page = NULL;
@@ -37,6 +49,8 @@ int main(int argc, char **argv) {
   npdf_chunk *flat = NULL;
   size_t count = 0;
   CHECK(npdf_document_get_metadata(doc, &metadata) && metadata->page_count == 1);
+  CHECK(!npdf_metadata_outline_at(metadata, metadata->outline_count));
+  CHECK(!npdf_metadata_page_label_at(metadata, metadata->page_label_count));
   CHECK(npdf_rag_session_create(doc, NULL, &session));
   npdf_document_out other = {0};
   CHECK(npdf_document_open(data, size, &other));

@@ -611,13 +611,20 @@ __unsafe static int process(text_context* c, const uint8_t *_Nullable __counted_
   npdf_value_destroy(&props);
   return ok;
 }
-__unsafe void npdf_text_page_data_destroy(npdf_text_page_data* _Empties d) {
-  if (!d) return;
+/* The caller has already released every glyph string. */
+__unsafe static void free_empty_glyphs(npdf_text_glyph *_Owned _Nullable glyphs) {
+  free(glyphs);
+}
+
+void npdf_text_page_data_destroy(npdf_text_page_data* _Empties d) {
   if (d->glyphs)
     for (size_t i = 0; i < d->count; i++) free(_Take(d->glyphs[i].text));
-  free(_Take(d->glyphs));
+  free_empty_glyphs(_Take(d->glyphs));
   free(_Take(d->rules));
-  npdf_memset_bytes(d, 0, sizeof(*d));
+  _Set(d->glyphs, d->capacity, NULL, 0);
+  _Set(d->rules, d->rule_capacity, NULL, 0);
+  d->count = d->rule_count = 0;
+  d->unmapped = d->warnings = 0;
 }
 __unsafe static int contents(text_context* c, const npdf_value* page,
                              const npdf_value* res) {
@@ -715,16 +722,26 @@ int npdf_document_extract_page_text(npdf_document* doc, uint32_t index,
   npdf_value_destroy(&p);
   return ok;
 }
-__unsafe void npdf_text_run_destroy(npdf_text_run* r) {
-  if (r) {
-    free(r->text);
-    npdf_memset_bytes(r, 0, sizeof(*r));
-  }
+void npdf_text_run_destroy(npdf_text_run *_Nullable r) {
+  if (!r) return;
+  free(_Take(r->text));
+  r->x = r->y = r->size = 0;
+  r->writing_mode = NPDF_TEXT_WRITING_HORIZONTAL;
 }
+
+/* The flat C API returns the allocation and its element count separately. */
+__unsafe void npdf_text_runs_destroy(npdf_text_run *_Owned _Nullable runs,
+                            uint32_t count) {
+  if (!runs) return;
+  npdf_text_run *__bidi_indexable items = NPDF_VIEW(npdf_text_run *, runs, count);
+  for (uint32_t i = 0; i < count; i++) npdf_text_run_destroy(&items[i]);
+  free(runs);
+}
+
 __unsafe int npdf_page_extract_text_runs(npdf_document* doc, const npdf_value* page,
                                 npdf_text_run* _Owned _Nullable *out, uint32_t* count) {
   if (!out || !count) return 0;
-  free(_Take(*out));
+  if (*out) npdf_text_runs_destroy(_Take(*out), *count);
   *count = 0;
   npdf_text_page_data d;
   if (!npdf_text_collect(doc, page, &d)) return 0;

@@ -79,19 +79,6 @@ static uint32_t at(const image *im, int x, int y) {
   return (uint32_t)p[i] << 16 | (uint32_t)p[i + 1] << 8 | p[i + 2];
 }
 
-__unsafe static npdf_image *__bidi_indexable image_view(npdf_image *p,
-                                                        size_t n) {
-  return NPDF_VIEW(npdf_image *, p, n ? n : 1);
-}
-__unsafe static void destroy_images(npdf_image *_Owned _Nullable imgs,
-                                    size_t n) {
-  if (!imgs) return;
-  npdf_image *__bidi_indexable v = image_view(imgs, n);
-  for (size_t i = 0; i < n; i++) {
-    if (v[i].pixels) free(v[i].pixels);
-  }
-  free(imgs);
-}
 
 __unsafe static int starts_with_split(const char *__single _Noescape text,
                                       size_t len) {
@@ -129,7 +116,7 @@ static void check(npdf_document *doc) {
   npdf_image *__single _Owned _Nullable images = npdf_page_collect_images(doc, &page, &count);
   CHECK(images != NULL);
   CHECK(count == 1);
-  if (images) destroy_images(images, count);
+  if (images) npdf_images_destroy(images, count);
   npdf_value_destroy(&page);
 }
 

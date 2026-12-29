@@ -81,7 +81,31 @@ until closing the document. Sessions and rendering contexts borrow documents
 and must be destroyed first. Separate documents/contexts can be used by separate
 threads; do not share a mutable session or renderer concurrently.
 
-Initialize owned output pointers to `NULL`. Pass the session's original
+Initialize owned output pointers to `NULL` and counts to zero. Keep each
+returned array paired with the count from the same call.
+
+| Result | Release |
+|---|---|
+| `npdf_page_extract_text_runs(doc, &page, &runs, &count)` | `npdf_text_runs_destroy(runs, count)` |
+| `images = npdf_page_collect_images(doc, &page, &count)` | `npdf_images_destroy(images, count)` |
+
+Reusing the same text-run output pair releases the previous array and its
+strings. After manually destroying an array, reset its pointer and count
+before reusing the variables. Both array destructors accept a null pointer.
+
+The header also supports the older four-argument call
+`npdf_page_collect_images(doc, &page, &images, &count)`. It returns success
+for a valid page with no images. Recompile older clients against this header.
+For function pointers, use `npdf_page_collect_images_into` for the four-argument
+form and `npdf_page_collect_images` for the three-argument form.
+
+Use `npdf_metadata_outline_at(metadata, i)` and
+`npdf_metadata_page_label_at(metadata, i)` to read entries. Each returns a
+borrowed pointer valid until metadata destruction, or `NULL` for a missing
+entry. Metadata titles are decoded UTF-8. The lower-level
+`npdf_document_get_outline` returns raw PDF bytes with an explicit length.
+
+Pass the session's original
 document to `npdf_rag_next_page_for_document(session, doc, &page)`. It
 returns 1 for a page, 0 at the end and −1 on error. With a matching document,
 advancing releases the previous page in that slot, including at end of input.
@@ -104,7 +128,10 @@ contiguous chunk array with `npdf_chunks_destroy(array, count)`.
   remain U+FFFD. No PostScript is executed. ActualText
   replaces marked-content text while retaining its union geometry.
 * Spans preserve source order, source index, font identity, quads, and bounds.
-  Blocks reconstruct prose with a conservative central-column heuristic.
+  For two-column prose, at least five lines must share a wide gap. The
+  extractor tests positions from 30% to 70% of page width and favors the
+  center on ties. It skips table text when counting gaps. Adjacent Han
+  characters and kana join across wrapped lines without an added space.
   Table blocks link to `tables[table_index]` and carry source span indices.
   Full-width blocks separate column reading regions; text, Markdown, and chunks
   use this shared block order.

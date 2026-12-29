@@ -286,16 +286,6 @@ static int find_first_page(npdf_document *doc, npdf_value *node, npdf_value *out
   return 0;
 }
 
-__unsafe static void destroy_runs(npdf_text_run *_Owned _Nullable runs, uint32_t count) {
-  if (runs) {
-    npdf_text_run *__bidi_indexable rv = NPDF_VIEW(
-        npdf_text_run *, runs, count ? count : 1);
-    for (uint32_t i = 0; i < count; ++i) {
-      npdf_text_run_destroy(&rv[i]);
-    }
-  }
-  free(runs);
-}
 
 int main(int argc, char **argv) {
   test_large_dictionary_duplicate_index();
@@ -371,8 +361,11 @@ int main(int argc, char **argv) {
     ok = npdf_page_extract_text_runs(doc, &page2, &runs, &run_count);
     CHECK(ok);
     CHECK(run_count == 0 || runs != NULL);
+    uint32_t previous_count = run_count;
+    CHECK(npdf_page_extract_text_runs(doc, &page2, &runs, &run_count));
+    CHECK(run_count == previous_count);
     if (runs) {
-      destroy_runs(_Take(runs), run_count);
+      npdf_text_runs_destroy(_Take(runs), run_count);
     } else {
       free(_Take(runs));
     }

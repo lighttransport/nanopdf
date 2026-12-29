@@ -23,15 +23,6 @@ __unsafe static npdf_image *__bidi_indexable image_view(npdf_image *p,
                                                         size_t n) {
   return NPDF_VIEW(npdf_image *, p, n ? n : 1);
 }
-__unsafe static void destroy_images(npdf_image *_Owned _Nullable imgs,
-                                    size_t n) {
-  if (!imgs) return;
-  npdf_image *__bidi_indexable v = image_view(imgs, n);
-  for (size_t i = 0; i < n; i++) {
-    if (v[i].pixels) free(v[i].pixels);
-  }
-  free(imgs);
-}
 static int read_file(const char *path, uint8_t *_Owned _Nullable *out,
                      size_t *out_size) {
   FILE *f = fopen(path, "rb");
@@ -93,8 +84,13 @@ int main(int argc, char **argv) {
               "expected green second pixel");
       }
     }
-    destroy_images(_Take(imgs), n);
+    npdf_images_destroy(_Take(imgs), n);
   }
+  npdf_image *__single _Owned _Nullable legacy = NULL;
+  uint32_t legacy_count = 0;
+  CHECK(npdf_page_collect_images(doc, &page, &legacy, &legacy_count));
+  CHECK(legacy && legacy_count == n);
+  npdf_images_destroy(legacy, legacy_count);
   npdf_value_destroy(&page);
   npdf_document_close(doc);
   free(data);

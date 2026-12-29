@@ -396,17 +396,22 @@ static void npdf_path_clear(npdf_path* p) {
   p->has_cur = 0;
 }
 
-__unsafe static void npdf_path_destroy(npdf_path* p) {
-  for (size_t i = 0; i < p->cap; ++i) {
-    free(npdf_path_items(p)[i].pts);
-  }
-  free(p->items);
-  npdf_memset_bytes(p, 0, sizeof(*p));
-}
-
-/* Free a subpath array whose point buffers were all moved out already. */
+/* All point buffers have been moved or released before freeing the array. */
 __unsafe static void npdf_subpath_array_free_moved(npdf_subpath* _Owned _Nullable items) {
   free(items);
+}
+
+static void npdf_path_destroy(npdf_path *_Empties p) {
+  if (p->items) {
+    for (size_t i = 0; i < p->cap; ++i)
+      free(_Take(p->items[i].pts));
+    npdf_subpath_array_free_moved(_Take(p->items));
+  }
+  p->items = NULL;
+  p->cap = 0;
+  p->count = 0;
+  p->cur.x = p->cur.y = 0;
+  p->has_cur = 0;
 }
 
 static int npdf_path_new_subpath(npdf_path* p) {
@@ -2473,21 +2478,22 @@ static void npdf_vec_run_flush(npdf_renderer* r, npdf_vector_run* run) {
 }
 
 /* Add a glyph; `m` takes font units to device space. */
-__unsafe static void npdf_vec_glyph(npdf_renderer* r, npdf_vector_run* run,
+static void npdf_vec_glyph(npdf_renderer* r, npdf_vector_run* run,
                                     npdf_t1_cached_glyph* cg, int code,
                                     const double m[6]) {
   static const double font_units[6] = {1, 0, 0, 1, 0, 0};
+  if (!r->vec) return;
   if (!cg->vector_id) {
     npdf_path outline;
     npdf_buffer d = {0};
     npdf_path_init(&outline);
     npdf_render_glyph_path(r, &outline, cg->glyph, code, font_units);
     npdf_vec_path(&outline, 0, NULL, &d);
-    cg->vector_id = d.size ? npdf_vector_glyph(r->vec, &d) : UINT32_MAX;
+    cg->vector_id = d.size ? npdf_vector_glyph(npdf_vec_of(r), &d) : UINT32_MAX;
     npdf_vec_buffer_free(&d);
     npdf_path_destroy(&outline);
   }
-  if (cg->vector_id == UINT32_MAX || r->vec->failed) return;
+  if (cg->vector_id == UINT32_MAX || npdf_vec_of(r)->failed) return;
   if (!npdf_vector_run_add(run, cg->vector_id, m)) {
     npdf_vec_run_flush(r, run);
     npdf_vector_run_add(run, cg->vector_id, m);

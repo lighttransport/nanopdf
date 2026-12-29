@@ -14,14 +14,14 @@ static _Atomic int failures;
       failures++;                                             \
     }                                                         \
   } while (0)
-static void object(npdf_buffer* b, size_t* __counted_by(11) offset, int id,
+static void object(npdf_buffer* b, size_t* __counted_by(12) offset, int id,
                    const char* _Noescape __null_terminated body) {
   offset[id] = b->size;
   npdf_buffer_printf(b, "%d 0 obj\n", id);
   npdf_buffer_puts(b, body);
   npdf_buffer_puts(b, "\nendobj\n");
 }
-static void stream(npdf_buffer* b, size_t* __counted_by(11) offset, int id,
+static void stream(npdf_buffer* b, size_t* __counted_by(12) offset, int id,
                    const char* _Noescape __null_terminated dict,
                    const char* _Noescape __null_terminated body) {
   offset[id] = b->size;
@@ -31,12 +31,14 @@ static void stream(npdf_buffer* b, size_t* __counted_by(11) offset, int id,
   npdf_buffer_puts(b, body);
   npdf_buffer_puts(b, "\nendstream\nendobj\n");
 }
-static char* _Nullable _Owned __null_terminated fixture(size_t* size, int columns) {
+static char* _Nullable _Owned __null_terminated fixture(size_t* size, int mode) {
   npdf_buffer b = {0};
-  size_t off[11] = {0};
+  size_t off[12] = {0};
   npdf_buffer_puts(&b, "%PDF-1.7\n");
   object(&b, off, 1,
-         "<< /Type /Catalog /Pages 2 0 R /Lang (en) /Metadata 8 0 R >>");
+         "<< /Type /Catalog /Pages 2 0 R /Lang (en) /Metadata 8 0 R "
+         "/Outlines << /First 11 0 R /Last 11 0 R >> "
+         "/PageLabels << /Nums [0 << /S /D /P (A-) >>] >> >>");
   object(&b, off, 2,
          "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] "
          "/Resources << /Font << /F1 4 0 R >> >> >>");
@@ -45,13 +47,21 @@ static char* _Nullable _Owned __null_terminated fixture(size_t* size, int column
          "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 0 "
          "/LastChar 3 /Widths [500 500 500 500] /ToUnicode 6 0 R "
          "/FontDescriptor 9 0 R >>");
-  if (columns) {
+  if (mode == 3) {
+    stream(&b, off, 5, "",
+           "BT /F1 10 Tf 20 260 Td <0304> Tj 0 -12 Td <0506> Tj ET\n"
+           "BT /F1 10 Tf 20 200 Td <0708> Tj 0 -12 Td <090A> Tj ET\n");
+    stream(&b, off, 6, "",
+           "1 begincodespacerange <00> <FF> endcodespacerange 8 beginbfchar "
+           "<03> <65E5> <04> <672C> <05> <8A9E> <06> <3002> "
+           "<07> <0041> <08> <0042> <09> <0043> <0A> <0044> endbfchar");
+  } else if (mode) {
     npdf_buffer content = {0};
     for (int row = 0; row < 5; row++)
       npdf_buffer_printf(
           &content,
-          "BT /F1 10 Tf 20 %d Td <030303> Tj 170 0 Td <040404> Tj ET\n",
-          250 - row * 12);
+          "BT /F1 10 Tf 20 %d Td <030303> Tj %d 0 Td <040404> Tj ET\n",
+          250 - row * 12, mode == 2 ? 105 : 170);
     npdf_buffer_puts(
         &content,
         "20 140 m 280 140 l 280 180 l 20 180 l h S 150 140 m 150 180 l S 20 "
@@ -71,7 +81,7 @@ static char* _Nullable _Owned __null_terminated fixture(size_t* size, int column
   } else {
     stream(
         &b, off, 5, "",
-        "BT /F1 10 Tf 1 0 0 1 20 260 Tm <000102> Tj ET\n"
+        "BT /F1 10 Tf 1 0 0 1 20 285 Tm <000102> Tj ET\n"
         "/Span << /ActualText <FEFF00410063007400750061006C> >> BDC BT /F1 10 "
         "Tf 20 240 Td <00> Tj ET EMC\n"
         "q 2 0 0 2 10 20 cm BT /F1 10 Tf 1 0 0 1 10 90 Tm <03> Tj ET Q\n"
@@ -97,21 +107,22 @@ static char* _Nullable _Owned __null_terminated fixture(size_t* size, int column
          "dup 5 /summationtext.1 put dup 6 /u1F642 put dup 7 /uniXYZW put "
          "dup 8 /UnknownGlyph put readonly def "
          "dup 4 /parenrightbig put currentfile eexec");
+  object(&b, off, 11, "<< /Title <FEFF004165E5672C> /Dest [3 0 R /Fit] >>");
   size_t xref = b.size;
-  npdf_buffer_puts(&b, "xref\n0 11\n0000000000 65535 f \n");
-  for (int i = 1; i <= 10; i++)
+  npdf_buffer_puts(&b, "xref\n0 12\n0000000000 65535 f \n");
+  for (int i = 1; i <= 11; i++)
     npdf_buffer_printf(&b, "%010zu 00000 n \n", off[i]);
   npdf_buffer_printf(&b,
-                     "trailer\n<< /Size 11 /Root 1 0 R /Info 7 0 R "
+                     "trailer\n<< /Size 12 /Root 1 0 R /Info 7 0 R "
                      ">>\nstartxref\n%zu\n%%%%EOF\n",
                      xref);
   *size = b.size;
   return npdf_buffer_take(&b);
 }
-static void test_column_table_order(void) {
+static void test_column_table_order(int mode) {
   __unsafe {
   size_t size = 0;
-  char* _Owned _Nullable bytes = fixture(&size, 1);
+  char* _Owned _Nullable bytes = fixture(&size, mode);
   if (!bytes) { CHECK(0); return; }
   npdf_document_out _doc_out = {0};
   npdf_document* __single _Owned _Nullable doc = NULL;
@@ -122,45 +133,52 @@ static void test_column_table_order(void) {
   if (doc) {
     CHECK(npdf_document_extract_page_layout(doc, 0, NULL, &page));
     if (page) {
-      CHECK(page->block_count == 5);
-      if (page->block_count == 5) {
-        CHECK(page->blocks[0].text[0] == 'L');
-        CHECK(page->blocks[1].text[0] == 'R');
-        CHECK(page->blocks[2].kind == NPDF_BLOCK_TABLE);
-        CHECK(page->blocks[3].text[0] == 'B');
-        CHECK(page->blocks[4].text[0] == 'D');
-      }
-      char* _Owned _Nullable md = npdf_page_layout_to_markdown(page);
-      CHECK(md);
-      if (md) {
-        const char *l = __null_terminated_to_indexable(strstr(md, "LLL")),
-                   *r = __null_terminated_to_indexable(strstr(md, "RRR")),
-                   *t = __null_terminated_to_indexable(strstr(md, "| T | T |")),
-                   *b = __null_terminated_to_indexable(strstr(md, "BBB")),
-                   *d = __null_terminated_to_indexable(strstr(md, "DDD"));
-        CHECK(l && r && t && b && d && l < r && r < t && t < b && b < d);
-        free(_Take(md));
-      }
-      CHECK(page->table_count == 1);
-      if (page->table_count == 1) {
-        const npdf_table* t = &page->tables[0];
-        char* _Owned _Nullable csv = npdf_table_to_csv(t);
-        CHECK(csv && !strcmp(csv, "T,T\r\nT,T\r\n"));
-        if (csv) free(_Take(csv));
-        char* _Owned _Nullable html = npdf_table_to_html(t);
-        CHECK(html && !strncmp(html, "<table>\n", 7) &&
-              strstr(html, ">T</t") && strstr(html, "</tr>\n</table>\n"));
-        if (html) free(_Take(html));
-        char* _Owned _Nullable json = npdf_table_to_json(t);
-        CHECK(json && strstr(json, "\"rows\":2,\"columns\":2") &&
-              strstr(json, "\"cells\":["));
-        if (json) free(_Take(json));
-        char* _Owned _Nullable tmd = npdf_table_to_markdown(t);
-        CHECK(tmd && strstr(tmd, "| T | T |\n| --- | --- |\n"));
-        if (tmd) free(_Take(tmd));
-        char* _Owned _Nullable none = npdf_table_to_csv(NULL);
-        CHECK(!none);
-        if (none) free(_Take(none));
+      if (mode == 3) {
+        CHECK(page->text && !strcmp(page->text, "日本語。\n\nAB CD"));
+      } else {
+        CHECK(page->block_count == 5);
+        if (page->block_count == 5) {
+          CHECK(page->blocks[0].text[0] == 'L');
+          CHECK(page->blocks[1].text[0] == 'R');
+          CHECK(page->blocks[2].kind == NPDF_BLOCK_TABLE);
+          CHECK(page->blocks[2].span_count == 4);
+          CHECK(page->blocks[0].span_count == 15);
+          CHECK(page->blocks[1].span_count == 15);
+          CHECK(page->blocks[3].text[0] == 'B');
+          CHECK(page->blocks[4].text[0] == 'D');
+        }
+        char* _Owned _Nullable md = npdf_page_layout_to_markdown(page);
+        CHECK(md);
+        if (md) {
+          const char *l = __null_terminated_to_indexable(strstr(md, "LLL")),
+                     *r = __null_terminated_to_indexable(strstr(md, "RRR")),
+                     *t = __null_terminated_to_indexable(strstr(md, "| T | T |")),
+                     *b = __null_terminated_to_indexable(strstr(md, "BBB")),
+                     *d = __null_terminated_to_indexable(strstr(md, "DDD"));
+          CHECK(l && r && t && b && d && l < r && r < t && t < b && b < d);
+          free(_Take(md));
+        }
+        CHECK(page->table_count == 1);
+        if (page->table_count == 1) {
+          const npdf_table* t = &page->tables[0];
+          char* _Owned _Nullable csv = npdf_table_to_csv(t);
+          CHECK(csv && !strcmp(csv, "T,T\r\nT,T\r\n"));
+          if (csv) free(_Take(csv));
+          char* _Owned _Nullable html = npdf_table_to_html(t);
+          CHECK(html && !strncmp(html, "<table>\n", 7) &&
+                strstr(html, ">T</t") && strstr(html, "</tr>\n</table>\n"));
+          if (html) free(_Take(html));
+          char* _Owned _Nullable json = npdf_table_to_json(t);
+          CHECK(json && strstr(json, "\"rows\":2,\"columns\":2") &&
+                strstr(json, "\"cells\":["));
+          if (json) free(_Take(json));
+          char* _Owned _Nullable tmd = npdf_table_to_markdown(t);
+          CHECK(tmd && strstr(tmd, "| T | T |\n| --- | --- |\n"));
+          if (tmd) free(_Take(tmd));
+          char* _Owned _Nullable none = npdf_table_to_csv(NULL);
+          CHECK(!none);
+          if (none) free(_Take(none));
+        }
       }
       npdf_page_layout_destroy(page);
     }
@@ -175,7 +193,7 @@ static void test_column_table_order(void) {
  * cells hold `x,"y"`, `<b>`, `p` and `q`. */
 static char* _Nullable _Owned __null_terminated escape_fixture(size_t* size) {
   npdf_buffer b = {0};
-  size_t off[11] = {0};
+  size_t off[12] = {0};
   npdf_buffer_puts(&b, "%PDF-1.7\n");
   object(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R >>");
   object(&b, off, 2,
@@ -237,7 +255,7 @@ static void layout_case(const char* _Noescape __null_terminated media_box,
                         const char* _Noescape __null_terminated content,
                         int expect_ok) {
   npdf_buffer b = {0};
-  size_t off[11] = {0};
+  size_t off[12] = {0};
   npdf_buffer_puts(&b, "%PDF-1.7\n");
   object(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R >>");
   object(&b, off, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
@@ -285,7 +303,9 @@ static void test_layout_no_lines(void) {
 }
 int main(void) {
   __unsafe {
-  test_column_table_order();
+  test_column_table_order(1);
+  test_column_table_order(2);
+  test_column_table_order(3);
   test_table_export_escaping();
   test_layout_no_lines();
   size_t n = 0;
@@ -306,6 +326,15 @@ int main(void) {
     CHECK(!strcmp(m->author, "Author"));
     CHECK(strlen(m->document_id) == 64);
     CHECK(m->page_count == 1);
+    const npdf_outline_item *_Nullable item = npdf_metadata_outline_at(m, 0);
+    CHECK(item && item->title && !strcmp(item->title, "A日本"));
+    CHECK(!npdf_metadata_outline_at(m, m->outline_count));
+    const npdf_page_label *_Nullable label = npdf_metadata_page_label_at(m, 0);
+    CHECK(label && label->prefix && !strcmp(label->prefix, "A-"));
+    CHECK(!npdf_metadata_page_label_at(m, SIZE_MAX));
+    char *_Owned _Nullable json = npdf_metadata_to_json(m);
+    CHECK(json && strstr(json, "A日本"));
+    free(_Take(json));
   }
   npdf_page_layout* __single _Owned _Nullable p = NULL;
   CHECK(npdf_document_extract_page_layout(doc, 0, NULL, &p));
@@ -359,6 +388,8 @@ int main(void) {
         CHECK(ch && ch->id && ch->document_id);
         if (!ch) continue;
         CHECK(ch->page_index == 0);
+        /* A later heading replaces the bookmark for subsequent chunks. */
+        if (i == 0) CHECK(ch->section && !strcmp(ch->section, "A日本"));
         CHECK(ch->block_index < p->block_count);
         if (i && chunks->items) {
           const npdf_chunk *_Nullable prev = chunks->items[i - 1];

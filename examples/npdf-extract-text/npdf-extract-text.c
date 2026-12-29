@@ -28,16 +28,6 @@ __unsafe static npdf_image *__bidi_indexable images_view(npdf_image *p,
   return NPDF_VIEW(npdf_image *, p, n ? n : 1);
 }
 
-__unsafe static void destroy_images(npdf_image * _Owned _Nullable img,
-                                    uint32_t n) {
-  if (!img) return;
-  npdf_image *__bidi_indexable iv = images_view(img, n);
-  for (uint32_t i = 0; i < n; ++i) {
-    npdf_image_destroy(&iv[i]);
-  }
-  free(img);
-}
-
 static int arg_int(const char *s) { return (int)strtol(s, NULL, 10); }
 
 static double arg_double(const char *s) { return strtod(s, NULL); }
@@ -253,7 +243,7 @@ int main(int argc, char **argv) {
             total++;
           }
         }
-        destroy_images(_Take(imgs), n);
+        npdf_images_destroy(_Take(imgs), n);
       }
       npdf_value_destroy(&page_dict);
     }
