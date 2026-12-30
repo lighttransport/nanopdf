@@ -1567,6 +1567,11 @@ class PdfWriter {
   /// Automatically upgrades PDF version if needed (e.g., to 1.6 for AES-128)
   void set_encryption(const EncryptionConfig& config);
 
+  /// Protect this document like @source, which must have been opened with its
+  /// password: the same passwords and permissions. Does nothing if @source is
+  /// not encrypted; returns false if its protection cannot be copied.
+  bool copy_encryption(const Pdf& source);
+
   /// Check if encryption is enabled
   bool is_encrypted() const;
 

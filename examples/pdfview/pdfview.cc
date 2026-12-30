@@ -2770,8 +2770,9 @@ bool reorder_pages(Viewer& v, lui_window_t* win, const std::vector<int>& new_ord
   if (!f) { close(fd); return false; }
   std::fwrite(output.data(), 1, output.size(), f);
   std::fclose(f);
-  // Load the reordered document.
-  return load_document(v, win, tmp.c_str());
+  // Load the reordered document, which has the same password.
+  const std::string password = v.doc.password();
+  return load_document(v, win, tmp.c_str(), password);
 }
 
 nanopdf::Value deref(const nanopdf::Pdf& pdf, const nanopdf::Value& v) {
@@ -2939,6 +2940,10 @@ void save_flattened(Viewer& v) {
   float scale = 1.5f;  // ~150 DPI
   nanopdf::PdfWriter w;
   w.set_creator("nanopdf pdfview flattened");
+  if (!w.copy_encryption(*v.doc.pdf())) {
+    v.toast = "Flatten failed: cannot keep the password protection";
+    return;
+  }
   for (int p = 0; p < npages; ++p) {
     const pdfview::RenderedPage* rp = v.doc.render(p, scale);
     if (!rp || !rp->valid()) continue;

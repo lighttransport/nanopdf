@@ -177,6 +177,54 @@ TEST_SUITE("EncryptedStreams") {
     }
   }
 
+  TEST_CASE("Extracted and redacted copies keep the protection") {
+    std::string dir = __FILE__;
+    dir = dir.substr(0, dir.find_last_of("/\\")) + "/../../fixtures/encryption/";
+    for (const char* name :
+         {"locked-rc4-40-r2", "locked-rc4-128-r3", "locked-aes-128-r4",
+          "locked-aes-256-r5", "locked-r6", "rc4-128-r4",
+          "aes-128-r4-clear-metadata", "aes-256-r6-clear-metadata"}) {
+      const bool locked = std::string(name).find("locked") == 0;
+      std::vector<uint8_t> data;
+      REQUIRE(test::read_file(dir + name + ".pdf", data));
+      Pdf source;
+      if (locked) source.password = "usr";
+      REQUIRE(parse_from_memory(data.data(), data.size(), &source));
+
+      std::vector<uint8_t> split, redacted;
+      REQUIRE(PdfWriter::split_pages(source, {0}, split).success);
+      RedactionAnnotation mark;
+      mark.rect = {10, 10, 20, 20};
+      source.catalog.pages[0].redaction_annotations.push_back(mark);
+      REQUIRE(PdfWriter::apply_redactions(source, redacted).success);
+
+      for (const auto* out : {&split, &redacted}) {
+        const std::string bytes(out->begin(), out->end());
+        CHECK(bytes.find("10 10 30 30 re") == std::string::npos);
+        Pdf refused;
+        const bool opened =
+            parse_from_memory(out->data(), out->size(), &refused);
+        CHECK_EQ(opened, !locked);
+        for (const char* password : {"usr", "own"}) {
+          Pdf copy;
+          if (locked) copy.password = password;
+          REQUIRE(parse_from_memory(out->data(), out->size(), &copy));
+          CHECK(copy.encrypt != 0);
+          CHECK_EQ(copy.security.encrypt_dict.p, source.security.encrypt_dict.p);
+          bool found = false;
+          for (uint32_t num = 1; num < 40; ++num) {
+            ResolvedObject obj = resolve_reference(copy, num, 0);
+            if (!obj.success || obj.value.type != Value::STREAM) continue;
+            DecodedStream s = decode_stream(copy, obj.value);
+            found |= std::string(s.data.begin(), s.data.end())
+                         .find("10 10 30 30 re") != std::string::npos;
+          }
+          CHECK(found);
+        }
+      }
+    }
+  }
+
   TEST_CASE("Empty streams load") {
     for (const char* length : {"0", "2 0 R"}) {
       const std::string first = std::string("1 0 obj\n<< /Length ") + length +

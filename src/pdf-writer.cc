@@ -2507,6 +2507,25 @@ struct PdfWriter::Impl {
   bool encrypt_strings = true;
   bool encrypt_streams = true;
   std::optional<EncryptionAlgorithm> string_algorithm;
+  // The /Encrypt dictionary of the document this one takes its protection
+  // from, written in place of one made from encryption_config.
+  std::string copied_encrypt_dict;
+
+  // Encrypt with the key and ciphers of an opened document.
+  void use_security(const SecurityHandler& security) {
+    const EncryptionAlgorithm for_streams =
+        security.filter_algorithm(security.encrypt_dict.stm_f);
+    const EncryptionAlgorithm for_strings =
+        security.filter_algorithm(security.encrypt_dict.str_f);
+    encryption_enabled = true;
+    encryption_key = security.encryption_key;
+    encrypt_streams = for_streams != EncryptionAlgorithm::None;
+    encrypt_strings = for_strings != EncryptionAlgorithm::None;
+    encryption_config.algorithm =
+        encrypt_streams ? for_streams : security.algorithm;
+    encryption_config.encrypt_metadata = security.encrypt_dict.encrypt_metadata;
+    string_algorithm = for_strings;
+  }
   int encrypt_obj_id = 0;                  // Encryption dictionary object ID
 
   // ============================================================
@@ -3692,18 +3711,7 @@ bool PdfWriter::load_existing(const std::vector<uint8_t>& data, std::string* err
     impl_->existing_password = password;
     if (parse_from_memory(data.data(), data.size(), &enc_pdf) &&
         !enc_pdf.security.encryption_key.empty()) {
-      impl_->encryption_enabled = true;
-      impl_->encryption_key = enc_pdf.security.encryption_key;
-      const SecurityHandler& security = enc_pdf.security;
-      const EncryptionAlgorithm stream_algorithm =
-          security.filter_algorithm(security.encrypt_dict.stm_f);
-      const EncryptionAlgorithm string_algorithm =
-          security.filter_algorithm(security.encrypt_dict.str_f);
-      impl_->encrypt_streams = stream_algorithm != EncryptionAlgorithm::None;
-      impl_->encrypt_strings = string_algorithm != EncryptionAlgorithm::None;
-      impl_->encryption_config.algorithm =
-          impl_->encrypt_streams ? stream_algorithm : security.algorithm;
-      impl_->string_algorithm = string_algorithm;
+      impl_->use_security(enc_pdf.security);
       impl_->encrypt_obj_id = std::atoi(impl_->existing_encrypt_ref.c_str());
     } else {
       // Could not derive the key (e.g. owner-only password): refuse rather
@@ -5100,7 +5108,53 @@ WriteResult apply_signature(std::vector<uint8_t>& pdf_data,
 // Encryption Implementation
 // ============================================================
 
+// A copy of `value` with every reference replaced by what it refers to.
+static Value inline_references(const Pdf& pdf, const Value& value, int depth) {
+  if (depth > 8) return Value();
+  if (value.type == Value::REFERENCE) {
+    ResolvedObject obj = resolve_reference(pdf, value.ref_object_number,
+                                           value.ref_generation_number);
+    return obj.success ? inline_references(pdf, obj.value, depth + 1) : Value();
+  }
+  Value out = value;
+  for (Value& item : out.array) item = inline_references(pdf, item, depth + 1);
+  for (auto& kv : out.dict) {
+    kv.second = inline_references(pdf, kv.second, depth + 1);
+  }
+  return out;
+}
+
+bool PdfWriter::copy_encryption(const Pdf& source) {
+  if (source.encrypt == 0) return true;
+  if (!source.security.authenticated || source.security.encryption_key.empty()) {
+    return false;
+  }
+  ResolvedObject dict = resolve_reference(source, source.encrypt, 0);
+  if (!dict.success || dict.value.type != Value::DICTIONARY) return false;
+
+  impl_->use_security(source.security);
+  impl_->copied_encrypt_dict = serialize_pdf_value(
+      inline_references(source, dict.value, 0), [](const std::string& s) {
+        return "<" + bytes_to_hex(std::vector<uint8_t>(s.begin(), s.end())) + ">";
+      });
+  impl_->encrypt_obj_id = impl_->allocate_obj();
+  // The key depends on the first part of the file ID.
+  impl_->doc_id1.assign(source.id.begin(), source.id.end());
+  impl_->doc_id2 = generate_random_id();
+
+  const PdfVersion needed =
+      source.security.algorithm == EncryptionAlgorithm::AES_256
+          ? PdfVersion::v1_7
+          : PdfVersion::v1_6;
+  if (impl_->version < needed) impl_->version = needed;
+  return true;
+}
+
 void PdfWriter::set_encryption(const EncryptionConfig& config) {
+  impl_->copied_encrypt_dict.clear();
+  impl_->encrypt_streams = impl_->encrypt_strings = true;
+  impl_->string_algorithm.reset();
+
   if (config.algorithm == EncryptionAlgorithm::None) {
     impl_->encryption_enabled = false;
     return;
@@ -6980,6 +7034,11 @@ WriteResult PdfWriter::split_pages(const Pdf& source_pdf,
   }
 
   PdfWriter writer;
+  if (!writer.copy_encryption(source_pdf)) {
+    result.success = false;
+    result.error = "Cannot keep the encryption of the source PDF";
+    return result;
+  }
   int imported = writer.import_pages_from(source_pdf, page_indices);
   if (imported <= 0) {
     result.success = false;
@@ -7220,7 +7279,8 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
   impl_->sig_content_length = content_length;
 
   // Generate document IDs if not set
-  if (impl_->doc_id1.empty()) {
+  // An empty copied ID stays: the encryption key was derived from it.
+  if (impl_->doc_id1.empty() && impl_->copied_encrypt_dict.empty()) {
     impl_->doc_id1 = generate_random_id();
   }
   if (impl_->doc_id2.empty()) {
@@ -8168,11 +8228,18 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
   }
 
   // Write imported PDF objects (for merge/split)
+  auto is_clear_metadata = [&](const Value& dict) {
+    auto type = dict.dict.find("Type");
+    return !impl_->encryption_config.encrypt_metadata &&
+           type != dict.dict.end() && type->second.name == "Metadata";
+  };
   for (const auto& imp_obj : impl_->imported_objects) {
     impl_->write_obj_start(imp_obj.obj_id);
     if (imp_obj.is_stream) {
       std::vector<uint8_t> encrypted_imported_stream =
-          impl_->prepare_stream_data(imp_obj.obj_id, imp_obj.stream_data);
+          imp_obj.value && is_clear_metadata(*imp_obj.value)
+              ? imp_obj.stream_data
+              : impl_->prepare_stream_data(imp_obj.obj_id, imp_obj.stream_data);
       std::string stream_dict = imp_obj.stream_dict;
       if (imp_obj.value) {
         Value dict = *imp_obj.value;
@@ -9132,7 +9199,11 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
   impl_->write_obj_end();
 
   // Write encryption dictionary if encryption is enabled
-  if (impl_->encryption_enabled) {
+  if (impl_->encryption_enabled && !impl_->copied_encrypt_dict.empty()) {
+    impl_->write_obj_start(impl_->encrypt_obj_id);
+    impl_->output << impl_->copied_encrypt_dict << "\n";
+    impl_->write_obj_end();
+  } else if (impl_->encryption_enabled) {
     impl_->write_obj_start(impl_->encrypt_obj_id);
     impl_->output << "<<\n";
     impl_->output << "/Filter /Standard\n";
@@ -9396,6 +9467,11 @@ WriteResult PdfWriter::apply_redactions(const Pdf& source_pdf,
   // draw redaction overlays on top.
 
   PdfWriter writer;
+  if (!writer.copy_encryption(source_pdf)) {
+    result.success = false;
+    result.error = "Cannot keep the encryption of the source PDF";
+    return result;
+  }
   writer.set_creator("nanopdf Redaction");
   std::string std_font = writer.add_standard_font(StandardFont::Helvetica);
   (void)std_font;
