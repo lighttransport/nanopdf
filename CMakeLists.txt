@@ -190,7 +190,6 @@ set(NANOPDF_SOURCES
   src/text-layout.cc
   src/table-extraction.cc
   src/form-manipulation.cc
-  src/document-structure.cc
   src/pdf-writer.cc
   src/font-subsetter.cc
   src/pdf-diet.cc

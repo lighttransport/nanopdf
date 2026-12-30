@@ -71,7 +71,6 @@ src/                    Core library source (flat layout)
   pdf-writer.hh/cc      PDF creation and incremental writing
   pdf-security.cc       Encryption/decryption, password auth
   crypto.hh/cc          Pure C++ crypto (RC4, AES, MD5, SHA-256)
-  document-structure.cc Document outline, page labels, destinations
   text-layout.hh/cc     Text layout analysis (lines, words, columns)
   table-extraction.hh/cc Table detection and export (CSV/HTML/JSON)
   canvas-exporter.hh/cc HTML5 Canvas and SVG export

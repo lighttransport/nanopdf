@@ -32,6 +32,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <optional>
 #include <sstream>
 
 // stb_image for loading images (implementation in stb_image_impl.cc)
@@ -2492,6 +2493,7 @@ struct PdfWriter::Impl {
   // ============================================================
   // Encryption Support
   // ============================================================
+  std::string existing_password;  // Opens the existing document
   bool encryption_enabled = false;
   EncryptionConfig encryption_config;
   std::vector<uint8_t> encryption_key;     // File encryption key
@@ -2500,6 +2502,11 @@ struct PdfWriter::Impl {
   std::vector<uint8_t> oe_value;           // Owner encrypted key (AES-256)
   std::vector<uint8_t> ue_value;           // User encrypted key (AES-256)
   std::vector<uint8_t> perms_value;        // Encrypted permissions (AES-256)
+  // An existing document can use another cipher for strings than for streams,
+  // or leave either unencrypted (/Identity).
+  bool encrypt_strings = true;
+  bool encrypt_streams = true;
+  std::optional<EncryptionAlgorithm> string_algorithm;
   int encrypt_obj_id = 0;                  // Encryption dictionary object ID
 
   // ============================================================
@@ -2656,6 +2663,9 @@ struct PdfWriter::Impl {
     bool is_stream = false;
     std::string stream_dict;          // Dictionary portion (including << >>)
     std::vector<uint8_t> stream_data; // Raw stream bytes
+    // Used in place of serialized_data / stream_dict when set: the strings in
+    // it can only be encrypted when the object is written.
+    std::optional<Value> value;
   };
   std::vector<ImportedObject> imported_objects;
 
@@ -2716,15 +2726,26 @@ struct PdfWriter::Impl {
   }
 
   std::string format_pdf_string_for_object(
-      int obj_id, const std::string& plain_text) const {
-    if (!encryption_enabled || obj_id <= 0 || obj_id == encrypt_obj_id) {
+      int obj_id, const std::string& plain_text, uint16_t gen = 0) const {
+    if (!encryption_enabled || !encrypt_strings || obj_id <= 0 ||
+        obj_id == encrypt_obj_id) {
       return "(" + escape_pdf_string(plain_text) + ")";
     }
 
     std::vector<uint8_t> plain_bytes(plain_text.begin(), plain_text.end());
     std::vector<uint8_t> encrypted_bytes = encrypt_data(
-        plain_bytes, encryption_key, obj_id, 0, encryption_config.algorithm);
+        plain_bytes, encryption_key, obj_id, gen,
+        string_algorithm.value_or(encryption_config.algorithm));
     return "<" + bytes_to_hex(encrypted_bytes) + ">";
+  }
+
+  // Serialize a value read from the existing PDF (strings already decrypted)
+  // for rewriting as object `obj_id`.
+  std::string serialize_for_object(int obj_id, const Value& value,
+                                   uint16_t gen = 0) const {
+    return serialize_pdf_value(value, [&](const std::string& s) {
+      return format_pdf_string_for_object(obj_id, s, gen);
+    });
   }
 
   std::string format_pdf_string(const std::string& plain_text) const {
@@ -2733,7 +2754,7 @@ struct PdfWriter::Impl {
 
   std::vector<uint8_t> prepare_stream_data(
       int obj_id, const std::vector<uint8_t>& plain_data) const {
-    if (!encryption_enabled || obj_id == encrypt_obj_id) {
+    if (!encryption_enabled || !encrypt_streams || obj_id == encrypt_obj_id) {
       return plain_data;
     }
     return encrypt_data(
@@ -3545,7 +3566,8 @@ void PdfWriter::clear_trapped() {
 // Incremental Update (Revision) Implementation
 // ============================================================
 
-bool PdfWriter::load_existing(const std::string& path, std::string* error) {
+bool PdfWriter::load_existing(const std::string& path, std::string* error,
+                              const std::string& password) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     if (error) *error = "Failed to open file: " + path;
@@ -3561,10 +3583,11 @@ bool PdfWriter::load_existing(const std::string& path, std::string* error) {
     return false;
   }
 
-  return load_existing(data, error);
+  return load_existing(data, error, password);
 }
 
-bool PdfWriter::load_existing(const std::vector<uint8_t>& data, std::string* error) {
+bool PdfWriter::load_existing(const std::vector<uint8_t>& data, std::string* error,
+                              const std::string& password) {
   if (data.size() < 20) {
     if (error) *error = "File too small to be a valid PDF";
     return false;
@@ -3659,17 +3682,28 @@ bool PdfWriter::load_existing(const std::vector<uint8_t>& data, std::string* err
     }
   }
 
-  // For encrypted PDFs, derive the document key (empty user password) by
+  // For encrypted PDFs, derive the document key by
   // parsing the document, so new objects' strings/streams are encrypted with
   // the same key (the signature /Contents stays exempt). The /Encrypt dict is
   // carried forward in the trailer.
   if (impl_->existing_encrypted && !impl_->existing_encrypt_ref.empty()) {
     Pdf enc_pdf;
+    enc_pdf.password = password;
+    impl_->existing_password = password;
     if (parse_from_memory(data.data(), data.size(), &enc_pdf) &&
         !enc_pdf.security.encryption_key.empty()) {
       impl_->encryption_enabled = true;
       impl_->encryption_key = enc_pdf.security.encryption_key;
-      impl_->encryption_config.algorithm = enc_pdf.security.algorithm;
+      const SecurityHandler& security = enc_pdf.security;
+      const EncryptionAlgorithm stream_algorithm =
+          security.filter_algorithm(security.encrypt_dict.stm_f);
+      const EncryptionAlgorithm string_algorithm =
+          security.filter_algorithm(security.encrypt_dict.str_f);
+      impl_->encrypt_streams = stream_algorithm != EncryptionAlgorithm::None;
+      impl_->encrypt_strings = string_algorithm != EncryptionAlgorithm::None;
+      impl_->encryption_config.algorithm =
+          impl_->encrypt_streams ? stream_algorithm : security.algorithm;
+      impl_->string_algorithm = string_algorithm;
       impl_->encrypt_obj_id = std::atoi(impl_->existing_encrypt_ref.c_str());
     } else {
       // Could not derive the key (e.g. owner-only password): refuse rather
@@ -3992,6 +4026,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
   // Write AcroForm if we have signature fields
   if (impl_->has_acroform && !impl_->signature_fields.empty()) {
     Pdf existing_pdf;
+    existing_pdf.password = impl_->existing_password;
     ResolvedObject root_obj;
     std::map<std::string, Value> existing_acroform_dict;
     std::vector<Value> existing_acroform_fields;
@@ -4054,7 +4089,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
     for (const auto& entry : existing_acroform_dict) {
       if (entry.first == "Fields" || entry.first == "SigFlags") continue;
       impl_->output << "/" << entry.first << " "
-                    << serialize_pdf_value(entry.second) << "\n";
+                    << impl_->serialize_for_object(impl_->acroform_obj_id, entry.second) << "\n";
     }
     impl_->output << "/Fields [";
     bool first_field = true;
@@ -4085,7 +4120,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
       if (entry.first == "AcroForm") continue;
       if (entry.first == "Perms" && certification_sig_obj_id != 0) continue;
       impl_->output << "/" << entry.first << " "
-                    << serialize_pdf_value(entry.second) << "\n";
+                    << impl_->serialize_for_object(impl_->existing_root_obj, entry.second, impl_->existing_root_gen) << "\n";
     }
     impl_->output << "/AcroForm " << impl_->acroform_obj_id << " 0 R\n";
     if (certification_sig_obj_id != 0) {
@@ -4100,6 +4135,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
   if (!impl_->field_updates.empty()) {
     // Parse existing PDF to get original field dictionaries
     Pdf existing_pdf;
+    existing_pdf.password = impl_->existing_password;
     bool parsed = parse_from_memory(impl_->existing_pdf.data(),
                                     impl_->existing_pdf.size(), &existing_pdf);
 
@@ -4120,7 +4156,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
           for (const auto& kv : resolved.value.dict) {
             if (kv.first == "V" || kv.first == "AS") continue;  // Skip old value
             impl_->output << "/" << kv.first << " "
-                          << serialize_pdf_value(kv.second) << "\n";
+                          << impl_->serialize_for_object(update.object_number, kv.second, update.generation) << "\n";
           }
           // Write updated value
           impl_->output << "/V " << update.value << "\n";
@@ -4149,6 +4185,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
   if (!impl_->annotation_updates.empty() || !impl_->signature_fields.empty()) {
     // Parse existing PDF to get page /Annots arrays
     Pdf existing_pdf;
+    existing_pdf.password = impl_->existing_password;
     bool parsed = parse_from_memory(impl_->existing_pdf.data(),
                                     impl_->existing_pdf.size(), &existing_pdf);
     if (parsed) {
@@ -4781,7 +4818,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
           for (const auto& entry : orig_page.value.dict) {
             if (entry.first == "Annots") continue;  // We'll write our own
             impl_->output << "/" << entry.first << " "
-                          << serialize_pdf_value(entry.second) << "\n";
+                          << impl_->serialize_for_object(page_obj_num, entry.second, page_gen) << "\n";
           }
         }
 
@@ -6093,6 +6130,7 @@ void PdfWriter::clear_footer() {
 int PdfWriter::get_page_count() const {
   if (impl_->has_existing && impl_->pages.empty()) {
     Pdf existing_pdf;
+    existing_pdf.password = impl_->existing_password;
     if (parse_from_memory(
             impl_->existing_pdf.data(), impl_->existing_pdf.size(), &existing_pdf) &&
         existing_pdf.load_document_structure()) {
@@ -6663,122 +6701,52 @@ class ObjectCopier {
   ObjectCopier(const Pdf& src, PdfWriter::Impl* dst_impl)
       : source_(src), impl_(dst_impl) {}
 
-  // Copy a Value from the source PDF, creating new objects as needed.
-  // Returns the serialized PDF representation with remapped references.
-  std::string serialize_value(const Value& val) {
-    switch (val.type) {
-      case Value::BOOLEAN:
-        return val.boolean ? "true" : "false";
-
-      case Value::NUMBER: {
-        // Use integer representation when possible
-        if (val.number == static_cast<int64_t>(val.number) &&
-            std::abs(val.number) < 1e15) {
-          return std::to_string(static_cast<int64_t>(val.number));
-        }
-        return format_number(val.number);
-      }
-
-      case Value::STRING: {
-        // Check if string contains non-printable characters
-        bool has_binary = false;
-        for (unsigned char c : val.str) {
-          if (c < 32 && c != '\n' && c != '\r' && c != '\t') {
-            has_binary = true;
-            break;
-          }
-        }
-        if (has_binary) {
-          // Use hex string encoding for binary content
-          std::string hex = "<";
-          for (unsigned char c : val.str) {
-            char buf[4];
-            snprintf(buf, sizeof(buf), "%02X", c);
-            hex += buf;
-          }
-          hex += ">";
-          return hex;
-        }
-        // Use literal string with escaping
-        std::string escaped;
-        escaped += '(';
-        for (char c : val.str) {
-          switch (c) {
-            case '(': escaped += "\\("; break;
-            case ')': escaped += "\\)"; break;
-            case '\\': escaped += "\\\\"; break;
-            case '\n': escaped += "\\n"; break;
-            case '\r': escaped += "\\r"; break;
-            case '\t': escaped += "\\t"; break;
-            default: escaped += c; break;
-          }
-        }
-        escaped += ')';
-        return escaped;
-      }
-
-      case Value::NAME:
-        return "/" + val.name;
-
-      case Value::NULL_OBJ:
-        return "null";
-
-      case Value::ARRAY: {
-        std::string s = "[";
-        for (size_t i = 0; i < val.array.size(); ++i) {
-          if (i > 0) s += " ";
-          s += serialize_value(val.array[i]);
-        }
-        s += "]";
-        return s;
-      }
-
-      case Value::DICTIONARY: {
-        std::string s = "<<\n";
-        for (const auto& kv : val.dict) {
-          s += "/" + kv.first + " " + serialize_value(kv.second) + "\n";
-        }
-        s += ">>";
-        return s;
-      }
-
-      case Value::REFERENCE: {
-        // This is the key part: we need to copy the referenced object
-        // from the source PDF and create a new object in the target PDF.
-        int new_id = copy_object(val.ref_object_number,
-                                 val.ref_generation_number);
-        return std::to_string(new_id) + " 0 R";
-      }
-
-      case Value::STREAM: {
-        // Streams are indirect objects; they need to be written as
-        // separate objects. Create a new imported object for the stream.
-        int new_id = impl_->allocate_obj();
-
-        PdfWriter::Impl::ImportedObject imp;
-        imp.obj_id = new_id;
-        imp.is_stream = true;
-
-        // Serialize stream dictionary, skipping Length (we override it)
-        std::string dict_str = "<<\n";
-        for (const auto& kv : val.stream.dict) {
-          if (kv.first == "Length") continue;  // Override below
-          dict_str += "/" + kv.first + " " + serialize_value(kv.second) + "\n";
-        }
-        dict_str += "/Length " + std::to_string(val.stream.data.size()) + "\n";
-        dict_str += ">>";
-
-        imp.stream_dict = dict_str;
-        imp.stream_data = val.stream.data;
-
-        impl_->imported_objects.push_back(std::move(imp));
-
-        return std::to_string(new_id) + " 0 R";
-      }
-
-      default:
-        return "null";
+  // Copy a value, importing the objects it refers to and pointing its
+  // references at the copies.
+  Value remap(const Value& val) {
+    Value out;
+    if (val.type == Value::REFERENCE) {
+      out.type = Value::REFERENCE;
+      out.ref_object_number = static_cast<uint32_t>(
+          copy_object(val.ref_object_number, val.ref_generation_number));
+      out.ref_generation_number = 0;
+    } else if (val.type == Value::STREAM) {
+      // Streams are always indirect objects.
+      out.type = Value::REFERENCE;
+      out.ref_object_number = static_cast<uint32_t>(impl_->allocate_obj());
+      out.ref_generation_number = 0;
+      import_object(static_cast<int>(out.ref_object_number), val);
+    } else if (val.type == Value::ARRAY) {
+      out.type = Value::ARRAY;
+      for (const Value& item : val.array) out.array.push_back(remap(item));
+    } else if (val.type == Value::DICTIONARY) {
+      out.type = Value::DICTIONARY;
+      for (const auto& kv : val.dict) out.dict[kv.first] = remap(kv.second);
+    } else {
+      out = val;
     }
+    return out;
+  }
+
+  // Add a copy of `val` as object `new_id`.
+  void import_object(int new_id, const Value& val) {
+    PdfWriter::Impl::ImportedObject imp;
+    imp.obj_id = new_id;
+    if (val.type == Value::STREAM) {
+      imp.is_stream = true;
+      // Stored under the source's key, so take that off first.
+      imp.stream_data = decrypt_stream_data(source_, val);
+      Value dict;
+      dict.type = Value::DICTIONARY;
+      for (const auto& kv : val.stream.dict) {
+        if (kv.first != "Length") dict.dict[kv.first] = remap(kv.second);
+      }
+      if (source_.encrypt != 0) drop_crypt_filter(&dict.dict);
+      imp.value = std::move(dict);
+    } else {
+      imp.value = remap(val);
+    }
+    impl_->imported_objects.push_back(std::move(imp));
   }
 
   // Copy an indirect object from the source PDF. Returns the new object ID
@@ -6796,53 +6764,38 @@ class ObjectCopier {
     int new_id = impl_->allocate_obj();
     obj_map_[key] = new_id;
 
-    // Resolve the object in the source PDF
+    // Resolve the object in the source PDF; null stands in for a missing one.
     ResolvedObject resolved = resolve_reference(source_, obj_num, gen_num);
     if (!resolved.success) {
-      // Write a null placeholder for unresolvable objects
-      PdfWriter::Impl::ImportedObject imp;
-      imp.obj_id = new_id;
-      imp.is_stream = false;
-      imp.serialized_data = "null";
-      impl_->imported_objects.push_back(std::move(imp));
-      return new_id;
+      resolved.value = Value();
+      resolved.value.type = Value::NULL_OBJ;
     }
-
-    const Value& val = resolved.value;
-
-    if (val.type == Value::STREAM) {
-      // Stream object - serialize dict and keep raw stream data
-      PdfWriter::Impl::ImportedObject imp;
-      imp.obj_id = new_id;
-      imp.is_stream = true;
-
-      std::string dict_str = "<<\n";
-      for (const auto& kv : val.stream.dict) {
-        if (kv.first == "Length") continue;  // Override below
-        dict_str += "/" + kv.first + " " + serialize_value(kv.second) + "\n";
-      }
-      // Always write Length with actual stream data size
-      dict_str += "/Length " + std::to_string(val.stream.data.size()) + "\n";
-      dict_str += ">>";
-
-      imp.stream_dict = dict_str;
-      imp.stream_data = val.stream.data;
-
-      impl_->imported_objects.push_back(std::move(imp));
-    } else {
-      // Non-stream object
-      PdfWriter::Impl::ImportedObject imp;
-      imp.obj_id = new_id;
-      imp.is_stream = false;
-      imp.serialized_data = serialize_value(val);
-
-      impl_->imported_objects.push_back(std::move(imp));
-    }
-
+    import_object(new_id, resolved.value);
     return new_id;
   }
 
  private:
+  // The data is no longer encrypted, so /Crypt must not be applied to it.
+  static void drop_crypt_filter(Dictionary* dict) {
+    auto filter_it = dict->find("Filter");
+    if (filter_it == dict->end()) return;
+    auto parms_it = dict->find("DecodeParms");
+    Value& filter = filter_it->second;
+    if (filter.type == Value::NAME && filter.name == "Crypt") {
+      dict->erase("Filter");
+      dict->erase("DecodeParms");
+      return;
+    }
+    for (size_t i = filter.array.size(); i-- > 0;) {
+      if (filter.array[i].name != "Crypt") continue;
+      filter.array.erase(filter.array.begin() + static_cast<long>(i));
+      if (parms_it != dict->end() && i < parms_it->second.array.size()) {
+        auto& parms = parms_it->second.array;
+        parms.erase(parms.begin() + static_cast<long>(i));
+      }
+    }
+  }
+
   const Pdf& source_;
   PdfWriter::Impl* impl_;
   // Maps (source_obj_num << 16 | gen_num) -> new_obj_id
@@ -6913,7 +6866,10 @@ int PdfWriter::import_pages_from(const Pdf& source_pdf,
       Value res_val;
       res_val.type = Value::DICTIONARY;
       res_val.dict = src_page.resources;
-      resources_str = copier.serialize_value(res_val);
+      // An object of its own, so that its strings can be encrypted.
+      const int resources_id = impl_->allocate_obj();
+      copier.import_object(resources_id, res_val);
+      resources_str = std::to_string(resources_id) + " 0 R";
     }
 
     // Create a template (Form XObject) for this page
@@ -7170,6 +7126,7 @@ bool PdfWriter::set_field_value(const std::string& field_name,
 
   // Parse existing PDF to find the field
   Pdf pdf;
+  pdf.password = impl_->existing_password;
   if (!parse_from_memory(impl_->existing_pdf.data(),
                          impl_->existing_pdf.size(), &pdf)) {
     return false;
@@ -7185,7 +7142,7 @@ bool PdfWriter::set_field_value(const std::string& field_name,
   // Record the update - PDF string value
   Impl::FieldUpdate update;
   update.field_name = field_name;
-  update.value = "(" + escape_pdf_string(value) + ")";
+  update.value = impl_->format_pdf_string_for_object(obj_num, value, gen);
   update.object_number = obj_num;
   update.generation = gen;
   impl_->field_updates.push_back(update);
@@ -7196,6 +7153,7 @@ bool PdfWriter::set_field_checked(const std::string& field_name, bool checked) {
   if (!impl_->has_existing) return false;
 
   Pdf pdf;
+  pdf.password = impl_->existing_password;
   if (!parse_from_memory(impl_->existing_pdf.data(),
                          impl_->existing_pdf.size(), &pdf)) {
     return false;
@@ -8213,11 +8171,19 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
   for (const auto& imp_obj : impl_->imported_objects) {
     impl_->write_obj_start(imp_obj.obj_id);
     if (imp_obj.is_stream) {
-      std::string stream_dict = imp_obj.stream_dict;
       std::vector<uint8_t> encrypted_imported_stream =
           impl_->prepare_stream_data(imp_obj.obj_id, imp_obj.stream_data);
+      std::string stream_dict = imp_obj.stream_dict;
+      if (imp_obj.value) {
+        Value dict = *imp_obj.value;
+        Value length;
+        length.type = Value::NUMBER;
+        length.number = static_cast<double>(encrypted_imported_stream.size());
+        dict.dict["Length"] = length;
+        stream_dict = impl_->serialize_for_object(imp_obj.obj_id, dict);
+      }
       size_t length_pos = stream_dict.find("/Length ");
-      if (length_pos != std::string::npos) {
+      if (!imp_obj.value && length_pos != std::string::npos) {
         size_t length_value_start = length_pos + 8;
         size_t length_value_end = length_value_start;
         while (length_value_end < stream_dict.size() &&
@@ -8236,7 +8202,10 @@ WriteResult PdfWriter::write_for_signing(std::vector<uint8_t>& output,
           encrypted_imported_stream.size());
       impl_->output << "\nendstream\n";
     } else {
-      impl_->output << imp_obj.serialized_data << "\n";
+      impl_->output << (imp_obj.value ? impl_->serialize_for_object(
+                                            imp_obj.obj_id, *imp_obj.value)
+                                      : imp_obj.serialized_data)
+                    << "\n";
     }
     impl_->write_obj_end();
   }

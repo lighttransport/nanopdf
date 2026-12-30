@@ -9,6 +9,7 @@
 #include <deque>
 #include <iostream>
 #include <limits>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -318,11 +319,15 @@ bool parse_stream(StreamReader &sr, Parser &parser, Value *out_value) {
     // Search for "endstream" keyword
     const char* endstream_kw = "endstream";
     const size_t endstream_len = 9;
+    bool found = false;
 
     for (size_t i = 0; i + endstream_len <= remaining; i++) {
       if (std::memcmp(data + i, endstream_kw, endstream_len) == 0) {
         // Found endstream - check that it's preceded by whitespace
-        if (i > 0) {
+        if (i == 0) {
+          found = true;  // an empty stream
+          break;
+        } else {
           char before = static_cast<char>(data[i - 1]);
           if (before == '\n' || before == '\r') {
             // Remove only the EOL marker before endstream (per PDF spec 7.3.8.1)
@@ -331,6 +336,7 @@ bool parse_stream(StreamReader &sr, Parser &parser, Value *out_value) {
             if (length > 0 && static_cast<char>(data[length - 1]) == '\r' && before == '\n') {
               length--;  // Handle \r\n EOL
             }
+            found = true;
             NANOPDF_LOG_DEBUG("parse_stream", "Found endstream at i=%zu, length=%zu", i, length);
             break;
           }
@@ -338,7 +344,7 @@ bool parse_stream(StreamReader &sr, Parser &parser, Value *out_value) {
       }
     }
 
-    if (length == 0) {
+    if (!found) {
       return false;  // Couldn't find endstream
     }
   } else {
@@ -349,8 +355,11 @@ bool parse_stream(StreamReader &sr, Parser &parser, Value *out_value) {
 
   // Read stream data
   out_value->SetType(Value::STREAM);
+  if (length > sr.size() - sr.tell()) {
+    return false;
+  }
   out_value->stream.data.resize(length);
-  if (!sr.read(length, out_value->stream.data.data())) {
+  if (length > 0 && !sr.read(length, out_value->stream.data.data())) {
     return false;
   }
 
@@ -3510,6 +3519,60 @@ static DecodedStream apply_single_filter(const std::string &filter_name,
   return result;
 }
 
+static bool stream_needs_decryption(const Pdf& pdf) {
+  return pdf.security.authenticated && !pdf.security.encryption_key.empty();
+}
+
+std::vector<uint8_t> decrypt_stream_data(const Pdf& pdf, const Value& stream_obj,
+                                         uint32_t obj_num, uint16_t gen_num) {
+  const StreamValue& stream = stream_obj.stream;
+  if (obj_num == 0) {
+    obj_num = stream.object_number;
+    gen_num = stream.generation_number;
+  }
+  if (!stream_needs_decryption(pdf) || obj_num == 0) return stream.data;
+
+  // Cross-reference streams are never encrypted, and metadata may be exempt.
+  auto type_it = stream.dict.find("Type");
+  if (type_it != stream.dict.end() && type_it->second.type == Value::NAME) {
+    const EncryptionDictionary& encrypt_dict = pdf.security.encrypt_dict;
+    if (type_it->second.name == "XRef" ||
+        (type_it->second.name == "Metadata" && encrypt_dict.v >= 4 &&
+         !encrypt_dict.encrypt_metadata)) {
+      return stream.data;
+    }
+  }
+
+  // A /Crypt filter names the crypt filter to use in place of /StmF; without
+  // a name it is /Identity.
+  std::string crypt_filter = pdf.security.encrypt_dict.stm_f;
+  auto filter_it = stream.dict.find("Filter");
+  if (filter_it != stream.dict.end()) {
+    const Value& filter = filter_it->second;
+    const size_t count = filter.type == Value::ARRAY ? filter.array.size() : 1;
+    for (size_t i = 0; i < count; ++i) {
+      const Value& name = filter.type == Value::ARRAY ? filter.array[i] : filter;
+      if (name.type != Value::NAME || name.name != "Crypt") continue;
+      crypt_filter = "Identity";
+      auto parms_it = stream.dict.find("DecodeParms");
+      if (parms_it == stream.dict.end()) continue;
+      const Value* parms = &parms_it->second;
+      if (parms->type == Value::ARRAY) {
+        if (i >= parms->array.size()) continue;
+        parms = &parms->array[i];
+      }
+      if (parms->type != Value::DICTIONARY) continue;
+      auto crypt_it = parms->dict.find("Name");
+      if (crypt_it != parms->dict.end() &&
+          crypt_it->second.type == Value::NAME) {
+        crypt_filter = crypt_it->second.name;
+      }
+    }
+  }
+  return pdf.security.decrypt_stream(stream.data, obj_num, gen_num,
+                                     crypt_filter);
+}
+
 // Helper to generate cache key for decoded streams
 static uint64_t make_decoded_stream_cache_key(uint32_t obj_num, uint16_t gen_num,
                                                int image_width = 0, int image_height = 0) {
@@ -3569,73 +3632,11 @@ DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj,
   const uint8_t* current_ptr = stream_obj.stream.data.data();
   size_t current_size = stream_obj.stream.data.size();
 
-  // Check if filter chain includes a Crypt filter (handles encryption via /Name)
-  bool has_crypt_filter = false;
-  std::string crypt_filter_name;
-  {
-    auto flt_it = stream_obj.stream.dict.find("Filter");
-    if (flt_it != stream_obj.stream.dict.end()) {
-      auto check_crypt = [&](const std::string& fname, size_t idx) {
-        if (fname == "Crypt") {
-          has_crypt_filter = true;
-          auto dp_it = stream_obj.stream.dict.find("DecodeParms");
-          if (dp_it != stream_obj.stream.dict.end()) {
-            const Value* dp_val = nullptr;
-            if (dp_it->second.type == Value::DICTIONARY) {
-              dp_val = &dp_it->second;
-            } else if (dp_it->second.type == Value::ARRAY && idx < dp_it->second.array.size()) {
-              dp_val = &dp_it->second.array[idx];
-            }
-            if (dp_val && dp_val->type == Value::DICTIONARY) {
-              auto name_it = dp_val->dict.find("Name");
-              if (name_it != dp_val->dict.end() && name_it->second.type == Value::NAME) {
-                crypt_filter_name = name_it->second.name;
-              }
-            }
-          }
-          if (crypt_filter_name.empty()) crypt_filter_name = "Identity";
-        }
-      };
-      if (flt_it->second.type == Value::NAME) {
-        check_crypt(flt_it->second.name, 0);
-      } else if (flt_it->second.type == Value::ARRAY) {
-        for (size_t fi = 0; fi < flt_it->second.array.size(); ++fi) {
-          if (flt_it->second.array[fi].type == Value::NAME)
-            check_crypt(flt_it->second.array[fi].name, fi);
-        }
-      }
-    }
-  }
-
-  // Decrypt stream data if PDF is encrypted
-  // Note: Decryption must happen BEFORE decompression
-  if (pdf.security.authenticated && !pdf.security.encryption_key.empty()) {
-    auto type_it = stream_obj.stream.dict.find("Type");
-    bool is_xref = (type_it != stream_obj.stream.dict.end() &&
-                    type_it->second.type == Value::NAME &&
-                    type_it->second.name == "XRef");
-    bool skip_decrypt = is_xref || (has_crypt_filter && crypt_filter_name == "Identity");
-
-    if (!skip_decrypt) {
-      NANOPDF_LOG_TRACE("decode_stream", "Decrypting obj %u %u, before: %zu bytes",
-                        obj_num, gen_num, current_size);
-      if (current_size >= 8) {
-        NANOPDF_LOG_TRACE("decode_stream", "Pre-decrypt: %02x %02x %02x %02x %02x %02x %02x %02x",
-                          current_ptr[0], current_ptr[1], current_ptr[2], current_ptr[3],
-                          current_ptr[4], current_ptr[5], current_ptr[6], current_ptr[7]);
-      }
-      std::string effective_filter = has_crypt_filter ? crypt_filter_name : "";
-      current_data = pdf.security.decrypt_stream(stream_obj.stream.data, obj_num,
-                                                gen_num, effective_filter);
-      current_ptr = current_data.data();
-      current_size = current_data.size();
-      NANOPDF_LOG_TRACE("decode_stream", "After decrypt: %zu bytes", current_data.size());
-      if (current_data.size() >= 8) {
-        NANOPDF_LOG_TRACE("decode_stream", "Post-decrypt: %02x %02x %02x %02x %02x %02x %02x %02x",
-                          current_data[0], current_data[1], current_data[2], current_data[3],
-                          current_data[4], current_data[5], current_data[6], current_data[7]);
-      }
-    }
+  // Decryption comes before the filters.
+  if (stream_needs_decryption(pdf)) {
+    current_data = decrypt_stream_data(pdf, stream_obj, obj_num, gen_num);
+    current_ptr = current_data.data();
+    current_size = current_data.size();
   }
 
   // Get filter type from stream dictionary
@@ -3844,73 +3845,11 @@ DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj,
   const uint8_t* current_ptr = stream_obj.stream.data.data();
   size_t current_size = stream_obj.stream.data.size();
 
-  // Check if filter chain includes a Crypt filter (handles encryption via /Name)
-  bool has_crypt_filter = false;
-  std::string crypt_filter_name;
-  {
-    auto flt_it = stream_obj.stream.dict.find("Filter");
-    if (flt_it != stream_obj.stream.dict.end()) {
-      auto check_crypt = [&](const std::string& fname, size_t idx) {
-        if (fname == "Crypt") {
-          has_crypt_filter = true;
-          auto dp_it = stream_obj.stream.dict.find("DecodeParms");
-          if (dp_it != stream_obj.stream.dict.end()) {
-            const Value* dp_val = nullptr;
-            if (dp_it->second.type == Value::DICTIONARY) {
-              dp_val = &dp_it->second;
-            } else if (dp_it->second.type == Value::ARRAY && idx < dp_it->second.array.size()) {
-              dp_val = &dp_it->second.array[idx];
-            }
-            if (dp_val && dp_val->type == Value::DICTIONARY) {
-              auto name_it = dp_val->dict.find("Name");
-              if (name_it != dp_val->dict.end() && name_it->second.type == Value::NAME) {
-                crypt_filter_name = name_it->second.name;
-              }
-            }
-          }
-          if (crypt_filter_name.empty()) crypt_filter_name = "Identity";
-        }
-      };
-      if (flt_it->second.type == Value::NAME) {
-        check_crypt(flt_it->second.name, 0);
-      } else if (flt_it->second.type == Value::ARRAY) {
-        for (size_t fi = 0; fi < flt_it->second.array.size(); ++fi) {
-          if (flt_it->second.array[fi].type == Value::NAME)
-            check_crypt(flt_it->second.array[fi].name, fi);
-        }
-      }
-    }
-  }
-
-  // Decrypt stream data if PDF is encrypted
-  // Note: Decryption must happen BEFORE decompression
-  if (pdf.security.authenticated && !pdf.security.encryption_key.empty()) {
-    auto type_it = stream_obj.stream.dict.find("Type");
-    bool is_xref = (type_it != stream_obj.stream.dict.end() &&
-                    type_it->second.type == Value::NAME &&
-                    type_it->second.name == "XRef");
-    bool skip_decrypt = is_xref || (has_crypt_filter && crypt_filter_name == "Identity");
-
-    if (!skip_decrypt) {
-      NANOPDF_LOG_TRACE("decode_stream", "Decrypting obj %u %u, before: %zu bytes",
-                        obj_num, gen_num, current_size);
-      if (current_size >= 8) {
-        NANOPDF_LOG_TRACE("decode_stream", "Pre-decrypt: %02x %02x %02x %02x %02x %02x %02x %02x",
-                          current_ptr[0], current_ptr[1], current_ptr[2], current_ptr[3],
-                          current_ptr[4], current_ptr[5], current_ptr[6], current_ptr[7]);
-      }
-      std::string effective_filter = has_crypt_filter ? crypt_filter_name : "";
-      current_data = pdf.security.decrypt_stream(stream_obj.stream.data, obj_num,
-                                                gen_num, effective_filter);
-      current_ptr = current_data.data();
-      current_size = current_data.size();
-      NANOPDF_LOG_TRACE("decode_stream", "After decrypt: %zu bytes", current_data.size());
-      if (current_data.size() >= 8) {
-        NANOPDF_LOG_TRACE("decode_stream", "Post-decrypt: %02x %02x %02x %02x %02x %02x %02x %02x",
-                          current_data[0], current_data[1], current_data[2], current_data[3],
-                          current_data[4], current_data[5], current_data[6], current_data[7]);
-      }
-    }
+  // Decryption comes before the filters.
+  if (stream_needs_decryption(pdf)) {
+    current_data = decrypt_stream_data(pdf, stream_obj, obj_num, gen_num);
+    current_ptr = current_data.data();
+    current_size = current_data.size();
   }
 
   // Get filter type from stream dictionary
@@ -4095,9 +4034,7 @@ DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj,
 
 // Legacy version without object number - cannot decrypt
 DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj) {
-  // For backward compatibility, call with obj_num=0, gen_num=0
-  // This means streams decoded via this function won't be decrypted
-  // if the PDF is encrypted. Callers should use the overload with object numbers.
+  // Decryption uses the object number recorded when the stream was loaded.
   return decode_stream(pdf, stream_obj, 0, 0);
 }
 
@@ -5526,6 +5463,44 @@ ResolvedObject resolve_reference(const Pdf& pdf, uint32_t obj_num, uint16_t gen_
   return pdf.load_object(obj_num, gen_num);
 }
 
+namespace {
+
+// Decrypt the strings of an object read directly from the file, in place.
+// Strings inside object streams need no call: the whole stream was decrypted.
+// Stream data is left to decode_stream().
+void decrypt_strings(const SecurityHandler& security, uint32_t obj_num,
+                     uint16_t gen_num, Value* value) {
+  switch (value->type) {
+    case Value::STRING: {
+      std::vector<uint8_t> plain = security.decrypt_string(
+          value->str, obj_num, gen_num, security.encrypt_dict.str_f);
+      value->str.assign(plain.begin(), plain.end());
+      break;
+    }
+    case Value::ARRAY:
+      for (Value& item : value->array) {
+        decrypt_strings(security, obj_num, gen_num, &item);
+      }
+      break;
+    case Value::DICTIONARY:
+    case Value::STREAM: {
+      Dictionary& dict =
+          value->type == Value::STREAM ? value->stream.dict : value->dict;
+      // A signature's /Contents is never encrypted.
+      const bool is_signature = dict.count("ByteRange") != 0;
+      for (auto& entry : dict) {
+        if (is_signature && entry.first == "Contents") continue;
+        decrypt_strings(security, obj_num, gen_num, &entry.second);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
 ResolvedObject Pdf::load_object(uint32_t obj_num, uint16_t gen_num) const {
   ResolvedObject result;
 
@@ -5682,8 +5657,23 @@ ResolvedObject Pdf::load_object(uint32_t obj_num, uint16_t gen_num) const {
     return result;
   }
 
+  if (result.value.type == Value::STREAM) {
+    result.value.stream.object_number = obj_num;
+    result.value.stream.generation_number = gen_num;
+  }
+
+  // The /Encrypt dictionary's own strings are not encrypted, and "Identity"
+  // means that no string is.
+  if (security.authenticated && obj_num != encrypt &&
+      security.encrypt_dict.str_f != "Identity") {
+    decrypt_strings(security, obj_num, gen_num, &result.value);
+  }
+
   result.success = true;
-  if (should_cache_resolved_object(result.value)) {
+  // Until a password is accepted the strings are still ciphertext: keep them
+  // out of the cache.
+  if ((encrypt == 0 || security.authenticated) &&
+      should_cache_resolved_object(result.value)) {
     std::lock_guard<std::mutex> lock(cache_mutex);
     object_cache[key] = result.value;
   }
@@ -6662,6 +6652,19 @@ bool Pdf::load_document_structure() {
     catalog.version = version_it->second.name;
   }
 
+  // The name dictionary: named destinations, embedded files, and so on.
+  catalog.names.clear();
+  auto catalog_names_it = root_dict.find("Names");
+  if (catalog_names_it != root_dict.end()) {
+    Value names = catalog_names_it->second;
+    if (names.type == Value::REFERENCE) {
+      ResolvedObject obj = load_object(names.ref_object_number,
+                                       names.ref_generation_number);
+      names = obj.success ? obj.value : Value();
+    }
+    if (names.type == Value::DICTIONARY) catalog.names = std::move(names.dict);
+  }
+
   // Extract AcroForm dictionary from catalog
   auto acroform_it = root_dict.find("AcroForm");
   if (acroform_it != root_dict.end()) {
@@ -6883,12 +6886,12 @@ bool Pdf::load_document_structure() {
 #ifndef NANOPDF_LAZY_METADATA
   parse_acro_form(*this, catalog);
   acro_form_loaded = true;
+  parse_named_destinations(*this, catalog);
+  named_destinations_loaded = true;
   parse_document_outline(*this, catalog);
   outline_loaded = true;
   parse_page_labels(*this, catalog);
   page_labels_loaded = true;
-  parse_named_destinations(*this, catalog);
-  named_destinations_loaded = true;
   parse_document_info(*this, catalog);
   parse_xmp_metadata(*this, catalog);
   parse_optional_content(*this, catalog);
@@ -6937,6 +6940,7 @@ void Pdf::ensure_acro_form_loaded() const {
 void Pdf::ensure_outline_loaded() const {
   if (!outline_loaded) {
     ensure_pages_loaded();
+    ensure_named_destinations_loaded();
     parse_document_outline(*this, const_cast<DocumentCatalog&>(catalog));
     outline_loaded = true;
   }
@@ -10615,6 +10619,95 @@ std::string generate_annotation_appearance(const Annotation& annot) {
 // Parse a single outline item (bookmark) and its children
 // `seen` holds the objects of the items so far: in a damaged file they can lead back to
 // each other.
+namespace {
+
+Value deref_value(const Pdf& pdf, const Value& value) {
+  if (value.type != Value::REFERENCE) return value;
+  ResolvedObject obj = resolve_reference(pdf, value.ref_object_number,
+                                         value.ref_generation_number);
+  return obj.success ? obj.value : Value();
+}
+
+// Resolve a destination in any of its forms: [page /Fit ...], a dictionary
+// holding one in /D, or a name (only once named destinations are loaded).
+bool resolve_destination(const Pdf& pdf, const Value& value,
+                         NamedDestination* out) {
+  Value dest = deref_value(pdf, value);
+  if (dest.type == Value::DICTIONARY) {
+    auto d_it = dest.dict.find("D");
+    if (d_it == dest.dict.end()) return false;
+    dest = deref_value(pdf, d_it->second);
+  }
+  if (dest.type == Value::STRING || dest.type == Value::NAME) {
+    const std::string& name =
+        dest.type == Value::STRING ? dest.str : dest.name;
+    auto named = pdf.catalog.named_destinations.find(name);
+    if (named == pdf.catalog.named_destinations.end()) return false;
+    *out = named->second;
+    return true;
+  }
+  if (dest.type != Value::ARRAY || dest.array.empty() ||
+      dest.array[0].type != Value::REFERENCE) {
+    return false;
+  }
+  const uint32_t page_obj = dest.array[0].ref_object_number;
+  size_t page = 0;
+  while (page < pdf.catalog.pages.size() &&
+         pdf.catalog.pages[page].object_number != page_obj) {
+    ++page;
+  }
+  if (page == pdf.catalog.pages.size()) return false;
+  out->page_number = static_cast<uint32_t>(page);
+  if (dest.array.size() > 1 && dest.array[1].type == Value::NAME) {
+    out->fit_type = dest.array[1].name;
+  }
+  for (size_t i = 2; i < dest.array.size(); ++i) {
+    if (dest.array[i].type == Value::NUMBER) {
+      out->position.push_back(dest.array[i].number);
+    }
+  }
+  return true;
+}
+
+// Visit the leaves of a name tree (/Names) or number tree (/Nums). `seen` and
+// `depth` stop malformed trees from looping.
+void walk_tree(const Pdf& pdf, const Value& node_value, const char* leaf_key,
+               std::set<uint32_t>& seen, int depth,
+               const std::function<void(const Value&, const Value&)>& leaf) {
+  if (depth > 32) return;
+  if (node_value.type == Value::REFERENCE &&
+      !seen.insert(node_value.ref_object_number).second) {
+    return;
+  }
+  const Value node = deref_value(pdf, node_value);
+  if (node.type != Value::DICTIONARY) return;
+  auto leaf_it = node.dict.find(leaf_key);
+  if (leaf_it != node.dict.end()) {
+    const Value pairs = deref_value(pdf, leaf_it->second);
+    for (size_t i = 0; i + 1 < pairs.array.size(); i += 2) {
+      leaf(pairs.array[i], pairs.array[i + 1]);
+    }
+  }
+  auto kids_it = node.dict.find("Kids");
+  if (kids_it != node.dict.end()) {
+    const Value kids = deref_value(pdf, kids_it->second);
+    for (const Value& kid : kids.array) {
+      walk_tree(pdf, kid, leaf_key, seen, depth + 1, leaf);
+    }
+  }
+}
+
+// An entry of the document catalog dictionary, or null.
+Value catalog_entry(const Pdf& pdf, const char* key) {
+  if (pdf.root == 0) return Value();
+  ResolvedObject root = resolve_reference(pdf, pdf.root, 0);
+  if (!root.success || root.value.type != Value::DICTIONARY) return Value();
+  auto it = root.value.dict.find(key);
+  return it == root.value.dict.end() ? Value() : it->second;
+}
+
+}  // namespace
+
 static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
                                                        const Dictionary& outline_dict,
                                                        std::set<uint32_t>& seen, int depth);
@@ -10637,87 +10730,45 @@ static std::unique_ptr<OutlineItem> parse_outline_tree(const Pdf& pdf,
     }
   }
 
-  // Get destination or action
+  // Get destination or action. Producers often store the action, and the
+  // destination inside it, as indirect objects.
+  auto go_to = [&pdf, &item](const Value& value) {
+    item->action_type = OutlineAction::GoTo;
+    NamedDestination dest;
+    if (resolve_destination(pdf, value, &dest)) {
+      item->dest_page = dest.page_number;
+      item->dest_position = dest.position;
+    }
+  };
   auto dest_it = outline_dict.find("Dest");
   auto action_it = outline_dict.find("A");
 
   if (dest_it != outline_dict.end()) {
-    // Direct destination
-    item->action_type = OutlineAction::GoTo;
-
-    if (dest_it->second.type == Value::ARRAY) {
-      const auto& arr = dest_it->second.array;
-      if (!arr.empty()) {
-        // First element is the destination page (indirect reference). Map it to
-        // the 0-based page index by matching the page object number.
-        if (arr[0].type == Value::REFERENCE) {
-          uint32_t page_obj = arr[0].ref_object_number;
-          for (size_t i = 0; i < pdf.catalog.pages.size(); ++i) {
-            if (pdf.catalog.pages[i].object_number == page_obj) {
-              item->dest_page = static_cast<uint32_t>(i);
-              break;
-            }
-          }
-        }
-
-        // Rest are position parameters
-        for (size_t i = 1; i < arr.size(); i++) {
-          if (arr[i].type == Value::NUMBER) {
-            item->dest_position.push_back(arr[i].number);
-          }
-        }
-      }
-    }
+    go_to(dest_it->second);
   } else if (action_it != outline_dict.end()) {
-    // Action dictionary
-    if (action_it->second.type == Value::DICTIONARY) {
-      const auto& action_dict = action_it->second.dict;
+    const Value action = deref_value(pdf, action_it->second);
+    if (action.type == Value::DICTIONARY) {
+      const auto& action_dict = action.dict;
       auto s_it = action_dict.find("S");
-      if (s_it != action_dict.end()) {
-        if (s_it->second.type == Value::NAME) {
-          const std::string& action_name = s_it->second.name;
-          if (action_name == "GoTo") {
-            // Go-to-page action: /D = [pageRef /Fit ...]. Map the page
-            // reference to its 0-based index.
-            item->action_type = OutlineAction::GoTo;
-            auto d_it = action_dict.find("D");
-            if (d_it != action_dict.end() &&
-                d_it->second.type == Value::ARRAY) {
-              const auto& darr = d_it->second.array;
-              if (!darr.empty() && darr[0].type == Value::REFERENCE) {
-                uint32_t page_obj = darr[0].ref_object_number;
-                for (size_t i = 0; i < pdf.catalog.pages.size(); ++i) {
-                  if (pdf.catalog.pages[i].object_number == page_obj) {
-                    item->dest_page = static_cast<uint32_t>(i);
-                    break;
-                  }
-                }
-              }
-            }
-          } else if (action_name == "URI") {
-            item->action_type = OutlineAction::URI;
-            auto uri_it = action_dict.find("URI");
-            if (uri_it != action_dict.end()) {
-              if (uri_it->second.type == Value::STRING) {
-                item->uri = uri_it->second.str;
-              }
-            }
-          } else if (action_name == "GoToR") {
-            item->action_type = OutlineAction::GoToR;
-            auto f_it = action_dict.find("F");
-            if (f_it != action_dict.end()) {
-              if (f_it->second.type == Value::STRING) {
-                item->file = f_it->second.str;
-              }
-            }
-          } else if (action_name == "Launch") {
-            item->action_type = OutlineAction::Launch;
-            auto f_it = action_dict.find("F");
-            if (f_it != action_dict.end()) {
-              if (f_it->second.type == Value::STRING) {
-                item->file = f_it->second.str;
-              }
-            }
+      if (s_it != action_dict.end() && s_it->second.type == Value::NAME) {
+        const std::string& action_name = s_it->second.name;
+        if (action_name == "GoTo") {
+          auto d_it = action_dict.find("D");
+          if (d_it != action_dict.end()) go_to(d_it->second);
+        } else if (action_name == "URI") {
+          item->action_type = OutlineAction::URI;
+          auto uri_it = action_dict.find("URI");
+          if (uri_it != action_dict.end() &&
+              uri_it->second.type == Value::STRING) {
+            item->uri = uri_it->second.str;
+          }
+        } else if (action_name == "GoToR" || action_name == "Launch") {
+          item->action_type = action_name == "GoToR" ? OutlineAction::GoToR
+                                                     : OutlineAction::Launch;
+          auto f_it = action_dict.find("F");
+          if (f_it != action_dict.end() &&
+              f_it->second.type == Value::STRING) {
+            item->file = f_it->second.str;
           }
         }
       }
@@ -10869,7 +10920,10 @@ void parse_document_outline(const Pdf& pdf, DocumentCatalog& catalog) {
     sibling_dicts.push_back(std::move(next_obj.value.dict));
     const Dictionary& sib = sibling_dicts.back();
     auto sibling = parse_outline_tree(pdf, sib, seen, 0);
-    if (sibling) catalog.outline_root->children.push_back(std::move(sibling));
+    if (sibling) {
+      sibling->top_level_sibling = true;
+      catalog.outline_root->children.push_back(std::move(sibling));
+    }
     current = &sib;
   }
 }
@@ -10977,141 +11031,70 @@ std::string PageLabels::get_label(uint32_t page_index) const {
 
 // Parse page labels
 void parse_page_labels(const Pdf& pdf, DocumentCatalog& catalog) {
-  // Page labels are in the Names dictionary under PageLabels
-  auto page_labels_it = catalog.names.find("PageLabels");
-  if (page_labels_it == catalog.names.end()) {
-    return;
-  }
-
-  if (page_labels_it->second.type == Value::REFERENCE) {
-    auto labels_obj = resolve_reference(pdf, page_labels_it->second.ref_object_number,
-                                        page_labels_it->second.ref_generation_number);
-    if (!labels_obj.success) {
+  // /PageLabels is a number tree in the document catalog.
+  std::set<uint32_t> seen;
+  walk_tree(pdf, catalog_entry(pdf, "PageLabels"), "Nums", seen, 0,
+            [&](const Value& index, const Value& value) {
+    const Value dict = deref_value(pdf, value);
+    if (index.type != Value::NUMBER || index.number < 0 ||
+        dict.type != Value::DICTIONARY) {
       return;
     }
-
-    if (labels_obj.value.type == Value::DICTIONARY) {
-      const auto& labels_dict = labels_obj.value.dict;
-      // Get the number tree
-      auto nums_it = labels_dict.find("Nums");
-      if (nums_it != labels_dict.end()) {
-        if (nums_it->second.type == Value::ARRAY) {
-          const auto& nums_array = nums_it->second.array;
-          // Process pairs of [page_index, label_dict]
-          for (size_t i = 0; i + 1 < nums_array.size(); i += 2) {
-            if (nums_array[i].type == Value::NUMBER &&
-                nums_array[i + 1].type == Value::DICTIONARY) {
-              PageLabel label;
-              uint32_t page_index = static_cast<uint32_t>(nums_array[i].number);
-              const auto& label_dict = nums_array[i + 1].dict;
-
-              // Parse label style
-              auto type_it = label_dict.find("Type");
-              if (type_it != label_dict.end()) {
-                if (type_it->second.type == Value::NAME) {
-                  const std::string& style_name = type_it->second.name;
-                  if (style_name == "D") {
-                    label.style = PageLabelStyle::DecimalArabic;
-                  } else if (style_name == "r") {
-                    label.style = PageLabelStyle::LowercaseRoman;
-                  } else if (style_name == "R") {
-                    label.style = PageLabelStyle::UppercaseRoman;
-                  } else if (style_name == "a") {
-                    label.style = PageLabelStyle::LowercaseLetters;
-                  } else if (style_name == "A") {
-                    label.style = PageLabelStyle::UppercaseLetters;
-                  } else {
-                    label.style = PageLabelStyle::None;
-                  }
-                }
-              }
-
-              // Parse prefix
-              auto p_it = label_dict.find("P");
-              if (p_it != label_dict.end()) {
-                if (p_it->second.type == Value::STRING) {
-                  label.prefix = p_it->second.str;
-                }
-              }
-
-              // Parse start value
-              auto st_it = label_dict.find("St");
-              if (st_it != label_dict.end()) {
-                if (st_it->second.type == Value::NUMBER) {
-                  label.start_value = static_cast<uint32_t>(st_it->second.number);
-                }
-              }
-
-              catalog.page_labels.labels[page_index] = label;
-            }
-          }
-        }
+    PageLabel label;
+    auto style_it = dict.dict.find("S");
+    if (style_it != dict.dict.end() && style_it->second.type == Value::NAME) {
+      const std::string& style = style_it->second.name;
+      if (style == "D") {
+        label.style = PageLabelStyle::DecimalArabic;
+      } else if (style == "r") {
+        label.style = PageLabelStyle::LowercaseRoman;
+      } else if (style == "R") {
+        label.style = PageLabelStyle::UppercaseRoman;
+      } else if (style == "a") {
+        label.style = PageLabelStyle::LowercaseLetters;
+      } else if (style == "A") {
+        label.style = PageLabelStyle::UppercaseLetters;
       }
+    } else {
+      label.style = PageLabelStyle::None;  // no /S: the prefix alone
     }
-  }
+    auto prefix_it = dict.dict.find("P");
+    if (prefix_it != dict.dict.end() &&
+        prefix_it->second.type == Value::STRING) {
+      label.prefix = prefix_it->second.str;
+    }
+    auto start_it = dict.dict.find("St");
+    if (start_it != dict.dict.end() &&
+        start_it->second.type == Value::NUMBER) {
+      label.start_value = static_cast<uint32_t>(start_it->second.number);
+    }
+    catalog.page_labels.labels[static_cast<uint32_t>(index.number)] = label;
+  });
 }
 
 // Parse named destinations
 void parse_named_destinations(const Pdf& pdf, DocumentCatalog& catalog) {
-  // Named destinations are in the Names dictionary under Dests
-  auto dests_it = catalog.names.find("Dests");
-  if (dests_it == catalog.names.end()) {
-    return;
+  auto add = [&](const std::string& name, const Value& value) {
+    NamedDestination dest;
+    if (!resolve_destination(pdf, value, &dest)) return;
+    dest.name = name;
+    catalog.named_destinations[name] = std::move(dest);
+  };
+
+  // PDF 1.1: a /Dests dictionary in the catalog, keyed by name.
+  const Value dests = deref_value(pdf, catalog_entry(pdf, "Dests"));
+  if (dests.type == Value::DICTIONARY) {
+    for (const auto& entry : dests.dict) add(entry.first, entry.second);
   }
 
-  if (dests_it->second.type == Value::REFERENCE) {
-    auto dests_obj = resolve_reference(pdf, dests_it->second.ref_object_number,
-                                       dests_it->second.ref_generation_number);
-    if (!dests_obj.success) {
-      return;
-    }
-
-    if (dests_obj.value.type == Value::DICTIONARY) {
-      const auto& dests_dict = dests_obj.value.dict;
-      // Process name tree
-      auto names_it = dests_dict.find("Names");
-      if (names_it != dests_dict.end()) {
-        if (names_it->second.type == Value::ARRAY) {
-          const auto& names_array = names_it->second.array;
-          // Process pairs of [name, destination]
-          for (size_t i = 0; i + 1 < names_array.size(); i += 2) {
-            if (names_array[i].type == Value::STRING) {
-              NamedDestination dest;
-              dest.name = names_array[i].str;
-
-              // Parse destination
-              if (names_array[i + 1].type == Value::ARRAY) {
-                const auto& dest_array = names_array[i + 1].array;
-                if (!dest_array.empty()) {
-                  // First element is page reference
-                  if (dest_array[0].type == Value::REFERENCE) {
-                    // Would need to look up page number from object reference
-                    dest.page_number = dest_array[0].ref_object_number;
-                  }
-
-                  // Second element is fit type
-                  if (dest_array.size() > 1) {
-                    if (dest_array[1].type == Value::NAME) {
-                      dest.fit_type = dest_array[1].name;
-                    }
-                  }
-
-                  // Rest are position parameters
-                  for (size_t j = 2; j < dest_array.size(); j++) {
-                    if (dest_array[j].type == Value::NUMBER) {
-                      dest.position.push_back(dest_array[j].number);
-                    }
-                  }
-                }
-              }
-
-              catalog.named_destinations[dest.name] = dest;
-            }
-          }
-        }
-      }
-    }
-  }
+  // PDF 1.2: the /Dests name tree, keyed by string.
+  auto tree_it = catalog.names.find("Dests");
+  if (tree_it == catalog.names.end()) return;
+  std::set<uint32_t> seen;
+  walk_tree(pdf, tree_it->second, "Names", seen, 0,
+            [&](const Value& key, const Value& value) {
+    if (key.type == Value::STRING) add(key.str, value);
+  });
 }
 
 // Parse document information dictionary

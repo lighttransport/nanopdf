@@ -93,6 +93,10 @@ struct StreamValue {
   std::vector<uint8_t> data;
   Dictionary dict;
 
+  // The object this stream was loaded from (0: unknown). Decryption needs it.
+  uint32_t object_number{0};
+  uint16_t generation_number{0};
+
   StreamValue() = default;
   StreamValue(const StreamValue& other) = default;
   StreamValue& operator=(const StreamValue& other) = default;
@@ -1091,6 +1095,10 @@ struct OutlineItem {
   bool italic = false;                    // Text style flags
   bool bold = false;
 
+  // Set on the top-level items after the first. DocumentCatalog::outline_root
+  // is the first top-level item and lists those among its children.
+  bool top_level_sibling = false;
+
   // State
   bool open = true;                       // Whether children are visible
   int count = 0;                          // Number of visible descendants
@@ -1264,7 +1272,12 @@ struct SecurityHandler {
 
   // Key generation
   void compute_encryption_key(const std::string& password, bool is_owner_password);
-  std::vector<uint8_t> compute_object_key(uint32_t obj_num, uint16_t gen_num) const;
+  std::vector<uint8_t> compute_object_key(uint32_t obj_num, uint16_t gen_num,
+                                          EncryptionAlgorithm algo) const;
+
+  // The cipher a crypt filter stands for; None for /Identity. An empty or
+  // unknown name gives the document's own algorithm.
+  EncryptionAlgorithm filter_algorithm(const std::string& name) const;
 };
 
 // PDF password padding
@@ -1275,7 +1288,7 @@ EncryptionDictionary parse_encryption_dictionary(const Pdf& pdf, const Dictionar
 SecurityHandler create_security_handler(const Pdf& pdf);
 std::vector<uint8_t> pad_password(const std::string& password);
 std::vector<uint8_t> compute_owner_key(const std::string& owner_password, const std::string& user_password, int key_length, int revision);
-std::vector<uint8_t> compute_user_key(const std::string& user_password, const std::vector<uint8_t>& owner_key, uint32_t permissions, const std::string& file_id, int key_length, int revision);
+std::vector<uint8_t> compute_user_key(const std::string& user_password, const std::vector<uint8_t>& owner_key, uint32_t permissions, const std::string& file_id, int key_length, int revision, bool encrypt_metadata = true);
 bool verify_user_password(const std::string& password, const EncryptionDictionary& encrypt_dict, const std::string& file_id);
 bool verify_owner_password(const std::string& password, const EncryptionDictionary& encrypt_dict, const std::string& file_id);
 
@@ -1390,6 +1403,9 @@ struct Pdf {
   uint32_t info{0};
   std::string id;
   uint32_t encrypt{0};
+  // The user or owner password (UTF-8), for a document that does not open with
+  // an empty one. Set it before parsing.
+  std::string password;
   uint32_t prev{0};
   Dictionary trailer;
 
@@ -1511,6 +1527,12 @@ ResolvedObject resolve_reference(const Pdf& pdf, uint32_t obj_num,
                                  uint16_t gen_num);
 bool parse_indirect_object(StreamReader& sr, Parser& parser, Value* out_value);
 DecodedStream decode_stream(const Pdf& pdf, const Value& stream_obj);
+
+// The stream's data as stored, decrypted but with its filters still applied.
+// `obj_num` 0 means the object the stream was loaded from.
+std::vector<uint8_t> decrypt_stream_data(const Pdf& pdf, const Value& stream_obj,
+                                         uint32_t obj_num = 0,
+                                         uint16_t gen_num = 0);
 DecodedStream decode_stream(const Pdf& pdf, const Value& stream_obj,
                            uint32_t obj_num, uint16_t gen_num);
 DecodedStream decode_stream(const Pdf& pdf, const Value& stream_obj,

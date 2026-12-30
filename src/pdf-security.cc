@@ -52,6 +52,8 @@ EncryptionDictionary parse_encryption_dictionary(const Pdf& pdf, const Dictionar
   auto length_it = encrypt_dict.find("Length");
   if (length_it != encrypt_dict.end() && length_it->second.type == Value::NUMBER) {
     result.length = static_cast<int>(length_it->second.number);
+  } else if (result.v == 4) {
+    result.length = 128;  // the crypt filters of V4 all use 128-bit keys
   }
 
   // Parse R (revision)
@@ -206,7 +208,8 @@ std::vector<uint8_t> compute_user_key(const std::string& user_password,
                                       const std::vector<uint8_t>& owner_key,
                                       uint32_t permissions,
                                       const std::string& file_id,
-                                      int key_length, int revision) {
+                                      int key_length, int revision,
+                                      bool encrypt_metadata) {
   // Pad password
   auto padded_password = pad_password(user_password);
 
@@ -224,9 +227,8 @@ std::vector<uint8_t> compute_user_key(const std::string& user_password,
   // Add file ID
   hash_data.insert(hash_data.end(), file_id.begin(), file_id.end());
 
-  // For revision 4 and above, add extra data
-  if (revision >= 4) {
-    // Add 0xFFFFFFFF if not encrypting metadata
+  // For revision 4 and above, add 0xFFFFFFFF if not encrypting metadata
+  if (revision >= 4 && !encrypt_metadata) {
     uint32_t metadata_val = 0xFFFFFFFF;
     hash_data.push_back((metadata_val >> 0) & 0xFF);
     hash_data.push_back((metadata_val >> 8) & 0xFF);
@@ -301,11 +303,14 @@ std::vector<uint8_t> compute_user_key(const std::string& user_password,
 bool verify_user_password(const std::string& password,
                          const EncryptionDictionary& encrypt_dict,
                          const std::string& file_id) {
+  if (encrypt_dict.u.size() < 32) return false;
+
   // Compute what the user key should be
   std::vector<uint8_t> owner_key(encrypt_dict.o.begin(), encrypt_dict.o.end());
   auto computed_user_key = compute_user_key(password, owner_key,
                                             encrypt_dict.p, file_id,
-                                            encrypt_dict.length, encrypt_dict.r);
+                                            encrypt_dict.length, encrypt_dict.r,
+                                            encrypt_dict.encrypt_metadata);
 
   // Compare with stored user key
   if (encrypt_dict.r == 2) {
@@ -321,6 +326,8 @@ bool verify_user_password(const std::string& password,
 bool verify_owner_password(const std::string& password,
                           const EncryptionDictionary& encrypt_dict,
                           const std::string& file_id) {
+  if (encrypt_dict.o.size() < 32) return false;
+
   // Pad owner password
   auto padded_owner = pad_password(password);
 
@@ -385,7 +392,9 @@ bool verify_owner_password(const std::string& password,
 
 // Algorithm 2.B from PDF 2.0 spec (ISO 32000-2:2020) for R=6
 // Computes the hash used for user/owner password validation and key derivation
-static std::vector<uint8_t> compute_hash_r6(const std::string& password,
+// Revision 5 stops after the initial hash; revision 6 goes on to strengthen it.
+static std::vector<uint8_t> compute_hash_v5(int revision,
+                                             const std::string& password,
                                              const uint8_t* salt, size_t salt_len,
                                              const uint8_t* u_data, size_t u_data_len) {
   // Initial hash: SHA-256(password + salt + u_data)
@@ -399,6 +408,7 @@ static std::vector<uint8_t> compute_hash_r6(const std::string& password,
   uint8_t K[64];  // Large enough for SHA-512
   size_t K_len = 32;
   crypto::SHA256::hash(input.data(), input.size(), K);
+  if (revision < 6) return std::vector<uint8_t>(K, K + 32);
 
   int round = 0;
   for (;;) {
@@ -456,8 +466,8 @@ void SecurityHandler::compute_encryption_key(const std::string& password, bool i
     return; // Unsupported version
   }
 
-  // R=6 (AES-256): derive file encryption key using Algorithm 2.A
-  if (encrypt_dict.r >= 6) {
+  // R=5 and 6 (AES-256): derive file encryption key using Algorithm 2.A
+  if (encrypt_dict.r >= 5) {
     std::string pwd = password.substr(0, 127);
 
     if (is_owner_password) {
@@ -465,7 +475,7 @@ void SecurityHandler::compute_encryption_key(const std::string& password, bool i
       if (encrypt_dict.o.size() < 48 || encrypt_dict.oe.size() < 32) return;
       const uint8_t* o_bytes = reinterpret_cast<const uint8_t*>(encrypt_dict.o.data());
       const uint8_t* u_bytes = reinterpret_cast<const uint8_t*>(encrypt_dict.u.data());
-      auto key_hash = compute_hash_r6(pwd, o_bytes + 40, 8,
+      auto key_hash = compute_hash_v5(encrypt_dict.r, pwd, o_bytes + 40, 8,
                                        u_bytes, 48);
       uint8_t zero_iv[16] = {0};
       crypto::AES256 aes;
@@ -477,7 +487,7 @@ void SecurityHandler::compute_encryption_key(const std::string& password, bool i
       // User key: UE decrypted with hash from U key salt
       if (encrypt_dict.u.size() < 48 || encrypt_dict.ue.size() < 32) return;
       const uint8_t* u_bytes = reinterpret_cast<const uint8_t*>(encrypt_dict.u.data());
-      auto key_hash = compute_hash_r6(pwd, u_bytes + 40, 8,
+      auto key_hash = compute_hash_v5(encrypt_dict.r, pwd, u_bytes + 40, 8,
                                        nullptr, 0);
       uint8_t zero_iv[16] = {0};
       crypto::AES256 aes;
@@ -589,13 +599,27 @@ void SecurityHandler::compute_encryption_key(const std::string& password, bool i
   encryption_key.assign(digest, digest + key_len_bytes);
 }
 
-std::vector<uint8_t> SecurityHandler::compute_object_key(uint32_t obj_num, uint16_t gen_num) const {
+EncryptionAlgorithm SecurityHandler::filter_algorithm(
+    const std::string& name) const {
+  if (name == "Identity") return EncryptionAlgorithm::None;
+  auto it = encrypt_dict.crypt_filters.find(name);
+  if (it == encrypt_dict.crypt_filters.end()) return algorithm;
+  const std::string& cfm = it->second.cfm;
+  if (cfm == "None") return EncryptionAlgorithm::None;
+  if (cfm == "V2") return EncryptionAlgorithm::RC4_128;
+  if (cfm == "AESV2") return EncryptionAlgorithm::AES_128;
+  if (cfm == "AESV3") return EncryptionAlgorithm::AES_256;
+  return algorithm;
+}
+
+std::vector<uint8_t> SecurityHandler::compute_object_key(
+    uint32_t obj_num, uint16_t gen_num, EncryptionAlgorithm algo) const {
   if (encryption_key.empty()) {
     return std::vector<uint8_t>();
   }
 
   // AES-256 (V=5) uses the file encryption key directly, no per-object derivation
-  if (algorithm == EncryptionAlgorithm::AES_256) {
+  if (algo == EncryptionAlgorithm::AES_256) {
     return encryption_key;
   }
 
@@ -613,7 +637,7 @@ std::vector<uint8_t> SecurityHandler::compute_object_key(uint32_t obj_num, uint1
   hash_data.push_back((gen_num >> 8) & 0xFF);
 
   // For AES encryption, add "sAlT"
-  if (algorithm == EncryptionAlgorithm::AES_128 || algorithm == EncryptionAlgorithm::AES_256) {
+  if (algo == EncryptionAlgorithm::AES_128) {
     hash_data.push_back('s');
     hash_data.push_back('A');
     hash_data.push_back('l');
@@ -636,8 +660,8 @@ bool SecurityHandler::authenticate_user_password(const std::string& password) {
     return true;
   }
 
-  // R=6 (AES-256): Algorithm 2.A user password validation
-  if (encrypt_dict.r >= 6) {
+  // R=5 and 6 (AES-256): Algorithm 2.A user password validation
+  if (encrypt_dict.r >= 5) {
     if (encrypt_dict.u.size() < 48) {
       authenticated = false;
       return false;
@@ -645,7 +669,7 @@ bool SecurityHandler::authenticate_user_password(const std::string& password) {
     std::string pwd = password.substr(0, 127);
     const uint8_t* u_bytes = reinterpret_cast<const uint8_t*>(encrypt_dict.u.data());
     // Validation salt = U[32:40]
-    auto hash = compute_hash_r6(pwd, u_bytes + 32, 8, nullptr, 0);
+    auto hash = compute_hash_v5(encrypt_dict.r, pwd, u_bytes + 32, 8, nullptr, 0);
     if (hash.size() >= 32 && memcmp(hash.data(), u_bytes, 32) == 0) {
       compute_encryption_key(pwd, false);
       authenticated = true;
@@ -670,28 +694,34 @@ bool SecurityHandler::authenticate_user_password(const std::string& password) {
     return true;
   }
 
-  // If verification fails, still try to compute the key for PDFs that may
-  // have non-standard encryption. This is needed for some AES-encrypted PDFs
-  // that use empty passwords but have non-standard U values.
-  if (algorithm == EncryptionAlgorithm::AES_128 || algorithm == EncryptionAlgorithm::AES_256) {
-    compute_encryption_key(password, false);
-    // For AES, assume authenticated if we have a valid key
-    // The decryption will fail naturally if the key is wrong
-    if (!encryption_key.empty()) {
-      authenticated = true;
-      is_owner = false;
-      return true;
-    }
-  }
-
   authenticated = false;
   is_owner = false;
   return false;
 }
 
 bool SecurityHandler::authenticate_owner_password(const std::string& password) {
-  // This would need access to the file ID from the PDF
-  // For now, return false
+  bool verified = false;
+  if (encrypt_dict.r >= 5) {
+    // Algorithm 2.A: the hash covers the password, the validation salt
+    // (O[32:40]) and U.
+    if (encrypt_dict.o.size() >= 48 && encrypt_dict.u.size() >= 48) {
+      const uint8_t* o_bytes =
+          reinterpret_cast<const uint8_t*>(encrypt_dict.o.data());
+      auto hash = compute_hash_v5(
+          encrypt_dict.r, password.substr(0, 127), o_bytes + 32, 8,
+          reinterpret_cast<const uint8_t*>(encrypt_dict.u.data()), 48);
+      verified = hash.size() >= 32 && memcmp(hash.data(), o_bytes, 32) == 0;
+    }
+  } else {
+    verified = verify_owner_password(password, encrypt_dict, file_id);
+  }
+  if (verified) {
+    compute_encryption_key(password, true);
+    authenticated = !encryption_key.empty();
+    is_owner = authenticated;
+    return authenticated;
+  }
+
   authenticated = false;
   is_owner = false;
   return false;
@@ -706,20 +736,10 @@ std::vector<uint8_t> SecurityHandler::decrypt_string(const std::string& str,
   }
 
   // Determine effective algorithm from crypt filter if specified
-  EncryptionAlgorithm effective_algo = algorithm;
-  if (!crypt_filter_name.empty() && !encrypt_dict.crypt_filters.empty()) {
-    auto cf_it = encrypt_dict.crypt_filters.find(crypt_filter_name);
-    if (cf_it != encrypt_dict.crypt_filters.end()) {
-      const auto& cfm = cf_it->second.cfm;
-      if (cfm == "None") return std::vector<uint8_t>(str.begin(), str.end());
-      if (cfm == "V2") effective_algo = EncryptionAlgorithm::RC4_128;
-      else if (cfm == "AESV2") effective_algo = EncryptionAlgorithm::AES_128;
-      else if (cfm == "AESV3") effective_algo = EncryptionAlgorithm::AES_256;
-    }
-  }
+  const EncryptionAlgorithm effective_algo = filter_algorithm(crypt_filter_name);
 
   std::vector<uint8_t> data(str.begin(), str.end());
-  auto obj_key = compute_object_key(obj_num, gen_num);
+  auto obj_key = compute_object_key(obj_num, gen_num, effective_algo);
 
   if (effective_algo == EncryptionAlgorithm::RC4_40 || effective_algo == EncryptionAlgorithm::RC4_128) {
     crypto::RC4 rc4;
@@ -753,8 +773,8 @@ std::vector<uint8_t> SecurityHandler::decrypt_string(const std::string& str,
 
     return decrypted;
   } else if (effective_algo == EncryptionAlgorithm::AES_256) {
-    if (data.size() < 16) {
-      return data;
+    if (data.size() < 32 || data.size() % 16 != 0) {
+      return data;  // Malformed: needs an IV and whole blocks
     }
 
     uint8_t iv[16];
@@ -784,20 +804,10 @@ std::vector<uint8_t> SecurityHandler::decrypt_stream(const std::vector<uint8_t>&
   }
 
   // Determine effective algorithm from crypt filter if specified
-  EncryptionAlgorithm effective_algo = algorithm;
-  if (!crypt_filter_name.empty() && !encrypt_dict.crypt_filters.empty()) {
-    auto cf_it = encrypt_dict.crypt_filters.find(crypt_filter_name);
-    if (cf_it != encrypt_dict.crypt_filters.end()) {
-      const auto& cfm = cf_it->second.cfm;
-      if (cfm == "None") return data;
-      if (cfm == "V2") effective_algo = EncryptionAlgorithm::RC4_128;
-      else if (cfm == "AESV2") effective_algo = EncryptionAlgorithm::AES_128;
-      else if (cfm == "AESV3") effective_algo = EncryptionAlgorithm::AES_256;
-    }
-  }
+  const EncryptionAlgorithm effective_algo = filter_algorithm(crypt_filter_name);
 
   std::vector<uint8_t> result = data;
-  auto obj_key = compute_object_key(obj_num, gen_num);
+  auto obj_key = compute_object_key(obj_num, gen_num, effective_algo);
 
   if (effective_algo == EncryptionAlgorithm::RC4_40 || effective_algo == EncryptionAlgorithm::RC4_128) {
     crypto::RC4 rc4;
@@ -831,8 +841,8 @@ std::vector<uint8_t> SecurityHandler::decrypt_stream(const std::vector<uint8_t>&
 
     return decrypted;
   } else if (effective_algo == EncryptionAlgorithm::AES_256) {
-    if (result.size() < 16) {
-      return result;
+    if (result.size() < 32 || result.size() % 16 != 0) {
+      return result;  // Malformed: needs an IV and whole blocks
     }
 
     uint8_t iv[16];
@@ -869,6 +879,23 @@ std::vector<uint8_t> SecurityHandler::encrypt_stream(const std::vector<uint8_t>&
   return data;
 }
 
+// The Latin-1 form of `text`, or `text` itself if it has none.
+static std::string utf8_to_latin1(const std::string& text) {
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+      out += static_cast<char>(c);
+    } else if ((c == 0xC2 || c == 0xC3) && i + 1 < text.size() &&
+               (static_cast<unsigned char>(text[i + 1]) & 0xC0) == 0x80) {
+      out += static_cast<char>(((c & 0x03) << 6) | (text[++i] & 0x3F));
+    } else {
+      return text;
+    }
+  }
+  return out;
+}
+
 // Create security handler from PDF
 SecurityHandler create_security_handler(const Pdf& pdf) {
   SecurityHandler handler;
@@ -897,14 +924,29 @@ SecurityHandler create_security_handler(const Pdf& pdf) {
   } else if (handler.encrypt_dict.v == 2) {
     handler.algorithm = EncryptionAlgorithm::RC4_128;
   } else if (handler.encrypt_dict.v == 4) {
+    // V4 names its cipher in a crypt filter: AES-128 or RC4.
     handler.algorithm = EncryptionAlgorithm::AES_128;
+    for (const auto& name :
+         {handler.encrypt_dict.stm_f, handler.encrypt_dict.str_f}) {
+      const EncryptionAlgorithm algo = handler.filter_algorithm(name);
+      if (algo == EncryptionAlgorithm::None) continue;
+      handler.algorithm = algo;
+      break;
+    }
   } else if (handler.encrypt_dict.v == 5) {
     handler.algorithm = EncryptionAlgorithm::AES_256;
   }
 
   // Attempt authentication with empty password (for user-accessible PDFs)
   if (handler.algorithm != EncryptionAlgorithm::None) {
-    handler.authenticate_user_password("");
+    if (!handler.authenticate_user_password("") && !pdf.password.empty()) {
+      // Before revision 5, passwords are in a single-byte encoding.
+      std::string password = pdf.password;
+      if (handler.encrypt_dict.r < 5) password = utf8_to_latin1(password);
+      if (!handler.authenticate_user_password(password)) {
+        handler.authenticate_owner_password(password);
+      }
+    }
   }
 
   return handler;

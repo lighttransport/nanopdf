@@ -36,6 +36,7 @@ set(NANOPDF_UNIT_TEST_SOURCES
     unit/annotations/test_markup_annotation.cc
     unit/annotations/test_text_annotation.cc
     unit/document/test_document_catalog.cc
+    unit/document/test_destinations.cc
     unit/document/test_document_info.cc
     unit/document/test_named_destinations.cc
     unit/document/test_outline.cc
@@ -59,6 +60,8 @@ set(NANOPDF_UNIT_TEST_SOURCES
     unit/forms/test_form_field_types.cc
     unit/forms/test_text_field.cc
     unit/security/test_aes.cc
+    unit/security/test_encrypted_streams.cc
+    unit/security/test_encrypted_strings.cc
     unit/security/test_hash.cc
     unit/security/test_rc4.cc
     unit/security/test_rsa_pk.cc

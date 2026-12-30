@@ -1234,10 +1234,13 @@ class PdfWriter {
 
   /// Load an existing PDF file for incremental updates
   /// Returns true on success, false on failure (check error in WriteResult)
-  bool load_existing(const std::string& path, std::string* error = nullptr);
+  /// @password opens an encrypted file that needs one
+  bool load_existing(const std::string& path, std::string* error = nullptr,
+                     const std::string& password = "");
 
   /// Load an existing PDF from memory for incremental updates
-  bool load_existing(const std::vector<uint8_t>& data, std::string* error = nullptr);
+  bool load_existing(const std::vector<uint8_t>& data, std::string* error = nullptr,
+                     const std::string& password = "");
 
   /// Check if this writer has an existing PDF loaded
   bool has_existing_pdf() const;
