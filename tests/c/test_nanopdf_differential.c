@@ -130,9 +130,9 @@ static c11_result run_pure_c11(const uint8_t *data, size_t size) {
   npdf_document_out _doc_out = {0};
   npdf_document *doc = NULL;
   if (!npdf_document_open(data, size, &_doc_out)) {
-  doc = _doc_out.doc;
     return r;
   }
+  doc = _doc_out.doc;
   r.ok = 1;
   r.has_encrypt = npdf_document_encrypt_object(doc) != 0;
   r.outlines = npdf_document_outline_count(doc);

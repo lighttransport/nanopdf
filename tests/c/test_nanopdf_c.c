@@ -5413,14 +5413,16 @@ static void test_nanopdf_c_jpx_c_header(void) {
   int32_t origin_sub1[4] = {11, 12, 13, 14};
   int32_t origin_sub2[4] = {21, 22, 23, 24};
   int32_t placed_coeffs[128] = {0};
-  int32_t* mct_components[3] = {mct0, mct1, mct2};
-  const int32_t* pixel_components[3] = {mct0, mct1, mct2};
+  jpx_i32_span mct_components[3] = {{mct0, 2}, {mct1, 2}, {mct2, 2}};
+  jpx_const_i32_span pixel_components[3] = {{mct0, 2}, {mct1, 2}, {mct2, 2}};
   uint8_t pixel_bit_depths[3] = {8, 8, 8};
   uint8_t pixels[6] = {0};
+  jpx_out_bytes reconstructed = {0};
   uint8_t* reconstructed_pixels = NULL;
   nanopdf_jpx_qcd_step_size qcd_step;
   nanopdf_jpx_qcd_params qcd_params;
   int sign_flip = 0;
+  jpx_const_bytes extracted = {0};
   const uint8_t* extracted_codestream = NULL;
   size_t extracted_codestream_size = 0;
   size_t reconstructed_size = 0;
@@ -6254,7 +6256,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(components == 3u);
   TEST_CHECK(bit_depth == 8u);
   TEST_CHECK(nanopdf_jpx_extract_codestream(
-      jp2, sizeof(jp2), &extracted_codestream, &extracted_codestream_size));
+      jp2, sizeof(jp2), &extracted));
+  extracted_codestream = extracted.p;
+  extracted_codestream_size = extracted.n;
   TEST_CHECK(extracted_codestream == jp2 + 20u);
   TEST_CHECK(extracted_codestream_size == sizeof(codestream));
   TEST_CHECK(nanopdf_jpx_parse_header(context, jp2, sizeof(jp2), &header));
@@ -6428,8 +6432,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &recon_header,
       recon_components,
       3,
-      &reconstructed_pixels,
-      &reconstructed_size));
+      &reconstructed));
+  reconstructed_pixels = reconstructed.p;
+  reconstructed_size = reconstructed.n;
   TEST_CHECK(reconstructed_size == 6u);
   TEST_CHECK(reconstructed_pixels != NULL);
   TEST_CHECK(reconstructed_pixels[0] == 138u);
@@ -6439,6 +6444,7 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(reconstructed_pixels[4] == 168u);
   TEST_CHECK(reconstructed_pixels[5] == 188u);
   nanopdf_free(context, reconstructed_pixels);
+  reconstructed = (jpx_out_bytes){0};
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
   recon_header.siz.components[1].x_separation = 2u;
@@ -6450,8 +6456,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &recon_header,
       recon_components,
       3,
-      &reconstructed_pixels,
-      &reconstructed_size));
+      &reconstructed));
+  reconstructed_pixels = reconstructed.p;
+  reconstructed_size = reconstructed.n;
   TEST_CHECK(reconstructed_size == 6u);
   TEST_CHECK(reconstructed_pixels[0] == 138u);
   TEST_CHECK(reconstructed_pixels[1] == 163u);
@@ -6460,6 +6467,7 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(reconstructed_pixels[4] == 163u);
   TEST_CHECK(reconstructed_pixels[5] == 188u);
   nanopdf_free(context, reconstructed_pixels);
+  reconstructed = (jpx_out_bytes){0};
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
   recon_header = header;
@@ -6497,8 +6505,9 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &recon_header,
       recon_components,
       3,
-      &reconstructed_pixels,
-      &reconstructed_size));
+      &reconstructed));
+  reconstructed_pixels = reconstructed.p;
+  reconstructed_size = reconstructed.n;
   TEST_CHECK(reconstructed_size == 18u);
   TEST_CHECK(reconstructed_pixels[0] == 129u);
   TEST_CHECK(reconstructed_pixels[1] == 139u);
@@ -6507,6 +6516,7 @@ static void test_nanopdf_c_jpx_c_header(void) {
   TEST_CHECK(reconstructed_pixels[16] == 144u);
   TEST_CHECK(reconstructed_pixels[17] == 154u);
   nanopdf_free(context, reconstructed_pixels);
+  reconstructed = (jpx_out_bytes){0};
   reconstructed_pixels = NULL;
   reconstructed_size = 0u;
   recon_header = header;
@@ -6544,14 +6554,16 @@ static void test_nanopdf_c_jpx_c_header(void) {
       &recon_header,
       recon_components,
       3,
-      &reconstructed_pixels,
-      &reconstructed_size));
+      &reconstructed));
+  reconstructed_pixels = reconstructed.p;
+  reconstructed_size = reconstructed.n;
   TEST_CHECK(reconstructed_size == 12u);
   TEST_CHECK(reconstructed_pixels[0] == 198u);
   TEST_CHECK(reconstructed_pixels[3] == 218u);
   TEST_CHECK(reconstructed_pixels[6] == 218u);
   TEST_CHECK(reconstructed_pixels[9] == 218u);
   nanopdf_free(context, reconstructed_pixels);
+  reconstructed = (jpx_out_bytes){0};
 
   codeblock.width = 1;
   codeblock.height = 1;

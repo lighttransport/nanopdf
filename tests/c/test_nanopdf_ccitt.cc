@@ -100,10 +100,10 @@ int main(void) {
       }
 
       /* my C decoder */
-      uint8_t* my_data = NULL;
       size_t my_size = 0;
-      int ok_c = npdf_ccitt_decode(enc.data(), enc.size(), w, h, -1, 0, 0, 1,
-                                   &my_data, &my_size);
+      uint8_t* my_data = npdf_ccitt_decode(enc.data(), enc.size(), w, h, -1, 0,
+                                           0, 1, &my_size);
+      int ok_c = my_data != NULL;
 
       /* C API decoder */
       std::vector<uint8_t> cpp;
