@@ -85,6 +85,11 @@ A PDF that needs a password brings up a prompt; either the user or the owner pas
 works (`Enter` to open, `Esc` to cancel, `Ctrl+V` to paste). Annotated, redacted,
 flattened, extracted and reordered copies stay encrypted with the same passwords.
 
+**Redaction** (`'`, drag over each place, then `w`) writes `<name>.redacted.pdf` without the
+text, image pixels, shapes and form values under the marks. Bookmarks, document properties and
+attached files are kept as they are, so check that they do not repeat what you removed. If it is
+not certain what is under a mark, nothing is written and the message says why.
+
 ## Controls
 
 | Key | Action | Key | Action |

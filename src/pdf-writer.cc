@@ -43,6 +43,8 @@
 
 // CCITT Group 4 encoder for monochrome images
 #include "ccitt-encoder.hh"
+#include "npdf-document.h"
+#include "npdf-redact.h"
 
 // Cryptographic functions for encryption
 #include "crypto.hh"
@@ -9445,86 +9447,92 @@ bool PdfWriter::delete_annotation_from_existing_page(int page_index,
 WriteResult PdfWriter::apply_redactions(const Pdf& source_pdf,
                                          std::vector<uint8_t>& output) {
   WriteResult result;
-
-  // Check for redactions
-  bool has_redactions = false;
-  for (const auto& page : source_pdf.catalog.pages) {
-    if (!page.redaction_annotations.empty()) {
-      has_redactions = true;
-      break;
-    }
+  result.success = false;
+  output.clear();
+  if (!source_pdf.data || source_pdf.data_size == 0) {
+    result.error = "The source PDF has no data";
+    return result;
   }
 
-  if (!has_redactions) {
-    result.success = false;
+  npdf_document_out opened = {};
+  npdf_document_open_password(source_pdf.data, source_pdf.data_size,
+                              source_pdf.password.c_str(), &opened);
+  std::unique_ptr<npdf_document, void (*)(npdf_document*)> doc(
+      opened.doc, npdf_document_close);
+  if (!doc) {
+    result.error = "Cannot open the source PDF for redaction";
+    return result;
+  }
+
+  std::vector<npdf_redact_area> areas;
+  for (const auto& page : source_pdf.catalog.pages) {
+    if (page.redaction_annotations.empty()) continue;
+    const std::string where = " on page " + std::to_string(page.page_number);
+    // By object, so that it is the same page whatever each parser counts.
+    const uint32_t index =
+        page.object_number
+            ? npdf_document_page_index_of_object(doc.get(), page.object_number)
+            : 0xFFFFFFFFu;
+    if (index == 0xFFFFFFFFu) {
+      result.error = "Cannot find the content to redact" + where;
+      return result;
+    }
+    for (const auto& redact : page.redaction_annotations) {
+      npdf_redact_area area = {};
+      area.page = index;
+      area.no_box = !redact.has_overlay_color;
+      area.color[0] = redact.overlay_color_r;
+      area.color[1] = redact.overlay_color_g;
+      area.color[2] = redact.overlay_color_b;
+      // The bounds of `n` points; a place that is not clear is an error, as
+      // leaving it out would leave its content in.
+      auto add = [&](const std::vector<double>& p) {
+        if (p.size() < 4) return false;
+        area.rect[0] = area.rect[2] = p[0];
+        area.rect[1] = area.rect[3] = p[1];
+        for (size_t k = 0; k + 1 < p.size(); k += 2) {
+          if (!std::isfinite(p[k]) || !std::isfinite(p[k + 1])) return false;
+          area.rect[0] = std::min(area.rect[0], p[k]);
+          area.rect[1] = std::min(area.rect[1], p[k + 1]);
+          area.rect[2] = std::max(area.rect[2], p[k]);
+          area.rect[3] = std::max(area.rect[3], p[k + 1]);
+        }
+        areas.push_back(area);
+        return true;
+      };
+      bool ok = true;
+      if (redact.quad_points.empty()) {
+        ok = add(redact.rect);
+      } else {
+        for (const auto& quad : redact.quad_points) ok = ok && add(quad);
+      }
+      if (!ok) {
+        result.error = "A redaction has no valid area" + where;
+        return result;
+      }
+    }
+  }
+  doc.reset();
+  if (areas.empty()) {
     result.error = "No redaction annotations found in the PDF";
     return result;
   }
 
-  // Build page indices for import - import all pages
-  // For pages WITHOUT redactions, import them directly.
-  // For pages WITH redactions, import them as Form XObjects and
-  // draw redaction overlays on top.
-
-  PdfWriter writer;
-  if (!writer.copy_encryption(source_pdf)) {
-    result.success = false;
-    result.error = "Cannot keep the encryption of the source PDF";
+  uint8_t* data = nullptr;
+  size_t size = 0;
+  npdf_redact_report report = {};
+  const int done = npdf_redact(source_pdf.data, source_pdf.data_size,
+                               source_pdf.password.c_str(), areas.data(),
+                               areas.size(), 0, &data, &size, &report);
+  std::unique_ptr<uint8_t, void (*)(void*)> owned(data, std::free);
+  if (!done || !data) {
+    result.error = std::string("Cannot remove the content: ") +
+                   (report.error ? report.error : "unknown error");
     return result;
   }
-  writer.set_creator("nanopdf Redaction");
-  std::string std_font = writer.add_standard_font(StandardFont::Helvetica);
-  (void)std_font;
-
-  for (size_t pi = 0; pi < source_pdf.catalog.pages.size(); ++pi) {
-    const auto& page = source_pdf.catalog.pages[pi];
-
-    if (page.redaction_annotations.empty()) {
-      // No redactions - just import directly
-      writer.import_pages_from(source_pdf, {static_cast<int>(pi)});
-    } else {
-      // Has redactions - import page then add overlay highlights
-
-      // Import the page into writer
-      writer.import_pages_from(source_pdf, {static_cast<int>(pi)});
-
-      // Add redaction overlays using highlight annotations with full opacity
-      for (const auto& redact : page.redaction_annotations) {
-        HighlightConfig hc;
-        hc.page = static_cast<int>(writer.get_page_count() - 1);
-        hc.r = redact.overlay_color_r;
-        hc.g = redact.overlay_color_g;
-        hc.b = redact.overlay_color_b;
-        hc.alpha = 1.0;  // Fully opaque to hide content
-        hc.print = true;
-
-        if (!redact.quad_points.empty()) {
-          for (const auto& quad : redact.quad_points) {
-            if (quad.size() >= 8) {
-              QuadPoints qp;
-              qp.x1 = quad[0]; qp.y1 = quad[1];
-              qp.x2 = quad[2]; qp.y2 = quad[3];
-              qp.x3 = quad[4]; qp.y3 = quad[5];
-              qp.x4 = quad[6]; qp.y4 = quad[7];
-              hc.quads.push_back(qp);
-            }
-          }
-        } else if (redact.rect.size() >= 4) {
-          QuadPoints qp = quad_from_rect(
-              redact.rect[0], redact.rect[1],
-              redact.rect[2] - redact.rect[0],
-              redact.rect[3] - redact.rect[1]);
-          hc.quads.push_back(qp);
-        }
-
-        if (!hc.quads.empty()) {
-          writer.add_highlight(hc.page, hc);
-        }
-      }
-    }
-  }
-
-  return writer.write_to_memory(output);
+  output.assign(data, data + size);
+  result.success = true;
+  return result;
 }
 
 }  // namespace nanopdf

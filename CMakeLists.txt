@@ -987,6 +987,13 @@ endif()
 include(cmake/npdf-sources.cmake)
 
 npdf_add_core(${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES})
+if(NOT NANOPDF_BUILD_WASM)
+  # PdfWriter::apply_redactions uses the C core. Put its objects in the C++
+  # library, which stays usable on its own, except the vendored ones it has.
+  target_sources(${BUILD_TARGET} PRIVATE
+    "$<FILTER:$<TARGET_OBJECTS:nanopdf-c>,EXCLUDE,/(miniz|npdf-truetype|ttf_parse|rasterize|zlib_decompress|deflate_decompress|adler32|utils|cpu_features)[.]>")
+  target_include_directories(${BUILD_TARGET} PRIVATE npdf/internal)
+endif()
 if(NANOPDF_USE_LIBDEFLATE)
   target_sources(nanopdf-c PRIVATE ${NANOPDF_LIBDEFLATE_SOURCES})
   target_include_directories(nanopdf-c PRIVATE ${LIBDEFLATE_DIR})

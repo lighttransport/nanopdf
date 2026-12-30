@@ -3096,7 +3096,9 @@ bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
     ra.has_overlay_color = true;
     page.redaction_annotations.push_back(ra);
   }
-  return nanopdf::PdfWriter::apply_redactions(pdf, output).success;
+  nanopdf::WriteResult wr = nanopdf::PdfWriter::apply_redactions(pdf, output);
+  err = wr.error;
+  return wr.success;
 }
 
 // Write the document plus this session's markup annotations to a sibling
@@ -3121,6 +3123,10 @@ void save_markups(Viewer& v) {
         std::fwrite(redacted.data(), 1, redacted.size(), f);
         std::fclose(f);
         v.toast = std::string("Redacted -> ") + out;
+        if (!v.markups.empty() || !v.notes.empty() || !v.shapes.empty() ||
+            !v.ink_strokes.empty() || !v.freetexts.empty()) {
+          v.toast += "  (without your other annotations)";
+        }
         std::printf("pdfview: wrote %s (%zu bytes)\n", out.c_str(), redacted.size());
       } else {
         v.toast = "Redact write failed";
@@ -6263,9 +6269,8 @@ int main(int argc, char** argv) {
             break;
           }
           // Finalize redaction mark.
-          if (viewer.redact_mode && viewer.selecting && viewer.shape_place_page >= 0 &&
+          if (viewer.redact_mode && viewer.shape_place_page >= 0 &&
               !viewer.ink_drawing && !viewer.shape_placing) {
-            viewer.selecting = false;
             double gx1, gy1;
             screen_to_page(viewer, viewer.sel_x1, viewer.sel_y1, &gx1, &gy1);
             Viewer::RedactionMark rm;
@@ -6279,8 +6284,7 @@ int main(int argc, char** argv) {
             break;
           }
           // Finalize ink stroke.
-          if (viewer.current_ink && viewer.selecting) {
-            viewer.selecting = false;
+          if (viewer.current_ink) {
             viewer.undo_stack.push_back({Viewer::AnnoInk, viewer.ink_strokes.size() - 1});
             viewer.redo_stack.clear();
             viewer.current_ink = nullptr;

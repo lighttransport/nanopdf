@@ -4823,6 +4823,13 @@ bool ThorVGBackend::apply_pattern_fill(tvg::Shape* shape, const std::string& pat
     return false;
   }
 
+  // Pattern space is relative to the page, not to the CTM.
+  if (state_.origin_x != 0.0f || state_.origin_y != 0.0f) {
+    if (pattern->matrix.size() < 6) pattern->matrix = {1, 0, 0, 1, 0, 0};
+    pattern->matrix[4] -= state_.origin_x;
+    pattern->matrix[5] -= state_.origin_y;
+  }
+
   NANOPDF_LOG_TRACE("ThorVG", "Applying pattern '%s', type=%d", pattern_name.c_str(),
                     static_cast<int>(pattern->type));
 
@@ -6515,6 +6522,7 @@ ThorVGRenderResult ThorVGBackend::render_page(const Pdf& pdf, const Page& page,
   state_.page_width = page_width;
   state_.page_height = page_height;
   state_.scale = scale;
+  set_page_origin(page);
 
   current_pdf_ = &pdf;
   current_page_ = &page;
@@ -6573,6 +6581,7 @@ ThorVGRenderResult ThorVGBackend::render_page(const Pdf& pdf, const Page& page,
   state_.page_width = page_width;
   state_.page_height = page_height;
   state_.scale = scale;
+  set_page_origin(page);
   if (!decoded_contents.empty()) {
     size_t total_size = 0;
     for (const auto& c : decoded_contents) total_size += c.size() + 1;
@@ -6752,6 +6761,7 @@ ThorVGRenderResult ThorVGBackend::render_page(const Pdf& pdf, const Page& page) 
   state_.page_width = page_width;
   state_.page_height = page_height;
   state_.scale = scale;
+  set_page_origin(page);
   if (!decoded_contents.empty()) {
     size_t total_size = 0;
     for (const auto& c : decoded_contents) total_size += c.size() + 1;
@@ -6779,18 +6789,29 @@ ThorVGRenderResult ThorVGBackend::render_page(const Pdf& pdf, const Page& page) 
   return get_buffer();
 }
 
+void ThorVGBackend::set_page_origin(const Page& page) {
+  if (page.media_box.size() < 4) return;
+  state_.origin_x = static_cast<float>(page.media_box[0]);
+  state_.origin_y = static_cast<float>(page.media_box[1]);
+  state_.transform.e = -state_.origin_x;
+  state_.transform.f = -state_.origin_y;
+}
+
 void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
                                        float page_width, float page_height,
                                        float scale) {
+  const bool has_box = page.media_box.size() >= 4;
+  const float origin_x = has_box ? static_cast<float>(page.media_box[0]) : 0.0f;
+  const float origin_y = has_box ? static_cast<float>(page.media_box[1]) : 0.0f;
   for (const auto& annot : page.annotations) {
     if (!annot) continue;
 
     // Get annotation rect
     if (annot->rect.size() < 4) continue;
-    float ax1 = static_cast<float>(annot->rect[0]) * scale;
-    float ay1 = (page_height - static_cast<float>(annot->rect[3])) * scale;
-    float ax2 = static_cast<float>(annot->rect[2]) * scale;
-    float ay2 = (page_height - static_cast<float>(annot->rect[1])) * scale;
+    float ax1 = (static_cast<float>(annot->rect[0]) - origin_x) * scale;
+    float ay1 = (page_height + origin_y - static_cast<float>(annot->rect[3])) * scale;
+    float ax2 = (static_cast<float>(annot->rect[2]) - origin_x) * scale;
+    float ay2 = (page_height + origin_y - static_cast<float>(annot->rect[1])) * scale;
     float aw = ax2 - ax1;
     float ah = ay2 - ay1;
 
@@ -6820,6 +6841,7 @@ void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
           state_.page_width = page_width;
           state_.page_height = page_height;
           state_.scale = scale;
+          set_page_origin(page);
 
           // Form /Matrix (default identity).
           GraphicsState::Matrix mtx;
@@ -6869,6 +6891,8 @@ void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
             state_.transform.e = static_cast<float>(annot->rect[0]);
             state_.transform.f = static_cast<float>(annot->rect[1]);
           }
+          state_.transform.e -= origin_x;
+          state_.transform.f -= origin_y;
 
           // Push the form's /Resources so its ExtGState/fonts/images resolve.
           bool pushed_res = false;

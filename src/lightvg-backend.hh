@@ -126,6 +126,9 @@ private:
   // Parse PDF content stream and emit lvg paints into the active scene.
   bool parse_pdf_content(const std::vector<uint8_t>& content_data);
 
+  // Start the content of `page` at the lower left corner of its box.
+  void set_page_origin(const Page& page);
+
   // Render a page's annotations (appearance streams + form-widget defaults)
   // into the active scene. Shared by both render_page() overloads.
   void render_annotations(const Pdf& pdf, const Page& page, float page_width,
@@ -192,6 +195,9 @@ private:
     float page_width{612.0f};
     float page_height{792.0f};
     float scale{1.0f};
+    // Lower left corner of the page box, in user space; 0 inside of a tile.
+    float origin_x{0.0f};
+    float origin_y{0.0f};
 
     // Text state
     float text_leading{0.0f};        // TL - text leading (line spacing)

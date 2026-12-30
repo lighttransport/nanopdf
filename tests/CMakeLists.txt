@@ -41,6 +41,7 @@ set(NANOPDF_UNIT_TEST_SOURCES
     unit/document/test_named_destinations.cc
     unit/document/test_outline.cc
     unit/document/test_page_labels.cc
+    unit/document/test_redaction.cc
     unit/filters/test_ascii85_decode.cc
     unit/filters/test_asciihex_decode.cc
     unit/filters/test_ccitt_decode.cc

@@ -81,6 +81,7 @@ nanopdf_sources = files(
   'src/form-manipulation.cc',
   'src/pdf-writer.cc',
   'src/font-subsetter.cc',
+  'src/pdf-content-scan.c',
   'src/pdf-diet.cc',
   'src/render-backend.cc',
   'src/font-provider.cc',
@@ -106,7 +107,17 @@ nanopdf_sources = files(
   'src/jbig2/JBig2_TrdProc.cc',
 )
 
+# PdfWriter::apply_redactions uses the C core.
+foreach row : import('fs').read('npdf/sources.txt').strip().split('\n')
+  pair = row.split()
+  # stb_truetype is there already.
+  if pair[0] in ['READER_SOURCES_OWNED', 'RASTER_SOURCES_OWNED', 'WRITER_SOURCES', 'RASTER_SOURCES_VENDORED'] and not pair[1].endswith('npdf-truetype.c')
+    nanopdf_sources += files(pair[1])
+  endif
+endforeach
+
 nanopdf_inc = include_directories('src', 'src/third_party')
+npdf_core_inc = include_directories('npdf', 'npdf/internal', 'ncrypto/include', 'third_party/npdf')
 
 nanopdf_compile_args = [
   '-DNANOPDF_LOG_LEVEL=' + opt_log_level.to_string(),
@@ -157,7 +168,7 @@ endif
 
 nanopdf_lib = static_library('nanopdf',
   nanopdf_sources,
-  include_directories: nanopdf_inc,
+  include_directories: [nanopdf_inc, npdf_core_inc],
   dependencies: nanopdf_deps,
   c_args: nanopdf_compile_args,
   cpp_args: nanopdf_compile_args,
@@ -215,7 +226,7 @@ endif
 
 nanopdf_c_lib = static_library('nanopdf-c',
   nanopdf_c_sources,
-  include_directories: nanopdf_c_inc,
+  include_directories: [nanopdf_c_inc, nanopdf_inc],
   link_with: nanopdf_lib,
   c_args: opt_cpp_image_bridge ? ['-DNANOPDF_C_USE_CPP_IMAGE_BRIDGE=1'] : [],
   cpp_args: opt_cpp_image_bridge ? ['-DNANOPDF_C_USE_CPP_IMAGE_BRIDGE=1'] + nanopdf_c_bridge_cpp_args : [],
@@ -318,6 +329,7 @@ if opt_build_tests
     'tests/unit/document/test_destinations.cc',
     'tests/unit/document/test_outline.cc',
     'tests/unit/document/test_page_labels.cc',
+    'tests/unit/document/test_redaction.cc',
     'tests/unit/document/test_attachments.cc',
     'tests/unit/document/test_document_structure.cc',
     'tests/unit/document/test_pdfa_validation.cc',

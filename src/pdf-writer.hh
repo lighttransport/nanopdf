@@ -1640,8 +1640,12 @@ class PdfWriter {
   static WriteResult merge_pdfs(const std::vector<std::vector<uint8_t>>& pdf_data,
                                 std::vector<uint8_t>& output);
 
-  /// Apply redaction annotations: remove content under redacted areas,
-  /// draw overlay rectangles, and remove the redaction annotations.
+  /// Apply redaction annotations: remove the text, image pixels, shapes,
+  /// annotations and form values in the redacted areas for good, and cover them
+  /// with the overlay color. QuadPoints are redacted by their bounds.
+  /// The rest of the document is kept, including outlines, metadata and
+  /// attachments, which may still tell what was in an area. Fails, with no
+  /// output, if it is not certain what is in an area.
   /// @param source_pdf   A parsed Pdf object containing redaction annotations
   /// @param output       Output buffer for the redacted PDF
   /// @return WriteResult indicating success or failure

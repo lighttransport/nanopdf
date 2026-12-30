@@ -10335,8 +10335,6 @@ static void test_nanopdf_c_pdf_composition(void) {
   TEST_CHECK(redacted_pdf != NULL);
   TEST_CHECK(!buffer_contains_text(
       (const uint8_t*)redacted_pdf, redacted_pdf_size, "/Subtype /Redact"));
-  TEST_CHECK(buffer_contains_text(
-      (const uint8_t*)redacted_pdf, redacted_pdf_size, "/Subtype /Highlight"));
   TEST_CHECK(nanopdf_document_open_memory(
                  context, redacted_pdf, redacted_pdf_size, &parse_options, &document) ==
              NANOPDF_STATUS_OK);

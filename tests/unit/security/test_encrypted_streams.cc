@@ -194,7 +194,7 @@ TEST_SUITE("EncryptedStreams") {
       std::vector<uint8_t> split, redacted;
       REQUIRE(PdfWriter::split_pages(source, {0}, split).success);
       RedactionAnnotation mark;
-      mark.rect = {10, 10, 20, 20};
+      mark.rect = {0, 0, 5, 5};
       source.catalog.pages[0].redaction_annotations.push_back(mark);
       REQUIRE(PdfWriter::apply_redactions(source, redacted).success);
 
