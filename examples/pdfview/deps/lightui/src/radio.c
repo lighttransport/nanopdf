@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/radio.h>
 #include <lightvg/canvas.h>
 
@@ -243,10 +244,10 @@ void lui_radio_init(lui_radio_t *r)
     r->label_gap = RADIO_LABEL_GAP;
     r->border_width = 1;
 
-    r->circle_color   = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    r->selected_color = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    r->text_color     = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    r->border_color   = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
+    r->circle_color   = LUI_STYLE_SURFACE;
+    r->selected_color = LUI_STYLE_ACCENT;
+    r->text_color     = LUI_STYLE_TEXT;
+    r->border_color   = LUI_STYLE_MUTED;
     r->font           = NULL;
 
     r->on_change      = NULL;
@@ -273,4 +274,5 @@ void lui_radio_set_selected(lui_radio_t *r, int index)
     if (index < -1 || index >= r->item_count)
         index = -1;
     r->selected = index;
+    lui_widget_invalidate(&r->widget);
 }

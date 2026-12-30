@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/toggle.h>
 #include <stddef.h>
 
@@ -132,8 +133,8 @@ void lui_toggle_init(lui_toggle_t *t, bool on)
     t->track_height = 22;
     t->thumb_radius = 8;
     t->anim_pos     = on ? 1.0f : 0.0f;
-    t->on_color     = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    t->off_color    = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
+    t->on_color     = LUI_STYLE_ACCENT;
+    t->off_color    = LUI_STYLE_SURFACE;
     t->thumb_color  = LVG_COLOR_WHITE;
     t->on_change      = NULL;
     t->on_change_user = NULL;
@@ -145,4 +146,5 @@ void lui_toggle_set(lui_toggle_t *t, bool on)
     t->on = on;
     t->anim_pos = on ? 1.0f : 0.0f;
     t->widget.flags &= ~LUI_WIDGET_ANIMATING;
+    lui_widget_invalidate(&t->widget);
 }

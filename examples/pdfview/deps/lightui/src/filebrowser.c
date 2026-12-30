@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/filebrowser.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -299,10 +300,10 @@ bool lui_filebrowser_init_ex(lui_filebrowser_t *fb, int max_entries,
     fb->bg_color        = LVG_COLOR_RGB(0x28, 0x2B, 0x30);
     fb->item_bg         = LVG_COLOR_RGB(0x28, 0x2B, 0x30);
     fb->item_hover_bg   = LVG_COLOR_RGB(0x38, 0x3C, 0x44);
-    fb->item_selected_bg = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
-    fb->text_color      = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    fb->item_selected_bg = LUI_STYLE_SELECTION;
+    fb->text_color      = LUI_STYLE_TEXT;
     fb->dir_color       = LVG_COLOR_RGB(0x6E, 0xB5, 0xF0);
-    fb->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    fb->border_color    = LUI_STYLE_BORDER;
     fb->path_bg         = LVG_COLOR_RGB(0x32, 0x36, 0x3C);
 
     fb->on_action       = NULL;
@@ -333,6 +334,7 @@ void lui_filebrowser_set_path(lui_filebrowser_t *fb, const char *path)
     if (len > 255) len = 255;
     memcpy(fb->current_path, path, len);
     fb->current_path[len] = '\0';
+    lui_widget_invalidate(&fb->widget);
 }
 
 int lui_filebrowser_add_entry(lui_filebrowser_t *fb, const char *name,

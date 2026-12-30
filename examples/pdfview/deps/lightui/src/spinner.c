@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/spinner.h>
 #include <lightvg/canvas.h>
 
@@ -176,8 +177,8 @@ void lui_spinner_init(lui_spinner_t *sp)
     sp->dot_count   = 8;
     sp->dot_radius  = 3;
 
-    sp->color       = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    sp->trail_color = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    sp->color       = LUI_STYLE_ACCENT;
+    sp->trail_color = LUI_STYLE_PANEL;
     sp->bg          = 0; /* transparent */
 }
 

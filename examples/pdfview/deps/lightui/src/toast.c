@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/toast.h>
 #include <lightvg/canvas.h>
 
@@ -118,7 +119,7 @@ void lui_toast_init(lui_toast_t *t)
     t->success_bg = LVG_COLOR_RGB(0x2A, 0x50, 0x38);
     t->warning_bg = LVG_COLOR_RGB(0x50, 0x48, 0x2A);
     t->error_bg   = LVG_COLOR_RGB(0x50, 0x2A, 0x2A);
-    t->text_color = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    t->text_color = LUI_STYLE_TEXT;
 
     t->toast_height  = 32;
     t->spacing       = 4;

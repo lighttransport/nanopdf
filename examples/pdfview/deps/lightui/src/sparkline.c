@@ -261,6 +261,7 @@ void lui_sparkline_set_data(lui_sparkline_t *sp, const float *values, int count)
     if (count < 0) count = 0;
     memcpy(sp->values, values, count * sizeof(float));
     sp->value_count = count;
+    lui_widget_invalidate(&sp->widget);
 }
 
 void lui_sparkline_set_range(lui_sparkline_t *sp, float min_val, float max_val)
@@ -268,6 +269,7 @@ void lui_sparkline_set_range(lui_sparkline_t *sp, float min_val, float max_val)
     if (!sp) return;
     sp->min_val = min_val;
     sp->max_val = max_val;
+    lui_widget_invalidate(&sp->widget);
 }
 
 void lui_sparkline_set_reference(lui_sparkline_t *sp, float value)
@@ -275,6 +277,7 @@ void lui_sparkline_set_reference(lui_sparkline_t *sp, float value)
     if (!sp) return;
     sp->reference_value = value;
     sp->show_reference  = true;
+    lui_widget_invalidate(&sp->widget);
 }
 
 void lui_sparkline_push(lui_sparkline_t *sp, float value)

@@ -40,6 +40,12 @@ option('lui_enable_thorvg',
   description : 'Enable the thorvg canvas backend (requires prebuilt ref/thorvg/build)',
 )
 
+option('lui_enable_cpu_draw',
+  type        : 'boolean',
+  value       : false,
+  description : 'Force CPU-only software rasterizer; disable all GPU backends',
+)
+
 option('lui_build_svg_tiny',
   type        : 'boolean',
   value       : true,
@@ -63,3 +69,36 @@ option('lui_build_geomap_demo',
   value       : true,
   description : 'Build the 2.5D vector-map demo (forces lui_build_geomap_tiny=true)',
 )
+
+option('lui_build_tui',
+  type        : 'boolean',
+  value       : true,
+  description : 'Build the TUI (Terminal User Interface) framework',
+)
+
+option('lui_build_tui_examples',
+  type        : 'boolean',
+  value       : true,
+  description : 'Build TUI example programs',
+)
+
+option('lui_build_tui_utf8',
+  type        : 'boolean',
+  value       : false,
+  description : 'Use UTF-8 glyphs (box drawing, spinner, Unicode ramp) in TUI',
+)
+
+option('lui_build_tui_compact',
+  type        : 'boolean',
+  value       : false,
+  description : '40x25 compact mode — narrower layouts, shorter titles',
+)
+
+option('lui_build_tui_tests',
+  type        : 'boolean',
+  value       : true,
+  description : 'Build TUI tests',
+)
+
+option('lui_enable_opengl', type: 'boolean', value: true, description: 'Runtime OpenGL canvases')
+option('lui_enable_vulkan', type: 'boolean', value: true, description: 'Runtime Vulkan canvases')

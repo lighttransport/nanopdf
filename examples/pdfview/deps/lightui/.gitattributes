@@ -1,1 +1,14 @@
 examples/geomap-demo/tiles/*.pbf binary
+
+# Binary test/asset files: never apply line-ending (CRLF) conversion. On a
+# Windows checkout with core.autocrlf=true these would otherwise get their
+# 0x0A bytes rewritten to 0x0D 0x0A, corrupting the raw pixel/font data and
+# breaking the render-comparison tests.
+*.ppm  binary
+*.pgm  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.ttf  binary
+*.ttc  binary
+*.otf  binary

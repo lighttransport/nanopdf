@@ -227,6 +227,7 @@ typedef struct {
 
     int                       scroll_y;
     int                       content_height;
+    int                       max_width;
 
     lui_html_style_t          style;
     lvg_color_t               bg;

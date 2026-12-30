@@ -368,7 +368,7 @@ SignResult sign_pdf(const std::vector<uint8_t>& in, const SignOptions& opt,
 
   nanopdf::PdfWriter writer;
   std::string werr;
-  if (!writer.load_existing(in, &werr)) {
+  if (!writer.load_existing(in, &werr, opt.pdf_password)) {
     sr.error = "load_existing failed: " + werr;
     if (have_p12) nc_pkcs12_bundle_free(&p12);
     return sr;

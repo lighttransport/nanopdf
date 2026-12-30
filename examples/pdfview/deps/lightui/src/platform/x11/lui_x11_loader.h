@@ -17,6 +17,7 @@ extern "C" {
 
 typedef struct lui_x11_loader_s {
     void *handle;
+    void *xext_handle;   /* optional libXext (MIT-SHM) */
 
     Display *(*XOpenDisplay)(const char *);
     int      (*XCloseDisplay)(Display *);
@@ -41,15 +42,16 @@ typedef struct lui_x11_loader_s {
     Atom   (*XInternAtom)(Display *, const char *, Bool);
     Status (*XSetWMProtocols)(Display *, Window, Atom *, int);
 
-    /* Properties + selections (used by XDND drag-and-drop) */
+    Atom   (*XGetSelectionOwner)(Display *, Atom);
+    int    (*XSetSelectionOwner)(Display *, Atom, Window, Time);
+    int    (*XConvertSelection)(Display *, Atom, Atom, Atom, Window, Time);
+    int    (*XDeleteProperty)(Display *, Window, Atom);
     int    (*XChangeProperty)(Display *, Window, Atom, Atom, int, int,
                               const unsigned char *, int);
     int    (*XGetWindowProperty)(Display *, Window, Atom, long, long, Bool,
                                  Atom, Atom *, int *, unsigned long *,
                                  unsigned long *, unsigned char **);
-    int    (*XConvertSelection)(Display *, Atom, Atom, Atom, Window, Time);
     Status (*XSendEvent)(Display *, Window, Bool, long, XEvent *);
-    int    (*XSetSelectionOwner)(Display *, Atom, Window, Time);
 
     XSizeHints *(*XAllocSizeHints)(void);
     int         (*XSetWMNormalHints)(Display *, Window, XSizeHints *);
@@ -61,11 +63,28 @@ typedef struct lui_x11_loader_s {
                             char *, unsigned int, unsigned int, int, int);
     int     (*XPutImage)(Display *, Drawable, GC, XImage *, int, int,
                          int, int, unsigned int, unsigned int);
+    int     (*XSync)(Display *, Bool);
+    XErrorHandler (*XSetErrorHandler)(XErrorHandler);
+
+    /* Optional MIT-SHM entry points (loaded from libXext). */
+    int     (*XShmQueryExtension)(Display *);
+    XImage *(*XShmCreateImage)(Display *, Visual *, unsigned int, int,
+                               char *, XShmSegmentInfo *, unsigned int,
+                               unsigned int);
+    Bool    (*XShmAttach)(Display *, XShmSegmentInfo *);
+    Bool    (*XShmDetach)(Display *, XShmSegmentInfo *);
+    Bool    (*XShmPutImage)(Display *, Drawable, GC, XImage *, int, int,
+                            int, int, unsigned int, unsigned int, Bool);
 
     int    (*XPending)(Display *);
     int    (*XNextEvent)(Display *, XEvent *);
+    Bool   (*XCheckIfEvent)(Display *, XEvent *, Bool (*)(Display *, XEvent *, char *), char *);
+    int    (*XIfEvent)(Display *, XEvent *, Bool (*)(Display *, XEvent *, char *), char *);
     Bool   (*XCheckTypedWindowEvent)(Display *, Window, int, XEvent *);
     KeySym (*XLookupKeysym)(XKeyEvent *, int);
+    Bool   (*XGetGeometry)(Display *, Drawable, Window *, int *, int *,
+                           unsigned int *, unsigned int *,
+                           unsigned int *, unsigned int *);
 
     int    (*XFlush)(Display *);
 } lui_x11_loader_t;
@@ -124,11 +143,13 @@ static int lui_x11_load(lui_x11_loader_t *x11)
     LUI_X11_LOAD_SYM(x11, XStoreName);
     LUI_X11_LOAD_SYM(x11, XInternAtom);
     LUI_X11_LOAD_SYM(x11, XSetWMProtocols);
-    LUI_X11_LOAD_SYM(x11, XChangeProperty);
-    LUI_X11_LOAD_SYM(x11, XGetWindowProperty);
-    LUI_X11_LOAD_SYM(x11, XConvertSelection);
-    LUI_X11_LOAD_SYM(x11, XSendEvent);
+    LUI_X11_LOAD_SYM(x11, XGetSelectionOwner);
     LUI_X11_LOAD_SYM(x11, XSetSelectionOwner);
+    LUI_X11_LOAD_SYM(x11, XConvertSelection);
+    LUI_X11_LOAD_SYM(x11, XChangeProperty);
+    LUI_X11_LOAD_SYM(x11, XDeleteProperty);
+    LUI_X11_LOAD_SYM(x11, XGetWindowProperty);
+    LUI_X11_LOAD_SYM(x11, XSendEvent);
     LUI_X11_LOAD_SYM(x11, XAllocSizeHints);
     LUI_X11_LOAD_SYM(x11, XSetWMNormalHints);
     LUI_X11_LOAD_SYM(x11, XFree);
@@ -138,9 +159,42 @@ static int lui_x11_load(lui_x11_loader_t *x11)
     LUI_X11_LOAD_SYM(x11, XPutImage);
     LUI_X11_LOAD_SYM(x11, XPending);
     LUI_X11_LOAD_SYM(x11, XNextEvent);
+    LUI_X11_LOAD_SYM(x11, XCheckIfEvent);
+    LUI_X11_LOAD_SYM(x11, XIfEvent);
     LUI_X11_LOAD_SYM(x11, XCheckTypedWindowEvent);
     LUI_X11_LOAD_SYM(x11, XLookupKeysym);
+    LUI_X11_LOAD_SYM(x11, XGetGeometry);
     LUI_X11_LOAD_SYM(x11, XFlush);
+    LUI_X11_LOAD_SYM(x11, XSync);
+    LUI_X11_LOAD_SYM(x11, XSetErrorHandler);
+
+    /* Optional MIT-SHM support.  Any missing symbol leaves SHM disabled; the
+     * backend falls back to XPutImage. */
+    x11->xext_handle = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (!x11->xext_handle)
+        x11->xext_handle = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
+    if (x11->xext_handle) {
+        *((void **)&x11->XShmQueryExtension) =
+            dlsym(x11->xext_handle, "XShmQueryExtension");
+        *((void **)&x11->XShmCreateImage) =
+            dlsym(x11->xext_handle, "XShmCreateImage");
+        *((void **)&x11->XShmAttach) =
+            dlsym(x11->xext_handle, "XShmAttach");
+        *((void **)&x11->XShmDetach) =
+            dlsym(x11->xext_handle, "XShmDetach");
+        *((void **)&x11->XShmPutImage) =
+            dlsym(x11->xext_handle, "XShmPutImage");
+        if (!x11->XShmQueryExtension || !x11->XShmCreateImage ||
+            !x11->XShmAttach || !x11->XShmDetach || !x11->XShmPutImage) {
+            dlclose(x11->xext_handle);
+            x11->xext_handle = NULL;
+            x11->XShmQueryExtension = NULL;
+            x11->XShmCreateImage = NULL;
+            x11->XShmAttach = NULL;
+            x11->XShmDetach = NULL;
+            x11->XShmPutImage = NULL;
+        }
+    }
 
     return 0;
 
@@ -153,6 +207,10 @@ fail:
 
 static void lui_x11_unload(lui_x11_loader_t *x11)
 {
+    if (x11->xext_handle) {
+        dlclose(x11->xext_handle);
+        x11->xext_handle = NULL;
+    }
     if (x11->handle) {
         dlclose(x11->handle);
         x11->handle = NULL;
@@ -179,11 +237,13 @@ static void lui_x11_unload(lui_x11_loader_t *x11)
 #define XStoreName        g_lui_x11.XStoreName
 #define XInternAtom       g_lui_x11.XInternAtom
 #define XSetWMProtocols   g_lui_x11.XSetWMProtocols
-#define XChangeProperty   g_lui_x11.XChangeProperty
-#define XGetWindowProperty g_lui_x11.XGetWindowProperty
-#define XConvertSelection g_lui_x11.XConvertSelection
-#define XSendEvent        g_lui_x11.XSendEvent
+#define XGetSelectionOwner g_lui_x11.XGetSelectionOwner
 #define XSetSelectionOwner g_lui_x11.XSetSelectionOwner
+#define XConvertSelection g_lui_x11.XConvertSelection
+#define XChangeProperty   g_lui_x11.XChangeProperty
+#define XDeleteProperty   g_lui_x11.XDeleteProperty
+#define XGetWindowProperty g_lui_x11.XGetWindowProperty
+#define XSendEvent        g_lui_x11.XSendEvent
 #define XAllocSizeHints   g_lui_x11.XAllocSizeHints
 #define XSetWMNormalHints g_lui_x11.XSetWMNormalHints
 #define XFree             g_lui_x11.XFree
@@ -193,9 +253,19 @@ static void lui_x11_unload(lui_x11_loader_t *x11)
 #define XPutImage         g_lui_x11.XPutImage
 #define XPending          g_lui_x11.XPending
 #define XNextEvent        g_lui_x11.XNextEvent
+#define XCheckIfEvent g_lui_x11.XCheckIfEvent
+#define XIfEvent g_lui_x11.XIfEvent
 #define XCheckTypedWindowEvent g_lui_x11.XCheckTypedWindowEvent
 #define XLookupKeysym     g_lui_x11.XLookupKeysym
+#define XGetGeometry      g_lui_x11.XGetGeometry
 #define XFlush            g_lui_x11.XFlush
+#define XSync             g_lui_x11.XSync
+#define XSetErrorHandler  g_lui_x11.XSetErrorHandler
+#define XShmQueryExtension g_lui_x11.XShmQueryExtension
+#define XShmCreateImage   g_lui_x11.XShmCreateImage
+#define XShmAttach        g_lui_x11.XShmAttach
+#define XShmDetach        g_lui_x11.XShmDetach
+#define XShmPutImage      g_lui_x11.XShmPutImage
 
 #define DefaultScreen(d)    g_lui_x11.XDefaultScreen(d)
 #define RootWindow(d, s)    g_lui_x11.XRootWindow(d, s)

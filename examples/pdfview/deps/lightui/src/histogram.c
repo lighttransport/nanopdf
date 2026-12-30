@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/histogram.h>
 #include <lightvg/canvas.h>
 #include <lightvg/surface.h>
@@ -152,7 +153,7 @@ void lui_histogram_init(lui_histogram_t *h)
     h->grid_color          = LVG_COLOR_RGB(0x30, 0x30, 0x3C);
     h->clip_shadow_color   = LVG_COLOR_RGB(0x40, 0x40, 0xFF);
     h->clip_highlight_color = LVG_COLOR_RGB(0xFF, 0x40, 0x40);
-    h->border_color        = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    h->border_color        = LUI_STYLE_BORDER;
     h->corner_radius       = 3;
 }
 
@@ -175,6 +176,7 @@ void lui_histogram_set_data(lui_histogram_t *h, int channel,
     memset(h->bins[channel], 0, sizeof(h->bins[channel]));
     for (int i = 0; i < num_bins && i < LUI_HIST_BINS; i++)
         h->bins[channel][i] = (float)counts[i] * scale;
+    lui_widget_invalidate(&h->widget);
 }
 
 void lui_histogram_from_surface(lui_histogram_t *h,

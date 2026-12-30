@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/dialog.h>
 #include <lightvg/canvas.h>
 
@@ -221,14 +222,14 @@ void lui_dialog_init(lui_dialog_t *dlg)
     dlg->title_height  = 28;
     dlg->button_height = 28;
 
-    dlg->bg_color      = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    dlg->bg_color      = LUI_STYLE_PANEL;
     dlg->title_bg      = LVG_COLOR_RGB(0x22, 0x25, 0x29);
-    dlg->title_color   = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    dlg->title_color   = LUI_STYLE_TEXT;
     dlg->text_color    = LVG_COLOR_RGB(0xB0, 0xB3, 0xB7);
-    dlg->border_color  = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    dlg->border_color  = LUI_STYLE_BORDER;
     dlg->overlay_color = LVG_COLOR_ARGB(0x80, 0x00, 0x00, 0x00);
     dlg->button_bg     = LVG_COLOR_RGB(0x3A, 0x3D, 0x44);
-    dlg->button_text   = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    dlg->button_text   = LUI_STYLE_TEXT;
 
     dlg->on_action      = NULL;
     dlg->on_action_user = NULL;

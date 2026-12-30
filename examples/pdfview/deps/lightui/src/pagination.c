@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/pagination.h>
 #include <lightvg/canvas.h>
 
@@ -300,13 +301,13 @@ void lui_pagination_init(lui_pagination_t *pg, int total_pages)
 
     pg->bg_color          = LVG_COLOR_TRANSPARENT;
     pg->button_bg         = LVG_COLOR_RGB(0x2A, 0x2D, 0x34);
-    pg->button_active_bg  = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    pg->button_active_bg  = LUI_STYLE_ACCENT;
     pg->button_hover_bg   = LVG_COLOR_RGB(0x3A, 0x3F, 0x4A);
     pg->text_color        = LVG_COLOR_RGB(0xC0, 0xC4, 0xCC);
     pg->active_text       = LVG_COLOR_WHITE;
     pg->arrow_color       = LVG_COLOR_RGB(0xC0, 0xC4, 0xCC);
     pg->disabled_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5C);
-    pg->border_color      = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    pg->border_color      = LUI_STYLE_BORDER;
 
     pg->on_change      = NULL;
     pg->on_change_user = NULL;
@@ -316,6 +317,7 @@ void lui_pagination_set_page(lui_pagination_t *pg, int page)
 {
     if (!pg) return;
     pg->current_page = pg_clamp(page, 1, pg->total_pages);
+    lui_widget_invalidate(&pg->widget);
 }
 
 void lui_pagination_set_total(lui_pagination_t *pg, int total)
@@ -324,4 +326,5 @@ void lui_pagination_set_total(lui_pagination_t *pg, int total)
     pg->total_pages = total > 0 ? total : 1;
     if (pg->current_page > pg->total_pages)
         pg->current_page = pg->total_pages;
+    lui_widget_invalidate(&pg->widget);
 }

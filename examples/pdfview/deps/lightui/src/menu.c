@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/menu.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -400,10 +401,10 @@ void lui_menu_init(lui_menu_t *menu)
     menu->item_height      = 24;
     menu->separator_height = 9;
     menu->padding_x        = 8;
-    menu->bg_color         = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    menu->hover_color      = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
-    menu->text_color       = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    menu->disabled_color   = LVG_COLOR_RGB(0x60, 0x64, 0x68);
+    menu->bg_color         = LUI_STYLE_PANEL;
+    menu->hover_color      = LUI_STYLE_SELECTION;
+    menu->text_color       = LUI_STYLE_TEXT;
+    menu->disabled_color   = LUI_STYLE_DISABLED;
     menu->separator_color  = LVG_COLOR_RGB(0x40, 0x44, 0x48);
     menu->border_color     = LVG_COLOR_RGB(0x40, 0x44, 0x48);
     menu->font             = NULL;
@@ -491,6 +492,7 @@ void lui_menu_set_enabled(lui_menu_t *menu, int index, bool enabled)
     if (!menu || index < 0 || index >= menu->item_count)
         return;
     menu->items[index].enabled = enabled;
+    lui_widget_invalidate(&menu->widget);
 }
 
 void lui_menu_set_checked(lui_menu_t *menu, int index, bool checked)
@@ -498,6 +500,7 @@ void lui_menu_set_checked(lui_menu_t *menu, int index, bool checked)
     if (!menu || index < 0 || index >= menu->item_count)
         return;
     menu->items[index].checked = checked;
+    lui_widget_invalidate(&menu->widget);
 }
 
 void lui_menu_popup(lui_menu_t *menu, int x, int y)

@@ -63,6 +63,7 @@ typedef enum {
     LUI_TABLE_EVENT_NONE = 0,
     LUI_TABLE_EVENT_ROW_SELECTED,   /* row selection changed               */
     LUI_TABLE_EVENT_HEADER_CLICK,   /* header cell clicked                 */
+    LUI_TABLE_EVENT_CELL_CLICKED,   /* cell clicked (provider mode)        */
 } lui_table_event_type_t;
 
 typedef struct {
@@ -73,9 +74,27 @@ typedef struct {
 
 typedef void (*lui_table_event_fn)(const lui_table_event_t *event, void *user);
 
+struct lui_table;  /* forward: the provider typedef precedes the definition */
+
+/**
+ * Row provider callback (provider mode).  Fills @out_cells[0 .. col_count)
+ * with the data for @row.  Return false to draw the row empty (cells fall
+ * back to their column's default type with zeroed data).
+ *
+ * The provider is called during draw and hit-testing for the affected rows
+ * only; the table stores nothing per row, so row counts are limited only by
+ * int range.  Sorting in provider mode is the application's job: header
+ * clicks still set sort_col/sort_ascending (drawing the arrow) and fire
+ * LUI_TABLE_EVENT_HEADER_CLICK, but the table does not reorder rows.
+ */
+typedef bool (*lui_table_row_provider_fn)(const struct lui_table *table,
+                                          int row,
+                                          lui_table_cell_t *out_cells,
+                                          void *user);
+
 /* ---- Table widget ------------------------------------------------------- */
 
-typedef struct {
+typedef struct lui_table {
     lui_widget_t       widget;
 
     /* Column definitions */
@@ -136,6 +155,12 @@ typedef struct {
     /* Callback */
     lui_table_event_fn on_event;
     void              *on_event_user;
+
+    /* Provider mode (see lui_table_set_row_provider).  When row_provider is
+     * set the retained cell store is released and cells are fetched on
+     * demand; row_count is then not bounded by max_rows. */
+    lui_table_row_provider_fn row_provider;
+    void                     *row_provider_user;
 } lui_table_t;
 
 /* ---- API ---------------------------------------------------------------- */
@@ -203,6 +228,18 @@ int lui_table_get_selected_row(const lui_table_t *table);
 
 /** Sort the table by the given column. */
 void lui_table_sort(lui_table_t *table, int col, bool ascending);
+
+/**
+ * Switch the table to provider mode with @count logical rows (any positive
+ * value; not bounded by LUI_TABLE_MAX_ROWS).  This releases the retained
+ * cell and sort-order arrays; switching back to retained mode requires a
+ * re-init.  Cells for a row are fetched through @fn during draw/hit-test.
+ * Selection, hover, scrolling and column resize keep working; checkbox
+ * cells report LUI_TABLE_EVENT_CELL_CLICKED instead of being toggled
+ * internally.
+ */
+void lui_table_set_row_provider(lui_table_t *table, int count,
+                                lui_table_row_provider_fn fn, void *user);
 
 /** Get the widget node. */
 static inline lui_widget_t *lui_table_widget(lui_table_t *table) {

@@ -2,7 +2,9 @@
  * lightui/assert.h — Debug assertion macros
  *
  * Rich assertion macros that print file, line, function, expression,
- * and expected-vs-actual values on failure, then call assert() to abort.
+ * and expected-vs-actual values on failure, then call abort(). They abort
+ * in every build type: unlike assert(), NDEBUG (Release) does not disable them,
+ * so a failing test can never report success.
  *
  * Usage:
  *   LUI_ASSERT(ptr != NULL);
@@ -24,8 +26,9 @@
 #ifndef LIGHTUI_ASSERT_H
 #define LIGHTUI_ASSERT_H
 
-#include <assert.h>
+#include <assert.h>  /* kept: tests may rely on it for plain assert() */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -46,7 +49,7 @@
                 "  Expression: %s\n"                                           \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #expr);                          \
-            assert(expr);                                                      \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 
@@ -66,7 +69,7 @@
                 "  Message:    %s\n"                                           \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #expr, (msg));                   \
-            assert(expr);                                                      \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 
@@ -88,7 +91,7 @@
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__,                                  \
                 #actual, #expected, lui__e, lui__a);                            \
-            assert(lui__a == lui__e);                                           \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -107,7 +110,7 @@
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__,                                  \
                 #actual, #not_expected, lui__a);                                \
-            assert(lui__a != lui__n);                                           \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -127,7 +130,7 @@
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__,                                  \
                 #a, #b, lui__a, lui__b);                                        \
-            assert(lui__a op lui__b);                                           \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -154,7 +157,7 @@
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__,                                  \
                 #actual, #expected, lui__e, lui__a);                            \
-            assert(lui__a == lui__e);                                           \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -180,7 +183,7 @@
                 __FILE__, __LINE__, __func__,                                  \
                 #actual, #expected, #tolerance,                                 \
                 lui__e, lui__a, lui__t, fabs(lui__a - lui__e));                 \
-            assert(fabs(lui__a - lui__e) <= lui__t);                            \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -204,7 +207,7 @@
                 #actual, #expected,                                             \
                 lui__e ? lui__e : "(null)",                                     \
                 lui__a ? lui__a : "(null)");                                    \
-            assert(lui__a && lui__e && strcmp(lui__a, lui__e) == 0);            \
+            abort();                                                            \
         }                                                                      \
     } while (0)
 
@@ -223,7 +226,7 @@
                 "  Actual:     %p\n"                                           \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #ptr, lui__p);                   \
-            assert(lui__p == NULL);                                            \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 
@@ -239,7 +242,7 @@
                 "  Actual:     NULL\n"                                          \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #ptr);                           \
-            assert((ptr) != NULL);                                             \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 
@@ -257,7 +260,7 @@
                 "  Actual:     false\n"                                         \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #expr);                          \
-            assert(expr);                                                      \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 
@@ -273,7 +276,7 @@
                 "  Actual:     true\n"                                          \
                 "========================\n",                                  \
                 __FILE__, __LINE__, __func__, #expr);                          \
-            assert(!(expr));                                                   \
+            abort();                                                           \
         }                                                                      \
     } while (0)
 

@@ -35,7 +35,10 @@ typedef enum {
     LUI_EVENT_MOUSE_DOWN,            /* button pressed                    */
     LUI_EVENT_MOUSE_UP,              /* button released                   */
     LUI_EVENT_SCROLL,                /* mouse wheel / trackpad scroll     */
-    LUI_EVENT_FILE_DROP,             /* a file was dropped onto the window */
+
+    /* Files dropped from the OS file manager (see lui_window_set_file_drop).
+     * One event per file; fetch the path with lui_window_take_dropped_file(). */
+    LUI_EVENT_FILE_DROP,
 } lui_event_type_t;
 
 /* -------------------------------------------------------------------------
@@ -71,6 +74,8 @@ typedef enum {
 #define LUI_KEY_UP         0xFF52
 #define LUI_KEY_RIGHT      0xFF53
 #define LUI_KEY_DOWN       0xFF54
+#define LUI_KEY_PAGE_UP    0xFF55
+#define LUI_KEY_PAGE_DOWN  0xFF56
 #define LUI_KEY_END        0xFF57
 #define LUI_KEY_INSERT     0xFF63
 #define LUI_KEY_DELETE     0xFFFF
@@ -106,6 +111,7 @@ typedef struct {
             int                x, y;
             lui_mouse_button_t button;
             int                clicks;  /* 1 = single, 2 = double-click  */
+            uint32_t           mods;    /* lui_mod_flags_t bitmask       */
         } mouse_button;
 
         /** LUI_EVENT_SCROLL */
@@ -113,6 +119,7 @@ typedef struct {
             int   x, y;       /* cursor position in logical pixels       */
             float delta_x;    /* positive = scroll right                 */
             float delta_y;    /* positive = scroll down                  */
+            uint32_t mods;    /* lui_mod_flags_t bitmask                 */
         } scroll;
 
         /** LUI_EVENT_WINDOW_RESIZE */
@@ -120,11 +127,6 @@ typedef struct {
             int   width, height;  /* new logical size in pixels          */
             float dpi_scale;      /* new DPI scale factor                */
         } resize;
-
-        /** LUI_EVENT_FILE_DROP — absolute path of the dropped file (UTF-8) */
-        struct {
-            char path[1024];
-        } drop;
     } data;
 } lui_event_t;
 

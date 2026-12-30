@@ -14,11 +14,12 @@
 /* Convert a LightUI canvas to a LightType render target. */
 static ltt_target_t canvas_to_target(lvg_canvas_t *canvas)
 {
+    lvg_canvas_prepare_write(canvas);
     ltt_target_t t;
-    t.pixels = canvas->_surface->pixels;
-    t.width  = canvas->_surface->width;
-    t.height = canvas->_surface->height;
-    t.stride = canvas->_surface->stride;
+    t.pixels = canvas->pixels;
+    t.width  = canvas->width;
+    t.height = canvas->height;
+    t.stride = canvas->stride;
     t.clip.x      = canvas->_clip.x;
     t.clip.y      = canvas->_clip.y;
     t.clip.width  = canvas->_clip.width;
@@ -32,12 +33,11 @@ void lui_canvas_draw_text(lvg_canvas_t *canvas,
                            lui_font_t *font,
                            lvg_color_t color)
 {
-    if (!canvas || !canvas->_surface || !canvas->_surface->pixels) return;
+    if (!canvas || !canvas->pixels) return;
     /* Text rasterizes directly into the surface buffer. Flush any pending
      * backend shapes first so they land in the buffer before we composite
      * glyph pixels on top — otherwise a deferred backend (e.g. thorvg)
      * would overwrite the text on its next draw()/sync(). */
-    lvg_canvas_flush(canvas);
     ltt_target_t t = canvas_to_target(canvas);
     ltt_draw_text(&t, x, y, utf8, len, font, color);
 }
@@ -49,8 +49,7 @@ void lui_canvas_draw_text_spaced(lvg_canvas_t *canvas,
                                   lvg_color_t color,
                                   int letter_spacing)
 {
-    if (!canvas || !canvas->_surface || !canvas->_surface->pixels) return;
-    lvg_canvas_flush(canvas);
+    if (!canvas || !canvas->pixels) return;
     ltt_target_t t = canvas_to_target(canvas);
     ltt_draw_text_spaced(&t, x, y, utf8, len, font, color, letter_spacing);
 }
@@ -68,8 +67,7 @@ int lui_canvas_draw_text_partial(
     lui_text_draw_state_t *state,
     lui_frame_clock_t *clk)
 {
-    if (!canvas || !canvas->_surface || !canvas->_surface->pixels) return 1;
-    lvg_canvas_flush(canvas);
+    if (!canvas || !canvas->pixels) return 1;
     ltt_target_t t = canvas_to_target(canvas);
     return ltt_draw_text_partial(&t, x, y, utf8, len, font, color,
                                   state, frame_clock_deadline, clk);

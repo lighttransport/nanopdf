@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/statusbar.h>
 #include <lightvg/canvas.h>
 
@@ -113,8 +114,8 @@ void lui_statusbar_init(lui_statusbar_t *sb)
 
     sb->bg_color        = LVG_COLOR_RGB(0x22, 0x25, 0x29);
     sb->text_color      = LVG_COLOR_RGB(0xB0, 0xB3, 0xB7);
-    sb->separator_color = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
-    sb->border_color    = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    sb->separator_color = LUI_STYLE_BORDER;
+    sb->border_color    = LUI_STYLE_BORDER;
 }
 
 int lui_statusbar_add_section(lui_statusbar_t *sb, const char *text, int width)
@@ -150,4 +151,5 @@ void lui_statusbar_set_text(lui_statusbar_t *sb, int section, const char *text)
     memcpy(sb->sections[section].text, text, len);
     sb->sections[section].text[len] = '\0';
     sb->sections[section].text_len  = len;
+    lui_widget_invalidate(&sb->widget);
 }

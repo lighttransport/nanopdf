@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/gradient.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -191,8 +192,8 @@ void lui_gradient_init(lui_gradient_t *g)
     g->stop_size     = 10;
     g->corner_radius = 0;
 
-    g->bg              = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    g->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    g->bg              = LUI_STYLE_PANEL;
+    g->border_color    = LUI_STYLE_BORDER;
     g->stop_border     = LVG_COLOR_RGB(0x80, 0x84, 0x8A);
     g->selected_border = LVG_COLOR_RGB(0xFF, 0xFF, 0x00);
     g->checker_a       = LVG_COLOR_RGB(0x40, 0x40, 0x40);
@@ -234,6 +235,7 @@ void lui_gradient_set_stop(lui_gradient_t *g, int index,
     g->stops[index].position = clampf(position, 0.0f, 1.0f);
     g->stops[index].color = color;
     sort_stops(g);
+    lui_widget_invalidate(&g->widget);
 }
 
 lvg_color_t lui_gradient_evaluate(const lui_gradient_t *g, float t)

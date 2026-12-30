@@ -1,0 +1,18 @@
+/* Shared defaults for the flat editor theme. SPDX-License-Identifier: Apache-2.0 */
+#ifndef LIGHTUI_STYLE_H
+#define LIGHTUI_STYLE_H
+#include <lightvg/types.h>
+#define LUI_STYLE_WINDOW LVG_COLOR_RGB(0x12, 0x12, 0x15)
+#define LUI_STYLE_PANEL LVG_COLOR_RGB(0x1b, 0x1b, 0x20)
+#define LUI_STYLE_SURFACE LVG_COLOR_RGB(0x25, 0x25, 0x2c)
+#define LUI_STYLE_HOVER LVG_COLOR_RGB(0x32, 0x32, 0x3b)
+#define LUI_STYLE_BORDER LVG_COLOR_RGB(0x39, 0x39, 0x43)
+#define LUI_STYLE_TEXT LVG_COLOR_RGB(0xf0, 0xf0, 0xf4)
+#define LUI_STYLE_MUTED LVG_COLOR_RGB(0xa0, 0xa0, 0xae)
+#define LUI_STYLE_DISABLED LVG_COLOR_RGB(0x67, 0x67, 0x75)
+#define LUI_STYLE_ACCENT LVG_COLOR_RGB(0xa7, 0x8b, 0xfa)
+#define LUI_STYLE_ACTIVE LVG_COLOR_RGB(0xc4, 0xb5, 0xfd)
+#define LUI_STYLE_SELECTION LVG_COLOR_RGB(0x43, 0x36, 0x62)
+#define LUI_STYLE_RADIUS 4
+#define LUI_STYLE_CONTROL_HEIGHT 30
+#endif

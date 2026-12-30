@@ -47,6 +47,10 @@ void lui_widget_add_child(lui_widget_t *parent, lui_widget_t *child)
 {
     if (!parent || !child) return;
 
+    /* Reject cycles before detaching: invalid reparenting leaves the tree intact. */
+    for (lui_widget_t *ancestor = parent; ancestor; ancestor = ancestor->parent)
+        if (ancestor == child) return;
+
     /* Detach from old parent first */
     if (child->parent)
         lui_widget_remove(child);
@@ -478,6 +482,11 @@ void lui_widget_draw_tree(lui_widget_t *root, lvg_canvas_t *canvas)
     if (root->draw)
         root->draw(root, canvas);
 
+    /* A full tree draw covers every widget, so any pending dirty flag has
+     * been satisfied.  Leaving flags set here makes the next incremental
+     * frame collect a needlessly large dirty set. */
+    root->flags &= ~(LUI_WIDGET_DIRTY | LUI_WIDGET_SUBTREE_DIRTY);
+
     /* If the widget handles its own children (e.g. scroll container), stop */
     if (root->flags & LUI_WIDGET_DRAWS_CHILDREN)
         return;
@@ -542,6 +551,15 @@ void lui_widget_invalidate(lui_widget_t *w)
     if (!w) return;
     w->flags |=  LUI_WIDGET_DIRTY;
     w->flags &= ~LUI_WIDGET_CACHE_VALID;   /* force cache rebuild on next draw */
+
+    /* Mark ancestors so collect_dirty can skip clean subtrees.  Stops at the
+     * first already-marked ancestor, so repeated invalidation stays O(depth)
+     * in the worst case and O(1) in the common case. */
+    for (lui_widget_t *p = w->parent; p; p = p->parent) {
+        if (p->flags & LUI_WIDGET_SUBTREE_DIRTY)
+            break;
+        p->flags |= LUI_WIDGET_SUBTREE_DIRTY;
+    }
 }
 
 bool lui_widget_is_dirty(const lui_widget_t *w)
@@ -555,6 +573,10 @@ bool lui_widget_is_dirty(const lui_widget_t *w)
 static void lui__collect_dirty(const lui_widget_t *w, int ox, int oy,
                                lvg_dirty_t *out)
 {
+    /* Clean subtree: nothing below can be dirty. */
+    if (!(w->flags & (LUI_WIDGET_DIRTY | LUI_WIDGET_SUBTREE_DIRTY)))
+        return;
+
     int ax = ox + w->computed.x;
     int ay = oy + w->computed.y;
 
@@ -580,11 +602,30 @@ void lui_widget_collect_dirty(lui_widget_t *root, lvg_dirty_t *out)
  * (re)captured so its descendants don't re-trigger collection next frame. */
 static void lui__clear_dirty_subtree(lui_widget_t *w)
 {
-    w->flags &= ~LUI_WIDGET_DIRTY;
+    w->flags &= ~(LUI_WIDGET_DIRTY | LUI_WIDGET_SUBTREE_DIRTY);
     if (w->flags & LUI_WIDGET_DRAWS_CHILDREN)
         return;
     for (lui_widget_t *c = w->first_child; c; c = c->next_sibling)
         lui__clear_dirty_subtree(c);
+}
+
+/* Drop SUBTREE_DIRTY markers left over after a dirty frame, descending only
+ * into subtrees that still carry dirty flags.  Keeps collection O(dirty path)
+ * on subsequent frames without an O(tree) sweep. */
+static bool lui__clear_subtree_flags(lui_widget_t *w)
+{
+    bool any_dirty = (w->flags & LUI_WIDGET_DIRTY) != 0;
+
+    if (!(w->flags & LUI_WIDGET_DRAWS_CHILDREN)) {
+        for (lui_widget_t *c = w->first_child; c; c = c->next_sibling) {
+            if (c->flags & (LUI_WIDGET_DIRTY | LUI_WIDGET_SUBTREE_DIRTY))
+                any_dirty |= lui__clear_subtree_flags(c);
+        }
+    }
+
+    if (!any_dirty)
+        w->flags &= ~LUI_WIDGET_SUBTREE_DIRTY;
+    return any_dirty;
 }
 
 /* Replay or rebuild a cached widget that overlaps the active dirty clip. */
@@ -597,12 +638,14 @@ static void lui__draw_cached(lui_widget_t *w, int ax, int ay,
 
     bool valid = (w->flags & LUI_WIDGET_CACHE_VALID) && w->cache &&
                  w->cache->surface && w->cache->w == abs->width &&
-                 w->cache->h == abs->height && !(w->flags & LUI_WIDGET_DIRTY);
+                 w->cache->h == abs->height &&
+                 !(w->flags & (LUI_WIDGET_DIRTY | LUI_WIDGET_SUBTREE_DIRTY));
 
     if (valid) {
         /* HIT: copy cached pixels, clipped to the dirty region. */
         lvg_canvas_set_clip(canvas, &clip);
-        lvg_canvas_blit(canvas, ax, ay, w->cache->surface, NULL);
+        const lvg_surface_view_t surface_view = lvg_surface_as_view(w->cache->surface);
+        lvg_canvas_blit(canvas, ax, ay, &surface_view, NULL);
         lui_widget_cache_touch(w);
         stats->cache_hits++;
         return;
@@ -612,10 +655,10 @@ static void lui__draw_cached(lui_widget_t *w, int ax, int ay,
     if (lui_widget_cache_ensure(w, abs->width, abs->height)) {
         lvg_canvas_set_clip(canvas, abs);          /* render whole widget */
         lui_widget_draw_tree(w, canvas);
-        lvg_surface_t *main_surf = lvg_canvas_get_surface(canvas);
+        const lvg_surface_view_t main_view = lvg_canvas_view(canvas);
         lvg_canvas_t cache_canvas;
-        lvg_canvas_init(&cache_canvas, w->cache->surface);
-        lvg_canvas_blit(&cache_canvas, 0, 0, main_surf, abs);
+        cache_canvas = lvg_canvas_begin(w->cache->surface);
+        lvg_canvas_blit(&cache_canvas, 0, 0, &main_view, abs);
         w->flags |= LUI_WIDGET_CACHE_VALID;
         lui_widget_cache_touch(w);
     } else {
@@ -640,26 +683,30 @@ static void lui__draw_tree_clip(lui_widget_t *w, int ox, int oy,
     lvg_rect_t abs = lvg_rect_make(ax, ay, w->computed.width, w->computed.height);
     bool overlaps = lvg_rect_overlaps(&abs, clip_bounds);
 
+    /* Children are laid out inside their parent's rect, so a subtree whose
+     * root does not overlap the active clip cannot contribute any pixels.
+     * Prune it instead of walking every descendant (turns the per-dirty-rect
+     * traversal from O(N) into O(overlapping)). */
+    if (!overlaps) {
+        stats->skipped++;
+        return;
+    }
+
     /* Cached widgets are handled as a unit: their whole subtree is either
      * replayed from the cache or re-rendered and re-captured. */
     if (w->flags & LUI_WIDGET_CACHE) {
-        if (overlaps)
-            lui__draw_cached(w, ax, ay, canvas, &abs, clip_bounds, stats);
-        else
-            stats->skipped++;
+        lui__draw_cached(w, ax, ay, canvas, &abs, clip_bounds, stats);
         return;
     }
 
     if (w->draw) {
-        if (overlaps) {
-            lvg_rect_t clip = lvg_rect_intersect(&abs, clip_bounds);
-            lvg_canvas_set_clip(canvas, &clip);
-            w->draw(w, canvas);
-            stats->drawn++;
-            w->flags &= ~LUI_WIDGET_DIRTY;   /* consumed */
-        } else {
-            stats->skipped++;
-        }
+        lvg_rect_t clip = lvg_rect_intersect(&abs, clip_bounds);
+        lvg_canvas_set_clip(canvas, &clip);
+        w->draw(w, canvas);
+        stats->drawn++;
+        w->flags &= ~LUI_WIDGET_DIRTY;   /* consumed */
+    } else {
+        w->flags &= ~LUI_WIDGET_DIRTY;
     }
 
     if (w->flags & LUI_WIDGET_DRAWS_CHILDREN)
@@ -667,6 +714,58 @@ static void lui__draw_tree_clip(lui_widget_t *w, int ox, int oy,
 
     for (lui_widget_t *c = w->first_child; c; c = c->next_sibling)
         lui__draw_tree_clip(c, ax, ay, canvas, clip_bounds, stats);
+}
+
+/* Single-pass variant for several disjoint dirty rects.  The tree is walked
+ * once; each widget draws itself against every rect it overlaps.  This keeps
+ * painter's order within each rect (rects are disjoint by construction) while
+ * avoiding one full traversal per rect. */
+static void lui__draw_tree_multi(lui_widget_t *w, int ox, int oy,
+                                 lvg_canvas_t *canvas,
+                                 const lvg_dirty_t *dirty,
+                                 lui_draw_stats_t *stats)
+{
+    int ax = ox + w->computed.x;
+    int ay = oy + w->computed.y;
+    lvg_rect_t abs = lvg_rect_make(ax, ay, w->computed.width, w->computed.height);
+
+    bool any = false;
+    for (int i = 0; i < dirty->count; i++) {
+        if (lvg_rect_overlaps(&abs, &dirty->rects[i])) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        stats->skipped++;
+        return;
+    }
+
+    if (w->flags & LUI_WIDGET_CACHE) {
+        for (int i = 0; i < dirty->count; i++) {
+            if (lvg_rect_overlaps(&abs, &dirty->rects[i]))
+                lui__draw_cached(w, ax, ay, canvas, &abs, &dirty->rects[i],
+                                 stats);
+        }
+        return;
+    }
+
+    if (w->draw) {
+        for (int i = 0; i < dirty->count; i++) {
+            lvg_rect_t clip = lvg_rect_intersect(&abs, &dirty->rects[i]);
+            if (lvg_rect_is_empty(&clip)) continue;
+            lvg_canvas_set_clip(canvas, &clip);
+            w->draw(w, canvas);
+            stats->drawn++;
+        }
+    }
+    w->flags &= ~LUI_WIDGET_DIRTY;
+
+    if (w->flags & LUI_WIDGET_DRAWS_CHILDREN)
+        return;
+
+    for (lui_widget_t *c = w->first_child; c; c = c->next_sibling)
+        lui__draw_tree_multi(c, ax, ay, canvas, dirty, stats);
 }
 
 typedef struct {
@@ -694,12 +793,60 @@ void lui_widget_draw_tree_dirty(lui_widget_t *root, lvg_canvas_t *canvas,
 
     lui_widget_cache_tick();   /* advance frame counter for cache LRU */
 
-    lvg_rect_t root_abs = lvg_rect_make(0, 0, root->computed.width,
-                                        root->computed.height);
-    lui_dirty_draw_ctx_t ctx = { root, canvas, stats };
-    lvg_dirty_foreach(dirty, &root_abs, lui__draw_dirty_clip_cb, &ctx);
+    if (!dirty->all && dirty->count > 1) {
+        lui__draw_tree_multi(root, 0, 0, canvas, dirty, stats);
+    } else {
+        lvg_rect_t root_abs = lvg_rect_make(0, 0, root->computed.width,
+                                            root->computed.height);
+        lui_dirty_draw_ctx_t ctx = { root, canvas, stats };
+        lvg_dirty_foreach(dirty, &root_abs, lui__draw_dirty_clip_cb, &ctx);
+    }
+
+    /* All damaged widgets were consumed above.  Clear the ancestor markers
+     * along those paths so the next collect_dirty() only visits dirty
+     * subtrees instead of the whole tree. */
+    lui__clear_subtree_flags(root);
 
     lvg_canvas_reset_clip(canvas);
+}
+
+/* -------------------------------------------------------------------------
+ * Automatic dirty-region frame
+ * ------------------------------------------------------------------------- */
+
+lvg_rect_t lui_widget_draw_frame(lui_widget_t *root, lvg_canvas_t *canvas,
+                                 lvg_color_t background,
+                                 const lvg_dirty_t *dirty,
+                                 bool force_full,
+                                 lui_draw_stats_t *stats)
+{
+    lvg_rect_t empty = lvg_rect_make(0, 0, 0, 0);
+    if (!root || !canvas) return empty;
+
+    lvg_rect_t whole = lvg_rect_make(0, 0, root->computed.width,
+                                     root->computed.height);
+    if (whole.width <= 0 || whole.height <= 0) {
+        whole = lvg_rect_make(0, 0, canvas->width, canvas->height);
+    }
+
+    if (force_full || !dirty || dirty->all) {
+        lvg_canvas_reset_clip(canvas);
+        lvg_canvas_clear(canvas, background);
+        if (stats) memset(stats, 0, sizeof(*stats));
+        lui_widget_draw_tree(root, canvas);
+        return whole;
+    }
+
+    if (!lvg_dirty_any(dirty)) {
+        if (stats) memset(stats, 0, sizeof(*stats));
+        return empty;
+    }
+
+    lvg_rect_t bounds = lvg_dirty_bounds(dirty, &whole);
+    lvg_canvas_reset_clip(canvas);
+    lvg_canvas_clear_dirty(canvas, dirty, &whole, background);
+    lui_widget_draw_tree_dirty(root, canvas, dirty, stats);
+    return bounds;
 }
 
 /* -------------------------------------------------------------------------
@@ -709,32 +856,15 @@ void lui_widget_draw_tree_dirty(lui_widget_t *root, lvg_canvas_t *canvas,
 /* Hit test: depth-first, last child wins (front-most in painter's order) */
 lui_widget_t *lui_widget_hit_test(lui_widget_t *root, int x, int y)
 {
-    if (!root) return NULL;
-
+    if (!root || (root->flags & LUI_WIDGET_DISABLED)) return NULL;
     lvg_rect_t r = lui_widget_absolute_rect(root);
-    if (!lvg_rect_contains_point(&r, x, y))
-        return NULL;
-
-    /* Check children in reverse order (last child = front-most) */
-    lui_widget_t *last_child = NULL;
-    for (lui_widget_t *c = root->first_child; c; c = c->next_sibling)
-        last_child = c;
-
-    /* Walk backwards by iterating and checking from last */
+    if (!lvg_rect_contains_point(&r, x, y)) return NULL;
+    lui_widget_t *last = root;
     for (lui_widget_t *c = root->first_child; c; c = c->next_sibling) {
         lui_widget_t *hit = lui_widget_hit_test(c, x, y);
-        if (hit)
-            last_child = hit; /* keep updating; last one wins */
+        if (hit) last = hit;
     }
-
-    /* If a child was hit, return it; otherwise return root itself */
-    if (last_child) {
-        lvg_rect_t cr = lui_widget_absolute_rect(last_child);
-        if (lvg_rect_contains_point(&cr, x, y))
-            return last_child;
-    }
-
-    return root;
+    return last;
 }
 
 static int lui__is_pointer_event(lui_event_type_t type)
@@ -816,15 +946,15 @@ lui_widget_t *lui_widget_dispatch_event(lui_widget_t *root,
 void lui_ui_ctx_init(lui_ui_ctx_t *ctx, lui_widget_t *root)
 {
     if (!ctx) return;
-    ctx->root  = root;
+    ctx->root = root;
     ctx->focus = NULL;
+    ctx->capture = ctx->hover = NULL;
+    ctx->capture_button = 0;
 }
 
 static int lui__is_keyboard_event(lui_event_type_t type)
 {
-    return type == LUI_EVENT_KEY_DOWN ||
-           type == LUI_EVENT_KEY_UP  ||
-           type == LUI_EVENT_TEXT_INPUT;
+    return type == LUI_EVENT_KEY_DOWN || type == LUI_EVENT_KEY_UP || type == LUI_EVENT_TEXT_INPUT;
 }
 
 /* Walk up from widget to find the nearest focusable ancestor (inclusive) */
@@ -838,39 +968,117 @@ static lui_widget_t *lui__find_focusable(lui_widget_t *w)
     return NULL;
 }
 
-lui_widget_t *lui_ui_ctx_dispatch(lui_ui_ctx_t *ctx, const lui_event_t *event)
+static void lui__focus_scan(lui_widget_t *w, lui_widget_t *focus, lui_widget_t **first,
+                            lui_widget_t **last, lui_widget_t **before, lui_widget_t **after,
+                            bool *seen)
 {
-    if (!ctx || !ctx->root || !event) return NULL;
-
-    if (lui__is_pointer_event(event->type)) {
-        int x = lui__event_x(event);
-        int y = lui__event_y(event);
-        lui_widget_t *hit = lui_widget_hit_test(ctx->root, x, y);
-
-        /* On mouse down, move focus to the hit widget (or its focusable ancestor) */
-        if (event->type == LUI_EVENT_MOUSE_DOWN && hit) {
-            lui_widget_t *focusable = lui__find_focusable(hit);
-            ctx->focus = focusable; /* may be NULL (clicks on non-focusable clear focus) */
+    if (!w || (w->flags & LUI_WIDGET_DISABLED))
+        return;
+    if (w->flags & LUI_WIDGET_FOCUSABLE) {
+        if (!*first)
+            *first = w;
+        if (*seen && !*after)
+            *after = w;
+        if (w == focus) {
+            *before = *last;
+            *seen = true;
         }
-
-        if (hit)
-            return lui__bubble_event(hit, event);
-        return NULL;
+        *last = w;
     }
-
-    if (lui__is_keyboard_event(event->type)) {
-        /* Route keyboard events to the focused widget, bubble up */
-        if (ctx->focus)
-            return lui__bubble_event(ctx->focus, event);
-        return NULL;
-    }
-
-    /* Other events: broadcast */
-    return lui__broadcast_event(ctx->root, event);
+    for (lui_widget_t *c = w->first_child; c; c = c->next_sibling)
+        lui__focus_scan(c, focus, first, last, before, after, seen);
 }
-
+static void lui__cancel_tree(lui_widget_t *w, const lui_event_t *e)
+{
+    if (!w)
+        return;
+    w->flags &= ~(LUI_WIDGET_HOVERED | LUI_WIDGET_FOCUSED);
+    if (w->on_event)
+        w->on_event(w, e);
+    for (lui_widget_t *c = w->first_child; c; c = c->next_sibling)
+        lui__cancel_tree(c, e);
+}
+void lui_ui_ctx_cancel(lui_ui_ctx_t *ctx)
+{
+    if (!ctx)
+        return;
+    lui_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.type = LUI_EVENT_WINDOW_FOCUS_OUT;
+    lui__cancel_tree(ctx->root, &e);
+    ctx->capture = ctx->hover = ctx->focus = NULL;
+    ctx->capture_button = 0;
+}
 void lui_ui_ctx_set_focus(lui_ui_ctx_t *ctx, lui_widget_t *widget)
 {
-    if (!ctx) return;
+    if (!ctx)
+        return;
+    if (ctx->focus == widget)
+        return;
+    lui_event_t e;
+    memset(&e, 0, sizeof(e));
+    if (ctx->focus) {
+        ctx->focus->flags &= ~LUI_WIDGET_FOCUSED;
+        e.type = LUI_EVENT_WINDOW_FOCUS_OUT;
+        if (ctx->focus->on_event)
+            ctx->focus->on_event(ctx->focus, &e);
+    }
     ctx->focus = widget;
+    if (widget) {
+        widget->flags |= LUI_WIDGET_FOCUSED;
+        e.type = LUI_EVENT_WINDOW_FOCUS_IN;
+        if (widget->on_event)
+            widget->on_event(widget, &e);
+    }
+}
+lui_widget_t *lui_ui_ctx_dispatch(lui_ui_ctx_t *ctx, const lui_event_t *event)
+{
+    if (!ctx || !ctx->root || !event)
+        return NULL;
+    if (event->type == LUI_EVENT_WINDOW_FOCUS_OUT) {
+        lui_ui_ctx_cancel(ctx);
+        return NULL;
+    }
+    if (event->type == LUI_EVENT_KEY_DOWN && event->data.key.key == LUI_KEY_TAB) {
+        lui_widget_t *first = NULL, *last = NULL, *before = NULL, *after = NULL;
+        bool seen = false;
+        lui__focus_scan(ctx->root, ctx->focus, &first, &last, &before, &after, &seen);
+        lui_ui_ctx_set_focus(ctx, (event->data.key.mods & LUI_MOD_SHIFT) ? (before ? before : last)
+                                                                         : (after ? after : first));
+        return ctx->focus;
+    }
+    if (lui__is_pointer_event(event->type)) {
+        int x = lui__event_x(event), y = lui__event_y(event);
+        lui_widget_t *hit = lui_widget_hit_test(ctx->root, x, y);
+        if (hit && (hit->flags & LUI_WIDGET_DISABLED))
+            hit = NULL;
+        if (ctx->hover != hit) {
+            if (ctx->hover) {
+                ctx->hover->flags &= ~LUI_WIDGET_HOVERED;
+                /* Deliver the outside position to clear legacy hover state. */
+                if (event->type == LUI_EVENT_MOUSE_MOVE && ctx->hover->on_event)
+                    ctx->hover->on_event(ctx->hover, event);
+            }
+            ctx->hover = hit;
+            if (hit)
+                hit->flags |= LUI_WIDGET_HOVERED;
+        }
+        if (event->type == LUI_EVENT_MOUSE_DOWN && !ctx->capture)
+            lui_ui_ctx_set_focus(ctx, lui__find_focusable(hit));
+        lui_widget_t *target = ctx->capture ? ctx->capture : hit;
+        lui_widget_t *consumer = target ? lui__bubble_event(target, event) : NULL;
+        if (event->type == LUI_EVENT_MOUSE_DOWN && consumer && !ctx->capture) {
+            ctx->capture = consumer;
+            ctx->capture_button = event->data.mouse_button.button;
+        }
+        if (event->type == LUI_EVENT_MOUSE_UP &&
+            (int)event->data.mouse_button.button == ctx->capture_button) {
+            ctx->capture = NULL;
+            ctx->capture_button = 0;
+        }
+        return consumer;
+    }
+    if (lui__is_keyboard_event(event->type))
+        return ctx->focus ? lui__bubble_event(ctx->focus, event) : NULL;
+    return lui__broadcast_event(ctx->root, event);
 }

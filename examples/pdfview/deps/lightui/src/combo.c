@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/combo.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -350,12 +351,12 @@ void lui_combo_init(lui_combo_t *cb)
     cb->arrow_area_width = 24;
     cb->border_width  = 1;
     cb->bg_color      = LVG_COLOR_RGB(0x3A, 0x3D, 0x42);
-    cb->border_color  = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    cb->text_color    = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    cb->border_color  = LUI_STYLE_BORDER;
+    cb->text_color    = LUI_STYLE_TEXT;
     cb->arrow_color   = LVG_COLOR_RGB(0xA0, 0xA4, 0xAA);
-    cb->drop_bg       = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    cb->drop_hover    = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
-    cb->drop_border   = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    cb->drop_bg       = LUI_STYLE_PANEL;
+    cb->drop_hover    = LUI_STYLE_SELECTION;
+    cb->drop_border   = LUI_STYLE_BORDER;
     cb->bevel_light   = LVG_COLOR_TRANSPARENT;
     cb->bevel_shadow  = LVG_COLOR_TRANSPARENT;
     cb->font          = NULL;
@@ -394,6 +395,7 @@ void lui_combo_set_selected(lui_combo_t *cb, int index)
     if (index < -1 || index >= cb->item_count)
         index = -1;
     cb->selected = index;
+    lui_widget_invalidate(&cb->widget);
 }
 
 const char *lui_combo_selected_text(const lui_combo_t *cb)

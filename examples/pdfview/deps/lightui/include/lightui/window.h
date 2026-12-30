@@ -60,13 +60,6 @@ void lui_window_hide(lui_window_t *window);
 void lui_window_set_title(lui_window_t *window, const char *title);
 
 /**
- * Copy UTF-8 text to the system clipboard (the window takes ownership of the
- * CLIPBOARD selection and serves it to other apps on paste). Pass NULL/empty
- * to relinquish ownership. No-op on backends without clipboard support.
- */
-void lui_window_set_clipboard_text(lui_window_t *window, const char *utf8);
-
-/**
  * Query the logical content-area size (in logical pixels, not physical
  * backing-store pixels).
  */
@@ -103,6 +96,82 @@ void lui_window_present(lui_window_t *window);
  * present, so it is always safe to call.
  */
 void lui_window_present_rect(lui_window_t *window, const lvg_rect_t *dirty);
+
+/**
+ * Flush several damaged regions of the rendered surface to the screen.
+ *
+ * Unlike lui_window_present_rect(), which takes one rectangle, this presents
+ * each rect independently.  That avoids re-uploading the large bounding box
+ * between distant small damages (e.g. a top-left overlay plus a widget near
+ * the bottom-right), which dominates large-window frame time on X11/Wayland.
+ *
+ * @rects  Array of @count damage rects in physical (backing-store) pixels.
+ *         Empty/out-of-bounds rects are ignored.
+ * @count  Number of entries.  Passing 0 or NULL presents the whole surface.
+ *
+ * The implementation may coalesce rects when that is cheaper.  Backends
+ * without a multi-rect path fall back to a single bounding-box present.
+ */
+void lui_window_present_rects(lui_window_t *window,
+                               const lvg_rect_t *rects, int count);
+
+/** Kind of native window handle returned by lui_window_native_handle(). */
+typedef enum {
+    LUI_NATIVE_NONE    = 0,
+    LUI_NATIVE_X11     = 1,  /* handle is an X11 Window (XID)  */
+    LUI_NATIVE_WAYLAND = 2,  /* handle is a wl_surface*        */
+    LUI_NATIVE_WIN32   = 3,  /* handle is an HWND              */
+} lui_native_kind_t;
+
+/**
+ * Return the platform window handle (HWND on Win32) so an external graphics
+ * API such as Direct3D 12 can create a swapchain on it.  Returns 0 and sets
+ * *kind to LUI_NATIVE_NONE when unavailable.  @kind may be NULL.  The handle
+ * is owned by the window; do not destroy it.
+ */
+uintptr_t lui_window_native_handle(const lui_window_t *window, lui_native_kind_t *kind);
+
+/**
+ * Mark the window as rendered by external code.  While enabled, lightui no
+ * longer paints the CPU surface to the window (lui_window_present* become
+ * no-ops and the Win32 WM_PAINT handler only validates), so it will not
+ * overwrite what the caller presents.  lui_window_get_surface() stays valid
+ * for drawing UI into an off-screen pixel buffer the caller composites.
+ */
+void lui_window_set_external_render(lui_window_t *window, bool enabled);
+
+/**
+ * Copy @text (UTF-8, NUL-terminated) to the system clipboard.
+ *
+ * Takes ownership of the platform clipboard selection; subsequent calls
+ * replace the previous contents.  Passing NULL clears the clipboard.
+ * Returns true on success.  Backends without a clipboard implementation
+ * return false (and the call is otherwise a no-op).
+ */
+bool lui_window_clipboard_set_text(lui_window_t *window, const char *text);
+
+/**
+ * Read the system clipboard as a UTF-8 string.
+ *
+ * Returns a newly-allocated NUL-terminated string that the caller must
+ * release with free(), or NULL when the clipboard is empty/unavailable or
+ * the backend has no clipboard implementation.
+ */
+char *lui_window_clipboard_get_text(lui_window_t *window);
+
+/**
+ * Accept (or stop accepting) files dragged from the OS file manager onto the
+ * window.  While enabled, each dropped file queues a LUI_EVENT_FILE_DROP
+ * event.  Currently implemented on Win32 and X11 (XDND); a no-op elsewhere.
+ */
+void lui_window_set_file_drop(lui_window_t *window, bool enabled);
+
+/**
+ * Pop the oldest dropped file path (UTF-8, newly allocated; release with
+ * free()).  Returns NULL when none is pending or the backend has no drop
+ * support.  Call once per LUI_EVENT_FILE_DROP.
+ */
+char *lui_window_take_dropped_file(lui_window_t *window);
 
 /**
  * Non-blocking event poll.

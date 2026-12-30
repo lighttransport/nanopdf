@@ -407,6 +407,7 @@ void lui_imagecrop_set_crop(lui_imagecrop_t *c, int x, int y, int w, int h)
     c->crop_h = crop_max(h, CROP_MIN_SIZE);
     crop_enforce_aspect(c);
     crop_clamp_rect(c);
+    lui_widget_invalidate(&c->widget);
 }
 
 void lui_imagecrop_set_aspect(lui_imagecrop_t *c, float ratio)
@@ -421,6 +422,7 @@ void lui_imagecrop_set_aspect(lui_imagecrop_t *c, float ratio)
         crop_enforce_aspect(c);
         crop_clamp_rect(c);
     }
+    lui_widget_invalidate(&c->widget);
 }
 
 void lui_imagecrop_get_crop(const lui_imagecrop_t *c,

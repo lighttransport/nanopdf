@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/waveform.h>
 #include <lightvg/canvas.h>
 
@@ -146,6 +147,7 @@ static void wf_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 static int wf_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_waveform_t *wf = (lui_waveform_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){wf->dragging=false;return 0;}
 
     switch (event->type) {
     case LUI_EVENT_MOUSE_DOWN:
@@ -247,7 +249,7 @@ void lui_waveform_init(lui_waveform_t *wf)
     wf->playhead_color   = LVG_COLOR_RGB(0xE0, 0xE0, 0x40);
     wf->selection_color  = LVG_COLOR_ARGB(0x40, 0x58, 0xB0, 0xE0);
     wf->grid_color       = LVG_COLOR_RGB(0x30, 0x30, 0x3C);
-    wf->border_color     = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    wf->border_color     = LUI_STYLE_BORDER;
     wf->center_line_color = LVG_COLOR_RGB(0x38, 0x38, 0x44);
 }
 
@@ -260,6 +262,7 @@ void lui_waveform_set_samples(lui_waveform_t *wf, const float *samples,
     wf->channels     = channels < 1 ? 1 : (channels > 2 ? 2 : channels);
     if (wf->visible_samples <= 0)
         wf->visible_samples = count;
+    lui_widget_invalidate(&wf->widget);
 }
 
 void lui_waveform_set_view(lui_waveform_t *wf, int start, int visible)
@@ -267,6 +270,7 @@ void lui_waveform_set_view(lui_waveform_t *wf, int start, int visible)
     if (!wf) return;
     wf->start_sample    = start;
     wf->visible_samples = visible;
+    lui_widget_invalidate(&wf->widget);
 }
 
 void lui_waveform_set_playhead(lui_waveform_t *wf, float pos)
@@ -274,6 +278,7 @@ void lui_waveform_set_playhead(lui_waveform_t *wf, float pos)
     if (!wf) return;
     wf->playhead_pos  = wf_clampf(pos, 0.0f, 1.0f);
     wf->show_playhead = true;
+    lui_widget_invalidate(&wf->widget);
 }
 
 void lui_waveform_set_selection(lui_waveform_t *wf, float start, float end)
@@ -282,4 +287,5 @@ void lui_waveform_set_selection(lui_waveform_t *wf, float start, float end)
     wf->select_start = wf_clampf(start, 0.0f, 1.0f);
     wf->select_end   = wf_clampf(end, 0.0f, 1.0f);
     wf->has_selection = true;
+    lui_widget_invalidate(&wf->widget);
 }

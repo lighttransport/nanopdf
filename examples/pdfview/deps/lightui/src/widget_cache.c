@@ -5,6 +5,7 @@
  */
 #include <lightui/widget_cache.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #define LUI_CACHE_DEFAULT_BUDGET ((size_t)64u * 1024u * 1024u)  /* 64 MiB */
 
@@ -36,19 +37,22 @@ static size_t cache_bytes(const lui_widget_cache_t *c)
            (size_t)c->surface->stride * sizeof(uint32_t);
 }
 
-static void pool_register(lui_widget_t *w)
+static bool pool_register(lui_widget_t *w)
 {
     for (int i = 0; i < g_pool.count; i++)
-        if (g_pool.entries[i] == w) return;
+        if (g_pool.entries[i] == w) return true;
     if (g_pool.count == g_pool.cap) {
+        if (g_pool.cap > INT_MAX / 2) return false;
         int nc = g_pool.cap ? g_pool.cap * 2 : 8;
+        if ((size_t)nc > SIZE_MAX / sizeof(*g_pool.entries)) return false;
         lui_widget_t **ne =
             (lui_widget_t **)realloc(g_pool.entries, (size_t)nc * sizeof(*ne));
-        if (!ne) return;
+        if (!ne) return false;
         g_pool.entries = ne;
         g_pool.cap = nc;
     }
     g_pool.entries[g_pool.count++] = w;
+    return true;
 }
 
 static void pool_unregister(lui_widget_t *w)
@@ -81,12 +85,22 @@ void lui_widget_enable_cache(lui_widget_t *w, lui_cache_priority_t prio)
     if (!w->cache) {
         w->cache = (lui_widget_cache_t *)calloc(1, sizeof(*w->cache));
         if (!w->cache) return;
+        w->flags &= ~LUI_WIDGET_CACHE_VALID;
     }
+    if (!pool_register(w)) {
+        cache_free_surface(w);
+        free(w->cache);
+        w->cache = NULL;
+        w->flags &= ~(LUI_WIDGET_CACHE | LUI_WIDGET_CACHE_VALID);
+        return;
+    }
+    if (!(w->flags & LUI_WIDGET_CACHE))
+        w->flags &= ~LUI_WIDGET_CACHE_VALID;
     w->cache->priority = prio;
     w->flags |=  LUI_WIDGET_CACHE;
-    w->flags &= ~LUI_WIDGET_CACHE_VALID;
-    pool_register(w);
 }
+
+static void pool_evict_for(size_t need, lui_widget_t *keep);
 
 void lui_widget_disable_cache(lui_widget_t *w)
 {
@@ -102,6 +116,7 @@ void lui_widget_cache_set_budget(size_t bytes)
 {
     pool_init_default();
     g_pool.budget_bytes = bytes;
+    pool_evict_for(0, NULL);   /* shrink: drop low-priority/LRU excess */
 }
 
 void lui_widget_cache_get_stats(size_t *used_bytes, size_t *budget_bytes,
@@ -140,7 +155,8 @@ void lui_widget_cache_touch(lui_widget_t *w)
  * least @need bytes can be allocated, never evicting @keep. */
 static void pool_evict_for(size_t need, lui_widget_t *keep)
 {
-    while (g_pool.used_bytes + need > g_pool.budget_bytes) {
+    while (g_pool.used_bytes > g_pool.budget_bytes ||
+           need > g_pool.budget_bytes - g_pool.used_bytes) {
         lui_widget_t *victim = NULL;
         for (int i = 0; i < g_pool.count; i++) {
             lui_widget_t *e = g_pool.entries[i];
@@ -168,12 +184,14 @@ bool lui_widget_cache_ensure(lui_widget_t *w, int width, int height)
     if (c->surface)
         cache_free_surface(w);             /* size changed: drop old */
 
+    if ((size_t)height > SIZE_MAX / sizeof(uint32_t) / (size_t)width) return false;
     size_t need = (size_t)width * (size_t)height * sizeof(uint32_t);
     if (need > g_pool.budget_bytes)
         return false;                      /* too big to ever fit */
 
     pool_evict_for(need, w);
-    if (g_pool.used_bytes + need > g_pool.budget_bytes)
+    if (g_pool.used_bytes > g_pool.budget_bytes ||
+           need > g_pool.budget_bytes - g_pool.used_bytes)
         return false;                      /* could not free enough */
 
     c->surface = lvg_surface_create(width, height);

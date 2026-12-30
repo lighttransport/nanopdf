@@ -15,6 +15,9 @@ set_warnings("allextra")  -- /W4 on MSVC, -Wall -Wextra on GCC/Clang
 -- compiled in via the vendored stb_image_write.h.
 add_defines("LVG_ENABLE_PNG", "LVG_ENABLE_JPEG")
 add_includedirs("lightvg/include")
+-- No multiply-add fusion: the proofs in lightvg/formal round a * b and + c
+-- separately, and arm64 compilers fuse them by default.
+add_cflags("-ffp-contract=off", {tools = {"gcc", "clang"}})
 if is_plat("windows", "mingw") then
     add_cflags("/utf-8", "/wd4819", {tools = "cl"})  -- UTF-8 source/exec charset; suppress codepage warning
     add_defines("_CRT_SECURE_NO_WARNINGS")  -- allow standard C functions (snprintf, strncpy, etc.)
@@ -63,11 +66,21 @@ target("lightvg")
     set_kind("static")
     add_includedirs("lightvg/include", {public = true})
     add_includedirs("lightvg/src", {public = false})
+    if is_arch("x86_64", "x64", "amd64") then
+        add_defines("LVG_USE_SSE2=1")
+    elseif is_arch("arm64", "aarch64") then
+        add_defines("LVG_USE_NEON=1")
+    end
+    if not is_plat("windows", "mingw", "wasm") then
+        add_syslinks("pthread")
+        add_defines("LVG_HAVE_PTHREADS=1")
+    end
     if not is_plat("windows", "mingw") then
         add_syslinks("m")
     end
     add_files(
         "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
         "lightvg/src/canvas.c",
         "lightvg/src/backend_registry.c",
         "lightvg/src/dirty.c",
@@ -76,7 +89,16 @@ target("lightvg")
     )
 
 -- ---- Library -----------------------------------------------------------------
+option("lui_enable_opengl", {default = true, showmenu = true})
+option("lui_enable_vulkan", {default = true, showmenu = true})
 target("lightui")
+    add_files("src/editor_widgets.c", "src/gpu/gpu.c", "src/gpu/gl.c", "src/gpu/vulkan.c")
+    if is_plat("linux", "windows", "mingw") then
+        if has_config("lui_enable_opengl") then add_defines("LUI_ENABLE_OPENGL") end
+        if has_config("lui_enable_vulkan") then add_defines("LUI_ENABLE_VULKAN") end
+        if is_plat("linux") then add_syslinks("dl") end
+    end
+
     set_kind("static")
 
     add_deps("lightvg")
@@ -250,11 +272,66 @@ target("lightui")
         end
     end
 
+-- ---- TUI (Terminal UI) library -----------------------------------------------
+includes("tui/xmake.lua")
+
 -- ---- Example -----------------------------------------------------------------
 target("hello_lightui")
     set_kind("binary")
     add_deps("lightui")
     add_files("examples/hello/main.c")
+
+-- ---- lightfd file-browser demo (POSIX only) ---------------------------------
+if not is_plat("windows", "mingw", "wasm") then
+    target("lightfd")
+        set_kind("binary")
+        add_deps("lightui")
+        add_includedirs("include", "src", "lighttype/include")
+        add_defines("LUI_HAVE_FONTS")
+        add_files("examples/lightfd/main.c")
+        add_syslinks("pthread")
+        if not is_plat("windows", "mingw") then
+            add_syslinks("m")
+        end
+    end
+
+-- ---- Drawing demo (windowed + offline) --------------------------------------
+target("drawing_demo")
+    set_kind("binary")
+    add_deps("lightui")
+    add_includedirs("include", "src", "lighttype/include")
+    add_defines("LUI_HAVE_FONTS")
+    add_files("examples/drawing-demo/main.c")
+
+target("drawing_demo_offline")
+    set_kind("binary")
+    add_includedirs("include", "src", "lighttype/include", "lighttype/src")
+    add_defines("DRAWING_DEMO_HEADLESS_ONLY", "LUI_HAVE_FONTS")
+    if is_arch("x86_64", "x64", "amd64") then
+        add_defines("LVG_USE_SSE2=1")
+    elseif is_arch("arm64", "aarch64") then
+        add_defines("LVG_USE_NEON=1")
+    end
+    if not is_plat("windows", "mingw", "wasm") then
+        add_syslinks("pthread")
+        add_defines("LVG_HAVE_PTHREADS=1")
+    end
+    add_files(
+        "examples/drawing-demo/main.c",
+        "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
+        "lightvg/src/canvas.c",
+        "lightvg/src/backend_registry.c",
+        "src/internal/lui_log.c",
+        "src/frame_clock.c",
+        "src/font_bridge.c",
+        "lighttype/src/ttf_parse.c",
+        "lighttype/src/rasterize.c",
+        "lighttype/src/font.c"
+    )
+    if not is_plat("windows", "mingw") then
+        add_syslinks("m")
+    end
 
 -- ---- Tests (headless — no platform backend) ----------------------------------
 target("test_canvas")
@@ -267,8 +344,10 @@ target("test_canvas")
     add_files(
         "tests/test_canvas.c",
         "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
         "lightvg/src/canvas.c",
-        "lightvg/src/backend_registry.c"
+        "lightvg/src/backend_registry.c",
+        "lightvg/src/dirty.c"
     )
     after_build(function(target)
         os.exec(target:targetfile())
@@ -284,6 +363,7 @@ target("test_button")
     add_files(
         "tests/test_button.c",
         "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
         "lightvg/src/canvas.c",
         "lightvg/src/backend_registry.c",
         "src/button.c"
@@ -303,6 +383,7 @@ target("test_overflow")
     add_files(
         "tests/test_overflow.c",
         "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
         "src/mcp/lui_image_enc.c"
     )
     after_build(function(target)
@@ -333,6 +414,7 @@ target("test_custom_backend")
     add_files(
         "tests/test_custom_backend.c",
         "lightvg/src/surface.c",
+        "lightvg/src/surface_export.c",
         "lightvg/src/canvas.c",
         "lightvg/src/backend_registry.c"
     )
@@ -376,6 +458,7 @@ if has_config("lui_build_tiger_demo") then
         add_files(
             "tests/test_svg_tiny.c",
             "lightvg/src/surface.c",
+            "lightvg/src/surface_export.c",
             "lightvg/src/canvas.c",
             "lightvg/src/backend_registry.c",
             "src/internal/lui_log.c"
@@ -418,6 +501,7 @@ if has_config("lui_build_geomap_demo") then
         add_files(
             "tests/test_geomap_tiny.c",
             "lightvg/src/surface.c",
+            "lightvg/src/surface_export.c",
             "lightvg/src/canvas.c",
             "lightvg/src/backend_registry.c",
             "src/internal/lui_log.c"
@@ -425,4 +509,24 @@ if has_config("lui_build_geomap_demo") then
         after_build(function(target)
             os.exec(target:targetfile())
         end)
+end
+
+if not is_plat("wasm") then
+    target("editor_demo")
+        set_kind("binary")
+        add_deps("lightui")
+        add_files("examples/editor-demo/main.c", "examples/editor-demo/renderer.c")
+        local fontdir = "$(buildir)/editor-fonts"
+        add_includedirs(fontdir)
+        add_files(fontdir .. "/editor_regular.c", fontdir .. "/editor_medium.c", {always_added = true})
+        before_build(function (target)
+            import("lib.detect.find_tool")
+            local python = assert(find_tool("python3") or find_tool("python"), "Python required for embedded fonts")
+            for _, weight in ipairs({"Regular", "Medium"}) do
+                local base = "editor_" .. weight:lower()
+                os.vrunv(python.program, {"scripts/embed_binary_resource.py", "--input", "fonts/inter/Inter-" .. weight .. ".ttf",
+                    "--out-dir", path.join(import("core.project.config").buildir(), "editor-fonts"), "--base", base, "--api", base, "--mode", "array"})
+            end
+        end)
+
 end

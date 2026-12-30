@@ -26,11 +26,37 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
+# No multiply-add fusion: the proofs in lightvg/formal round a * b and + c
+# separately, and arm64 compilers fuse them by default. Set for every target
+# because most tests compile canvas.c themselves. canvas.c has a pragma for MSVC.
+add_compile_options("$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffp-contract=off>"
+                    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffp-contract=off>")
+
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lightvg/include)
 
 # ---- Build options -----------------------------------------------------------
-option(LUI_BUILD_MCP       "Build MCP (Model Context Protocol) server for LLM debugging" ON)
+if(EMSCRIPTEN)
+    set(_LUI_BUILD_MCP_DEFAULT OFF)
+else()
+    set(_LUI_BUILD_MCP_DEFAULT ON)
+endif()
+option(LUI_BUILD_MCP
+       "Build MCP (Model Context Protocol) server for LLM debugging"
+       ${_LUI_BUILD_MCP_DEFAULT})
 option(LUI_BUILD_FREETYPE  "Build with FreeType/HarfBuzz font backend for comparison"    OFF)
+option(LUI_BUILD_BENCHMARKS "Build LightVG benchmark CLI/GUI tools" OFF)
+option(LUI_ENABLE_CPU_DRAW "Force CPU-only software rasterizer; disable all GPU backends" OFF)
+if(LUI_ENABLE_CPU_DRAW)
+    add_compile_definitions(LUI_CPU_DRAW)
+endif()
+if(EMSCRIPTEN)
+    set(_LUI_BUILD_TUI_DEFAULT OFF)
+else()
+    set(_LUI_BUILD_TUI_DEFAULT ON)
+endif()
+option(LUI_BUILD_TUI
+       "Build TUI (Terminal User Interface) framework"
+       ${_LUI_BUILD_TUI_DEFAULT})
 
 # ---- Core sources ------------------------------------------------------------
 set(LIGHTUI_CORE_SOURCES
@@ -41,6 +67,7 @@ set(LIGHTUI_CORE_SOURCES
     src/layout.c
     src/widget_cache.c
     src/scroll.c
+    src/vlist.c
     src/slider.c
     src/checkbox.c
     src/colorwheel.c
@@ -67,6 +94,9 @@ set(LIGHTUI_CORE_SOURCES
     src/minimap.c
     src/spinner.c
     src/toggle.c
+    src/stroke_icon.c
+    src/stroke_icon_data.c
+    src/toggle_group.c
     src/radio.c
     src/knob.c
     src/numentry.c
@@ -95,6 +125,10 @@ set(LIGHTUI_CORE_SOURCES
     src/card.c
     src/sparkline.c
     src/theme.c
+    src/editor_widgets.c
+    src/gpu/gpu.c
+    src/gpu/gl.c
+    src/gpu/vulkan.c
     src/text_layout.c
     src/markdown.c
     src/markdown_render.c
@@ -205,7 +239,7 @@ else()
 
         list(APPEND LIGHTUI_PLATFORM_SOURCES
             src/platform/wayland/platform_wayland.c
-            "${XDG_SHELL_SOURCE}")
+            "${XDG_SHELL_SOURCE}" "${XDG_SHELL_HEADER}")
         list(APPEND LIGHTUI_PLATFORM_DEFINES
             LUI_PLATFORM_WAYLAND)
         list(APPEND LIGHTUI_PLATFORM_LIBS
@@ -224,12 +258,16 @@ endif()
 # ---- LightVG library target --------------------------------------------------
 set(LIGHTVG_SOURCES
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     lightvg/src/dirty.c
     lightvg/src/layer.c
     lightvg/src/scene.c
 )
+if(EMSCRIPTEN)
+    list(APPEND LIGHTVG_SOURCES lightvg/src/backends/wasm/wasm_backend.c)
+endif()
 
 add_library(lightvg STATIC ${LIGHTVG_SOURCES})
 target_include_directories(lightvg
@@ -239,6 +277,44 @@ target_include_directories(lightvg
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lightvg/src
 )
+
+# ---- LightVG core compiled and checked by Safe C ------------------------------
+# lightvg_safe: the same sources through safecc, whatever compiler builds the
+# rest. Scalar, single-threaded, no custom backends; see lightvg/README.md.
+option(LVG_SAFE_C "Also build lightvg_safe, the core compiled by Safe C (needs safecc)" OFF)
+if(LVG_SAFE_C)
+    find_program(SAFECC_EXECUTABLE safecc REQUIRED)
+    set(_safe_dir ${CMAKE_CURRENT_BINARY_DIR}/lightvg_safe)
+    set(_safe_objects)
+    foreach(_f surface canvas dirty layer scene)
+        list(APPEND _safe_objects ${_safe_dir}/${_f}.o)
+    endforeach()
+    file(GLOB _safe_headers CONFIGURE_DEPENDS lightvg/include/lightvg/*.h
+        lightvg/src/internal/*.h lightvg/freestanding/*.h)
+    set(_safe_script ${CMAKE_CURRENT_SOURCE_DIR}/lightvg/tests/safe_c/build.sh)
+    add_custom_command(OUTPUT ${_safe_objects}
+        COMMAND ${CMAKE_COMMAND} -E env SAFECC=${SAFECC_EXECUTABLE} ${_safe_script} ${_safe_dir}
+        DEPENDS ${_safe_script} ${_safe_headers} lightvg/src/surface.c lightvg/src/canvas.c
+            lightvg/src/dirty.c lightvg/src/layer.c lightvg/src/scene.c
+        COMMENT "Compiling the LightVG core with Safe C" VERBATIM)
+    add_library(lightvg_safe STATIC ${_safe_objects})
+    set_target_properties(lightvg_safe PROPERTIES LINKER_LANGUAGE C)
+    target_include_directories(lightvg_safe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lightvg/include)
+    # lvg_canvas_t has no backend fields there: callers must agree.
+    target_compile_definitions(lightvg_safe PUBLIC LVG_HAVE_BACKENDS=0)
+endif()
+
+option(LUI_ENABLE_OPENGL "Runtime-loaded OpenGL canvases" ON)
+option(LUI_ENABLE_VULKAN "Runtime-loaded Vulkan canvases" ON)
+if(NOT APPLE AND NOT EMSCRIPTEN AND NOT LUI_ENABLE_CPU_DRAW)
+    if(LUI_ENABLE_OPENGL)
+        add_compile_definitions(LUI_ENABLE_OPENGL)
+    endif()
+    if(LUI_ENABLE_VULKAN)
+        add_compile_definitions(LUI_ENABLE_VULKAN)
+    endif()
+    list(APPEND LIGHTUI_PLATFORM_LIBS ${CMAKE_DL_LIBS})
+endif()
 
 # ---- Library target ----------------------------------------------------------
 add_library(lightui STATIC
@@ -260,10 +336,20 @@ target_include_directories(lightui
         $<$<BOOL:${LIGHTUI_WAYLAND_INC}>:${LIGHTUI_WAYLAND_INC}>
 )
 
-# Optional SIMD for the VG software rasterizer (default off -> portable
-# scalar). Pick at most one.
-option(LVG_USE_SSE2 "Enable SSE2 fast paths in the VG software rasterizer (x86-64 / x86 with -msse2)" OFF)
-option(LVG_USE_NEON "Enable NEON fast paths in the VG software rasterizer (ARM/AArch64)"              OFF)
+# Optional SIMD for the VG software rasterizer. On architectures where the
+# ISA is baseline (SSE2 on x86-64, NEON on AArch64) it is enabled by default;
+# pass -DLVG_USE_SSE2=OFF / -DLVG_USE_NEON=OFF to force the portable scalar
+# path. Pick at most one.
+if(NOT DEFINED LVG_USE_SSE2 AND NOT DEFINED LVG_USE_NEON)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
+        set(LVG_USE_SSE2 ON CACHE BOOL "Enable SSE2 fast paths in the VG software rasterizer (x86-64)" FORCE)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|arm64|ARM64|AARCH64)")
+        set(LVG_USE_NEON ON CACHE BOOL "Enable NEON fast paths in the VG software rasterizer (ARM/AArch64)" FORCE)
+    else()
+        set(LVG_USE_SSE2 OFF CACHE BOOL "Enable SSE2 fast paths in the VG software rasterizer (x86-64)" FORCE)
+        set(LVG_USE_NEON OFF CACHE BOOL "Enable NEON fast paths in the VG software rasterizer (ARM/AArch64)" FORCE)
+    endif()
+endif()
 if(LVG_USE_SSE2 AND LVG_USE_NEON)
     message(FATAL_ERROR "LVG_USE_SSE2 and LVG_USE_NEON are mutually exclusive")
 endif()
@@ -276,6 +362,9 @@ if(LVG_USE_NEON)
 endif()
 
 target_compile_definitions(lightvg PRIVATE ${LVG_SIMD_DEFS})
+if(EMSCRIPTEN)
+    target_compile_definitions(lightvg PUBLIC LVG_HAVE_CANVAS2D)
+endif()
 
 target_compile_definitions(lightui
     PRIVATE
@@ -340,11 +429,35 @@ if(LUI_BUILD_FREETYPE)
     target_link_libraries(lightui PUBLIC freetype harfbuzz)
 endif()
 
+# ---- TUI (terminal UI) library -----------------------------------------------
+# The C++ backends link into lightvg, which tui links; CXX must be enabled
+# before tui is configured, or CMake fails with "No known features for CXX
+# compiler" in tui/CMakeLists.txt (the options are read from the cache here
+# and declared further below).
+if(LVG_ENABLE_BLEND2D OR LVG_ENABLE_THORVG OR LVG_ENABLE_SKIA)
+    enable_language(CXX)
+endif()
+add_subdirectory(tui)
+
 # ---- Example -----------------------------------------------------------------
 add_executable(hello_lightui
     examples/hello/main.c
 )
 target_link_libraries(hello_lightui PRIVATE lightui)
+
+# Browser-native smoke/demo target. Normal desktop examples keep their
+# conventional blocking loops; this one uses requestAnimationFrame through
+# emscripten_set_main_loop_arg and therefore needs no Asyncify support.
+if(EMSCRIPTEN)
+    add_executable(lightui_wasm_demo examples/wasm/main.c)
+    target_link_libraries(lightui_wasm_demo PRIVATE lightui)
+    target_link_options(lightui_wasm_demo PRIVATE
+        "-sALLOW_MEMORY_GROWTH=1"
+        "-sEXIT_RUNTIME=1"
+        "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/examples/wasm/shell.html"
+    )
+    set_target_properties(lightui_wasm_demo PROPERTIES SUFFIX ".html")
+endif()
 
 # ---- Widget demo example -----------------------------------------------------
 set(WIDGET_DEMO_HACK_FONT "${CMAKE_CURRENT_SOURCE_DIR}/fonts/hack/Hack-Regular.ttf")
@@ -402,8 +515,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/terminal/main.c")
     target_link_libraries(terminal_demo PRIVATE lightui)
 endif()
 
-# ---- X11 server example (Linux/BSD only) -------------------------------------
-if(UNIX AND NOT APPLE)
+# ---- X11 server example (Linux/BSD only; requires the MCP transport) -----------
+if(UNIX AND NOT APPLE AND LUI_BUILD_MCP)
     add_executable(x11_server
         examples/x11-server/main.c
     )
@@ -443,11 +556,26 @@ add_executable(nla_editor
 )
 target_link_libraries(nla_editor PRIVATE lightui)
 
+# ---- MD demo example ---------------------------------------------------------
+add_executable(md_demo
+    examples/md-demo/main.c
+)
+target_link_libraries(md_demo PRIVATE lightui)
+
 # ---- Image browser example ---------------------------------------------------
 add_executable(image_browser
     examples/image-browser/main.c
 )
 target_link_libraries(image_browser PRIVATE lightui)
+
+# ---- FD-style file browser example -------------------------------------------
+# Native POSIX-only: uses dirent.h / unistd.h / pthread.h directly.
+if(NOT WIN32 AND NOT EMSCRIPTEN)
+add_executable(lightfd
+    examples/lightfd/main.c
+)
+target_link_libraries(lightfd PRIVATE lightui Threads::Threads)
+endif()
 
 # ---- Chat demo example -------------------------------------------------------
 add_executable(chat_demo
@@ -488,6 +616,7 @@ target_link_libraries(text_kerning_demo PRIVATE lightui)
 add_executable(text_render
     examples/text-render/main.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/frame_clock.c
@@ -516,6 +645,11 @@ target_compile_options(text_render_window PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
 )
 target_link_libraries(text_render_window PRIVATE lightui)
+
+# ---- Code viewer example ---------------------------------------------------
+if(UNIX AND NOT EMSCRIPTEN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/codeview/main.c")
+    add_subdirectory(examples/codeview)
+endif()
 
 # ---- Pluggable canvas backends (optional) ------------------------------------
 #
@@ -584,6 +718,130 @@ if(LVG_ENABLE_THORVG)
     target_link_libraries(lightvg PUBLIC lightvg_backend_thorvg)
 endif()
 
+# LVG_ENABLE_SKIA: links lightvg/src/backends/skia/skia_backend.cpp against
+# a prebuilt static Skia checkout at ref/skia/out/static/libskia.a. Use
+# scripts/build-skia.sh to clone and build Skia without adding it as a submodule.
+option(LVG_ENABLE_SKIA "Enable pluggable Skia canvas backend (requires prebuilt ref/skia/out/static/libskia.a)" OFF)
+
+if(LVG_ENABLE_SKIA)
+    set(SKIA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ref/skia")
+    set(SKIA_OUT_DIR "${SKIA_DIR}/out/static")
+    set(SKIA_LIB "${SKIA_OUT_DIR}/libskia.a")
+    set(SKIA_SKOTTIE_LIBS
+        "${SKIA_OUT_DIR}/libskottie.a"
+        "${SKIA_OUT_DIR}/libskshaper.a"
+        "${SKIA_OUT_DIR}/libskresources.a"
+        "${SKIA_OUT_DIR}/libsksg.a"
+        "${SKIA_OUT_DIR}/libjsonreader.a"
+    )
+    if(NOT EXISTS "${SKIA_LIB}")
+        message(FATAL_ERROR
+            "LVG_ENABLE_SKIA=ON but prebuilt Skia not found at ${SKIA_LIB}. "
+            "Build it first with:\n"
+            "  bash scripts/build-skia.sh")
+    endif()
+    enable_language(CXX)
+
+    add_library(lightvg_backend_skia STATIC
+        lightvg/src/backends/skia/skia_backend.cpp
+    )
+    target_include_directories(lightvg_backend_skia PRIVATE
+        lightvg/include
+        lightvg/src
+        "${SKIA_DIR}"
+    )
+    target_compile_features(lightvg_backend_skia PRIVATE cxx_std_20)
+    target_link_libraries(lightvg_backend_skia PUBLIC "${SKIA_LIB}")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(lightvg_backend_skia PUBLIC pthread dl m)
+    endif()
+    if(APPLE)
+        target_link_libraries(lightvg_backend_skia PUBLIC
+            "-framework CoreFoundation"
+            "-framework CoreGraphics"
+            "-framework CoreText"
+        )
+    endif()
+
+    target_compile_definitions(lightvg PUBLIC LVG_HAVE_SKIA)
+    target_link_libraries(lightvg PUBLIC lightvg_backend_skia)
+endif()
+
+# ---- Benchmarks --------------------------------------------------------------
+if(LUI_BUILD_BENCHMARKS)
+    enable_language(CXX)
+    set(LIGHTVG_BENCH_SOURCES
+        benchmarks/lightvg_bench.cpp
+    )
+    if(NOT LUI_BUILD_MCP)
+        list(APPEND LIGHTVG_BENCH_SOURCES src/mcp/lui_json.c)
+    endif()
+    add_executable(lightvg_bench ${LIGHTVG_BENCH_SOURCES})
+    target_include_directories(lightvg_bench PRIVATE
+        include
+        src
+        src/mcp
+        lightvg/include
+        lighttype/include
+    )
+    if(LVG_ENABLE_SKIA)
+        target_compile_features(lightvg_bench PRIVATE cxx_std_20)
+    else()
+        target_compile_features(lightvg_bench PRIVATE cxx_std_17)
+    endif()
+    target_compile_options(lightvg_bench PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
+    )
+    target_link_libraries(lightvg_bench PRIVATE lightui)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(lightvg_bench PRIVATE m)
+    endif()
+
+    if(LVG_ENABLE_THORVG)
+        target_include_directories(lightvg_bench PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/ref/thorvg/src/bindings/capi"
+        )
+        target_link_libraries(lightvg_bench PRIVATE "${THORVG_LIB}")
+    endif()
+
+    if(LVG_ENABLE_SKIA)
+        target_include_directories(lightvg_bench PRIVATE "${SKIA_DIR}")
+        foreach(_skia_lottie_lib IN LISTS SKIA_SKOTTIE_LIBS)
+            if(NOT EXISTS "${_skia_lottie_lib}")
+                message(FATAL_ERROR
+                    "LVG_ENABLE_SKIA=ON and LUI_BUILD_BENCHMARKS=ON require ${_skia_lottie_lib}. "
+                    "Build Skia + Skottie first with:\n"
+                    "  bash scripts/build-skia.sh")
+            endif()
+        endforeach()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(lightvg_bench PRIVATE
+                "-Wl,--start-group"
+                ${SKIA_SKOTTIE_LIBS}
+                "${SKIA_LIB}"
+                "-Wl,--end-group"
+            )
+        else()
+            target_link_libraries(lightvg_bench PRIVATE ${SKIA_SKOTTIE_LIBS} "${SKIA_LIB}")
+        endif()
+    endif()
+
+    # Text / widget / vector-path workload benchmark (C, links lightui).
+    add_executable(ui_bench benchmarks/ui_bench.c)
+    target_include_directories(ui_bench PRIVATE
+        include
+        lightvg/include
+        lighttype/include
+    )
+    target_compile_options(ui_bench PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
+    )
+    target_link_libraries(ui_bench PRIVATE lightui)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(ui_bench PRIVATE m)
+    endif()
+endif()
+
 # ---- Drawing demo (all-in-one, windowed + offline) ---------------------------
 
 # Optional SIMD for the demo's box-downsample (default off → portable scalar).
@@ -612,6 +870,13 @@ target_compile_options(drawing_demo PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
 )
 target_link_libraries(drawing_demo PRIVATE lightui)
+# The target's sources are C, but LightUI pulls in the Cocoa Objective-C
+# backend on macOS.  Select the Objective-C linker driver explicitly so the
+# Objective-C runtime is linked when consuming the static library (this is
+# otherwise generator/toolchain dependent).
+if(APPLE)
+    set_target_properties(drawing_demo PROPERTIES LINKER_LANGUAGE OBJC)
+endif()
 if(LVG_ENABLE_BLEND2D)
     target_link_libraries(drawing_demo PRIVATE lightvg_backend_blend2d)
 endif()
@@ -623,6 +888,7 @@ endif()
 add_executable(drawing_demo_offline
     examples/drawing-demo/main.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/internal/lui_log.c
@@ -664,6 +930,7 @@ endif()
 add_executable(shape_stroke_demo
     examples/shape-and-stroke-demo/main.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
 )
@@ -680,6 +947,7 @@ endif()
 add_executable(shape_stroke_advanced
     examples/shape-and-stroke-demo/main_advanced.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
 )
@@ -793,6 +1061,7 @@ if(LUI_BUILD_VERIFY)
     add_executable(verify_compare
         tests/verify/verify_compare.c
         lightvg/src/surface.c
+        lightvg/src/surface_export.c
         lightvg/src/canvas.c
         lightvg/src/backend_registry.c
         src/image_cmp.c
@@ -858,12 +1127,73 @@ endif()
 # ---- Tests (headless — no platform backend) ----------------------------------
 enable_testing()
 
+# ---- Backend-vs-software tests (lightvg/tests/backend) ----------------------
+if(LVG_ENABLE_BLEND2D OR LVG_ENABLE_THORVG)
+    foreach(_t float_diff multicontour rect_subpixel)
+        add_executable(test_backend_${_t} lightvg/tests/backend/test_backend_${_t}.c)
+        target_include_directories(test_backend_${_t} PRIVATE lightvg/include lightvg/src)
+        target_link_libraries(test_backend_${_t} PRIVATE lightvg)
+        if(LVG_ENABLE_BLEND2D)
+            target_link_libraries(test_backend_${_t} PRIVATE lightvg_backend_blend2d)
+        endif()
+        if(LVG_ENABLE_THORVG)
+            target_link_libraries(test_backend_${_t} PRIVATE lightvg_backend_thorvg)
+        endif()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(test_backend_${_t} PRIVATE m)
+        endif()
+        add_test(NAME test_backend_${_t} COMMAND test_backend_${_t})
+    endforeach()
+endif()
+
+if(LUI_BUILD_BENCHMARKS)
+    add_test(NAME lightvg_bench_smoke
+        COMMAND lightvg_bench
+            --scenario primitives
+            --backend lightvg-sw
+            --frames 3
+            --warmup 1
+            --json "${CMAKE_CURRENT_BINARY_DIR}/lightvg_bench_smoke.json")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fonts/liberation/LiberationSans-Regular.ttf")
+        add_test(NAME ui_bench_smoke
+            COMMAND ui_bench
+                --scenario text,widgets,widgets_dirty,paths,shapes,vlist_scroll,table_scroll,toggle_group,icons
+                --frames 2
+                --warmup 1
+                --width 640
+                --height 480)
+        set_tests_properties(ui_bench_smoke PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+endif()
+
+if(TARGET test_tui_core)
+    add_test(NAME tui_core COMMAND test_tui_core)
+endif()
+
+if(LVG_SAFE_C)
+    add_executable(test_safe_c lightvg/tests/safe_c/test_safe_c.c)
+    target_link_libraries(test_safe_c PRIVATE lightvg_safe)
+    add_executable(test_safe_c_ordinary lightvg/tests/safe_c/test_safe_c.c)
+    target_link_libraries(test_safe_c_ordinary PRIVATE lightvg)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_safe_c_ordinary PRIVATE m pthread)
+    endif()
+    add_test(NAME safe_c_check COMMAND ${CMAKE_COMMAND} -E env SAFECC=${SAFECC_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/lightvg/tests/safe_c/check.sh)
+    add_test(NAME safe_c_pixels COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/lightvg/tests/safe_c/run.sh
+        $<TARGET_FILE:test_safe_c_ordinary> $<TARGET_FILE:test_safe_c>)
+endif()
+
 # The test binary links only surface.c + canvas.c (no platform needed)
 add_executable(test_canvas
     tests/test_canvas.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
+    lightvg/src/dirty.c
 )
 target_include_directories(test_canvas PRIVATE
     include
@@ -877,11 +1207,17 @@ if(UNIX AND NOT APPLE)
 endif()
 add_test(NAME canvas COMMAND test_canvas)
 
+# Links the library, not its sources: it checks the flags the library got.
+add_executable(test_fp_contract tests/test_fp_contract.c)
+target_link_libraries(test_fp_contract PRIVATE lightvg)
+add_test(NAME fp_contract COMMAND test_fp_contract)
+
 # Overflow / degenerate-input regression test.  Links the size-arithmetic
 # guards in surface.c and mcp/lui_image_enc.c without pulling the full UI.
 add_executable(test_overflow
     tests/test_overflow.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     src/mcp/lui_image_enc.c
 )
 target_include_directories(test_overflow PRIVATE
@@ -916,6 +1252,7 @@ add_test(NAME log COMMAND test_log)
 add_executable(test_custom_backend
     tests/test_custom_backend.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
 )
@@ -931,12 +1268,24 @@ if(UNIX AND NOT APPLE)
 endif()
 add_test(NAME custom_backend COMMAND test_custom_backend)
 
+# macOS Cocoa lifecycle regression.  Keep this platform-specific because the
+# test intentionally links the Cocoa-backed lightui target and creates an
+# NSWindow-backed surface.
+if(APPLE)
+    add_executable(test_macos_platform tests/test_macos_platform.c)
+    target_include_directories(test_macos_platform PRIVATE include src)
+    target_link_libraries(test_macos_platform PRIVATE lightui)
+    set_target_properties(test_macos_platform PROPERTIES LINKER_LANGUAGE OBJC)
+    add_test(NAME macos_platform COMMAND test_macos_platform)
+endif()
+
 # SVG-tiny parser test. Only built when LUI_BUILD_SVG_TINY=ON because
 # it links against the optional lightui_svg_tiny library.
 if(LUI_BUILD_SVG_TINY)
     add_executable(test_svg_tiny
         tests/test_svg_tiny.c
         lightvg/src/surface.c
+        lightvg/src/surface_export.c
         lightvg/src/canvas.c
         lightvg/src/backend_registry.c
     )
@@ -956,6 +1305,7 @@ if(LUI_BUILD_GEOMAP_TINY)
     add_executable(test_geomap_tiny
         tests/test_geomap_tiny.c
         lightvg/src/surface.c
+        lightvg/src/surface_export.c
         lightvg/src/canvas.c
         lightvg/src/backend_registry.c
     )
@@ -973,6 +1323,7 @@ endif()
 add_executable(test_button
     tests/test_button.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/button.c
@@ -994,6 +1345,7 @@ add_executable(test_layout
     src/layout.c
     src/widget_cache.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     lightvg/src/dirty.c
@@ -1006,11 +1358,112 @@ target_include_directories(test_layout PRIVATE
 target_compile_options(test_layout PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_layout PRIVATE m)
+endif()
 add_test(NAME layout COMMAND test_layout)
+
+add_executable(test_vlist
+    tests/test_vlist.c
+    src/layout.c
+    src/widget_cache.c
+    lightvg/src/surface.c
+    lightvg/src/surface_export.c
+    lightvg/src/canvas.c
+    lightvg/src/backend_registry.c
+    lightvg/src/dirty.c
+    src/frame_clock.c
+    src/vlist.c
+)
+target_include_directories(test_vlist PRIVATE
+    include
+    src
+)
+target_compile_options(test_vlist PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_vlist PRIVATE m)
+endif()
+add_test(NAME vlist COMMAND test_vlist)
+
+add_executable(test_table_provider
+    tests/test_table_provider.c
+    src/layout.c
+    src/widget_cache.c
+    lightvg/src/surface.c
+    lightvg/src/surface_export.c
+    lightvg/src/canvas.c
+    lightvg/src/backend_registry.c
+    lightvg/src/dirty.c
+    src/frame_clock.c
+    src/table.c
+)
+target_include_directories(test_table_provider PRIVATE
+    include
+    src
+)
+target_compile_options(test_table_provider PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_table_provider PRIVATE m)
+endif()
+add_test(NAME table_provider COMMAND test_table_provider)
+
+add_executable(test_stroke_icon
+    tests/test_stroke_icon.c
+    src/layout.c
+    src/widget_cache.c
+    lightvg/src/surface.c
+    lightvg/src/surface_export.c
+    lightvg/src/canvas.c
+    lightvg/src/backend_registry.c
+    lightvg/src/dirty.c
+    src/frame_clock.c
+    src/stroke_icon.c
+    src/stroke_icon_data.c
+)
+target_include_directories(test_stroke_icon PRIVATE
+    include
+    src
+)
+target_compile_options(test_stroke_icon PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_stroke_icon PRIVATE m)
+endif()
+add_test(NAME stroke_icon COMMAND test_stroke_icon)
+
+add_executable(test_toggle_group
+    tests/test_toggle_group.c
+    src/layout.c
+    src/widget_cache.c
+    lightvg/src/surface.c
+    lightvg/src/surface_export.c
+    lightvg/src/canvas.c
+    lightvg/src/backend_registry.c
+    lightvg/src/dirty.c
+    src/frame_clock.c
+    src/toggle_group.c
+)
+target_include_directories(test_toggle_group PRIVATE
+    include
+    src
+)
+target_compile_options(test_toggle_group PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_toggle_group PRIVATE m)
+endif()
+add_test(NAME toggle_group COMMAND test_toggle_group)
 
 add_executable(test_widgets
     tests/test_widgets.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/layout.c
@@ -1093,6 +1546,7 @@ add_executable(test_markdown
     src/markdown_widget.c
     src/text_layout.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/layout.c
@@ -1116,6 +1570,7 @@ add_executable(test_html
     src/html_widget.c
     src/text_layout.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/layout.c
@@ -1138,6 +1593,7 @@ add_executable(test_export
     src/export_svg.c
     src/export_pdf.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
 )
@@ -1154,6 +1610,7 @@ add_executable(test_image
     tests/test_image.c
     src/image.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
 )
 target_include_directories(test_image PRIVATE include src)
 target_compile_options(test_image PRIVATE
@@ -1178,6 +1635,7 @@ if(FALSE AND LUI_BUILD_MCP)
         src/mcp/mcp_server.c
         src/mcp/mcp_tools.c
         lightvg/src/surface.c
+        lightvg/src/surface_export.c
         lightvg/src/canvas.c
         lightvg/src/backend_registry.c
         src/image_cmp.c
@@ -1264,6 +1722,7 @@ endif()
 add_executable(test_font
     tests/test_font.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/frame_clock.c
@@ -1297,6 +1756,7 @@ set(TEST_RENDER_SOURCES
     tests/test_render.c
     tests/image_test.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     lightvg/src/dirty.c
@@ -1342,11 +1802,26 @@ add_test(NAME render
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 
+# Font render tests: golden images depend on the exact font file, which is
+# fetched by scripts/fetch-fonts.sh and not committed, so only register the
+# test when the documented font is present.
+set(LUI_TEST_FONT "${CMAKE_SOURCE_DIR}/fonts/liberation/LiberationSans-Regular.ttf")
+if(EXISTS "${LUI_TEST_FONT}")
+    add_test(NAME render_fonts
+        COMMAND test_render
+            "${CMAKE_SOURCE_DIR}/tests/golden"
+            "${CMAKE_BINARY_DIR}/tests/output"
+            "${LUI_TEST_FONT}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+endif()
+
 # ---- Image comparison test ----------------------------------------------------
 add_executable(test_image_cmp
     tests/test_image_cmp.c
     src/image_cmp.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
 )
 target_include_directories(test_image_cmp PRIVATE include src)
 target_compile_options(test_image_cmp PRIVATE
@@ -1363,6 +1838,7 @@ add_executable(test_text_edit
     src/text_edit.c
     src/text_layout.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/frame_clock.c
@@ -1389,6 +1865,7 @@ add_test(NAME text_edit COMMAND test_text_edit)
 set(TEST_BACKEND_CMP_SOURCES
     tests/test_backend_cmp.c
     lightvg/src/surface.c
+    lightvg/src/surface_export.c
     lightvg/src/canvas.c
     lightvg/src/backend_registry.c
     src/frame_clock.c
@@ -1424,6 +1901,29 @@ endif()
 # Not added to CTest (needs a font file at runtime)
 
 # ---- Installation ------------------------------------------------------------
+# Emscripten builds have one browser-safe entry point. Keep desktop examples,
+# offline tools, and Node-hosted unit-test executables available as explicit
+# targets without making a plain `cmake --build` link all of them.
+if(EMSCRIPTEN)
+    set(_LUI_WASM_EXPLICIT_TARGETS
+        hello_lightui widget_demo terminal_demo x11_server xterminal map_viewer
+        image_retouch nla_editor md_demo image_browser chat_demo text_cjk_demo
+        text_std14_demo text_all_demo text_kerning_demo text_render
+        text_render_window lightvg_bench drawing_demo drawing_demo_offline
+        shape_stroke_demo shape_stroke_advanced shape_stroke_window tiger_demo
+        geomap_demo verify_compare verify_advanced verify_region_cmp
+        verify_blend2d verify_thorvg test_canvas test_overflow test_log
+        test_custom_backend test_macos_platform test_svg_tiny test_geomap_tiny
+        test_button test_layout test_widgets test_markdown test_html test_export
+        test_image test_mcp test_font test_render test_image_cmp test_text_edit
+        test_backend_cmp)
+    foreach(_target IN LISTS _LUI_WASM_EXPLICIT_TARGETS)
+        if(TARGET ${_target})
+            set_property(TARGET ${_target} PROPERTY EXCLUDE_FROM_ALL TRUE)
+        endif()
+    endforeach()
+endif()
+
 include(GNUInstallDirs)
 
 install(TARGETS lightvg lightui
@@ -1437,3 +1937,51 @@ install(DIRECTORY lightvg/include/lightvg
 install(DIRECTORY include/lightui
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+
+# Native editor demo; all fonts and shaders are available offline.
+set(EDITOR_FONT_DIR "${CMAKE_CURRENT_BINARY_DIR}/editor-fonts")
+foreach(weight Regular Medium)
+    string(TOLOWER ${weight} lower)
+    set(base editor_${lower})
+    add_custom_command(OUTPUT "${EDITOR_FONT_DIR}/${base}.c" "${EDITOR_FONT_DIR}/${base}.h"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_binary_resource.py"
+            --input "${CMAKE_CURRENT_SOURCE_DIR}/fonts/inter/Inter-${weight}.ttf"
+            --out-dir "${EDITOR_FONT_DIR}" --base ${base} --api ${base} --mode array
+        DEPENDS "fonts/inter/Inter-${weight}.ttf" scripts/embed_binary_resource.py VERBATIM)
+    list(APPEND EDITOR_FONT_SOURCES "${EDITOR_FONT_DIR}/${base}.c")
+endforeach()
+if(NOT EMSCRIPTEN)
+    add_executable(editor_demo examples/editor-demo/main.c examples/editor-demo/renderer.c ${EDITOR_FONT_SOURCES})
+    target_include_directories(editor_demo PRIVATE "${EDITOR_FONT_DIR}")
+    target_link_libraries(editor_demo PRIVATE lightui)
+    add_test(NAME editor_cli COMMAND ${Python3_EXECUTABLE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_editor_cli.py" $<TARGET_FILE:editor_demo>)
+endif()
+
+add_executable(test_editor tests/test_editor.c)
+if(EMSCRIPTEN)
+    set_property(TARGET test_editor PROPERTY EXCLUDE_FROM_ALL TRUE)
+endif()
+target_link_libraries(test_editor PRIVATE lightui)
+target_compile_definitions(test_editor PRIVATE LUI_TEST_EDITOR_FONT="${CMAKE_CURRENT_SOURCE_DIR}/fonts/inter/Inter-Regular.ttf")
+add_test(NAME editor COMMAND test_editor)
+if(NOT EMSCRIPTEN)
+    add_executable(test_alloc_failure tests/test_alloc_failure.c)
+    target_link_libraries(test_alloc_failure PRIVATE lightui)
+    target_compile_definitions(test_alloc_failure PRIVATE LUI_HAVE_FONTS)
+    add_test(NAME alloc_failure COMMAND test_alloc_failure)
+    add_executable(test_gpu_layers tests/test_gpu_layers.c)
+    target_link_libraries(test_gpu_layers PRIVATE lightui)
+    add_test(NAME gpu_layers COMMAND test_gpu_layers)
+endif()
+
+if(NOT EMSCRIPTEN AND NOT APPLE)
+    add_executable(test_gpu tests/test_gpu.c)
+    target_link_libraries(test_gpu PRIVATE lightui)
+    option(LUI_TEST_GPU_RUNTIME "Run GPU tests (requires a display and drivers)" OFF)
+    if(LUI_TEST_GPU_RUNTIME)
+        add_test(NAME gpu_gl COMMAND test_gpu gl)
+        add_test(NAME gpu_vulkan COMMAND test_gpu vulkan)
+        set_tests_properties(gpu_gl gpu_vulkan PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/treeview.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -189,12 +190,16 @@ static void tv_draw(lui_widget_t *w, lvg_canvas_t *canvas)
             cx += 6;
         }
 
-        /* Label (character rectangles) */
+        /* Label */
         lvg_color_t tc = (node->id == tv->selected_id)
                        ? tv->text_selected : tv->text_color;
         int label_len = (int)strlen(node->label);
         int tx = cx;
         int ty = cy - 5;
+#ifdef LUI_HAVE_FONTS
+        if(tv->font){lui_canvas_draw_text(canvas,tx,cy+(lui_font_ascent(tv->font)-lui_font_descent(tv->font))/2,node->label,-1,tv->font,tc);}
+        else
+#endif
         for (int c = 0; c < label_len && tx < r.x + r.width - tv->scrollbar_width - 4; c++) {
             lvg_canvas_fill_rect(canvas, tx, ty, 5, 10, tc);
             tx += 7;
@@ -422,6 +427,7 @@ bool lui_treeview_init_ex(lui_treeview_t *tv, int max_nodes,
     tv->alloc_user = alloc_user;
 
     lui_widget_init(&tv->widget);
+    tv->font = NULL;
     tv->widget.width   = lvg_size_fill(1);
     tv->widget.height  = lvg_size_fill(1);
     tv->widget.measure = tv_measure;
@@ -442,11 +448,11 @@ bool lui_treeview_init_ex(lui_treeview_t *tv, int max_nodes,
     tv->arrow_size  = 8;
     tv->corner_radius = 3;
 
-    tv->bg              = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    tv->text_color      = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    tv->bg              = LUI_STYLE_PANEL;
+    tv->text_color      = LUI_STYLE_TEXT;
     tv->text_selected   = LVG_COLOR_WHITE;
     tv->hover_bg        = LVG_COLOR_RGB(0x30, 0x34, 0x3C);
-    tv->selected_bg     = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
+    tv->selected_bg     = LUI_STYLE_SELECTION;
     tv->arrow_color     = LVG_COLOR_RGB(0xA0, 0xA4, 0xAA);
     tv->guide_color     = LVG_COLOR_RGB(0x38, 0x3C, 0x44);
     tv->scrollbar_color = LVG_COLOR_ARGB(0x80, 0x80, 0x84, 0x8A);

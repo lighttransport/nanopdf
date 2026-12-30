@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/propgrid.h>
 #include <stddef.h>
 #include <string.h>
@@ -26,10 +27,20 @@ static inline int pg_clampi(int v, int lo, int hi)
 }
 
 /* Draw a string as 5x10 filled rectangles with 7px advance. */
-static void pg_draw_text(lvg_canvas_t *canvas, int x, int y,
+static void pg_draw_text(lvg_canvas_t *canvas, lui_font_t *font, int x, int y,
                          const char *text, lvg_color_t color, int max_x)
 {
     if (!text) return;
+#ifdef LUI_HAVE_FONTS
+    if (font) {
+        lvg_rect_t old=canvas->_clip, r=lvg_rect_make(x,y,max_x-x,lui_font_line_height(font));
+        canvas->_clip=lvg_rect_intersect(&old,&r);
+        lui_canvas_draw_text(canvas,x,y+lui_font_ascent(font),text,-1,font,color);
+        canvas->_clip=old; return;
+    }
+#else
+    (void)font;
+#endif
     for (int i = 0; text[i] && x + 5 <= max_x; i++) {
         if (text[i] != ' ')
             lvg_canvas_fill_rect(canvas, x, y, 5, 10, color);
@@ -119,7 +130,7 @@ static void propgrid_draw(lui_widget_t *w, lvg_canvas_t *canvas)
             /* Full-width separator header */
             lvg_canvas_fill_rect(canvas, r.x, row_y, r.width, pg->row_height,
                                   pg->separator_color);
-            pg_draw_text(canvas, r.x + 4, text_y, p->name, pg->text_color,
+            pg_draw_text(canvas, pg->font, r.x + 4, text_y, p->name, pg->text_color,
                          r.x + r.width);
             continue;
         }
@@ -127,7 +138,7 @@ static void propgrid_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         /* Name column */
         lvg_canvas_fill_rect(canvas, r.x, row_y, name_w, pg->row_height,
                               pg->name_bg);
-        pg_draw_text(canvas, r.x + 4, text_y, p->name, pg->text_color,
+        pg_draw_text(canvas, pg->font, r.x + 4, text_y, p->name, pg->text_color,
                      r.x + name_w - 2);
 
         /* Value column background */
@@ -139,14 +150,14 @@ static void propgrid_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         case LUI_PROP_FLOAT: {
             char buf[24];
             pg_fmt_float(buf, sizeof(buf), p->value.f);
-            pg_draw_text(canvas, val_x + 4, text_y, buf, pg->text_color,
+            pg_draw_text(canvas, pg->font, val_x + 4, text_y, buf, pg->text_color,
                          r.x + r.width - 2);
             break;
         }
         case LUI_PROP_INT: {
             char buf[24];
             pg_fmt_int(buf, sizeof(buf), p->value.i);
-            pg_draw_text(canvas, val_x + 4, text_y, buf, pg->text_color,
+            pg_draw_text(canvas, pg->font, val_x + 4, text_y, buf, pg->text_color,
                          r.x + r.width - 2);
             break;
         }
@@ -178,7 +189,7 @@ static void propgrid_draw(lui_widget_t *w, lvg_canvas_t *canvas)
             break;
         }
         case LUI_PROP_STRING:
-            pg_draw_text(canvas, val_x + 4, text_y, p->value.str,
+            pg_draw_text(canvas, pg->font, val_x + 4, text_y, p->value.str,
                          pg->text_color, r.x + r.width - 2);
             break;
         default:
@@ -198,6 +209,7 @@ static void propgrid_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 static int propgrid_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_propgrid_t *pg = (lui_propgrid_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){pg->drag_index=-1;return 0;}
     lvg_rect_t r = lui_widget_absolute_rect(w);
 
     switch (event->type) {
@@ -300,6 +312,7 @@ void lui_propgrid_init(lui_propgrid_t *pg)
     if (!pg) return;
 
     lui_widget_init(&pg->widget);
+    pg->font = NULL;
     pg->widget.width    = lvg_size_hug(240);
     pg->widget.height   = lvg_size_hug(0);
     pg->widget.measure  = propgrid_measure;
@@ -312,14 +325,14 @@ void lui_propgrid_init(lui_propgrid_t *pg)
     pg->scroll_offset = 0;
     pg->drag_index    = -1;
 
-    pg->bg_color         = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    pg->name_bg          = LVG_COLOR_RGB(0x28, 0x28, 0x3C);
-    pg->value_bg         = LVG_COLOR_RGB(0x30, 0x30, 0x46);
-    pg->text_color       = LVG_COLOR_RGB(0xCD, 0xD6, 0xF4);
-    pg->separator_color  = LVG_COLOR_RGB(0x45, 0x47, 0x5A);
-    pg->border_color     = LVG_COLOR_RGB(0x58, 0x5B, 0x70);
-    pg->bool_true_color  = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    pg->bool_false_color = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
+    pg->bg_color         = LUI_STYLE_PANEL;
+    pg->name_bg          = LUI_STYLE_SURFACE;
+    pg->value_bg         = LUI_STYLE_SURFACE;
+    pg->text_color       = LUI_STYLE_TEXT;
+    pg->separator_color  = LUI_STYLE_BORDER;
+    pg->border_color     = LUI_STYLE_BORDER;
+    pg->bool_true_color  = LUI_STYLE_ACCENT;
+    pg->bool_false_color = LUI_STYLE_SURFACE;
 
     pg->on_change      = NULL;
     pg->on_change_user = NULL;
@@ -411,6 +424,7 @@ void lui_propgrid_set_float(lui_propgrid_t *pg, int index, float value)
     lui_prop_t *p = &pg->props[index];
     if (p->type != LUI_PROP_FLOAT) return;
     p->value.f = pg_clampf(value, p->min_f, p->max_f);
+    lui_widget_invalidate(&pg->widget);
 }
 
 float lui_propgrid_get_float(const lui_propgrid_t *pg, int index)

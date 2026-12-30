@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/chat.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -256,12 +257,12 @@ bool lui_chat_init_ex(lui_chat_t *chat, int max_messages,
     chat->sender_height    = 16;
     chat->line_height      = 18;
 
-    chat->bg             = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    chat->bg             = LUI_STYLE_PANEL;
     chat->self_bubble    = LVG_COLOR_RGB(0x2A, 0x5C, 0x8A);
     chat->other_bubble   = LVG_COLOR_RGB(0x35, 0x38, 0x3E);
     chat->system_bubble  = LVG_COLOR_RGB(0x28, 0x2A, 0x30);
     chat->self_text      = LVG_COLOR_RGB(0xE0, 0xE3, 0xE7);
-    chat->other_text     = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    chat->other_text     = LUI_STYLE_TEXT;
     chat->system_text    = LVG_COLOR_RGB(0x88, 0x8C, 0x94);
     chat->sender_color   = LVG_COLOR_RGB(0x70, 0xB0, 0xE0);
     chat->scrollbar_color = LVG_COLOR_ARGB(0x80, 0x80, 0x84, 0x8A);

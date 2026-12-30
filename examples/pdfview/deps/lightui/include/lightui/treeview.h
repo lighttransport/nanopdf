@@ -12,6 +12,7 @@
 
 #include "alloc.h"
 #include "layout.h"
+#include "font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,6 +58,7 @@ typedef void (*lui_tv_event_fn)(const lui_tv_event_t *event, void *user);
 
 typedef struct {
     lui_widget_t   widget;
+    lui_font_t *font; /* borrowed, optional */
 
     /* Nodes — flat heap array (tree structure via parent_id), capacity = max_nodes. */
     lui_tv_node_t *nodes;

@@ -40,7 +40,7 @@ struct RenderedPage {
   int width = 0;                 // pixels
   int height = 0;
   std::vector<uint32_t> argb;    // width*height, row-major top-down
-  lvg_surface_t surface{};       // view over argb (pixels = argb.data())
+  lvg_surface_view_t surface{};       // view over argb (pixels = argb.data())
 
   bool valid() const { return width > 0 && height > 0 && !argb.empty(); }
 };
@@ -56,8 +56,14 @@ class PdfDocument {
  public:
   PdfDocument() = default;
 
-  // Load a PDF from a file path. Returns false (with error()) on failure.
-  bool load_file(const std::string& path);
+  // Load a PDF from a file path. On failure returns false (with error()) and
+  // keeps the document that was loaded before, if any.
+  bool load_file(const std::string& path, const std::string& password = "");
+
+  // The last load_file() failed for want of the right password.
+  bool needs_password() const { return needs_password_; }
+  // The password that opened the document; needed to parse data() again.
+  const std::string& password() const { return password_; }
 
   bool loaded() const { return loaded_; }
   const std::string& path() const { return path_; }
@@ -106,6 +112,8 @@ class PdfDocument {
   bool loaded_ = false;
   std::string path_;
   std::string error_;
+  std::string password_;
+  bool needs_password_ = false;
   std::vector<uint8_t> data_;          // backing bytes (Pdf may reference them)
   std::unique_ptr<nanopdf::Pdf> pdf_;
   std::unique_ptr<nanopdf::RenderBackend> backend_;

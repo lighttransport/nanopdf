@@ -10,6 +10,7 @@
 #define LIGHTUI_LAYERSTACK_H
 
 #include "layout.h"
+#include "font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +45,7 @@ typedef void (*lui_layerstack_change_fn)(int layer, int action, void *user);
 
 typedef struct {
     lui_widget_t              widget;
+    lui_font_t *font; /* borrowed, optional */
     lui_layer_t               layers[LUI_LAYERSTACK_MAX];
     int                       layer_count;
     int                       active_layer;    /* -1 = none             */

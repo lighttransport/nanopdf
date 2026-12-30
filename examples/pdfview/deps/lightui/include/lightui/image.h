@@ -47,6 +47,8 @@ lui_image_format_t lui_image_detect(const void *data, int len);
  * @len    Length in bytes.
  * @return Newly allocated surface, or NULL on failure.
  *         Caller must free with lvg_surface_destroy().
+ *         Whether it is opaque is already recorded: after writing to its
+ *         pixels directly, call lvg_surface_invalidate_opacity().
  */
 lvg_surface_t *lui_image_load_mem(const void *data, int len);
 

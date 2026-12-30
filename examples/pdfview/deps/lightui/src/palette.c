@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/palette.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -150,9 +151,9 @@ void lui_palette_init(lui_palette_t *pal)
     pal->swatch_size = 24;
     pal->spacing     = 2;
 
-    pal->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    pal->selected_border = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
-    pal->bg_color        = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    pal->border_color    = LUI_STYLE_BORDER;
+    pal->selected_border = LUI_STYLE_ACTIVE;
+    pal->bg_color        = LUI_STYLE_PANEL;
 
     pal->on_change      = NULL;
     pal->on_change_user = NULL;
@@ -182,6 +183,7 @@ void lui_palette_set_colors(lui_palette_t *pal,
     if (n > LUI_PALETTE_MAX_COLORS) n = LUI_PALETTE_MAX_COLORS;
     memcpy(pal->colors, colors, n * sizeof(lvg_color_t));
     pal->color_count = n;
+    lui_widget_invalidate(&pal->widget);
 }
 
 void lui_palette_clear(lui_palette_t *pal)
@@ -197,6 +199,7 @@ void lui_palette_set_selected(lui_palette_t *pal, int index)
     if (index < -1 || index >= pal->color_count)
         index = -1;
     pal->selected = index;
+    lui_widget_invalidate(&pal->widget);
 }
 
 void lui_palette_add_default_colors(lui_palette_t *pal)

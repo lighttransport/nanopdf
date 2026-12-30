@@ -21,7 +21,16 @@
  * Platform backends extend this by embedding it as the first member of a
  * larger struct, then casting to/from lui_window_t *.
  * ------------------------------------------------------------------------- */
+struct lui_gpu_state;
 struct lui_window_s {
+    struct lui_gpu_state *gpu;
+    struct lui_gpu_canvas *gpu_canvases;
+    bool minimized;
+    bool external_render;  /* caller owns the native surface; skip CPU present */
+    lvg_surface_t *capture;
+    void *native_display, *native_surface;
+    uintptr_t native_window;
+    int native_kind;
     lvg_surface_t  surface;       /* backing pixel buffer               */
     int            logical_w;     /* logical (CSS-pixel) width          */
     int            logical_h;     /* logical height                     */
@@ -46,9 +55,6 @@ typedef struct {
     void          (*window_show)(lui_window_t *win);
     void          (*window_hide)(lui_window_t *win);
     void          (*window_set_title)(lui_window_t *win, const char *title);
-    /** Optional: take ownership of the system clipboard with @utf8 text. */
-    void          (*window_set_clipboard_text)(lui_window_t *win,
-                                               const char *utf8);
     void          (*window_get_size)(const lui_window_t *win,
                                       int *w, int *h);
     void          (*window_get_physical_size)(const lui_window_t *win,
@@ -59,8 +65,23 @@ typedef struct {
      *  window_present (full present) as a fallback. */
     void           (*window_present_rect)(lui_window_t *win,
                                           const lvg_rect_t *dirty);
+    /** Optional: present each of @count damage rects (physical coords).
+     *  NULL => fall back to one bounding-box window_present_rect call. */
+    void           (*window_present_rects)(lui_window_t *win,
+                                           const lvg_rect_t *rects,
+                                           int count);
+    /** Optional: copy UTF-8 @text to the system clipboard.  NULL => unsupported
+     *  (lui_window_clipboard_set_text returns false). */
+    bool           (*window_clipboard_set_text)(lui_window_t *win,
+                                                const char *text);
+    /** Optional: read the system clipboard as a malloc'd UTF-8 string (caller
+     *  frees), or NULL.  NULL op => unsupported. */
+    char *         (*window_clipboard_get_text)(lui_window_t *win);
     bool           (*window_poll_event)(lui_window_t *win, lui_event_t *ev);
     bool           (*window_wait_event)(lui_window_t *win, lui_event_t *ev);
+    /** Optional: file drag-and-drop from the OS (NULL => unsupported). */
+    void           (*window_set_file_drop)(lui_window_t *win, bool enabled);
+    char *         (*window_take_dropped_file)(lui_window_t *win);
 } lui_platform_ops_t;
 
 /*

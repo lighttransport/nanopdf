@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/draglist.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -215,13 +216,13 @@ void lui_draglist_init(lui_draglist_t *dl)
     dl->insert_index = -1;
     dl->item_height  = 28;
 
-    dl->bg_color             = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    dl->bg_color             = LUI_STYLE_PANEL;
     dl->item_bg              = LVG_COLOR_RGB(0x33, 0x36, 0x3B);
-    dl->item_selected_bg     = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
+    dl->item_selected_bg     = LUI_STYLE_SELECTION;
     dl->item_hover_bg        = LVG_COLOR_RGB(0x3A, 0x3D, 0x42);
-    dl->text_color           = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    dl->border_color         = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    dl->drag_indicator_color = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
+    dl->text_color           = LUI_STYLE_TEXT;
+    dl->border_color         = LUI_STYLE_BORDER;
+    dl->drag_indicator_color = LUI_STYLE_ACTIVE;
 
     dl->on_reorder      = NULL;
     dl->on_reorder_user = NULL;

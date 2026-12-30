@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/toolbar.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -117,23 +118,23 @@ static void tb_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         lvg_canvas_fill_rounded_rect(canvas, ir.x, ir.y, ir.width, ir.height,
                                       tb->corner_radius, bg);
 
-        /* Icon indicator (color square in center) */
         lvg_color_t icon = item->enabled ? item->icon_color : tb->disabled_color;
         if (LVG_COLOR_A(icon) == 0)
             icon = item->enabled ? tb->icon_default : tb->disabled_color;
-        int icon_sz = tb->button_size / 2;
-        int ix = ir.x + (ir.width - icon_sz) / 2;
-        int iy = ir.y + (ir.height - icon_sz) / 2;
-        lvg_canvas_fill_rect(canvas, ix, iy, icon_sz, icon_sz, icon);
-
-        /* Label text below icon (if space) */
-        int label_len = (int)strlen(item->label);
-        if (label_len > 0 && !tb->vertical && ir.height >= tb->button_size + 12) {
-            int tx = ir.x + (ir.width - label_len * 5) / 2;
-            int ty = iy + icon_sz + 2;
-            lvg_color_t tc = item->enabled ? tb->icon_default : tb->disabled_color;
-            for (int c = 0; c < label_len && c < 4; c++)
-                lvg_canvas_fill_rect(canvas, tx + c * 6, ty, 4, 6, tc);
+        if (tb->draw_icon) tb->draw_icon(canvas,item,ir,icon,tb->icon_user);
+#ifdef LUI_HAVE_FONTS
+        else if (tb->font) {
+            lvg_rect_t old=canvas->_clip;canvas->_clip=lvg_rect_intersect(&old,&ir);
+            int tw=lui_font_measure_text(tb->font,item->label,-1);
+            lui_canvas_draw_text(canvas,ir.x+(ir.width-tw)/2,
+                ir.y+(ir.height-lui_font_line_height(tb->font))/2+lui_font_ascent(tb->font),
+                item->label,-1,tb->font,icon);
+            canvas->_clip=old;
+        }
+#endif
+        else {
+            int sz=tb->button_size/2;
+            lvg_canvas_fill_rect(canvas,ir.x+(ir.width-sz)/2,ir.y+(ir.height-sz)/2,sz,sz,icon);
         }
     }
 }
@@ -143,6 +144,7 @@ static int tb_event(lui_widget_t *w, const lui_event_t *event)
     lui_toolbar_t *tb = (lui_toolbar_t *)w;
     lvg_rect_t wr = lui_widget_absolute_rect(w);
 
+    if (event->type == LUI_EVENT_WINDOW_FOCUS_OUT) { tb->pressed_id=-1;tb->hovered_id=-1;return 0; }
     if (event->type == LUI_EVENT_MOUSE_MOVE) {
         int mx = event->data.mouse_move.x;
         int my = event->data.mouse_move.y;
@@ -222,6 +224,9 @@ void lui_toolbar_init(lui_toolbar_t *tb)
     if (!tb) return;
 
     lui_widget_init(&tb->widget);
+    tb->font = NULL;
+    tb->draw_icon = NULL;
+    tb->icon_user = NULL;
     tb->widget.width   = lvg_size_hug(0);
     tb->widget.height  = lvg_size_hug(0);
     tb->widget.measure = tb_measure;
@@ -237,15 +242,15 @@ void lui_toolbar_init(lui_toolbar_t *tb)
     tb->hovered_id     = -1;
     tb->pressed_id     = -1;
 
-    tb->bg              = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    tb->button_bg       = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    tb->button_hover    = LVG_COLOR_RGB(0x3A, 0x3E, 0x46);
-    tb->button_active   = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
-    tb->button_pressed  = LVG_COLOR_RGB(0x36, 0x58, 0x80);
-    tb->border_color    = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
-    tb->icon_default    = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    tb->disabled_color  = LVG_COLOR_RGB(0x60, 0x64, 0x68);
-    tb->separator_color = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    tb->bg              = LUI_STYLE_PANEL;
+    tb->button_bg       = LUI_STYLE_PANEL;
+    tb->button_hover    = LUI_STYLE_HOVER;
+    tb->button_active   = LUI_STYLE_SELECTION;
+    tb->button_pressed  = LUI_STYLE_SELECTION;
+    tb->border_color    = LUI_STYLE_BORDER;
+    tb->icon_default    = LUI_STYLE_TEXT;
+    tb->disabled_color  = LUI_STYLE_DISABLED;
+    tb->separator_color = LUI_STYLE_BORDER;
     tb->corner_radius   = 3;
 
     tb->on_click      = NULL;
@@ -300,6 +305,7 @@ void lui_toolbar_set_active(lui_toolbar_t *tb, int item_id, bool active)
         }
     }
     item->active = active;
+    lui_widget_invalidate(&tb->widget);
 }
 
 void lui_toolbar_set_enabled(lui_toolbar_t *tb, int item_id, bool enabled)
@@ -307,6 +313,7 @@ void lui_toolbar_set_enabled(lui_toolbar_t *tb, int item_id, bool enabled)
     if (!tb) return;
     int idx = find_item_idx(tb, item_id);
     if (idx >= 0) tb->items[idx].enabled = enabled;
+    lui_widget_invalidate(&tb->widget);
 }
 
 lui_tb_item_t *lui_toolbar_get_item(lui_toolbar_t *tb, int item_id)

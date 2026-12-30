@@ -21,6 +21,12 @@
 #include "scroll.h"
 #include "text_input.h"
 #include "label.h"
+#include "tabs.h"
+#include "toolbar.h"
+#include "treeview.h"
+#include "layerstack.h"
+#include "propgrid.h"
+#include "timeline.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -111,6 +117,14 @@ void lui_theme_apply_scroll(lui_scroll_t *s, const lui_theme_t *theme);
 
 /** Apply theme text colour to a label. */
 void lui_theme_apply_label(lui_label_t *label, const lui_theme_t *theme);
+
+/* Editor widget palette helpers; dimensions and borrowed fonts are preserved. */
+void lui_theme_apply_tabs(lui_tabs_t *, const lui_theme_t *);
+void lui_theme_apply_toolbar(lui_toolbar_t *, const lui_theme_t *);
+void lui_theme_apply_treeview(lui_treeview_t *, const lui_theme_t *);
+void lui_theme_apply_layerstack(lui_layerstack_t *, const lui_theme_t *);
+void lui_theme_apply_propgrid(lui_propgrid_t *, const lui_theme_t *);
+void lui_theme_apply_timeline(lui_timeline_t *, const lui_theme_t *);
 
 #ifdef __cplusplus
 } /* extern "C" */

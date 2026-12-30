@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/splitter.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -76,6 +77,7 @@ static void sp_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 static int sp_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_splitter_t *sp = (lui_splitter_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){sp->dragging=false;return 0;}
     lvg_rect_t wr = lui_widget_absolute_rect(w);
 
     if (event->type == LUI_EVENT_MOUSE_DOWN &&
@@ -158,10 +160,10 @@ void lui_splitter_init(lui_splitter_t *sp)
     sp->initial_ratio = 0.5f;
     sp->show_grip    = true;
 
-    sp->bg            = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    sp->divider_color = LVG_COLOR_RGB(0x3A, 0x3E, 0x46);
+    sp->bg            = LUI_STYLE_PANEL;
+    sp->divider_color = LUI_STYLE_HOVER;
     sp->divider_hover = LVG_COLOR_RGB(0x4A, 0x4E, 0x56);
-    sp->divider_drag  = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    sp->divider_drag  = LUI_STYLE_ACCENT;
     sp->grip_color    = LVG_COLOR_RGB(0x60, 0x64, 0x6C);
 }
 
@@ -169,6 +171,7 @@ void lui_splitter_set_ratio(lui_splitter_t *sp, float ratio)
 {
     if (!sp) return;
     sp->ratio = clampf(ratio, 0.0f, 1.0f);
+    lui_widget_invalidate(&sp->widget);
 }
 
 void lui_splitter_reset(lui_splitter_t *sp)

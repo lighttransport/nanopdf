@@ -23,6 +23,16 @@
 #define LUI_CACHE_MASK      (LUI_CACHE_SIZE - 1)
 #define LUI_CACHE_MAX_FILL  384
 
+/* Direct-mapped advance cache for simple_measure / simple_shape. */
+#define LUI_ADVANCE_CACHE_SIZE  128
+#define LUI_ADVANCE_CACHE_MASK  (LUI_ADVANCE_CACHE_SIZE - 1)
+
+typedef struct {
+    uint32_t  codepoint;
+    uint16_t  glyph_id;
+    int16_t   advance;
+} lui_advance_entry_t;
+
 #define LUI_ATLAS_DIM       512
 #define LUI_ATLAS_PAD       1
 
@@ -108,6 +118,9 @@ struct lui_font_s {
 
     /* Active backend */
     lui_font_backend_t active_backend;
+
+    /* Advance cache — direct-mapped, codepoint-indexed. */
+    lui_advance_entry_t advance_cache[LUI_ADVANCE_CACHE_SIZE];
 
     /* Custom backend cache (always present) */
     lui_glyph_cache_t  cache_custom;

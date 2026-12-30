@@ -11,6 +11,7 @@
 
 #include "alloc.h"
 #include "layout.h"
+#include "font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,6 +63,7 @@ typedef void (*lui_timeline_event_fn)(const lui_timeline_event_t *event,
 
 typedef struct {
     lui_widget_t widget;
+    lui_font_t *font; /* borrowed, optional */
 
     /* Tracks and clips — heap-allocated. */
     lui_timeline_track_t *tracks;

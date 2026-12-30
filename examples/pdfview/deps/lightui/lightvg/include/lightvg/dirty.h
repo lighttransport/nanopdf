@@ -11,6 +11,7 @@
 #ifndef LIGHTVG_DIRTY_H
 #define LIGHTVG_DIRTY_H
 
+#include "safec_compat.h"
 #include "types.h"
 #include <stdbool.h>
 
@@ -18,7 +19,16 @@
 extern "C" {
 #endif
 
-#define LVG_DIRTY_MAX_RECTS 8
+/* Maximum number of independent dirty rects tracked per object.
+ *
+ * When the list overflows the two rects whose union adds the least area are
+ * merged (see lvg_dirty_add), so the set never collapses to one huge bounding
+ * box just because one extra small region became dirty.  16 covers the
+ * overlay + animation + hover churn of a typical large UI while keeping the
+ * per-frame dirty traversal bounded.  Override at compile time if needed. */
+#ifndef LVG_DIRTY_MAX_RECTS
+#define LVG_DIRTY_MAX_RECTS 16
+#endif
 
 typedef struct {
     lvg_rect_t rects[LVG_DIRTY_MAX_RECTS];
@@ -33,7 +43,7 @@ void lvg_dirty_init(lvg_dirty_t *d);
 void lvg_dirty_reset(lvg_dirty_t *d);
 
 /* Add a dirty region.  Empty rects are ignored. */
-void lvg_dirty_add(lvg_dirty_t *d, const lvg_rect_t *r);
+void lvg_dirty_add(lvg_dirty_t *LVG_NULLABLE d, const lvg_rect_t *LVG_NULLABLE r);
 
 /* Mark the entire area dirty.  Clears the rect list. */
 void lvg_dirty_mark_all(lvg_dirty_t *d);
@@ -49,15 +59,15 @@ bool lvg_dirty_any(const lvg_dirty_t *d);
  * If all==true, @fallback is returned (caller's total area).
  * Returns empty rect when clean.
  */
-lvg_rect_t lvg_dirty_bounds(const lvg_dirty_t *d, const lvg_rect_t *fallback);
+lvg_rect_t lvg_dirty_bounds(const lvg_dirty_t *d, const lvg_rect_t *LVG_NULLABLE fallback);
 
 /*
  * For each dirty rect that intersects @bounds, compute the intersection
  * and invoke @fn(clip, user).  If all==true, @fn is called once with @bounds.
  */
-typedef void (*lvg_dirty_clip_fn)(const lvg_rect_t *clip, void *user);
+typedef void (*lvg_dirty_clip_fn)(const lvg_rect_t *clip, void *LVG_NULLABLE user);
 void lvg_dirty_foreach(const lvg_dirty_t *d, const lvg_rect_t *bounds,
-                       lvg_dirty_clip_fn fn, void *user);
+                       lvg_dirty_clip_fn fn, void *LVG_NULLABLE user);
 
 /*
  * Translate all dirty rects by (dx, dy).

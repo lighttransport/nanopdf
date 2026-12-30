@@ -990,6 +990,7 @@ void lui_nodegraph_set_view(lui_nodegraph_t *ng, float x, float y, float zoom)
     ng->view_x = x;
     ng->view_y = y;
     ng->zoom   = ng_clampf(zoom, 0.1f, 5.0f);
+    lui_widget_invalidate(&ng->widget);
 }
 
 void lui_nodegraph_zoom(lui_nodegraph_t *ng, float factor,
@@ -1123,7 +1124,7 @@ void lui_nodegraph_auto_layout(lui_nodegraph_t *ng)
     /* If not all nodes are in topo (cycle), append remaining */
     if (topo_count < n) {
         bool in_topo[LUI_NG_MAX_NODES];
-        memset(in_topo, 0, sizeof(bool) * (size_t)n);
+        memset(in_topo, 0, sizeof(in_topo));
         for (int i = 0; i < topo_count; i++)
             in_topo[topo[i]] = true;
         for (int i = 0; i < n; i++)
@@ -1132,7 +1133,7 @@ void lui_nodegraph_auto_layout(lui_nodegraph_t *ng)
 
     /* Step 2: Layer assignment (longest path from sources) */
     int layer[LUI_NG_MAX_NODES];
-    memset(layer, 0, sizeof(int) * (size_t)n);
+    memset(layer, 0, sizeof(layer));
 
     for (int ti = 0; ti < topo_count; ti++) {
         int u = topo[ti];
@@ -1152,7 +1153,7 @@ void lui_nodegraph_auto_layout(lui_nodegraph_t *ng)
     /* Step 3: Build per-layer node lists */
     int layer_nodes[LUI_NG_MAX_NODES][LUI_NG_MAX_NODES];
     int layer_count[LUI_NG_MAX_NODES];
-    memset(layer_count, 0, sizeof(int) * (size_t)num_layers);
+    memset(layer_count, 0, sizeof(layer_count));
 
     for (int i = 0; i < n; i++) {
         int L = layer[i];

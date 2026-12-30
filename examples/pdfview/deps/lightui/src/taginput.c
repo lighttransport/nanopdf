@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/taginput.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -267,12 +268,12 @@ void lui_taginput_init(lui_taginput_t *ti)
     ti->tag_rows        = 1;
     ti->hovered_close   = -1;
 
-    ti->bg_color        = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    ti->tag_bg          = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
+    ti->bg_color        = LUI_STYLE_PANEL;
+    ti->tag_bg          = LUI_STYLE_SELECTION;
     ti->tag_text        = LVG_COLOR_RGB(0xE8, 0xEB, 0xF0);
     ti->tag_close_color = LVG_COLOR_RGB(0xA0, 0xA4, 0xAA);
-    ti->input_text      = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    ti->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    ti->input_text      = LUI_STYLE_TEXT;
+    ti->border_color    = LUI_STYLE_BORDER;
     ti->focus_border    = LVG_COLOR_RGB(0x58, 0x8E, 0xCC);
 
     ti->on_add          = NULL;

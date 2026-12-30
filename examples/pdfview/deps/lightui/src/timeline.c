@@ -6,6 +6,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/timeline.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,12 @@ static void draw_ruler(const lui_timeline_t *tl, lvg_canvas_t *canvas,
         if (x < rx) continue;
         if (x >= rx + rw) break;
 
+#ifdef LUI_HAVE_FONTS
+        if (tl->font) {
+            char label[32]; snprintf(label,sizeof(label),"%02d:%02d",(int)(f/tl->fps),(int)(f%(int)(tl->fps>0?tl->fps:1)));
+            lui_canvas_draw_text(canvas,x+4,ry+lui_font_ascent(tl->font)+2,label,-1,tl->font,tl->ruler_text);
+        }
+#endif
         /* Tick mark */
         int tick_h = (f % (frames_per_tick * 5) == 0) ? rh * 2 / 3 : rh / 3;
         lvg_canvas_fill_rect(canvas, x, ry + rh - tick_h, 1, tick_h,
@@ -157,6 +164,14 @@ static void timeline_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         /* Track row */
         lvg_canvas_fill_rect(canvas, track_x, y, track_w, th, bg);
 
+#ifdef LUI_HAVE_FONTS
+        if (tl->font && tl->tracks[t].label) {
+            lvg_rect_t old=canvas->_clip, text_clip=lvg_rect_make(header_x+8,y,hw-16,th);
+            canvas->_clip=lvg_rect_intersect(&old,&text_clip);
+            lui_canvas_draw_text(canvas,header_x+8,y+(th-lui_font_line_height(tl->font))/2+lui_font_ascent(tl->font),tl->tracks[t].label,-1,tl->font,LUI_STYLE_MUTED);
+            canvas->_clip=old;
+        }
+#endif
         /* Track border (bottom) */
         lvg_canvas_fill_rect(canvas, r.x, y + th - 1, r.width, 1,
                               tl->track_border);
@@ -207,6 +222,14 @@ static void timeline_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         else
             lvg_canvas_fill_rect(canvas, cx0, clip_y + 1, cw, clip_h, cc);
 
+#ifdef LUI_HAVE_FONTS
+        if (tl->font && clip->label) {
+            lvg_rect_t old=canvas->_clip, text_clip=lvg_rect_make(cx0+6,clip_y+2,cw-12,clip_h-2);
+            canvas->_clip=lvg_rect_intersect(&old,&text_clip);
+            lui_canvas_draw_text(canvas,cx0+7,clip_y+(clip_h-lui_font_line_height(tl->font))/2+lui_font_ascent(tl->font),clip->label,-1,tl->font,LUI_STYLE_TEXT);
+            canvas->_clip=old;
+        }
+#endif
         /* Selection outline */
         if (clip->selected) {
             if (tl->clip_corner_radius > 0)
@@ -263,6 +286,7 @@ static void emit_event(lui_timeline_t *tl, lui_timeline_event_type_t type,
 static int timeline_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_timeline_t *tl = (lui_timeline_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){tl->drag_mode=0;return 0;}
     lvg_rect_t r = lui_widget_absolute_rect(w);
 
     int hw = tl->header_width;
@@ -484,6 +508,7 @@ bool lui_timeline_init_ex(lui_timeline_t *tl,
     tl->alloc_user = alloc_user;
 
     lui_widget_init(&tl->widget);
+    tl->font = NULL;
     tl->widget.width    = lvg_size_fill(1);
     tl->widget.height   = lvg_size_hug(200);
     tl->widget.measure  = timeline_measure;
@@ -506,14 +531,14 @@ bool lui_timeline_init_ex(lui_timeline_t *tl,
     tl->header_width  = 80;
     tl->ruler_height  = 24;
 
-    tl->bg              = LVG_COLOR_RGB(0x1A, 0x1A, 0x1A);
-    tl->ruler_bg        = LVG_COLOR_RGB(0x28, 0x28, 0x28);
-    tl->ruler_text      = LVG_COLOR_RGB(0x90, 0x90, 0x90);
-    tl->track_bg        = LVG_COLOR_RGB(0x22, 0x22, 0x22);
-    tl->track_bg_alt    = LVG_COLOR_RGB(0x26, 0x26, 0x26);
-    tl->track_border    = LVG_COLOR_RGB(0x3A, 0x3A, 0x3A);
-    tl->playhead_color  = LVG_COLOR_RGB(0xE0, 0x40, 0x40);
-    tl->selection_color = LVG_COLOR_RGB(0xFF, 0xCC, 0x00);
+    tl->bg              = LUI_STYLE_WINDOW;
+    tl->ruler_bg        = LUI_STYLE_PANEL;
+    tl->ruler_text      = LUI_STYLE_MUTED;
+    tl->track_bg        = LUI_STYLE_PANEL;
+    tl->track_bg_alt    = LUI_STYLE_SURFACE;
+    tl->track_border    = LUI_STYLE_BORDER;
+    tl->playhead_color  = LUI_STYLE_ACTIVE;
+    tl->selection_color = LUI_STYLE_ACCENT;
     tl->range_color     = LVG_COLOR_ARGB(0x20, 0x60, 0xA0, 0xFF);
     tl->playhead_width  = 2;
     tl->clip_corner_radius = 3;
@@ -599,6 +624,7 @@ void lui_timeline_set_playhead(lui_timeline_t *tl, int frame)
 {
     if (!tl) return;
     tl->playhead = tl_clampi(frame, 0, tl->total_frames);
+    lui_widget_invalidate(&tl->widget);
 }
 
 void lui_timeline_set_view(lui_timeline_t *tl, int start_frame,
@@ -607,6 +633,7 @@ void lui_timeline_set_view(lui_timeline_t *tl, int start_frame,
     if (!tl) return;
     tl->view_start = start_frame >= 0 ? start_frame : 0;
     tl->pixels_per_frame = tl_clampf(pixels_per_frame, 0.1f, 100.0f);
+    lui_widget_invalidate(&tl->widget);
 }
 
 void lui_timeline_zoom(lui_timeline_t *tl, float factor, int center_frame)

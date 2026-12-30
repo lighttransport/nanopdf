@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/searchbar.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -255,16 +256,16 @@ void lui_searchbar_init(lui_searchbar_t *sb)
     sb->hovered_result  = -1;
     sb->show_results    = false;
 
-    sb->bg_color        = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    sb->text_color      = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    sb->bg_color        = LUI_STYLE_PANEL;
+    sb->text_color      = LUI_STYLE_TEXT;
     sb->placeholder_color = LVG_COLOR_RGB(0x70, 0x74, 0x7A);
-    sb->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    sb->border_color    = LUI_STYLE_BORDER;
     sb->focus_border    = LVG_COLOR_RGB(0x58, 0x8E, 0xCC);
     sb->icon_color      = LVG_COLOR_RGB(0x90, 0x94, 0x9A);
     sb->clear_color     = LVG_COLOR_RGB(0xA0, 0xA4, 0xAA);
-    sb->result_bg       = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    sb->result_hover_bg = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
-    sb->result_text     = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    sb->result_bg       = LUI_STYLE_PANEL;
+    sb->result_hover_bg = LUI_STYLE_SELECTION;
+    sb->result_text     = LUI_STYLE_TEXT;
 
     sb->on_search       = NULL;
     sb->on_search_user  = NULL;
@@ -280,6 +281,7 @@ void lui_searchbar_set_query(lui_searchbar_t *sb, const char *text)
     memcpy(sb->query, text, len);
     sb->query[len] = '\0';
     sb->query_len = len;
+    lui_widget_invalidate(&sb->widget);
 }
 
 void lui_searchbar_clear_query(lui_searchbar_t *sb)

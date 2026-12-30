@@ -78,6 +78,7 @@ void lui_label_set_font(lui_label_t *label, lui_font_t *font)
 {
     if (!label) return;
     label->font = font;
+    lui_widget_invalidate(&label->widget);
 }
 
 #else /* !LUI_HAVE_FONTS */

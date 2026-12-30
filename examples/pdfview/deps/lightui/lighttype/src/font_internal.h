@@ -23,6 +23,29 @@
 #define LTT_CACHE_MASK      (LTT_CACHE_SIZE - 1)
 #define LTT_CACHE_MAX_FILL  384
 
+/* Direct-mapped advance cache for simple_measure / simple_shape.
+ * 128 entries → each ASCII codepoint gets its own slot; no eviction for
+ * plain-text / markdown documents.  Codepoint==0 marks an empty slot. */
+#define LTT_ADVANCE_CACHE_SIZE  128
+#define LTT_ADVANCE_CACHE_MASK  (LTT_ADVANCE_CACHE_SIZE - 1)
+
+typedef struct {
+    uint32_t  codepoint;
+    uint16_t  glyph_id;
+    int16_t   advance;       /* unscaled font units */
+} ltt_advance_entry_t;
+
+/* Direct-mapped kern-pair cache for simple_shape / simple_measure.
+ * key = (left_gid << 16) | right_gid; key == 0 marks an empty slot (left
+ * is always non-zero when a kern is queried, so 0 is unambiguous). */
+#define LTT_KERN_CACHE_SIZE  256
+#define LTT_KERN_CACHE_MASK  (LTT_KERN_CACHE_SIZE - 1)
+
+typedef struct {
+    uint32_t  key;
+    int16_t   kern;          /* unscaled font units */
+} ltt_kern_entry_t;
+
 #define LTT_ATLAS_DIM       512
 #define LTT_ATLAS_PAD       1
 
@@ -109,6 +132,13 @@ struct ltt_font_s {
     /* Active backend */
     ltt_font_backend_t active_backend;
 
+    /* Advance cache — direct-mapped, codepoint-indexed.  calloc-initialised
+     * to zero means every slot starts empty (codepoint == 0). */
+    ltt_advance_entry_t advance_cache[LTT_ADVANCE_CACHE_SIZE];
+
+    /* Kern-pair cache — calloc-initialised (key == 0 is the empty marker). */
+    ltt_kern_entry_t kern_cache[LTT_KERN_CACHE_SIZE];
+
     /* Custom backend cache (always present) */
     ltt_glyph_cache_t  cache_custom;
 
@@ -134,7 +164,8 @@ void ltt__blit_glyph(ltt_target_t             *target,
                      int pen_x, int pen_y,
                      const ltt_glyph_entry_t  *g,
                      uint8_t tr, uint8_t tg, uint8_t tb,
-                     unsigned text_alpha);
+                     unsigned text_alpha,
+                     unsigned lin_src_r, unsigned lin_src_g, unsigned lin_src_b);
 
 /* =========================================================================
  * FreeType backend functions (defined in font_freetype.c)

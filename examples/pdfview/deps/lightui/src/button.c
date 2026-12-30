@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/button.h>
 
 static bool lui_button_visual_active(const lui_button_t *button)
@@ -120,7 +121,7 @@ void lui_button_draw(lvg_canvas_t *canvas,
         return;
 
     if (!style) {
-        lui_button_style_softimage(&default_style);
+        lui_button_style_flat(&default_style);
         style = &default_style;
     }
 
@@ -174,4 +175,15 @@ void lui_button_draw(lvg_canvas_t *canvas,
                              button->rect.width - 6, 2,
                              style->accent);
     }
+}
+
+void lui_button_style_flat(lui_button_style_t *style)
+{
+    if (!style) return;
+    style->face = LUI_STYLE_SURFACE;
+    style->face_pressed = LUI_STYLE_SELECTION;
+    style->face_highlight = LUI_STYLE_HOVER;
+    style->border = LUI_STYLE_BORDER;
+    style->edge_light = style->edge_shadow = LVG_COLOR_TRANSPARENT;
+    style->accent = LUI_STYLE_ACCENT;
 }

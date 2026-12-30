@@ -202,10 +202,12 @@ static lvg_surface_t *decode_mem(const void *data, int len,
         return NULL;
     }
     surf->pixels = (uint32_t *)pixbuf_ptr;
+    surf->pixel_count = (size_t)w * h;
     surf->width  = (int)w;
     surf->height = (int)h;
     surf->stride = (int)w;
     surf->dpi_scale = 1.0f;
+    lvg_surface_update_opacity(surf);   /* so that draws need not scan it */
 
     *result = 0;
     return surf;

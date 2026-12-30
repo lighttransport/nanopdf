@@ -12,6 +12,11 @@ project('lightui',
 # surface.c only.
 add_project_arguments('-DLVG_ENABLE_PNG', '-DLVG_ENABLE_JPEG', language: 'c')
 
+# No multiply-add fusion: the proofs in lightvg/formal round a * b and + c
+# separately, and arm64 compilers fuse them by default.
+add_project_arguments(
+  meson.get_compiler('c').get_supported_arguments('-ffp-contract=off'), language: 'c')
+
 # ---- Core sources ------------------------------------------------------------
 lightui_core_sources = [
   'src/internal/lui_log.c',
@@ -20,6 +25,7 @@ lightui_core_sources = [
   'src/frame_clock.c',
   'src/layout.c', 'src/widget_cache.c',
   'src/scroll.c',
+  'src/vlist.c',
   'src/slider.c',
   'src/checkbox.c',
   'src/colorwheel.c',
@@ -46,6 +52,9 @@ lightui_core_sources = [
   'src/minimap.c',
   'src/spinner.c',
   'src/toggle.c',
+  'src/stroke_icon.c',
+  'src/stroke_icon_data.c',
+  'src/toggle_group.c',
   'src/radio.c',
   'src/knob.c',
   'src/numentry.c',
@@ -74,6 +83,7 @@ lightui_core_sources = [
   'src/card.c',
   'src/sparkline.c',
   'src/theme.c',
+  'src/editor_widgets.c', 'src/gpu/gpu.c', 'src/gpu/gl.c', 'src/gpu/vulkan.c',
   'src/text_layout.c',
   'src/markdown.c',
   'src/markdown_render.c',
@@ -112,6 +122,19 @@ endif
 
 cc = meson.get_compiler('c')
 math_dep = cc.find_library('m', required: false)
+# CPU-only drawing: force the software rasterizer and skip runtime GPU canvases.
+lui_cpu_draw = get_option('lui_enable_cpu_draw')
+if lui_cpu_draw
+  add_project_arguments('-DLUI_CPU_DRAW', language: 'c')
+endif
+if host_machine.system() in ['linux', 'windows', 'freebsd']
+  foreach api : ['opengl', 'vulkan']
+    if get_option('lui_enable_' + api) and not lui_cpu_draw
+      add_project_arguments('-DLUI_ENABLE_' + api.to_upper(), language: 'c')
+    endif
+  endforeach
+  lightui_platform_deps += cc.find_library('dl', required: false)
+endif
 
 # ---- Optional canvas backends — early stage ---------------------------------
 # Resolve the option flags and add the project-wide -DLUI_HAVE_* macros
@@ -279,7 +302,7 @@ endif
 
 # ---- LightVG library ---------------------------------------------------------
 lightvg_sources = [
-  'lightvg/src/surface.c',
+  'lightvg/src/surface.c', 'lightvg/src/surface_export.c',
   'lightvg/src/canvas.c',
   'lightvg/src/backend_registry.c',
   'lightvg/src/dirty.c',
@@ -287,10 +310,28 @@ lightvg_sources = [
   'lightvg/src/scene.c',
 ]
 
+# Baseline-SIMD fast paths for the software rasterizer (SSE2 on x86-64,
+# NEON on AArch64) plus the pthread strip-rasterizer pool on non-Windows.
+lightvg_c_args = []
+lightvg_extra_deps = [math_dep, blend2d_backend_dep, thorvg_backend_dep]
+host_cpu_family = host_machine.cpu_family()
+if host_cpu_family == 'x86_64'
+  lightvg_c_args += '-DLVG_USE_SSE2=1'
+elif host_cpu_family == 'aarch64' or host_cpu_family == 'arm64'
+  lightvg_c_args += '-DLVG_USE_NEON=1'
+endif
+lightvg_thr_dep = []
+if host_machine.system() != 'windows'
+  lightvg_c_args += '-DLVG_HAVE_PTHREADS=1'
+  lightvg_thr_dep = dependency('threads')
+endif
+lightvg_extra_deps += lightvg_thr_dep
+
 lightvg_lib = static_library('lightvg',
   lightvg_sources,
   include_directories : [lightvg_inc, include_directories('lightvg/src')],
-  dependencies        : [math_dep, blend2d_backend_dep, thorvg_backend_dep],
+  c_args              : lightvg_c_args,
+  dependencies        : lightvg_extra_deps,
   link_with           : blend2d_backend_lib + thorvg_backend_lib,
   install             : true,
 )
@@ -298,7 +339,7 @@ lightvg_lib = static_library('lightvg',
 lightvg_dep = declare_dependency(
   link_with           : [lightvg_lib] + blend2d_backend_lib + thorvg_backend_lib,
   include_directories : lightvg_inc,
-  dependencies        : [math_dep, blend2d_backend_dep, thorvg_backend_dep],
+  dependencies        : lightvg_extra_deps,
 )
 
 # ---- Library -----------------------------------------------------------------
@@ -318,11 +359,46 @@ lightui_dep = declare_dependency(
   dependencies        : [lightvg_dep, lighttype_dep],
 )
 
+# ---- TUI (terminal UI) library -----------------------------------------------
+subdir('tui')
+
 # ---- Example -----------------------------------------------------------------
 executable('hello_lightui',
   'examples/hello/main.c',
   dependencies : lightui_dep,
 )
+
+# ---- Drawing demo (windowed + offline) --------------------------------------
+# Keep the windowed target on the platform-backed LightUI library so the
+# Cocoa backend is selected automatically on macOS.  The offline target is
+# deliberately self-contained and is useful on headless macOS CI runners.
+executable('drawing_demo',
+  'examples/drawing-demo/main.c',
+  include_directories : [lightui_inc, include_directories('lighttype/include')],
+  c_args             : ['-DLUI_HAVE_FONTS'],
+  dependencies       : [lightui_dep, blend2d_backend_dep, thorvg_backend_dep],
+)
+
+executable('drawing_demo_offline',
+  ['examples/drawing-demo/main.c',
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c',
+   'lightvg/src/backend_registry.c', 'src/internal/lui_log.c',
+   'src/frame_clock.c', 'src/font_bridge.c'],
+  include_directories : [lightui_inc, include_directories('lighttype/include'),
+                         include_directories('lighttype/src')],
+  c_args             : ['-DDRAWING_DEMO_HEADLESS_ONLY', '-DLUI_HAVE_FONTS'] + lightvg_c_args,
+  dependencies       : [math_dep, lighttype_dep,
+                         blend2d_backend_dep, thorvg_backend_dep] + lightvg_thr_dep,
+  link_with          : blend2d_backend_lib + thorvg_backend_lib,
+)
+
+if host == 'darwin'
+  test('macos_platform', executable('test_macos_platform',
+    'tests/test_macos_platform.c',
+    include_directories : lightui_inc,
+    dependencies       : lightui_dep,
+  ))
+endif
 
 # ---- Map viewer example ------------------------------------------------------
 executable('map_viewer',
@@ -342,11 +418,26 @@ executable('nla_editor',
   dependencies : lightui_dep,
 )
 
+# ---- MD demo example ---------------------------------------------------------
+executable('md_demo',
+  'examples/md-demo/main.c',
+  dependencies : lightui_dep,
+)
+
 # ---- Image browser example ---------------------------------------------------
 executable('image_browser',
   'examples/image-browser/main.c',
   dependencies : lightui_dep,
 )
+
+# ---- FD-style file browser example --------------------------------------------
+# POSIX-only: uses dirent.h / unistd.h / pthread.h directly.
+if host_machine.system() != 'windows'
+executable('lightfd',
+  'examples/lightfd/main.c',
+  dependencies : lightui_dep,
+)
+endif
 
 # ---- Text CJK demo example ---------------------------------------------------
 executable('text_cjk_demo',
@@ -413,7 +504,7 @@ if fs.exists('examples/terminal/main.c')
 endif
 
 # ---- X11 server example (Linux/BSD only) -------------------------------------
-if host == 'linux' or host == 'freebsd' or host == 'openbsd' or host == 'netbsd'
+if lui_build_mcp and (host == 'linux' or host == 'freebsd' or host == 'openbsd' or host == 'netbsd')
   executable('x11_server',
     'examples/x11-server/main.c',
     include_directories : lightui_mcp_inc,
@@ -508,16 +599,21 @@ endif
 
 # ---- Tests (headless) --------------------------------------------------------
 test_canvas_exe = executable('test_canvas',
-  ['tests/test_canvas.c', 'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c'],
+  ['tests/test_canvas.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'lightvg/src/dirty.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep, blend2d_backend_dep, thorvg_backend_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep, blend2d_backend_dep, thorvg_backend_dep] + lightvg_thr_dep,
   link_with           : blend2d_backend_lib + thorvg_backend_lib,
 )
 test('canvas', test_canvas_exe)
 
+# Links the library, not its sources: it checks the flags the library got.
+test('fp_contract', executable('test_fp_contract', 'tests/test_fp_contract.c',
+  dependencies : lightvg_dep))
+
 # Overflow / degenerate-input regression test (phase 0).
 test_overflow_exe = executable('test_overflow',
-  ['tests/test_overflow.c', 'lightvg/src/surface.c', 'src/mcp/lui_image_enc.c'],
+  ['tests/test_overflow.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'src/mcp/lui_image_enc.c'],
   include_directories : lightui_mcp_inc,
   dependencies : [math_dep],
 )
@@ -533,9 +629,10 @@ test('log', test_log_exe)
 # Custom backend registry (phase 3b).
 test_custom_backend_exe = executable('test_custom_backend',
   ['tests/test_custom_backend.c',
-   'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c'],
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep] + lightvg_thr_dep,
 )
 test('custom_backend', test_custom_backend_exe)
 
@@ -543,10 +640,11 @@ test('custom_backend', test_custom_backend_exe)
 if lui_build_svg_tiny
   test_svg_tiny_exe = executable('test_svg_tiny',
     ['tests/test_svg_tiny.c',
-     'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
+     'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
      'src/internal/lui_log.c'],
     include_directories : lightui_inc,
-    dependencies        : [lightui_svg_tiny_dep, math_dep],
+    c_args             : lightvg_c_args,
+    dependencies        : [lightui_svg_tiny_dep, math_dep] + lightvg_thr_dep,
   )
   test('svg_tiny', test_svg_tiny_exe)
 endif
@@ -554,24 +652,26 @@ endif
 if lui_build_geomap_tiny
   test_geomap_tiny_exe = executable('test_geomap_tiny',
     ['tests/test_geomap_tiny.c',
-     'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
+     'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
      'src/internal/lui_log.c'],
     include_directories : lightui_inc,
-    dependencies        : [lightui_geomap_tiny_dep, math_dep],
+    c_args             : lightvg_c_args,
+    dependencies        : [lightui_geomap_tiny_dep, math_dep] + lightvg_thr_dep,
   )
   test('geomap_tiny', test_geomap_tiny_exe)
 endif
 
 test_button_exe = executable('test_button',
-  ['tests/test_button.c', 'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/button.c'],
+  ['tests/test_button.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/button.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep] + lightvg_thr_dep,
 )
 test('button', test_button_exe)
 
 test_widgets_exe = executable('test_widgets',
   ['tests/test_widgets.c',
-   'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'lightvg/src/dirty.c', 'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c',
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'lightvg/src/dirty.c', 'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c',
    'src/scroll.c', 'src/slider.c', 'src/checkbox.c',
    'src/colorwheel.c', 'src/curves.c', 'src/timeline.c',
    'src/nodegraph.c', 'src/combo.c', 'src/chat.c',
@@ -591,41 +691,45 @@ test_widgets_exe = executable('test_widgets',
    'src/imagecrop.c', 'src/waveform.c', 'src/pagination.c',
    'src/card.c', 'src/sparkline.c', 'src/theme.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep, lighttype_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep, lighttype_dep] + lightvg_thr_dep,
 )
 test('widgets', test_widgets_exe)
 
 test_markdown_exe = executable('test_markdown',
   ['tests/test_markdown.c',
    'src/markdown.c', 'src/markdown_render.c', 'src/markdown_widget.c',
-   'src/text_layout.c', 'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
+   'src/text_layout.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
    'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c', 'lightvg/src/dirty.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep, lighttype_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep, lighttype_dep] + lightvg_thr_dep,
 )
 test('markdown', test_markdown_exe)
 
 test_html_exe = executable('test_html',
   ['tests/test_html.c',
    'src/html.c', 'src/html_render.c', 'src/html_widget.c',
-   'src/text_layout.c', 'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
+   'src/text_layout.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
    'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c', 'lightvg/src/dirty.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep, lighttype_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep, lighttype_dep] + lightvg_thr_dep,
 )
 test('html', test_html_exe)
 
 test_export_exe = executable('test_export',
   ['tests/test_export.c',
    'src/export_record.c', 'src/export_svg.c', 'src/export_pdf.c',
-   'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c'],
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c'],
   include_directories : lightui_inc,
-  dependencies : [math_dep],
+  c_args : lightvg_c_args,
+  dependencies : [math_dep] + lightvg_thr_dep,
 )
 test('export', test_export_exe)
 
 test_image_exe = executable('test_image',
-  ['tests/test_image.c', 'src/image.c', 'lightvg/src/surface.c'],
+  ['tests/test_image.c', 'src/image.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c'],
   include_directories : lightui_inc,
   dependencies : [math_dep],
 )
@@ -639,7 +743,7 @@ if false and lui_build_mcp
     ['tests/test_mcp.c',
      'src/mcp/lui_json.c', 'src/mcp/lui_net.c', 'src/mcp/lui_http.c',
      'src/mcp/lui_image_enc.c', 'src/mcp/mcp_server.c', 'src/mcp/mcp_tools.c',
-     'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c',
+     'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/layout.c', 'src/widget_cache.c', 'src/frame_clock.c',
      'src/scroll.c', 'src/slider.c', 'src/checkbox.c', 'src/theme.c',
      'src/export_record.c', 'src/export_svg.c', 'src/image_cmp.c'],
     include_directories : lightui_mcp_inc,
@@ -650,7 +754,7 @@ endif
 
 # ---- Image comparison test ----------------------------------------------------
 test_image_cmp_exe = executable('test_image_cmp',
-  ['tests/test_image_cmp.c', 'src/image_cmp.c', 'lightvg/src/surface.c'],
+  ['tests/test_image_cmp.c', 'src/image_cmp.c', 'lightvg/src/surface.c', 'lightvg/src/surface_export.c'],
   include_directories : lightui_inc,
   dependencies : [math_dep],
 )
@@ -663,22 +767,22 @@ test_text_edit_exe = executable('test_text_edit',
   ['tests/test_text_edit.c',
    'src/text_edit.c', 'src/text_layout.c',
    'src/font_bridge.c',
-   'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c',
    'src/frame_clock.c', 'lightvg/src/dirty.c'],
   include_directories : lightui_inc,
-  c_args : lightui_font_args_base,
-  dependencies : [math_dep, lighttype_dep],
+  c_args : lightui_font_args_base + lightvg_c_args,
+  dependencies : [math_dep, lighttype_dep] + lightvg_thr_dep,
 )
 test('text_edit', test_text_edit_exe)
 
 # ---- Backend comparison (standalone, needs a font file at runtime) -----------
 executable('test_backend_cmp',
   ['tests/test_backend_cmp.c',
-   'lightvg/src/surface.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/image_cmp.c',
+   'lightvg/src/surface.c', 'lightvg/src/surface_export.c', 'lightvg/src/canvas.c', 'lightvg/src/backend_registry.c', 'src/image_cmp.c',
    'src/font_bridge.c', 'src/frame_clock.c'],
   include_directories : lightui_inc,
-  c_args : lightui_font_args,
-  dependencies : [math_dep, lighttype_dep],
+  c_args : lightui_font_args + lightvg_c_args,
+  dependencies : [math_dep, lighttype_dep] + lightvg_thr_dep,
 )
 
 # ---- Optional canvas backends ------------------------------------------------
@@ -745,3 +849,34 @@ install_subdir('include/lightui',
 install_subdir('lightvg/include/lightvg',
   install_dir: get_option('includedir'),
 )
+
+if host != 'emscripten'
+  editor_fonts = []
+  foreach weight : ['Regular', 'Medium']
+    base = 'editor_' + weight.to_lower()
+    editor_fonts += custom_target(base,
+      input : 'fonts/inter/Inter-' + weight + '.ttf',
+      output : [base + '.c', base + '.h'],
+      command : [find_program('python3'), files('scripts/embed_binary_resource.py'),
+        '--input', '@INPUT@', '--out-dir', meson.current_build_dir(),
+        '--base', base, '--api', base, '--mode', 'array'])
+  endforeach
+  editor_demo = executable('editor_demo', ['examples/editor-demo/main.c', 'examples/editor-demo/renderer.c', editor_fonts],
+    include_directories : include_directories('.'), dependencies : [lightui_dep, math_dep])
+  test('editor_cli', find_program('python3'), args : [files('tests/test_editor_cli.py'), editor_demo])
+endif
+editor_test = executable('test_editor', 'tests/test_editor.c', dependencies : [lightui_dep, math_dep],
+  c_args : ['-DLUI_TEST_EDITOR_FONT="' + meson.project_source_root() + '/fonts/inter/Inter-Regular.ttf"'])
+test('editor', editor_test)
+if host_machine.system() in ['linux', 'windows', 'freebsd']
+  executable('test_gpu', 'tests/test_gpu.c', dependencies : [lightui_dep, math_dep])
+endif
+
+if host != 'emscripten'
+  alloc_failure_test = executable('test_alloc_failure', 'tests/test_alloc_failure.c',
+    dependencies : [lightui_dep, math_dep], c_args : ['-DLUI_HAVE_FONTS'])
+  test('alloc_failure', alloc_failure_test)
+  gpu_layers_test = executable('test_gpu_layers', 'tests/test_gpu_layers.c',
+    dependencies : [lightui_dep, math_dep])
+  test('gpu_layers', gpu_layers_test)
+endif

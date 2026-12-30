@@ -122,6 +122,12 @@ typedef struct {
     int line_h;        /* max height seen so far on current line  */
     int line_baseline; /* max ascent seen so far on current line  */
     int line_run_start;
+
+    /* Cached default-font metrics — computed once to avoid repeating the
+     * same 4 function calls for every span when font never changes. */
+    int  def_lh, def_asc;   /* default font line_height / ascent */
+    int  def_space_w;       /* lui_font_measure_text(" ") */
+    int  def_tab_w;         /* lui_font_measure_text("\t") */
 } bstate_t;
 
 /* Push a finalised line using accumulated state. */
@@ -170,19 +176,19 @@ static void add_text_run(lui_text_layout_t *tl, bstate_t *st,
                           uint8_t flags, lui_font_t *font,
                           int word_w, int lh, int asc)
 {
-    lui_run_t r;
-    memset(&r, 0, sizeof(r));
-    r.x        = st->pen_x;
-    r.y        = 0;    /* finalised in flush_line */
-    r.width    = word_w;
-    r.height   = lh;
-    r.is_image = false;
-    r.utf8     = utf8;
-    r.len      = len;
-    r.fg       = fg;
-    r.bg       = bg;
-    r.flags    = flags;
-    r.font     = font;
+    lui_run_t r = {
+        .x = st->pen_x,
+        .y = 0,
+        .width  = word_w,
+        .height = lh,
+        .is_image = false,
+        .utf8 = utf8,
+        .len  = len,
+        .fg = fg,
+        .bg = bg,
+        .flags = flags,
+        .font = font,
+    };
     DA_PUSH(tl->runs, tl->run_count, tl->run_cap, r);
 
     st->pen_x += word_w;
@@ -200,8 +206,21 @@ static void layout_text_span(lui_text_layout_t *tl, bstate_t *st,
 
     const char *p   = span->text.utf8;
     const char *end = p + span->text.len;
-    int lh  = lui_font_line_height(font);
-    int asc = lui_font_ascent(font);
+
+    /* Use cached default-font metrics when span uses the layout default font
+     * (the common case — avoids 4 function calls per span). */
+    int lh, asc, space_w, tab_w;
+    if (span->text.font) {
+        lh      = lui_font_line_height(font);
+        asc     = lui_font_ascent(font);
+        space_w = lui_font_measure_text(font, " ", 1);
+        tab_w   = lui_font_measure_text(font, "\t", 1);
+    } else {
+        lh      = st->def_lh;
+        asc     = st->def_asc;
+        space_w = st->def_space_w;
+        tab_w   = st->def_tab_w;
+    }
 
     /* Ensure at least some line height even for the first (empty) line. */
     if (lh  > st->line_h)        st->line_h        = lh;
@@ -224,7 +243,9 @@ static void layout_text_span(lui_text_layout_t *tl, bstate_t *st,
             while (p < end && (*p == ' ' || *p == '\t')) p++;
             if (st->pen_x > 0) {  /* Don't indent at start of line */
                 int nsp = (int)(p - sp);
-                int sw = lui_font_measure_text(font, sp, nsp);
+                int sw = 0;
+                for (int si = 0; si < nsp; si++)
+                    sw += (sp[si] == '\t') ? tab_w : space_w;
                 sw += nsp * tl->letter_spacing;
                 st->pen_x += sw;
             }
@@ -271,14 +292,14 @@ static void layout_image_span(lui_text_layout_t *tl, bstate_t *st,
         flush_line(tl, st);
     }
 
-    lui_run_t r;
-    memset(&r, 0, sizeof(r));
-    r.x        = st->pen_x;
-    r.y        = 0;   /* finalised in flush_line */
-    r.width    = iw;
-    r.height   = ih;
-    r.is_image = true;
-    r.image    = span->image.surface;
+    lui_run_t r = {
+        .x = st->pen_x,
+        .y = 0,
+        .width  = iw,
+        .height = ih,
+        .is_image = true,
+        .image = span->image.surface,
+    };
     DA_PUSH(tl->runs, tl->run_count, tl->run_cap, r);
 
     st->pen_x += iw;
@@ -295,12 +316,33 @@ int lui_text_layout_build(lui_text_layout_t *tl)
     tl->total_width = 0;
     tl->total_height= 0;
 
-    bstate_t st = { 0, 0, 0, 0, 0 };
+    /* Pre-allocate runs using a rough heuristic to reduce DA_PUSH realloc
+     * copies.  Each text span may contain many words after row batching,
+     * so estimate generously: average of 8 chars/word × 4 words/line. */
+    int est_runs  = tl->span_count * 20;
+    if (est_runs  > tl->run_cap) {
+        lui_run_t *p = (lui_run_t *)realloc(tl->runs, (size_t)est_runs * sizeof(lui_run_t));
+        if (p) { tl->runs = p; tl->run_cap = est_runs; }
+    }
+    int est_lines = tl->span_count;
+    if (est_lines > tl->line_cap) {
+        lui_line_t *p = (lui_line_t *)realloc(tl->lines, (size_t)est_lines * sizeof(lui_line_t));
+        if (p) { tl->lines = p; tl->line_cap = est_lines; }
+    }
 
-    /* Seed line height from default font so empty layouts have correct height. */
+    bstate_t st;
+    memset(&st, 0, sizeof(st));
+
+    /* Seed line height from default font so empty layouts have correct height,
+     * and cache the default-font metrics so layout_text_span can avoid 4
+     * redundant function calls per span. */
     if (tl->default_font) {
         st.line_h        = lui_font_line_height(tl->default_font);
         st.line_baseline = lui_font_ascent(tl->default_font);
+        st.def_lh        = st.line_h;
+        st.def_asc       = st.line_baseline;
+        st.def_space_w   = lui_font_measure_text(tl->default_font, " ", 1);
+        st.def_tab_w     = lui_font_measure_text(tl->default_font, "\t", 1);
     }
 
     for (int i = 0; i < tl->span_count; i++) {
@@ -311,8 +353,8 @@ int lui_text_layout_build(lui_text_layout_t *tl)
         case LUI_SPAN_BREAK:
             flush_line(tl, &st);
             if (tl->default_font) {
-                st.line_h        = lui_font_line_height(tl->default_font);
-                st.line_baseline = lui_font_ascent(tl->default_font);
+                st.line_h        = st.def_lh;
+                st.line_baseline = st.def_asc;
             }
             break;
         }
@@ -343,10 +385,12 @@ static void draw_run(const lui_run_t *r, lvg_canvas_t *canvas,
     if (r->is_image) {
         int ry = layout_y + r->y;
         if (r->width == r->image->width && r->height == r->image->height) {
-            lvg_canvas_blit(canvas, rx, ry, r->image, NULL);
+            const lvg_surface_view_t image_view = lvg_surface_as_view(r->image);
+            lvg_canvas_blit(canvas, rx, ry, &image_view, NULL);
         } else {
+            const lvg_surface_view_t image_view = lvg_surface_as_view(r->image);
             lvg_canvas_draw_image(canvas, rx, ry, r->width, r->height,
-                                  r->image, NULL, LVG_IMAGE_FILTER_BILINEAR);
+                                  &image_view, NULL, LVG_IMAGE_FILTER_BILINEAR);
         }
     } else {
         /* Draw background fill behind this word if requested. */
@@ -403,7 +447,7 @@ void lui_text_layout_draw(const lui_text_layout_t *tl,
         lvg_rect_t line_rect = lvg_rect_make(x, y + line->y,
                                               tl->total_width > 0
                                                   ? tl->total_width
-                                                  : canvas->_surface->width,
+                                                  : canvas->width,
                                               line->height);
 
         /* Skip line entirely if it doesn't intersect the dirty region. */
@@ -415,7 +459,7 @@ void lui_text_layout_draw(const lui_text_layout_t *tl,
             const lui_run_t *run = &tl->runs[ri];
 
             lvg_rect_t run_rect = lvg_rect_make(x + run->x, y + line->y,
-                                                 run->width, line->height);
+                                                  run->width, line->height);
 
             if (dirty && !lvg_dirty_test(dirty, &run_rect)) continue;
 
@@ -424,9 +468,8 @@ void lui_text_layout_draw(const lui_text_layout_t *tl,
                 lvg_rect_t saved = canvas->_clip;
                 for (int di = 0; di < dirty->count; di++) {
                     lvg_rect_t clip = lvg_rect_intersect(&run_rect,
-                                                          &dirty->rects[di]);
+                                                           &dirty->rects[di]);
                     if (lvg_rect_is_empty(&clip)) continue;
-                    /* Further intersect with existing canvas clip. */
                     clip = lvg_rect_intersect(&clip, &saved);
                     if (lvg_rect_is_empty(&clip)) continue;
                     lvg_canvas_set_clip(canvas, &clip);
@@ -436,7 +479,6 @@ void lui_text_layout_draw(const lui_text_layout_t *tl,
                 }
                 canvas->_clip = saved;
             } else {
-                /* dirty==NULL or dirty->all: no extra clipping needed. */
                 draw_run(run, canvas, x, y,
                          line->baseline, line->y, line->height,
                          tl->letter_spacing);

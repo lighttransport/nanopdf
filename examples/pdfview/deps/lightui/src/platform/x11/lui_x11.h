@@ -30,6 +30,28 @@ typedef struct _XDisplay Display;
 typedef struct _XGC     *GC;
 typedef struct _Visual   Visual;
 
+/* Minimal MIT-SHM declarations (libXext).  Layout matches Xlib's
+ * XShmSegmentInfo so the runtime-loaded XShm* functions can use it. */
+typedef XID ShmSeg;
+typedef struct {
+    ShmSeg shmseg;      /* resource id, filled in by XShmAttach */
+    int    shmid;       /* kernel id */
+    char  *shmaddr;     /* address in client */
+    Bool   readOnly;
+} XShmSegmentInfo;
+
+typedef struct {
+    int            type;
+    Display       *display;
+    XID            resourceid;
+    unsigned long  serial;
+    unsigned char  error_code;
+    unsigned char  request_code;
+    unsigned char  minor_code;
+} XErrorEvent;
+
+typedef int (*XErrorHandler)(Display *, XErrorEvent *);
+
 typedef struct {
     Pixmap        background_pixmap;
     unsigned long background_pixel;
@@ -180,18 +202,6 @@ typedef struct {
     unsigned long  serial;
     Bool           send_event;
     Display       *display;
-    Window         requestor;
-    Atom           selection;
-    Atom           target;
-    Atom           property;
-    Time           time;
-} XSelectionEvent;
-
-typedef struct {
-    int            type;
-    unsigned long  serial;
-    Bool           send_event;
-    Display       *display;
     Window         owner;
     Window         requestor;
     Atom           selection;
@@ -205,24 +215,36 @@ typedef struct {
     unsigned long  serial;
     Bool           send_event;
     Display       *display;
+    Window         requestor;
+    Atom           selection;
+    Atom           target;
+    Atom           property;
+    Time           time;
+} XSelectionEvent;
+
+typedef struct {
+    int            type;
+    unsigned long  serial;
+    Bool           send_event;
+    Display       *display;
     Window         window;
     Atom           selection;
     Time           time;
 } XSelectionClearEvent;
 
 typedef union _XEvent {
-    int                    type;
-    XAnyEvent              xany;
-    XKeyEvent              xkey;
-    XButtonEvent           xbutton;
-    XMotionEvent           xmotion;
-    XExposeEvent           xexpose;
-    XConfigureEvent        xconfigure;
-    XClientMessageEvent    xclient;
-    XSelectionEvent        xselection;
+    int                 type;
+    XAnyEvent           xany;
+    XKeyEvent           xkey;
+    XButtonEvent        xbutton;
+    XMotionEvent        xmotion;
+    XExposeEvent        xexpose;
+    XConfigureEvent     xconfigure;
+    XClientMessageEvent xclient;
     XSelectionRequestEvent xselectionrequest;
-    XSelectionClearEvent   xselectionclear;
-    long                   pad[24];
+    XSelectionEvent     xselection;
+    XSelectionClearEvent xselectionclear;
+    long                pad[24];
 } XEvent;
 
 typedef struct {
@@ -272,26 +294,13 @@ typedef struct {
 #define FocusIn             9
 #define FocusOut            10
 #define Expose              12
+#define UnmapNotify         18
+#define MapNotify           19
 #define ConfigureNotify     22
 #define SelectionClear      29
 #define SelectionRequest    30
 #define SelectionNotify     31
 #define ClientMessage       33
-
-/* Property / selection constants (for XDND + clipboard) */
-#ifndef None
-#  define None              0L
-#endif
-#ifndef Success
-#  define Success           0
-#endif
-#ifndef CurrentTime
-#  define CurrentTime       0L
-#endif
-#define XA_ATOM             ((Atom)4)
-#define XA_STRING           ((Atom)31)
-#define PropModeReplace     0
-#define AnyPropertyType     0L
 
 #define StaticGravity       10
 #define Always              2
@@ -312,7 +321,15 @@ typedef struct {
 #define PMinSize            (1L << 4)
 #define PMaxSize            (1L << 5)
 
+#define PropModeReplace     0
+#define CurrentTime         0L
+
+#define XA_ATOM             ((Atom)4)
+#define XA_STRING           ((Atom)31)
+#define AnyPropertyType     ((Atom)0)
+
 #define NoSymbol            0L
+#define None                0L
 
 #ifndef True
 #  define True 1

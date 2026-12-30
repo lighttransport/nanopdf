@@ -82,8 +82,27 @@ static void emit_indent(html_render_t *r)
 
 static void emit_text(html_render_t *r, const char *utf8, int len)
 {
+    if (!utf8 || len <= 0) return;
+
     emit_indent(r);
-    lui_text_layout_add_text(r->tl, utf8, len,
+
+    lui_text_layout_t *tl = r->tl;
+
+    /* Coalesce with last span if it has identical style */
+    if (tl->span_count > 0) {
+        lui_span_t *last = &tl->spans[tl->span_count - 1];
+        if (last->type == LUI_SPAN_TEXT &&
+            last->text.utf8 + last->text.len == utf8 &&
+            last->text.fg == r->ctx.fg &&
+            last->text.bg == r->ctx.bg &&
+            last->text.flags == r->ctx.flags &&
+            last->text.font == NULL) {
+            last->text.len += len;
+            return;
+        }
+    }
+
+    lui_text_layout_add_text(tl, utf8, len,
                              r->ctx.fg, r->ctx.bg,
                              r->ctx.flags, NULL);
 }
@@ -278,8 +297,9 @@ static void render_ol(html_render_t *r, const lui_html_node_t *node)
     emit_break(r);
 }
 
-static void render_hr(html_render_t *r)
+static void render_hr(html_render_t *r, const lui_html_node_t *node)
 {
+    (void)node;
     static const char hr_text[] =
         "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
         "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
@@ -455,6 +475,50 @@ static void render_text(html_render_t *r, const lui_html_node_t *node)
     }
 }
 
+/* ---- Node dispatch table (O(1) replacement for the old switch) ----------- */
+
+typedef void (*html_render_fn)(html_render_t *, const lui_html_node_t *);
+
+static void render_br(html_render_t *r, const lui_html_node_t *node)
+{
+    (void)node;
+    emit_break(r);
+}
+
+static const html_render_fn render_dispatch[] = {
+    [LUI_HTML_DOCUMENT]   = render_children,
+    [LUI_HTML_P]          = render_paragraph,
+    [LUI_HTML_H1]         = render_heading,
+    [LUI_HTML_H2]         = render_heading,
+    [LUI_HTML_H3]         = render_heading,
+    [LUI_HTML_H4]         = render_heading,
+    [LUI_HTML_H5]         = render_heading,
+    [LUI_HTML_H6]         = render_heading,
+    [LUI_HTML_DIV]        = render_paragraph,
+    [LUI_HTML_BLOCKQUOTE] = render_blockquote,
+    [LUI_HTML_PRE]        = render_pre,
+    [LUI_HTML_UL]         = render_ul,
+    [LUI_HTML_OL]         = render_ol,
+    [LUI_HTML_LI]         = render_children,
+    [LUI_HTML_HR]         = render_hr,
+    [LUI_HTML_TABLE]      = render_table,
+    [LUI_HTML_TR]         = render_children,
+    [LUI_HTML_TD]         = render_children,
+    [LUI_HTML_TH]         = render_children,
+    [LUI_HTML_SPAN]       = render_children,
+    [LUI_HTML_B]          = render_bold,
+    [LUI_HTML_I]          = render_italic,
+    [LUI_HTML_U]          = render_underline,
+    [LUI_HTML_S]          = render_strikethrough,
+    [LUI_HTML_CODE]       = render_code,
+    [LUI_HTML_A]          = render_link,
+    [LUI_HTML_IMG]        = render_image,
+    [LUI_HTML_BR]         = render_br,
+    [LUI_HTML_SUB]        = render_children,
+    [LUI_HTML_SUP]        = render_children,
+    [LUI_HTML_TEXT]       = render_text,
+};
+
 /* ---- Main dispatcher ----------------------------------------------------- */
 
 static void render_node(html_render_t *r, const lui_html_node_t *node)
@@ -466,118 +530,7 @@ static void render_node(html_render_t *r, const lui_html_node_t *node)
     html_ctx_t style_saved = r->ctx;
     apply_inline_style(&r->ctx, &node->style);
 
-    switch (node->type) {
-    case LUI_HTML_DOCUMENT:
-        render_children(r, node);
-        break;
-
-    /* Block elements */
-    case LUI_HTML_P:
-    case LUI_HTML_DIV:
-        render_paragraph(r, node);
-        break;
-
-    case LUI_HTML_H1:
-    case LUI_HTML_H2:
-    case LUI_HTML_H3:
-    case LUI_HTML_H4:
-    case LUI_HTML_H5:
-    case LUI_HTML_H6:
-        render_heading(r, node);
-        break;
-
-    case LUI_HTML_BLOCKQUOTE:
-        render_blockquote(r, node);
-        break;
-
-    case LUI_HTML_PRE:
-        render_pre(r, node);
-        break;
-
-    case LUI_HTML_CODE:
-        render_code(r, node);
-        break;
-
-    case LUI_HTML_UL:
-        render_ul(r, node);
-        break;
-
-    case LUI_HTML_OL:
-        render_ol(r, node);
-        break;
-
-    case LUI_HTML_LI:
-        /* Handled by render_ul / render_ol directly */
-        render_children(r, node);
-        break;
-
-    case LUI_HTML_HR:
-        render_hr(r);
-        break;
-
-    case LUI_HTML_BR:
-        emit_break(r);
-        break;
-
-    case LUI_HTML_TABLE:
-        render_table(r, node);
-        break;
-
-    case LUI_HTML_TR:
-        /* Handled by render_table */
-        render_children(r, node);
-        break;
-
-    case LUI_HTML_TD:
-        /* Handled by render_table */
-        render_children(r, node);
-        break;
-
-    case LUI_HTML_TH:
-        /* Handled by render_table */
-        render_children(r, node);
-        break;
-
-    /* Inline elements */
-    case LUI_HTML_B:
-        render_bold(r, node);
-        break;
-
-    case LUI_HTML_I:
-        render_italic(r, node);
-        break;
-
-    case LUI_HTML_U:
-        render_underline(r, node);
-        break;
-
-    case LUI_HTML_S:
-        render_strikethrough(r, node);
-        break;
-
-    case LUI_HTML_A:
-        render_link(r, node);
-        break;
-
-    case LUI_HTML_IMG:
-        render_image(r, node);
-        break;
-
-    case LUI_HTML_SPAN:
-        /* Inline style already applied above; just render children */
-        render_children(r, node);
-        break;
-
-    case LUI_HTML_SUB:
-    case LUI_HTML_SUP:
-        /* No baseline shift in v1 — render children inline */
-        render_children(r, node);
-        break;
-
-    case LUI_HTML_TEXT:
-        render_text(r, node);
-        break;
-    }
+    render_dispatch[node->type](r, node);
 
     /* Restore context (undo inline style application) */
     r->ctx = style_saved;

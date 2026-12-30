@@ -247,12 +247,14 @@ void lui_card_set_title(lui_card_t *card, const char *title,
     } else {
         card->subtitle[0] = '\0';
     }
+    lui_widget_invalidate(&card->widget);
 }
 
 void lui_card_set_body(lui_card_t *card, lui_widget_t *widget)
 {
     if (!card) return;
     card->body_widget = widget;
+    lui_widget_invalidate(&card->widget);
 }
 
 void lui_card_set_footer(lui_card_t *card, lui_widget_t *widget)
@@ -260,4 +262,5 @@ void lui_card_set_footer(lui_card_t *card, lui_widget_t *widget)
     if (!card) return;
     card->footer_widget = widget;
     card->show_footer = (widget != NULL);
+    lui_widget_invalidate(&card->widget);
 }

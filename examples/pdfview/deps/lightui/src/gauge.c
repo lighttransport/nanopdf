@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/gauge.h>
 #include <math.h>
 #include <stddef.h>
@@ -112,7 +113,7 @@ static void gauge_draw(lui_widget_t *w, lvg_canvas_t *canvas)
     float sweep_rad = g->sweep_angle * (float)M_PI / 180.0f;
     float fill_frac = g->value;
 
-    lvg_surface_t *surf = canvas->_surface;
+    const lvg_surface_view_t surf = lvg_canvas_view(canvas);
     lvg_rect_t clip = canvas->_clip;
 
     for (int py = r.y; py < r.y + r.height; py++) {
@@ -158,8 +159,8 @@ static void gauge_draw(lui_widget_t *w, lvg_canvas_t *canvas)
             }
 
             /* Alpha-blend manually would be complex; just write */
-            if (py >= 0 && py < surf->height && px >= 0 && px < surf->width)
-                surf->pixels[py * surf->stride + px] = col;
+            if (py >= 0 && py < surf.height && px >= 0 && px < surf.width)
+                surf.pixels[py * surf.stride + px] = col;
         }
     }
 
@@ -229,11 +230,11 @@ void lui_gauge_init(lui_gauge_t *g, float min_val, float max_val, int size)
     g->sweep_angle = 240.0f;
     g->thickness   = 12;
 
-    g->bg_color     = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    g->track_color  = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    g->fill_color   = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    g->text_color   = LVG_COLOR_RGB(0xCD, 0xD6, 0xF4);
-    g->border_color = LVG_COLOR_RGB(0x58, 0x5B, 0x70);
+    g->bg_color     = LUI_STYLE_PANEL;
+    g->track_color  = LUI_STYLE_SURFACE;
+    g->fill_color   = LUI_STYLE_ACCENT;
+    g->text_color   = LUI_STYLE_TEXT;
+    g->border_color = LUI_STYLE_BORDER;
     g->needle_color = LVG_COLOR_WHITE;
 
     g->warning_threshold = 0.7f;
@@ -251,4 +252,5 @@ void lui_gauge_set_value(lui_gauge_t *g, float value)
                             0.0f, 1.0f);
     else
         g->value = 0.0f;
+    lui_widget_invalidate(&g->widget);
 }

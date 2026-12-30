@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/accordion.h>
 #include <lightvg/canvas.h>
 
@@ -184,9 +185,9 @@ void lui_accordion_init(lui_accordion_t *acc)
     acc->exclusive     = false;
 
     acc->header_bg   = LVG_COLOR_RGB(0x28, 0x2C, 0x34);
-    acc->header_text = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    acc->header_text = LUI_STYLE_TEXT;
     acc->content_bg  = LVG_COLOR_RGB(0x1E, 0x21, 0x26);
-    acc->border_color = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    acc->border_color = LUI_STYLE_BORDER;
     acc->arrow_color = LVG_COLOR_RGB(0x90, 0x94, 0x9A);
 }
 
@@ -222,6 +223,7 @@ void lui_accordion_set_expanded(lui_accordion_t *acc, int index, bool expanded)
     }
 
     acc->sections[index].expanded = expanded;
+    lui_widget_invalidate(&acc->widget);
 }
 
 void lui_accordion_toggle(lui_accordion_t *acc, int index)

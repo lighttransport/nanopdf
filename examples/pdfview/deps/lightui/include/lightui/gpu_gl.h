@@ -1,0 +1,83 @@
+/* Minimal, namespaced OpenGL declarations. SPDX-License-Identifier: Apache-2.0 */
+#ifndef LIGHTUI_GPU_GL_H
+#define LIGHTUI_GPU_GL_H
+#include "gpu.h"
+#include <stddef.h>
+typedef struct lui_gl_api {
+#define LUI_GL_FN(ret, name, args) ret(LUI_GPU_CALL *name) args;
+    LUI_GL_FN(const unsigned char *, GetString, (unsigned))
+    LUI_GL_FN(void, GetIntegerv, (unsigned, int *))
+    LUI_GL_FN(unsigned, GetError, (void))
+    LUI_GL_FN(void, Viewport, (int, int, int, int))
+    LUI_GL_FN(void, Scissor, (int, int, int, int))
+    LUI_GL_FN(void, Enable, (unsigned))
+    LUI_GL_FN(void, Disable, (unsigned))
+    LUI_GL_FN(void, BlendFuncSeparate, (unsigned, unsigned, unsigned, unsigned))
+    LUI_GL_FN(void, ClearColor, (float, float, float, float))
+    LUI_GL_FN(void, Clear, (unsigned))
+    LUI_GL_FN(void, GenTextures, (int, unsigned *))
+    LUI_GL_FN(void, DeleteTextures, (int, const unsigned *))
+    LUI_GL_FN(void, BindTexture, (unsigned, unsigned))
+    LUI_GL_FN(void, ActiveTexture, (unsigned))
+    LUI_GL_FN(void, TexParameteri, (unsigned, unsigned, int))
+    LUI_GL_FN(void, PixelStorei, (unsigned, int))
+    LUI_GL_FN(void, TexImage2D,
+              (unsigned, int, int, int, int, int, unsigned, unsigned, const void *))
+    LUI_GL_FN(void, TexSubImage2D,
+              (unsigned, int, int, int, int, int, unsigned, unsigned, const void *))
+    LUI_GL_FN(void, GenFramebuffers, (int, unsigned *))
+    LUI_GL_FN(void, DeleteFramebuffers, (int, const unsigned *))
+    LUI_GL_FN(void, BindFramebuffer, (unsigned, unsigned))
+    LUI_GL_FN(void, FramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int))
+    LUI_GL_FN(unsigned, CheckFramebufferStatus, (unsigned))
+    LUI_GL_FN(void, GenRenderbuffers, (int, unsigned *))
+    LUI_GL_FN(void, DeleteRenderbuffers, (int, const unsigned *))
+    LUI_GL_FN(void, BindRenderbuffer, (unsigned, unsigned))
+    LUI_GL_FN(void, RenderbufferStorage, (unsigned, unsigned, int, int))
+    LUI_GL_FN(void, FramebufferRenderbuffer, (unsigned, unsigned, unsigned, unsigned))
+    LUI_GL_FN(unsigned, CreateShader, (unsigned))
+    LUI_GL_FN(void, ShaderSource, (unsigned, int, const char *const *, const int *))
+    LUI_GL_FN(void, CompileShader, (unsigned))
+    LUI_GL_FN(void, GetShaderiv, (unsigned, unsigned, int *))
+    LUI_GL_FN(void, GetShaderInfoLog, (unsigned, int, int *, char *))
+    LUI_GL_FN(void, DeleteShader, (unsigned))
+    LUI_GL_FN(unsigned, CreateProgram, (void))
+    LUI_GL_FN(void, AttachShader, (unsigned, unsigned))
+    LUI_GL_FN(void, LinkProgram, (unsigned))
+    LUI_GL_FN(void, GetProgramiv, (unsigned, unsigned, int *))
+    LUI_GL_FN(void, GetProgramInfoLog, (unsigned, int, int *, char *))
+    LUI_GL_FN(void, DeleteProgram, (unsigned))
+    LUI_GL_FN(void, UseProgram, (unsigned))
+    LUI_GL_FN(int, GetUniformLocation, (unsigned, const char *))
+    LUI_GL_FN(void, Uniform1i, (int, int))
+    LUI_GL_FN(void, Uniform4f, (int, float, float, float, float))
+    LUI_GL_FN(void, GenVertexArrays, (int, unsigned *))
+    LUI_GL_FN(void, DeleteVertexArrays, (int, const unsigned *))
+    LUI_GL_FN(void, BindVertexArray, (unsigned))
+    LUI_GL_FN(void, GenBuffers, (int, unsigned *))
+    LUI_GL_FN(void, DeleteBuffers, (int, const unsigned *))
+    LUI_GL_FN(void, BindBuffer, (unsigned, unsigned))
+    LUI_GL_FN(void, BufferData, (unsigned, ptrdiff_t, const void *, unsigned))
+    LUI_GL_FN(void, EnableVertexAttribArray, (unsigned))
+    LUI_GL_FN(void, VertexAttribPointer,
+              (unsigned, int, unsigned, unsigned char, int, const void *))
+    LUI_GL_FN(void, DrawArrays, (unsigned, int, int))
+    LUI_GL_FN(void, DrawElements, (unsigned, int, unsigned, const void *))
+    LUI_GL_FN(void, ReadPixels, (int, int, int, int, unsigned, unsigned, void *))
+    LUI_GL_FN(void, Finish, (void))
+    /* Optional; test caps.compute before using. */
+    LUI_GL_FN(void, DispatchCompute, (unsigned, unsigned, unsigned))
+    LUI_GL_FN(void, MemoryBarrierBits, (unsigned))
+    LUI_GL_FN(void, BindImageTexture,
+              (unsigned, unsigned, int, unsigned char, int, unsigned, unsigned))
+    LUI_GL_FN(void, ColorMask, (unsigned char, unsigned char, unsigned char, unsigned char))
+    LUI_GL_FN(void, DepthMask, (unsigned char))
+    LUI_GL_FN(void, ClearDepth, (double))
+    LUI_GL_FN(void, BlendEquationSeparate, (unsigned, unsigned))
+    LUI_GL_FN(void, BindSampler, (unsigned, unsigned))
+    LUI_GL_FN(void, PolygonMode, (unsigned, unsigned))
+    LUI_GL_FN(void, DrawBuffer, (unsigned))
+    LUI_GL_FN(void, ReadBuffer, (unsigned))
+#undef LUI_GL_FN
+} lui_gl_api_t;
+#endif

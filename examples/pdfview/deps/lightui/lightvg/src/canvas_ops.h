@@ -39,6 +39,9 @@ struct lvg_canvas_ops {
     /* set_clip: notify backend the clip rect changed. NULL = full surface. */
     void (*set_clip)(lvg_canvas_t *canvas, const lvg_rect_t *clip);
 
+    /* Synchronize into the pixel surface before software/direct writes. */
+    void (*prepare_software)(lvg_canvas_t *canvas);
+
     /* ---- Primitives (NULL => software fallback) ------------------------- */
     void (*clear)(lvg_canvas_t *, lvg_color_t);
 
@@ -124,6 +127,24 @@ struct lvg_canvas_ops {
 
     void (*fill_rect_blended)(lvg_canvas_t *, int x, int y, int w, int h,
                               lvg_color_t, lvg_canvas_blend_mode_t);
+
+    /* Float-vertex polygon fill (SPEC.md section 4 item 7). Optional: when
+     * NULL, lvg_canvas_fill_polygonf_ex falls back to fill_polygon_ex with
+     * vertices rounded to int. Kept last so positional initializers of
+     * older backends stay valid. */
+    void (*fill_polygonf_ex)(lvg_canvas_t *, const lvg_pointf_t *, int count,
+                             lvg_color_t, lvg_fill_rule_t);
+
+    /* Multi-contour float polygon fill: `points` holds n_contours closed
+     * subpaths back to back, contour_lengths[i] vertices each (validated by
+     * the caller: every length > 0, sum == count, n_contours >= 1). All
+     * subpaths form ONE path filled under `rule`, so holes and winding are
+     * evaluated across contours. Optional: when NULL,
+     * lvg_canvas_fill_polygonsf_ex syncs the backend into the surface
+     * (prepare_software, else flush) and uses the software rasterizer. */
+    void (*fill_polygonsf_ex)(lvg_canvas_t *, const lvg_pointf_t *, int count,
+                              const int *contour_lengths, int n_contours,
+                              lvg_color_t, lvg_fill_rule_t);
 };
 
 #ifdef __cplusplus

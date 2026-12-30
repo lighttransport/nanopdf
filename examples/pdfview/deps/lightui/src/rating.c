@@ -229,6 +229,7 @@ void lui_rating_set_value(lui_rating_t *r, int value)
 {
     if (!r) return;
     r->value = rating_clamp(value, 0, r->max_stars);
+    lui_widget_invalidate(&r->widget);
 }
 
 int lui_rating_get_value(const lui_rating_t *r)

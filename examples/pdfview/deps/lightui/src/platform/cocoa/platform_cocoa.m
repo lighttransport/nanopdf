@@ -125,6 +125,19 @@ static void cocoa_push_event(lui_window_cocoa_t *cw, const lui_event_t *ev)
     cw->evt_tail = next;
 }
 
+/* Map NSEvent modifier flags to lui_mod_flags_t. */
+static uint32_t cocoa_mods(NSEvent *event)
+{
+    NSUInteger m = [event modifierFlags];
+    uint32_t mods = 0;
+    if (m & NSEventModifierFlagShift)   mods |= LUI_MOD_SHIFT;
+    if (m & NSEventModifierFlagControl) mods |= LUI_MOD_CTRL;
+    if (m & NSEventModifierFlagOption)  mods |= LUI_MOD_ALT;
+    if (m & NSEventModifierFlagCommand) mods |= LUI_MOD_SUPER;
+    if (m & NSEventModifierFlagCapsLock) mods |= LUI_MOD_CAPS;
+    return mods;
+}
+
 - (void)keyDown:(NSEvent *)event
 {
     lui_event_t ev;
@@ -133,11 +146,7 @@ static void cocoa_push_event(lui_window_cocoa_t *cw, const lui_event_t *ev)
     ev.data.key.key      = (int)[event keyCode];
     ev.data.key.scancode = (uint32_t)[event keyCode];
     ev.data.key.repeat   = ([event isARepeat] == YES);
-    NSUInteger mods = [event modifierFlags];
-    if (mods & NSEventModifierFlagShift)   ev.data.key.mods |= LUI_MOD_SHIFT;
-    if (mods & NSEventModifierFlagControl) ev.data.key.mods |= LUI_MOD_CTRL;
-    if (mods & NSEventModifierFlagOption)  ev.data.key.mods |= LUI_MOD_ALT;
-    if (mods & NSEventModifierFlagCommand) ev.data.key.mods |= LUI_MOD_SUPER;
+    ev.data.key.mods     = cocoa_mods(event);
     cocoa_push_event(_win, &ev);
 
     NSString *chars = [event characters];
@@ -218,6 +227,7 @@ static void cocoa_push_event(lui_window_cocoa_t *cw, const lui_event_t *ev)
     ev.data.mouse_button.y      = (int)([self bounds].size.height - pt.y);
     ev.data.mouse_button.button = btn;
     ev.data.mouse_button.clicks = (int)[event clickCount];
+    ev.data.mouse_button.mods   = cocoa_mods(event);
     cocoa_push_event(_win, &ev);
 }
 
@@ -228,6 +238,7 @@ static void cocoa_push_event(lui_window_cocoa_t *cw, const lui_event_t *ev)
     ev.type              = LUI_EVENT_SCROLL;
     ev.data.scroll.delta_x = (float)[event scrollingDeltaX];
     ev.data.scroll.delta_y = (float)[event scrollingDeltaY];
+    ev.data.scroll.mods    = cocoa_mods(event);
     cocoa_push_event(_win, &ev);
 }
 
@@ -381,6 +392,7 @@ static void cocoa_window_destroy(lui_window_t *win)
     [cw->nswindow close];
     free(cw->base.surface.pixels);
     cw->base.surface.pixels = NULL;
+    cw->base.surface.pixel_count = 0;
     free(cw);
 }
 

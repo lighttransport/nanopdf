@@ -10,10 +10,12 @@
  *   - Headings (# through ######)
  *   - Paragraphs
  *   - Bold (**text**), italic (*text*), code (`text`)
+ *   - Underline (<u>text</u>)
  *   - Links [text](url), images ![alt](url)
  *   - Ordered and unordered lists
  *   - Blockquotes (> prefix)
  *   - Fenced code blocks (``` or ~~~)
+ *   - Tables (| Col | Col |)
  *   - Thematic breaks (---, ***, ___)
  *   - Hard breaks (trailing double space)
  *
@@ -43,10 +45,14 @@ typedef enum {
     LUI_MD_LIST,           /* ordered or unordered */
     LUI_MD_LIST_ITEM,
     LUI_MD_THEMATIC_BREAK, /* horizontal rule */
+    LUI_MD_TABLE,          /* GFM table */
+    LUI_MD_TABLE_ROW,      /* table row */
+    LUI_MD_TABLE_CELL,     /* table cell */
     /* Inline nodes */
     LUI_MD_TEXT,           /* literal text run */
     LUI_MD_EMPHASIS,       /* *italic* */
     LUI_MD_STRONG,         /* **bold** */
+    LUI_MD_UNDERLINE,      /* <u>underline</u> */
     LUI_MD_CODE_SPAN,      /* `inline code` */
     LUI_MD_LINK,           /* [text](url) */
     LUI_MD_IMAGE,          /* ![alt](url) */
@@ -77,6 +83,12 @@ struct lui_md_node {
     /* Link/image URL */
     const char      *url;
     int              url_len;
+
+    /* Table cell alignment (0=left, 1=center, 2=right) */
+    uint8_t          align;
+
+    /* Pre-computed display width (for table cells, filled by parser) */
+    int              content_width;
 };
 
 /* ---- Document (parser output) ------------------------------------------ */
@@ -130,12 +142,13 @@ typedef enum {
     LUI_MD_DECO_BLOCKQUOTE_BAR,
     LUI_MD_DECO_HR,
     LUI_MD_DECO_CODE_BLOCK_BG,
+    LUI_MD_DECO_TABLE_BORDER,
 } lui_md_deco_type_t;
 
 typedef struct {
     lui_md_deco_type_t type;
-    int  line_start;   /* first text-layout line index */
-    int  line_end;     /* exclusive */
+    int  span_start;   /* first layout span index */
+    int  span_end;     /* exclusive */
     int  indent;       /* left indent for blockquote bar */
     lvg_color_t color;
 } lui_md_deco_t;

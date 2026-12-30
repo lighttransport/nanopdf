@@ -230,13 +230,12 @@ void lui__blit_glyph(lui_canvas_t             *canvas,
     int bw = x1 - x0;
     int bh = y1 - y0;
 
-    lui_surface_t *surf = canvas->_surface;
 
     for (int row = 0; row < bh; row++) {
         const uint8_t *src =
             g->atlas_ptr + (by + row) * LUI_ATLAS_DIM + bx;
         uint32_t *dst =
-            &surf->pixels[(y0 + row) * surf->stride + x0];
+            &canvas->pixels[(y0 + row) * canvas->stride + x0];
 
         for (int col = 0; col < bw; col++) {
             unsigned coverage = *src++;
@@ -319,55 +318,60 @@ static void simple_shape(lui_font_t *f, const char *utf8, int len,
 
     const char *p   = utf8;
     const char *end = utf8 + len;
-
-    int cp_count = 0;
-    {
-        const char *pp = p;
-        while (pp < end) {
-            utf8_decode(&pp, end);
-            cp_count++;
-        }
-    }
-
-    if (cp_count > SHAPE_STACK_MAX) {
-        sr->glyph_ids = (uint16_t *)malloc((size_t)cp_count * sizeof(uint16_t));
-        sr->advances  = (int16_t *)malloc((size_t)cp_count * sizeof(int16_t));
-        if (!sr->glyph_ids || !sr->advances) {
-            free(sr->glyph_ids);
-            free(sr->advances);
-            sr->glyph_ids = sr->gid_stack;
-            sr->advances  = sr->adv_stack;
-            return;
-        }
-        sr->heap_alloc = 1;
-    }
-
-    p = utf8;
     int idx = 0;
+    int capacity = SHAPE_STACK_MAX;
     uint16_t prev_gid = 0;
-    int prev_advance = 0;   /* previous glyph's raw advance in font units */
-    while (p < end && idx < cp_count) {
-        uint32_t cp = utf8_decode(&p, end);
-        uint16_t gid = ttf_cmap_lookup(&f->ttf, cp);
+    int prev_advance = 0;
 
-        int advance = ttf_hmtx_advance(&f->ttf, gid);
+    while (p < end) {
+        /* Grow buffers when stack capacity exhausted. */
+        if (idx >= capacity) {
+            int new_cap = capacity * 2;
+            uint16_t *new_gids = (uint16_t *)malloc((size_t)new_cap * sizeof(uint16_t));
+            int16_t  *new_advs = (int16_t *)malloc((size_t)new_cap * sizeof(int16_t));
+            if (!new_gids || !new_advs) {
+                free(new_gids);
+                free(new_advs);
+                break;  /* partial result */
+            }
+            memcpy(new_gids, sr->glyph_ids, (size_t)idx * sizeof(uint16_t));
+            memcpy(new_advs, sr->advances,  (size_t)idx * sizeof(int16_t));
+            if (sr->heap_alloc)
+                free(sr->glyph_ids);
+            if (sr->heap_alloc)
+                free(sr->advances);
+            sr->glyph_ids  = new_gids;
+            sr->advances   = new_advs;
+            sr->heap_alloc = 1;
+            capacity = new_cap;
+        }
+
+        uint32_t cp = utf8_decode(&p, end);
+
+        uint16_t gid;
+        int advance;
+        lui_advance_entry_t *ace =
+            &f->advance_cache[cp & LUI_ADVANCE_CACHE_MASK];
+        if (ace->codepoint == cp) {
+            gid     = ace->glyph_id;
+            advance = ace->advance;
+        } else {
+            gid     = ttf_cmap_lookup(&f->ttf, cp);
+            advance = ttf_hmtx_advance(&f->ttf, gid);
+            ace->codepoint = cp;
+            ace->glyph_id  = gid;
+            ace->advance   = (int16_t)advance;
+        }
 
         if (idx > 0 && prev_gid != 0) {
             int kern = ttf_kern_lookup(&f->ttf, prev_gid, gid);
             if (kern != 0) {
-                /* Combine kern with previous glyph's advance in font
-                 * units, then round once.  This matches HarfBuzz's
-                 * behaviour and avoids the ±1 px rounding drift that
-                 * occurs when advance and kern are rounded separately. */
                 int combined = prev_advance + kern;
                 sr->advances[idx - 1] =
                     (int16_t)((int)(combined * f->scale * 64.0f + 0.5f) >> 6);
             }
         }
 
-        /* Round in 26.6 fixed-point then truncate to integer pixels.
-         * This matches FreeType's advance rounding and avoids a
-         * systematic +1px bias on ~40% of glyphs. */
         int px_advance = (int)(advance * f->scale * 64.0f + 0.5f) >> 6;
 
         sr->glyph_ids[idx] = gid;
@@ -588,23 +592,69 @@ int lui_font_measure_text(lui_font_t *f, const char *utf8, int len)
     if (len < 0) len = (int)strlen(utf8);
     if (len == 0) return 0;
 
-    lui_shape_result_t sr;
+/* Direct-accumulation measure — no array allocation, no glyph IDs stored. */
+static int simple_measure(lui_font_t *f, const char *utf8, int len)
+{
+    const char *end = utf8 + len;
+    int total = 0;
+    uint16_t prev_gid = 0;
+    int prev_adv_funits = 0;
+    int prev_rounded = 0;
+
+    while (utf8 < end) {
+        uint32_t cp = utf8_decode(&utf8, end);
+
+        uint16_t gid;
+        int advance;
+        lui_advance_entry_t *ace =
+            &f->advance_cache[cp & LUI_ADVANCE_CACHE_MASK];
+        if (ace->codepoint == cp) {
+            gid     = ace->glyph_id;
+            advance = ace->advance;
+        } else {
+            gid     = ttf_cmap_lookup(&f->ttf, cp);
+            advance = ttf_hmtx_advance(&f->ttf, gid);
+            ace->codepoint = cp;
+            ace->glyph_id  = gid;
+            ace->advance   = (int16_t)advance;
+        }
+
+        int px = (int)(advance * f->scale * 64.0f + 0.5f) >> 6;
+
+        if (prev_gid != 0) {
+            int kern = ttf_kern_lookup(&f->ttf, prev_gid, gid);
+            if (kern != 0) {
+                total -= prev_rounded;
+                total += (int)((prev_adv_funits + kern) * f->scale * 64.0f + 0.5f) >> 6;
+            }
+        }
+
+        total += px;
+        prev_gid = gid;
+        prev_adv_funits = advance;
+        prev_rounded = px;
+    }
+    return total;
+}
+
+int lui_font_measure_text(lui_font_t *f, const char *utf8, int len)
+{
+    if (!f || !utf8) return 0;
+    if (len < 0) len = (int)strlen(utf8);
+    if (len == 0) return 0;
 
 #ifdef LUI_HAVE_FREETYPE
     if (f->active_backend == LUI_FONT_BACKEND_FREETYPE) {
+        lui_shape_result_t sr;
         lui__ft_shape(f, utf8, len, &sr);
-    } else
-#endif
-    {
-        simple_shape(f, utf8, len, &sr);
+        int width = 0;
+        for (int i = 0; i < sr.count; i++)
+            width += sr.advances[i];
+        shape_free(&sr);
+        return width;
     }
-
-    int width = 0;
-    for (int i = 0; i < sr.count; i++)
-        width += sr.advances[i];
-
-    shape_free(&sr);
-    return width;
+#endif
+    return simple_measure(f, utf8, len);
 }
 
 static void draw_text_internal(lui_canvas_t *canvas,

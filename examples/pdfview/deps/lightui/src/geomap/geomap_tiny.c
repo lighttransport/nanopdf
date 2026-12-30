@@ -1101,9 +1101,8 @@ lvg_result_t lui_geomap_render(const lui_geomap_doc_t *doc,
      * (-y) by a generous building-height bound so extruded tops of
      * buildings whose footprints sit just below the viewport still
      * render. The 6-floor cap matches bld_floors's max. */
-    lvg_surface_t *surf = lvg_canvas_get_surface(canvas);
-    int sw = surf ? surf->width  : 0;
-    int sh = surf ? surf->height : 0;
+    int sw = canvas ? canvas->width  : 0;
+    int sh = canvas ? canvas->height : 0;
     float vx_min = -view->tx / view->scale;
     float vy_min = -view->ty / view->scale;
     float vx_max = ((float)sw - view->tx) / view->scale;

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/stepper.h>
 #include <lightvg/canvas.h>
 #include <stddef.h>
@@ -285,12 +286,12 @@ void lui_stepper_init(lui_stepper_t *s)
     s->connector_width = 2;
 
     s->pending_color   = LVG_COLOR_RGB(0x60, 0x64, 0x6C);
-    s->active_color    = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    s->active_color    = LUI_STYLE_ACCENT;
     s->complete_color  = LVG_COLOR_RGB(0x4C, 0xAF, 0x50);
     s->error_color     = LVG_COLOR_RGB(0xE0, 0x3E, 0x3E);
     s->text_color      = LVG_COLOR_RGB(0xD0, 0xD0, 0xD0);
     s->connector_color = LVG_COLOR_RGB(0x50, 0x52, 0x56);
-    s->bg_color        = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    s->bg_color        = LUI_STYLE_PANEL;
 
     s->on_click      = NULL;
     s->on_click_user = NULL;
@@ -332,6 +333,7 @@ void lui_stepper_set_current(lui_stepper_t *s, int index)
         else if (i == index) s->steps[i].status = LUI_STEP_ACTIVE;
         else                 s->steps[i].status = LUI_STEP_PENDING;
     }
+    lui_widget_invalidate(&s->widget);
 }
 
 void lui_stepper_set_status(lui_stepper_t *s, int index,
@@ -339,4 +341,5 @@ void lui_stepper_set_status(lui_stepper_t *s, int index,
 {
     if (!s || index < 0 || index >= s->step_count) return;
     s->steps[index].status = status;
+    lui_widget_invalidate(&s->widget);
 }

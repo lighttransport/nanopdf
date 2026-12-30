@@ -5,11 +5,10 @@
  */
 #include <lightvg/layer.h>
 #include <stdlib.h>
-#include <string.h>
 
-lvg_layer_t *lvg_layer_create(int width, int height)
+lvg_layer_t *LVG_OWNED LVG_NULLABLE lvg_layer_create(int width, int height)
 {
-    lvg_layer_t *l = (lvg_layer_t *)calloc(1, sizeof(*l));
+    lvg_layer_t *LVG_OWNED LVG_NULLABLE l = calloc(1, sizeof(lvg_layer_t));
     if (!l) return NULL;
 
     l->surface = lvg_surface_create(width, height);
@@ -22,10 +21,10 @@ lvg_layer_t *lvg_layer_create(int width, int height)
     return l;
 }
 
-void lvg_layer_destroy(lvg_layer_t *l)
+void lvg_layer_destroy(lvg_layer_t *LVG_OWNED LVG_NULLABLE l)
 {
     if (!l) return;
-    lvg_surface_destroy(l->surface);
+    lvg_surface_destroy(LVG_TAKE(l->surface));
     free(l);
 }
 
@@ -41,7 +40,7 @@ int lvg_layer_needs_redraw(const lvg_layer_t *l)
     return lvg_dirty_any(&l->dirty);
 }
 
-void lvg_layer_invalidate(lvg_layer_t *l, const lvg_rect_t *rect)
+void lvg_layer_invalidate(lvg_layer_t *l, const lvg_rect_t *LVG_NULLABLE rect)
 {
     if (!rect) {
         lvg_dirty_mark_all(&l->dirty);
@@ -52,13 +51,10 @@ void lvg_layer_invalidate(lvg_layer_t *l, const lvg_rect_t *rect)
 
 lvg_canvas_t lvg_layer_begin_draw(lvg_layer_t *l, int clip_to_dirty)
 {
-    lvg_canvas_t canvas;
-    lvg_canvas_init(&canvas, l->surface);
+    lvg_canvas_t canvas = lvg_canvas_begin(l->surface);
 
     if (clip_to_dirty && !l->dirty.all && l->dirty.count > 0) {
-        lvg_rect_t bounds = lvg_rect_make(0, 0,
-                                          l->surface->width,
-                                          l->surface->height);
+        lvg_rect_t bounds = lvg_rect_make(0, 0, canvas.width, canvas.height);
         lvg_rect_t db = lvg_dirty_bounds(&l->dirty, &bounds);
         if (!lvg_rect_is_empty(&db))
             lvg_canvas_set_clip(&canvas, &db);

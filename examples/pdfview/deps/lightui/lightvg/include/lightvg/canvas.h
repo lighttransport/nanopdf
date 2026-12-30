@@ -10,6 +10,7 @@
 #ifndef LIGHTVG_CANVAS_H
 #define LIGHTVG_CANVAS_H
 
+#include "dirty.h"
 #include "surface.h"
 #include "types.h"
 
@@ -20,8 +21,9 @@ extern "C" {
 /**
  * lvg_canvas_t — drawing context.
  *
- * Initialise on the stack with lvg_canvas_init().  No heap allocation is
- * needed; the canvas does not own the surface.
+ * Get one on the stack from lvg_canvas_begin().  No heap allocation is
+ * needed; the canvas borrows the pixels, so start a new one after the surface
+ * is resized.
  */
 /* Forward declaration of the pluggable-backend vtable. The full definition
  * lives in the internal header lightvg/src/canvas_ops.h and is not part of the
@@ -32,7 +34,7 @@ typedef struct lvg_canvas_ops lvg_canvas_ops_t;
 
 /*
  * Fields prefixed with an underscore are private implementation details —
- * treat them as opaque. Use lvg_canvas_get_surface() / lvg_canvas_get_clip()
+ * treat them as opaque. Use lvg_canvas_view() / lvg_canvas_get_clip()
  * for read access; the drawing API mutates them internally.
  */
 /* Software-backend AA algorithm. Affects polygon fills (incl. stroke-as-fill).
@@ -46,25 +48,39 @@ typedef enum {
     LVG_CANVAS_AA_AGG    = 1,
 } lvg_canvas_aa_mode_t;
 
-typedef struct {
-    lvg_surface_t *_surface;          /* backing pixel buffer (not owned)    */
+typedef struct LVG_VIEW {
+    uint32_t *LVG_NULLABLE LVG_COUNTED(pixel_count) pixels; /* target (not owned) */
+    size_t         pixel_count;       /* elements in pixels                  */
+    int            width, height;     /* size of the target                  */
+    int            stride;            /* row stride in uint32_t units        */
+    float          dpi_scale;         /* as in lvg_surface_t                 */
     lvg_rect_t     _clip;             /* current clip rect in surface coords */
+    int            _aa_mode;          /* lvg_canvas_aa_mode_t (software path) */
+#if LVG_HAVE_BACKENDS
     const lvg_canvas_ops_t *_ops;     /* backend dispatch table (NULL=software) */
     void          *_backend_state;    /* backend-owned state (BLContext, …) */
-    int            _aa_mode;          /* lvg_canvas_aa_mode_t (software path) */
+#endif
 } lvg_canvas_t;
 
 /**
- * Accessors for the backing surface and current clip rectangle.
- * These replace direct `canvas->surface` / `canvas->clip` reads so the
- * struct body can evolve without breaking callers.
+ * The canvas's target pixels as they are now, for reading. Drawing that a
+ * backend or a polygon batch still holds back is not in them yet; see
+ * lvg_canvas_prepare_write().
  */
-static inline lvg_surface_t *lvg_canvas_get_surface(const lvg_canvas_t *canvas)
+static inline lvg_surface_view_t lvg_canvas_view(const lvg_canvas_t *LVG_NULLABLE canvas)
 {
-    return canvas ? canvas->_surface : 0;
+    if (!canvas || !canvas->pixels) {
+        lvg_surface_view_t none = { 0, 0, 0, 0, 0.0f, 0, 0 };
+        return none;
+    }
+    lvg_surface_view_t v = { canvas->pixels, canvas->width, canvas->height,
+                             canvas->stride, canvas->dpi_scale,
+                             0 /* opacity unknown */, canvas->pixel_count };
+    return v;
 }
 
-static inline lvg_rect_t lvg_canvas_get_clip(const lvg_canvas_t *canvas)
+/** Current clip rectangle. */
+static inline lvg_rect_t lvg_canvas_get_clip(const lvg_canvas_t *LVG_NULLABLE canvas)
 {
     if (!canvas) { lvg_rect_t r = {0, 0, 0, 0}; return r; }
     return canvas->_clip;
@@ -83,24 +99,36 @@ typedef enum {
     LVG_CANVAS_BACKEND_SOFTWARE = 0,
     LVG_CANVAS_BACKEND_BLEND2D  = 1,
     LVG_CANVAS_BACKEND_THORVG   = 2,
+    LVG_CANVAS_BACKEND_SKIA     = 3,
+    LVG_CANVAS_BACKEND_CANVAS2D = 4,
 } lvg_canvas_backend_t;
 
 /* ---- Context ------------------------------------------------------------ */
 
 /**
- * Initialise a canvas backed by @surface.
+ * Start a canvas on @surface.
  * The initial clip is the full surface bounds.
  * Uses the built-in software rasterizer.
+ *
+ * NULL, or a surface whose geometry does not fit its pixel_count, gives a
+ * canvas of size 0 on which drawing does nothing.
+ *
+ * The canvas keeps the pixel pointer. After the surface is resized (a window's
+ * surface is, on LUI_EVENT_WINDOW_RESIZE) or destroyed, start a new one.
  */
-void lvg_canvas_init(lvg_canvas_t *canvas, lvg_surface_t *surface);
+lvg_canvas_t lvg_canvas_begin(lvg_surface_t *LVG_NULLABLE surface);
+
+/** Start a canvas on borrowed pixels, see lvg_surface_wrap(). */
+lvg_canvas_t lvg_canvas_begin_view(const lvg_surface_view_t *LVG_NULLABLE view);
 
 /**
  * Software-backend AA mode getter/setter. No effect on canvases backed by
  * a non-software backend (blend2d/thorvg own their AA). Default: NORMAL.
  */
 void lvg_canvas_set_aa_mode(lvg_canvas_t *canvas, lvg_canvas_aa_mode_t mode);
-lvg_canvas_aa_mode_t lvg_canvas_get_aa_mode(const lvg_canvas_t *canvas);
+lvg_canvas_aa_mode_t lvg_canvas_get_aa_mode(const lvg_canvas_t *LVG_NULLABLE canvas);
 
+#if LVG_HAVE_BACKENDS
 /**
  * Initialise a canvas backed by @surface using the requested drawing backend.
  *
@@ -120,15 +148,24 @@ bool lvg_canvas_init_backend(lvg_canvas_t *canvas, lvg_surface_t *surface,
 bool lvg_canvas_backend_available(lvg_canvas_backend_t backend);
 
 /**
- * Human-readable name for @backend ("software", "blend2d", "thorvg").
+ * Human-readable name for @backend (including "software" and "canvas2d").
  */
 const char *lvg_canvas_backend_name(lvg_canvas_backend_t backend);
+#endif /* LVG_HAVE_BACKENDS */
+
+/** Finish drawing held back so far, before writing to the pixels directly.
+ * Then get them from lvg_canvas_view(). */
+void lvg_canvas_prepare_write(lvg_canvas_t *canvas);
 
 /**
  * Flush any pending draw commands to the surface. Required by retained-mode
- * backends (thorvg); a no-op for the software backend.
+ * backends (thorvg) and software polygon batches.
  */
 void lvg_canvas_flush(lvg_canvas_t *canvas);
+
+/* Release idle CPU raster storage for this thread and the shared workers.
+ * Pending polygon batches are preserved. Flush first to release their arenas. */
+void lvg_canvas_trim_raster_cache(void);
 
 /**
  * Tear down any backend-owned state held by @canvas. Safe to call on a
@@ -140,7 +177,7 @@ void lvg_canvas_destroy(lvg_canvas_t *canvas);
  * Set the clip rectangle.  It is intersected with the surface bounds.
  * Passing NULL resets the clip to the full surface.
  */
-void lvg_canvas_set_clip(lvg_canvas_t *canvas, const lvg_rect_t *clip);
+void lvg_canvas_set_clip(lvg_canvas_t *canvas, const lvg_rect_t *LVG_NULLABLE clip);
 
 /** Reset the clip to the full surface bounds. */
 void lvg_canvas_reset_clip(lvg_canvas_t *canvas);
@@ -149,6 +186,20 @@ void lvg_canvas_reset_clip(lvg_canvas_t *canvas);
 
 /** Fill the entire surface (respecting clip) with a solid colour. */
 void lvg_canvas_clear(lvg_canvas_t *canvas, lvg_color_t color);
+
+/**
+ * Clear each dirty rectangle in @dirty (intersected with @bounds) to @color.
+ *
+ * This is the damage-aware counterpart to lvg_canvas_clear(): it leaves
+ * pixels outside the dirty set untouched, so a partial redraw never erases
+ * clean regions between distant dirty rects.  @bounds is normally the full
+ * surface rect; pass NULL to use the surface bounds.  The canvas clip is
+ * restored before returning.
+ *
+ * If @dirty->all is set, the whole @bounds rect is cleared.
+ */
+void lvg_canvas_clear_dirty(lvg_canvas_t *canvas, const lvg_dirty_t *dirty,
+                            const lvg_rect_t *LVG_NULLABLE bounds, lvg_color_t color);
 
 /**
  * Fill an axis-aligned rectangle with @color (alpha-blended over existing
@@ -185,7 +236,7 @@ void lvg_canvas_draw_line(lvg_canvas_t *canvas,
  * Requires @count >= 2.
  */
 void lvg_canvas_draw_polyline(lvg_canvas_t *canvas,
-                               const lvg_point_t *points, int count,
+                               const lvg_point_t *LVG_COUNTED(count) points, int count,
                                lvg_color_t color, int stroke_width);
 
 /* ---- Circles & Ellipses ------------------------------------------------- */
@@ -244,7 +295,7 @@ void lvg_canvas_fill_triangle(lvg_canvas_t *canvas,
  * Results are undefined for concave polygons.
  */
 void lvg_canvas_fill_polygon(lvg_canvas_t *canvas,
-                               const lvg_point_t *points, int count,
+                               const lvg_point_t *LVG_COUNTED(count) points, int count,
                                lvg_color_t color);
 
 /* ---- Stroke polygon ----------------------------------------------------- */
@@ -254,7 +305,7 @@ void lvg_canvas_fill_polygon(lvg_canvas_t *canvas,
  * The last vertex is automatically connected back to the first.
  */
 void lvg_canvas_stroke_polygon(lvg_canvas_t *canvas,
-                                 const lvg_point_t *points, int count,
+                                 const lvg_point_t *LVG_COUNTED(count) points, int count,
                                  lvg_color_t color, int stroke_width);
 
 /* ---- Dashed / dotted lines ---------------------------------------------- */
@@ -263,17 +314,17 @@ void lvg_canvas_stroke_polygon(lvg_canvas_t *canvas,
  * Dash pattern for dashed/dotted lines.
  * Alternating on/off lengths in pixels.  E.g. {6, 3} = 6px on, 3px off.
  */
-typedef struct {
-    const int *pattern;   /* array of on/off lengths               */
+typedef struct LVG_VIEW {
+    const int *LVG_COUNTED(count) pattern;   /* array of on/off lengths               */
     int        count;     /* number of entries in pattern (even)    */
     int        offset;    /* starting offset into the pattern       */
 } lvg_dash_t;
 
 /** Pre-built dash patterns. */
-extern const int lvg_dash_solid[];       /* no dashes (empty) */
-extern const int lvg_dash_dashed[];      /* 6 on, 4 off      */
-extern const int lvg_dash_dotted[];      /* 2 on, 3 off      */
-extern const int lvg_dash_dashdot[];     /* 6 on, 3 off, 2 on, 3 off */
+extern const int lvg_dash_solid[1];      /* no dashes (empty) */
+extern const int lvg_dash_dashed[2];     /* 6 on, 4 off      */
+extern const int lvg_dash_dotted[2];     /* 2 on, 3 off      */
+extern const int lvg_dash_dashdot[4];    /* 6 on, 3 off, 2 on, 3 off */
 
 /**
  * Draw a dashed line from (x0,y0) to (x1,y1).
@@ -282,15 +333,15 @@ extern const int lvg_dash_dashdot[];     /* 6 on, 3 off, 2 on, 3 off */
 void lvg_canvas_draw_line_dashed(lvg_canvas_t *canvas,
                                    int x0, int y0, int x1, int y1,
                                    lvg_color_t color, int stroke_width,
-                                   const lvg_dash_t *dash);
+                                   const lvg_dash_t *LVG_NULLABLE dash);
 
 /**
  * Draw connected dashed line segments through @count points.
  */
 void lvg_canvas_draw_polyline_dashed(lvg_canvas_t *canvas,
-                                       const lvg_point_t *points, int count,
+                                       const lvg_point_t *LVG_COUNTED(count) points, int count,
                                        lvg_color_t color, int stroke_width,
-                                       const lvg_dash_t *dash);
+                                       const lvg_dash_t *LVG_NULLABLE dash);
 
 /* ---- Anti-aliased lines (Xiaolin Wu) ------------------------------------ */
 
@@ -306,7 +357,7 @@ void lvg_canvas_draw_line_aa(lvg_canvas_t *canvas,
  * Draw connected anti-aliased line segments (sub-pixel positions).
  */
 void lvg_canvas_draw_polyline_aa(lvg_canvas_t *canvas,
-                                   const float *xy_pairs, int point_count,
+                                   const float *LVG_COUNTED(point_count * 2) xy_pairs, int point_count,
                                    lvg_color_t color);
 
 /* ---- Float-coordinate thick polyline ------------------------------------ */
@@ -335,7 +386,7 @@ typedef struct {
  * @closed       If true, connect last vertex back to first.
  */
 void lvg_canvas_draw_thick_polyline(lvg_canvas_t *canvas,
-                                      const lvg_pointf_t *points, int count,
+                                      const lvg_pointf_t *LVG_COUNTED(count) points, int count,
                                       lvg_color_t color, float width,
                                       bool closed);
 
@@ -393,7 +444,7 @@ void lvg_canvas_fill_rect_hatched(lvg_canvas_t *canvas,
  * Fill a convex polygon with a hatching pattern.
  */
 void lvg_canvas_fill_polygon_hatched(lvg_canvas_t *canvas,
-                                       const lvg_point_t *points, int count,
+                                       const lvg_point_t *LVG_COUNTED(count) points, int count,
                                        lvg_color_t bg_color,
                                        lvg_color_t fg_color,
                                        lvg_hatch_style_t style,
@@ -537,7 +588,7 @@ void lvg_canvas_fill_rect_blended(lvg_canvas_t *canvas,
  * Draw a thick polyline with configurable cap and join styles.
  */
 void lvg_canvas_draw_styled_polyline(lvg_canvas_t *canvas,
-                                        const lvg_pointf_t *points, int count,
+                                        const lvg_pointf_t *LVG_COUNTED(count) points, int count,
                                         lvg_color_t color, float width,
                                         bool closed,
                                         lvg_line_cap_t cap,
@@ -560,18 +611,20 @@ typedef enum {
  * @rule    Fill rule (winding or even-odd).
  */
 void lvg_canvas_fill_polygon_ex(lvg_canvas_t *canvas,
-                                   const lvg_point_t *points, int count,
+                                   const lvg_point_t *LVG_COUNTED(count) points, int count,
                                    lvg_color_t color,
                                    lvg_fill_rule_t rule);
 
 /**
- * Float-precision analogue of lvg_canvas_fill_polygon_ex(). The software
- * rasteriser uses sub-scanline analytic-coverage AA (smooth edges; matches
+ * Float-precision analogue of lvg_canvas_fill_polygon_ex().
+ * Software polygon coordinates must be finite with magnitude below 2^22
+ * pixels. The software renderer ignores fills outside that domain.
+ * The software rasteriser uses sub-scanline analytic-coverage AA (smooth edges; matches
  * blend2d/thorvg quality). Backends that only expose an integer-input
  * fill receive the polygon rounded to int.
  */
 void lvg_canvas_fill_polygonf_ex(lvg_canvas_t *canvas,
-                                    const lvg_pointf_t *points, int count,
+                                    const lvg_pointf_t *LVG_COUNTED(count) points, int count,
                                     lvg_color_t color,
                                     lvg_fill_rule_t rule);
 
@@ -589,8 +642,9 @@ void lvg_canvas_fill_polygonf_ex(lvg_canvas_t *canvas,
  * @n_contours       Number of entries in @contour_lengths.
  */
 void lvg_canvas_fill_polygonsf_ex(lvg_canvas_t *canvas,
-                                     const lvg_pointf_t *points, int count,
-                                     const int *contour_lengths, int n_contours,
+                                     const lvg_pointf_t *LVG_COUNTED(count) points, int count,
+                                     const int *LVG_NULLABLE LVG_COUNTED(n_contours) contour_lengths,
+                                     int n_contours,
                                      lvg_color_t color,
                                      lvg_fill_rule_t rule);
 
@@ -604,7 +658,8 @@ void lvg_canvas_fill_polygonsf_ex(lvg_canvas_t *canvas,
  * @dst_x/@dst_y  Top-left destination in canvas coordinates.
  */
 void lvg_canvas_blit(lvg_canvas_t *canvas, int dst_x, int dst_y,
-                      const lvg_surface_t *src, const lvg_rect_t *src_rect);
+                      const lvg_surface_view_t *src,
+                      const lvg_rect_t *LVG_NULLABLE src_rect);
 
 /**
  * Blend @src into this canvas using per-pixel SRC_OVER alpha compositing.
@@ -613,7 +668,27 @@ void lvg_canvas_blit(lvg_canvas_t *canvas, int dst_x, int dst_y,
  * @dst_x/@dst_y  Top-left destination in canvas coordinates.
  */
 void lvg_canvas_blend(lvg_canvas_t *canvas, int dst_x, int dst_y,
-                       const lvg_surface_t *src, const lvg_rect_t *src_rect);
+                       const lvg_surface_view_t *src,
+                      const lvg_rect_t *LVG_NULLABLE src_rect);
+
+/**
+ * Blend an 8-bit coverage mask tinted with a single colour, using SRC_OVER.
+ *
+ * This is the primitive a glyph/icon cache composites with: @mask holds one
+ * coverage byte (0–255) per pixel; each destination pixel is blended with
+ * @colour at effective alpha `mask * alpha(colour) / 255`.  Zero-coverage
+ * pixels are skipped.  The mask rectangle is clipped against the canvas
+ * bounds and current clip, like lvg_canvas_blend().
+ *
+ * @mask         Coverage bytes, row-major.
+ * @mask_size    Number of bytes in @mask. Too few for the size: no drawing.
+ * @mask_w/@mask_h  Mask dimensions in pixels.
+ * @mask_stride  Bytes between mask rows (>= @mask_w).
+ * @dst_x/@dst_y Top-left destination in canvas coordinates.
+ */
+void lvg_canvas_blend_mask8(lvg_canvas_t *canvas, int dst_x, int dst_y,
+                            const uint8_t *LVG_COUNTED(mask_size) mask, size_t mask_size,
+                            int mask_w, int mask_h, int mask_stride, lvg_color_t colour);
 
 /**
  * Draw and optionally scale an image into the canvas using SRC_OVER.
@@ -624,7 +699,8 @@ void lvg_canvas_blend(lvg_canvas_t *canvas, int dst_x, int dst_y,
  */
 void lvg_canvas_draw_image(lvg_canvas_t *canvas,
                             int dst_x, int dst_y, int dst_w, int dst_h,
-                            const lvg_surface_t *src, const lvg_rect_t *src_rect,
+                            const lvg_surface_view_t *src,
+                      const lvg_rect_t *LVG_NULLABLE src_rect,
                             lvg_image_filter_t filter);
 
 #ifdef __cplusplus

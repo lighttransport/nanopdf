@@ -92,7 +92,7 @@ static void colorwheel_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         lvg_canvas_fill_rect(canvas, r.x, r.y, r.width, r.height, cw->bg);
 
     /* Draw the hue ring and SV disc pixel-by-pixel using the surface */
-    lvg_surface_t *surf = canvas->_surface;
+    const lvg_surface_view_t surf = lvg_canvas_view(canvas);
     lvg_rect_t clip = canvas->_clip;
 
     for (int py = r.y; py < r.y + r.height; py++) {
@@ -113,7 +113,7 @@ static void colorwheel_draw(lui_widget_t *w, lvg_canvas_t *canvas)
                 float hue = angle * (180.0f / (float)M_PI);
                 if (hue < 0) hue += 360.0f;
                 lvg_color_t col = lui_hsv_to_rgb(hue, 1.0f, 1.0f);
-                surf->pixels[py * surf->stride + px] = col;
+                surf.pixels[py * surf.stride + px] = col;
             } else {
                 /* Inner disc: saturation = distance from center / inner_r,
                  * value = vertical position mapped, using current hue */
@@ -126,7 +126,7 @@ static void colorwheel_draw(lui_widget_t *w, lvg_canvas_t *canvas)
                 /* Map vertical to value: top=bright, bottom=dark */
                 float val = 1.0f - (fy + 1.0f) * 0.5f;
                 lvg_color_t col = lui_hsv_to_rgb(cw->hue, sat, val);
-                surf->pixels[py * surf->stride + px] = col;
+                surf.pixels[py * surf.stride + px] = col;
             }
         }
     }
@@ -299,6 +299,7 @@ void lui_colorwheel_set_hsv(lui_colorwheel_t *cw, float h, float s, float v)
     if (cw->hue < 0) cw->hue += 360.0f;
     cw->saturation = cw_clampf(s, 0.0f, 1.0f);
     cw->value      = cw_clampf(v, 0.0f, 1.0f);
+    lui_widget_invalidate(&cw->widget);
 }
 
 lvg_color_t lui_colorwheel_get_rgb(const lui_colorwheel_t *cw)
@@ -311,4 +312,5 @@ void lui_colorwheel_set_rgb(lui_colorwheel_t *cw, lvg_color_t rgb)
 {
     if (!cw) return;
     lui_rgb_to_hsv(rgb, &cw->hue, &cw->saturation, &cw->value);
+    lui_widget_invalidate(&cw->widget);
 }

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/breadcrumb.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -191,10 +192,10 @@ void lui_breadcrumb_init(lui_breadcrumb_t *bc)
     bc->hovered = -1;
     memcpy(bc->separator, ">", 2);
 
-    bc->text_color      = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    bc->hover_color     = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
+    bc->text_color      = LUI_STYLE_TEXT;
+    bc->hover_color     = LUI_STYLE_ACTIVE;
     bc->separator_color = LVG_COLOR_RGB(0x70, 0x74, 0x7A);
-    bc->bg_color        = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    bc->bg_color        = LUI_STYLE_PANEL;
 
     bc->on_click      = NULL;
     bc->on_click_user = NULL;
@@ -245,4 +246,5 @@ void lui_breadcrumb_set_path(lui_breadcrumb_t *bc,
         if (labels[i])
             lui_breadcrumb_push(bc, labels[i]);
     }
+    lui_widget_invalidate(&bc->widget);
 }

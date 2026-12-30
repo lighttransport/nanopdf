@@ -128,6 +128,7 @@ void lui_badge_set_text(lui_badge_t *badge, const char *text)
     if (len > 31) len = 31;
     memcpy(badge->text, text, len);
     badge->text[len] = '\0';
+    lui_widget_invalidate(&badge->widget);
 }
 
 void lui_badge_set_count(lui_badge_t *badge, int n)
@@ -142,4 +143,5 @@ void lui_badge_set_count(lui_badge_t *badge, int n)
         snprintf(buf, sizeof(buf), "%d", n);
     }
     lui_badge_set_text(badge, buf);
+    lui_widget_invalidate(&badge->widget);
 }

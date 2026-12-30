@@ -17,14 +17,27 @@
 #ifndef LIGHTUI_INTERNAL_LUI_GROW_H
 #define LIGHTUI_INTERNAL_LUI_GROW_H
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 static inline void *lui_grow_scratch(void **bufp, int *cap,
                                       int need, size_t elem_size)
 {
+    if (!bufp || !cap || need < 0 || *cap < 0 || elem_size == 0)
+        return NULL;
     if (need <= *cap) return *bufp;
-    int new_cap = *cap ? *cap : 256;
-    while (new_cap < need) new_cap *= 2;
+    size_t max_count = SIZE_MAX / elem_size;
+    int max_cap = max_count < (size_t)INT_MAX ? (int)max_count : INT_MAX;
+    if (need > max_cap) return NULL;
+    int new_cap = *cap ? *cap : (max_cap < 256 ? max_cap : 256);
+    while (new_cap < need) {
+        if (new_cap > max_cap / 2) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2;
+    }
     void *p = realloc(*bufp, (size_t)new_cap * elem_size);
     if (!p) return NULL;
     *bufp = p;

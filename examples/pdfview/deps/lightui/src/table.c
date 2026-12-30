@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/table.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -30,11 +31,40 @@ static const lui_table_cell_t *cell_at_const(const lui_table_t *t,
     return &t->cells[row * t->max_cols + col];
 }
 
-/* Map display row index to data row index through sort_order. */
+/* Map display row index to data row index through sort_order.  Identity in
+ * provider mode (the application may reorder its own data). */
 static int display_to_data(const lui_table_t *t, int display_row)
 {
     if (display_row < 0 || display_row >= t->row_count) return -1;
+    if (t->row_provider) return display_row;
     return t->sort_order[display_row];
+}
+
+/* Map data row index back to display row index (inverse of
+ * display_to_data).  Linear scan in retained mode. */
+static int data_to_display(const lui_table_t *t, int data_row)
+{
+    if (data_row < 0 || data_row >= t->row_count) return -1;
+    if (t->row_provider) return data_row;
+    for (int di = 0; di < t->row_count; di++)
+        if (t->sort_order[di] == data_row) return di;
+    return -1;
+}
+
+/* Fetch the cells of @data_row into @out (capacity LUI_TABLE_MAX_COLUMNS).
+ * Retained mode copies from the store; provider mode calls the provider.
+ * Returns false when the row has no data (caller falls back to column
+ * defaults). */
+static bool fetch_row_cells(const lui_table_t *t, int data_row,
+                            lui_table_cell_t *out)
+{
+    if (data_row < 0 || data_row >= t->row_count) return false;
+    if (t->row_provider)
+        return t->row_provider((const struct lui_table *)t, data_row, out,
+                               t->row_provider_user);
+    for (int c = 0; c < t->col_count; c++)
+        out[c] = t->cells[data_row * t->max_cols + c];
+    return true;
 }
 
 /* Compute total content width from column widths. */
@@ -220,6 +250,15 @@ static void table_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         int data_row = display_to_data(t, di);
         if (data_row < 0) continue;
 
+        /* Materialize this row's cells (retained copy or provider call) */
+        lui_table_cell_t row_cells[LUI_TABLE_MAX_COLUMNS];
+        if (!fetch_row_cells(t, data_row, row_cells)) {
+            for (int c = 0; c < t->col_count; c++) {
+                memset(&row_cells[c], 0, sizeof(row_cells[c]));
+                row_cells[c].type = t->columns[c].cell_type;
+            }
+        }
+
         /* Row background */
         lvg_color_t row_bg;
         if (data_row == t->selected_row) {
@@ -236,8 +275,7 @@ static void table_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         for (int c = 0; c < t->col_count; c++) {
             int cx = r.x + column_x_offset(t, c) - t->scroll_x;
             int cw = t->columns[c].width;
-            const lui_table_cell_t *cell = cell_at_const(t, data_row, c);
-            if (!cell) continue;
+            const lui_table_cell_t *cell = &row_cells[c];
 
             lvg_color_t tc = (data_row == t->selected_row)
                            ? t->text_selected : t->text_color;
@@ -431,13 +469,24 @@ static int table_event(lui_widget_t *w, const lui_event_t *event)
             int old_sel = t->selected_row;
             t->selected_row = data_row;
 
-            /* Toggle checkbox if clicked on a checkbox cell */
+            /* Toggle checkbox if clicked on a checkbox cell.  In provider
+             * mode the data is application-owned, so report the click. */
             if (data_row >= 0) {
                 int col = hit_column_header(t, &r, mx);
                 if (col >= 0) {
-                    lui_table_cell_t *cell = cell_at(t, data_row, col);
-                    if (cell && cell->type == LUI_CELL_CHECKBOX)
-                        cell->data.checked = !cell->data.checked;
+                    if (t->row_provider) {
+                        if (t->on_event) {
+                            lui_table_event_t ev;
+                            ev.type = LUI_TABLE_EVENT_CELL_CLICKED;
+                            ev.row = data_row;
+                            ev.col = col;
+                            t->on_event(&ev, t->on_event_user);
+                        }
+                    } else {
+                        lui_table_cell_t *cell = cell_at(t, data_row, col);
+                        if (cell && cell->type == LUI_CELL_CHECKBOX)
+                            cell->data.checked = !cell->data.checked;
+                    }
                 }
             }
 
@@ -528,37 +577,32 @@ static int table_event(lui_widget_t *w, const lui_event_t *event)
     if (event->type == LUI_EVENT_KEY_DOWN) {
         switch (event->data.key.key) {
         case LUI_KEY_UP: {
-            /* Find display row of selected, move up */
-            for (int di = 0; di < t->row_count; di++) {
-                if (display_to_data(t, di) == t->selected_row && di > 0) {
-                    int new_sel = display_to_data(t, di - 1);
-                    t->selected_row = new_sel;
-                    if (t->on_event) {
-                        lui_table_event_t ev;
-                        ev.type = LUI_TABLE_EVENT_ROW_SELECTED;
-                        ev.row = new_sel;
-                        ev.col = -1;
-                        t->on_event(&ev, t->on_event_user);
-                    }
-                    break;
+            /* Move selection to the display row above the current one */
+            int di = data_to_display(t, t->selected_row);
+            if (di > 0) {
+                int new_sel = display_to_data(t, di - 1);
+                t->selected_row = new_sel;
+                if (t->on_event) {
+                    lui_table_event_t ev;
+                    ev.type = LUI_TABLE_EVENT_ROW_SELECTED;
+                    ev.row = new_sel;
+                    ev.col = -1;
+                    t->on_event(&ev, t->on_event_user);
                 }
             }
             return 1;
         }
         case LUI_KEY_DOWN: {
-            for (int di = 0; di < t->row_count; di++) {
-                if (display_to_data(t, di) == t->selected_row
-                    && di + 1 < t->row_count) {
-                    int new_sel = display_to_data(t, di + 1);
-                    t->selected_row = new_sel;
-                    if (t->on_event) {
-                        lui_table_event_t ev;
-                        ev.type = LUI_TABLE_EVENT_ROW_SELECTED;
-                        ev.row = new_sel;
-                        ev.col = -1;
-                        t->on_event(&ev, t->on_event_user);
-                    }
-                    break;
+            int di = data_to_display(t, t->selected_row);
+            if (di >= 0 && di + 1 < t->row_count) {
+                int new_sel = display_to_data(t, di + 1);
+                t->selected_row = new_sel;
+                if (t->on_event) {
+                    lui_table_event_t ev;
+                    ev.type = LUI_TABLE_EVENT_ROW_SELECTED;
+                    ev.row = new_sel;
+                    ev.col = -1;
+                    t->on_event(&ev, t->on_event_user);
                 }
             }
             return 1;
@@ -671,20 +715,20 @@ bool lui_table_init_ex(lui_table_t *table,
     table->row_height    = 22;
 
     /* Dark theme colors matching existing widgets */
-    table->bg            = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    table->bg            = LUI_STYLE_PANEL;
     table->header_bg     = LVG_COLOR_RGB(0x28, 0x2A, 0x36);
     table->header_text   = LVG_COLOR_RGB(0xC0, 0xC4, 0xCC);
-    table->text_color    = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    table->text_color    = LUI_STYLE_TEXT;
     table->text_selected = LVG_COLOR_WHITE;
-    table->row_bg_even   = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    table->row_bg_even   = LUI_STYLE_PANEL;
     table->row_bg_odd    = LVG_COLOR_RGB(0x24, 0x26, 0x34);
     table->hover_bg      = LVG_COLOR_RGB(0x30, 0x34, 0x3C);
-    table->selected_bg   = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
+    table->selected_bg   = LUI_STYLE_SELECTION;
     table->grid_color    = LVG_COLOR_RGB(0x38, 0x3C, 0x44);
     table->sort_arrow    = LVG_COLOR_RGB(0xA0, 0xA4, 0xAA);
     table->scrollbar_color = LVG_COLOR_ARGB(0x80, 0x80, 0x84, 0x8A);
     table->progress_bg   = LVG_COLOR_RGB(0x38, 0x3C, 0x44);
-    table->progress_fill = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    table->progress_fill = LUI_STYLE_ACCENT;
     table->check_color   = LVG_COLOR_WHITE;
     table->scrollbar_width = 6;
 
@@ -743,6 +787,16 @@ void lui_table_set_row_count(lui_table_t *table, int count)
 {
     if (!table) return;
     if (count < 0) count = 0;
+
+    /* Provider mode: nothing is retained; just record the logical count. */
+    if (table->row_provider) {
+        table->row_count = count;
+        if (table->selected_row >= count)
+            table->selected_row = -1;
+        lui_widget_invalidate(&table->widget);
+        return;
+    }
+
     if (count > table->max_rows) count = table->max_rows;
 
     /* Clear new cells if growing */
@@ -771,6 +825,7 @@ void lui_table_set_row_count(lui_table_t *table, int count)
     /* Clamp selection */
     if (table->selected_row >= count)
         table->selected_row = -1;
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_set_cell_text(lui_table_t *table, int row, int col,
@@ -784,6 +839,7 @@ void lui_table_set_cell_text(lui_table_t *table, int row, int col,
     if (len > LUI_TABLE_MAX_TEXT_LEN) len = LUI_TABLE_MAX_TEXT_LEN;
     memcpy(cell->data.text, text, (size_t)len);
     cell->data.text[len] = '\0';
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_set_cell_number(lui_table_t *table, int row, int col,
@@ -794,6 +850,7 @@ void lui_table_set_cell_number(lui_table_t *table, int row, int col,
     if (!cell) return;
     cell->type = LUI_CELL_NUMBER;
     cell->data.number = value;
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_set_cell_checked(lui_table_t *table, int row, int col,
@@ -804,6 +861,7 @@ void lui_table_set_cell_checked(lui_table_t *table, int row, int col,
     if (!cell) return;
     cell->type = LUI_CELL_CHECKBOX;
     cell->data.checked = checked;
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_set_cell_color(lui_table_t *table, int row, int col,
@@ -814,6 +872,7 @@ void lui_table_set_cell_color(lui_table_t *table, int row, int col,
     if (!cell) return;
     cell->type = LUI_CELL_COLOR_SWATCH;
     cell->data.color = color;
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_set_cell_progress(lui_table_t *table, int row, int col,
@@ -826,12 +885,41 @@ void lui_table_set_cell_progress(lui_table_t *table, int row, int col,
     if (value < 0.0f) value = 0.0f;
     if (value > 1.0f) value = 1.0f;
     cell->data.progress = value;
+    lui_widget_invalidate(&table->widget);
 }
 
 int lui_table_get_selected_row(const lui_table_t *table)
 {
     if (!table) return -1;
     return table->selected_row;
+}
+
+void lui_table_set_row_provider(lui_table_t *table, int count,
+                                lui_table_row_provider_fn fn, void *user)
+{
+    if (!table) return;
+    if (count < 0) count = 0;
+
+    /* Release the retained cell store; cells are fetched on demand now. */
+    if (table->free_fn) {
+        if (table->cells)      table->free_fn(table->alloc_user, table->cells);
+        if (table->sort_order) table->free_fn(table->alloc_user, table->sort_order);
+    }
+    table->cells      = NULL;
+    table->sort_order = NULL;
+    table->max_rows   = 0;
+
+    table->row_provider      = fn;
+    table->row_provider_user = user;
+    table->row_count         = count;
+
+    table->selected_row   = -1;
+    table->hovered_row    = -1;
+    table->scroll_x       = 0;
+    table->scroll_y       = 0;
+    table->sort_col       = -1;
+    table->sort_ascending = true;
+    lui_widget_invalidate(&table->widget);
 }
 
 void lui_table_sort(lui_table_t *table, int col, bool ascending)
@@ -842,6 +930,13 @@ void lui_table_sort(lui_table_t *table, int col, bool ascending)
 
     table->sort_col = col;
     table->sort_ascending = ascending;
+
+    /* Provider mode: rows are application-ordered; keep the sort state for
+     * the header arrow and let the app reorder its own data. */
+    if (table->row_provider) {
+        lui_widget_invalidate(&table->widget);
+        return;
+    }
 
     /* Reset sort order to identity before sorting */
     for (int i = 0; i < table->row_count; i++)

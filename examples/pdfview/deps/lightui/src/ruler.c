@@ -315,18 +315,21 @@ void lui_ruler_set_range(lui_ruler_t *r, float min_val, float max_val)
     if (!r) return;
     r->range_min = min_val;
     r->range_max = max_val;
+    lui_widget_invalidate(&r->widget);
 }
 
 void lui_ruler_set_origin(lui_ruler_t *r, float origin)
 {
     if (!r) return;
     r->origin = origin;
+    lui_widget_invalidate(&r->widget);
 }
 
 void lui_ruler_set_scale(lui_ruler_t *r, float scale)
 {
     if (!r) return;
     if (scale > 0.0f) r->scale = scale;
+    lui_widget_invalidate(&r->widget);
 }
 
 void lui_ruler_set_cursor(lui_ruler_t *r, float pos)
@@ -334,4 +337,5 @@ void lui_ruler_set_cursor(lui_ruler_t *r, float pos)
     if (!r) return;
     r->cursor_pos  = pos;
     r->show_cursor = true;
+    lui_widget_invalidate(&r->widget);
 }

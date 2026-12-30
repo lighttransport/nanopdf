@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/progress.h>
 #include <lightvg/canvas.h>
 
@@ -203,9 +204,9 @@ void lui_progress_init(lui_progress_t *p)
     p->border_width   = 1;
     p->anim_phase     = 0.0f;
 
-    p->bg             = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    p->bg             = LUI_STYLE_PANEL;
     p->fill           = LVG_COLOR_RGB(0x44, 0x8E, 0xD0);
-    p->border_color   = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    p->border_color   = LUI_STYLE_BORDER;
     p->text_color     = LVG_COLOR_RGB(0xE0, 0xE3, 0xE7);
     p->show_text      = false;
 }
@@ -235,6 +236,7 @@ void lui_progress_set_segment(lui_progress_t *p, int index, float value)
 {
     if (!p || index < 0 || index >= p->segment_count) return;
     p->segments[index].value = clampf(value, 0.0f, 1.0f);
+    lui_widget_invalidate(&p->widget);
 }
 
 void lui_progress_clear_segments(lui_progress_t *p)

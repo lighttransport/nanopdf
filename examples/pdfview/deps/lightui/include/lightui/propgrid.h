@@ -10,6 +10,7 @@
 #define LIGHTUI_PROPGRID_H
 
 #include "layout.h"
+#include "font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,7 @@ typedef void (*lui_propgrid_change_fn)(int index, void *user);
 
 typedef struct {
     lui_widget_t          widget;
+    lui_font_t *font; /* borrowed, optional */
     lui_prop_t            props[LUI_PROPGRID_MAX];
     int                   prop_count;
     int                   row_height;       /* default 24                   */

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/viewport.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -79,8 +80,9 @@ static void vp_draw(lui_widget_t *w, lvg_canvas_t *canvas)
     }
 
     /* Draw image (scaled blit) */
+    const lvg_surface_view_t image_view = lvg_surface_as_view(vp->image);
     lvg_canvas_draw_image(canvas, (int)dx, (int)dy, dst_w, dst_h,
-                           vp->image, NULL, LVG_IMAGE_FILTER_BILINEAR);
+                           &image_view, NULL, LVG_IMAGE_FILTER_BILINEAR);
 
     /* Pixel grid at high zoom */
     if (vp->show_grid && vp->zoom >= vp->grid_threshold) {
@@ -129,6 +131,7 @@ static void vp_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 static int vp_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_viewport_t *vp = (lui_viewport_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){vp->panning=false;return 0;}
     lvg_rect_t r = lui_widget_absolute_rect(w);
 
     /* Pan start: middle button or left+space (space not tracked here) */
@@ -238,9 +241,9 @@ void lui_viewport_init(lui_viewport_t *vp)
     vp->bg               = LVG_COLOR_RGB(0x18, 0x18, 0x22);
     vp->grid_color       = LVG_COLOR_RGB(0x40, 0x40, 0x50);
     vp->checker_a        = LVG_COLOR_RGB(0x30, 0x30, 0x30);
-    vp->checker_b        = LVG_COLOR_RGB(0x28, 0x28, 0x28);
+    vp->checker_b        = LUI_STYLE_SURFACE;
     vp->crosshair_color  = LVG_COLOR_RGB(0x80, 0xC0, 0xFF);
-    vp->border_color     = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    vp->border_color     = LUI_STYLE_BORDER;
 
     vp->overlay      = NULL;
     vp->overlay_user = NULL;
@@ -250,6 +253,7 @@ void lui_viewport_set_image(lui_viewport_t *vp, const lvg_surface_t *image)
 {
     if (!vp) return;
     vp->image = image;
+    lui_widget_invalidate(&vp->widget);
 }
 
 void lui_viewport_set_zoom(lui_viewport_t *vp, float zoom,
@@ -272,6 +276,7 @@ void lui_viewport_set_zoom(lui_viewport_t *vp, float zoom,
     int ih = vp->image ? vp->image->height : 0;
     vp->pan_x = ix - iw * 0.5f + (hw - (center_x - r.x)) / new_zoom;
     vp->pan_y = iy - ih * 0.5f + (hh - (center_y - r.y)) / new_zoom;
+    lui_widget_invalidate(&vp->widget);
 }
 
 void lui_viewport_fit(lui_viewport_t *vp)

@@ -119,12 +119,16 @@ static inline bool lvg_rect_is_empty(const lvg_rect_t *r) {
 
 static inline bool lvg_rect_contains_point(const lvg_rect_t *r, int x, int y) {
     return x >= r->x && y >= r->y &&
-           x < r->x + r->width && y < r->y + r->height;
+           (int64_t)x < (int64_t)r->x + r->width &&
+           (int64_t)y < (int64_t)r->y + r->height;
 }
 
 static inline bool lvg_rect_overlaps(const lvg_rect_t *a, const lvg_rect_t *b) {
-    return a->x < b->x + b->width  && a->x + a->width  > b->x &&
-           a->y < b->y + b->height && a->y + a->height > b->y;
+    return !lvg_rect_is_empty(a) && !lvg_rect_is_empty(b) &&
+           (int64_t)a->x < (int64_t)b->x + b->width &&
+           (int64_t)a->x + a->width > b->x &&
+           (int64_t)a->y < (int64_t)b->y + b->height &&
+           (int64_t)a->y + a->height > b->y;
 }
 
 static inline lvg_rect_t lvg_rect_intersect(const lvg_rect_t *a,
@@ -132,11 +136,12 @@ static inline lvg_rect_t lvg_rect_intersect(const lvg_rect_t *a,
     lvg_rect_t r;
     int x1 = a->x > b->x ? a->x : b->x;
     int y1 = a->y > b->y ? a->y : b->y;
-    int x2 = (a->x + a->width)  < (b->x + b->width)  ? (a->x + a->width)  : (b->x + b->width);
-    int y2 = (a->y + a->height) < (b->y + b->height) ? (a->y + a->height) : (b->y + b->height);
+    int64_t ax2 = (int64_t)a->x + a->width, bx2 = (int64_t)b->x + b->width;
+    int64_t ay2 = (int64_t)a->y + a->height, by2 = (int64_t)b->y + b->height;
+    int64_t x2 = ax2 < bx2 ? ax2 : bx2, y2 = ay2 < by2 ? ay2 : by2;
     r.x = x1; r.y = y1;
-    r.width  = x2 > x1 ? x2 - x1 : 0;
-    r.height = y2 > y1 ? y2 - y1 : 0;
+    r.width  = x2 > x1 ? (int)(x2 - x1) : 0;
+    r.height = y2 > y1 ? (int)(y2 - y1) : 0;
     return r;
 }
 

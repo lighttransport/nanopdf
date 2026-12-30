@@ -43,6 +43,8 @@ typedef void (*lui_text_anim_fn)(int glyph_index,
 
 /* ---- Text editor -------------------------------------------------------- */
 
+#define LUI_TEXT_EDIT_UNDO_MAX 200
+
 typedef struct {
     /* Gap buffer: [0..gap_start) + [gap_end..buf_cap) = text content */
     char   *buf;
@@ -61,6 +63,11 @@ typedef struct {
     int               flat_len;
     int               flat_cap;
 
+    /* Scrolling */
+    int           scroll_x;        /* horizontal scroll offset in pixels */
+    int           scroll_y;        /* vertical scroll offset in pixels */
+    int           viewport_h;      /* cached viewport height (set by caller) */
+
     /* Font and styling */
     lui_font_t   *font;
     lvg_color_t   text_color;
@@ -73,9 +80,34 @@ typedef struct {
     void             *anim_user;
     double            anim_time;
 
+    /* Cursor blink */
+    double        blink_phase;   /* cursor blink phase (0–1), recomputed each draw */
+    double        blink_period;  /* blink period in seconds (default 0.53)   */
+
+    /* Undo coalescing — group consecutive edits into one undo entry */
+    double        last_action_time;
+    int           last_action_type; /* 0=none, 1=insert, 2=delete_back, 3=delete_fwd */
+    int           last_cursor_pos;  /* cursor position after last action        */
+
     /* State */
     int           max_width;     /* wrap width; 0 = no wrap */
     bool          needs_layout;  /* true when gap buffer changed */
+
+    /* Undo / redo stack (snapshot-based) */
+    struct {
+        char  *text;
+        int    len;
+        int    cursor;
+        int    sel_start, sel_end;
+    } undo_stack[LUI_TEXT_EDIT_UNDO_MAX];
+    int           undo_len;
+    struct {
+        char  *text;
+        int    len;
+        int    cursor;
+        int    sel_start, sel_end;
+    } redo_stack[LUI_TEXT_EDIT_UNDO_MAX];
+    int           redo_len;
 } lui_text_edit_t;
 
 /* ---- Lifecycle ---------------------------------------------------------- */
@@ -138,6 +170,24 @@ void lui_text_edit_cursor_up(lui_text_edit_t *te);
 /** Move cursor down one line (approximate: nearest x position). */
 void lui_text_edit_cursor_down(lui_text_edit_t *te);
 
+/* Cursor movement with selection extension (Shift+arrow). */
+void lui_text_edit_cursor_left_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_right_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_home_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_end_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_up_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_down_extend(lui_text_edit_t *te);
+
+/** Move cursor up/down by one page. */
+void lui_text_edit_cursor_page_up(lui_text_edit_t *te);
+void lui_text_edit_cursor_page_down(lui_text_edit_t *te);
+
+/** Move cursor left/right by one word. */
+void lui_text_edit_cursor_word_left(lui_text_edit_t *te);
+void lui_text_edit_cursor_word_right(lui_text_edit_t *te);
+void lui_text_edit_cursor_word_left_extend(lui_text_edit_t *te);
+void lui_text_edit_cursor_word_right_extend(lui_text_edit_t *te);
+
 /* ---- Selection ---------------------------------------------------------- */
 
 /** Set selection range (byte offsets in logical text). */
@@ -148,6 +198,31 @@ void lui_text_edit_clear_selection(lui_text_edit_t *te);
 
 /** Returns true if there is an active selection. */
 bool lui_text_edit_has_selection(const lui_text_edit_t *te);
+
+/** Select the entire text content. */
+void lui_text_edit_select_all(lui_text_edit_t *te);
+
+/* ---- Clipboard --------------------------------------------------------- */
+
+/** Copy the current selection to the shared clipboard. */
+bool lui_text_edit_copy(lui_text_edit_t *te);
+
+/**
+ * Cut the current selection to the shared clipboard
+ * (copies then deletes the selection).
+ */
+bool lui_text_edit_cut(lui_text_edit_t *te);
+
+/** Paste from the shared clipboard at the cursor, replacing selection. */
+bool lui_text_edit_paste(lui_text_edit_t *te);
+
+/* ---- Undo / Redo ------------------------------------------------------- */
+
+/** Undo the last text-modifying action. */
+void lui_text_edit_undo(lui_text_edit_t *te);
+
+/** Redo the last undone action. */
+void lui_text_edit_redo(lui_text_edit_t *te);
 
 /* ---- Hit testing -------------------------------------------------------- */
 
@@ -170,11 +245,23 @@ void lui_text_edit_build(lui_text_edit_t *te);
  * Draws selection highlight, text, and cursor.
  *
  * @time_s  Animation time for per-glyph callbacks (0 to disable).
+ * @view_h  Viewport height in pixels (used for scrollbar and clamping).
  */
 void lui_text_edit_draw(lui_text_edit_t *te,
                          lvg_canvas_t *canvas,
                          int x, int y,
                          double time_s);
+
+/** Scroll to make the cursor visible.  Call after cursor movement. */
+void lui_text_edit_scroll_to_cursor(lui_text_edit_t *te, int view_h);
+
+/** Ensure a y-range [y0..y1] is visible in a viewport of @view_h pixels. */
+void lui_text_edit_scroll_visible(lui_text_edit_t *te, int y0, int y1, int view_h);
+
+/* ---- Scrolling convenience ---------------------------------------------- */
+
+/** Get the total content height in pixels. */
+int lui_text_edit_content_height(const lui_text_edit_t *te);
 
 /* ---- Animation ---------------------------------------------------------- */
 

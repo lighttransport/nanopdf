@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/numentry.h>
 #include <lightvg/canvas.h>
 
@@ -236,11 +237,11 @@ void lui_numentry_init(lui_numentry_t *n, double min_val, double max_val,
     n->step      = step;
     n->precision = 2;
 
-    n->bg_color           = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    n->text_color         = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    n->border_color       = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    n->bg_color           = LUI_STYLE_PANEL;
+    n->text_color         = LUI_STYLE_TEXT;
+    n->border_color       = LUI_STYLE_BORDER;
     n->button_color       = LVG_COLOR_RGB(0x3A, 0x3D, 0x42);
-    n->button_hover_color = LVG_COLOR_RGB(0x44, 0x6E, 0x9E);
+    n->button_hover_color = LUI_STYLE_SELECTION;
     n->hover_button       = -1;
     n->button_width       = NUMENTRY_BUTTON_WIDTH;
     n->font               = NULL;
@@ -253,4 +254,5 @@ void lui_numentry_set_value(lui_numentry_t *n, double value)
 {
     if (!n) return;
     n->value = lui__n_clampd(value, n->min_val, n->max_val);
+    lui_widget_invalidate(&n->widget);
 }

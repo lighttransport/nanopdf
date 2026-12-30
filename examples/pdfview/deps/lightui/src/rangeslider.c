@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/rangeslider.h>
 #include <stddef.h>
 
@@ -258,11 +259,11 @@ void lui_rangeslider_init(lui_rangeslider_t *rs, float min_val, float max_val,
 
     rs->thumb_radius = 7;
     rs->track_height = 4;
-    rs->track_color  = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    rs->range_color  = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    rs->track_color  = LUI_STYLE_SURFACE;
+    rs->range_color  = LUI_STYLE_ACCENT;
     rs->thumb_color  = LVG_COLOR_WHITE;
-    rs->thumb_active = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
-    rs->border_color = LVG_COLOR_RGB(0x58, 0x5B, 0x70);
+    rs->thumb_active = LUI_STYLE_ACTIVE;
+    rs->border_color = LUI_STYLE_BORDER;
 
     rs->on_change      = NULL;
     rs->on_change_user = NULL;
@@ -275,4 +276,5 @@ void lui_rangeslider_set_range(lui_rangeslider_t *rs, float low, float high)
     rs->high = rs_clampf(high, rs->min_val, rs->max_val);
     if (rs->high < rs->low) rs->high = rs->low;
     rs_enforce_constraints(rs);
+    lui_widget_invalidate(&rs->widget);
 }

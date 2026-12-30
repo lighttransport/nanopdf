@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/minimap.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -172,8 +173,8 @@ void lui_minimap_init(lui_minimap_t *mm)
 
     mm->bg              = LVG_COLOR_RGB(0x1A, 0x1A, 0x24);
     mm->viewport_fill   = LVG_COLOR_ARGB(0x30, 0x58, 0x9C, 0xE0);
-    mm->viewport_border = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    mm->border_color    = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    mm->viewport_border = LUI_STYLE_ACCENT;
+    mm->border_color    = LUI_STYLE_BORDER;
     mm->corner_radius   = 3;
 
     mm->on_pan      = NULL;
@@ -186,6 +187,7 @@ void lui_minimap_set_world(lui_minimap_t *mm,
     if (!mm) return;
     mm->world_x = x; mm->world_y = y;
     mm->world_w = w; mm->world_h = h;
+    lui_widget_invalidate(&mm->widget);
 }
 
 void lui_minimap_set_viewport(lui_minimap_t *mm,
@@ -194,4 +196,5 @@ void lui_minimap_set_viewport(lui_minimap_t *mm,
     if (!mm) return;
     mm->view_x = x; mm->view_y = y;
     mm->view_w = w; mm->view_h = h;
+    lui_widget_invalidate(&mm->widget);
 }

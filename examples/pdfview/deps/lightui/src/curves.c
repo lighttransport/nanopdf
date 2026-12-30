@@ -6,6 +6,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/curves.h>
 #include <string.h>
 #include <stddef.h>
@@ -331,7 +332,7 @@ void lui_curves_init(lui_curves_t *c)
     c->curve_width    = 2;
 
     c->bg             = LVG_COLOR_RGB(0x1E, 0x1E, 0x1E);
-    c->grid_color     = LVG_COLOR_RGB(0x3A, 0x3A, 0x3A);
+    c->grid_color     = LUI_STYLE_BORDER;
     c->curve_colors[LUI_CURVES_MASTER] = LVG_COLOR_RGB(0xD0, 0xD0, 0xD0);
     c->curve_colors[LUI_CURVES_RED]    = LVG_COLOR_RGB(0xE0, 0x50, 0x50);
     c->curve_colors[LUI_CURVES_GREEN]  = LVG_COLOR_RGB(0x50, 0xE0, 0x50);
@@ -370,6 +371,7 @@ void lui_curves_set_channel(lui_curves_t *c, lui_curves_channel_t ch)
     c->active_channel = ch;
     c->drag_point = -1;
     c->hover_point = -1;
+    lui_widget_invalidate(&c->widget);
 }
 
 int lui_curves_add_point(lui_curves_t *c, float x, float y)

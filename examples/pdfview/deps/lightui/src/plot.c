@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/plot.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -682,8 +683,8 @@ bool lui_plot_init_ex(lui_plot_t *plot, int max_series,
     plot->margin_bottom = 40;
 
     /* Dark theme colors */
-    plot->bg              = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    plot->plot_bg         = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    plot->bg              = LUI_STYLE_PANEL;
+    plot->plot_bg         = LUI_STYLE_PANEL;
     plot->grid_major      = LVG_COLOR_RGB(0x30, 0x30, 0x40);
     plot->grid_minor      = LVG_COLOR_RGB(0x26, 0x26, 0x34);
     plot->axis_color      = LVG_COLOR_RGB(0x60, 0x60, 0x70);
@@ -744,6 +745,7 @@ void lui_plot_set_data(lui_plot_t *plot, int series,
     memcpy(plot->series[series].points, points,
            (size_t)count * sizeof(lui_plot_point_t));
     plot->series[series].point_count = count;
+    lui_widget_invalidate(&plot->widget);
 }
 
 void lui_plot_clear_series(lui_plot_t *plot, int series)
@@ -763,6 +765,7 @@ void lui_plot_set_x_range(lui_plot_t *plot, float min, float max)
         plot->x_range.max = max;
         plot->x_range.auto_range = false;
     }
+    lui_widget_invalidate(&plot->widget);
 }
 
 void lui_plot_set_y_range(lui_plot_t *plot, float min, float max)
@@ -775,6 +778,7 @@ void lui_plot_set_y_range(lui_plot_t *plot, float min, float max)
         plot->y_range.max = max;
         plot->y_range.auto_range = false;
     }
+    lui_widget_invalidate(&plot->widget);
 }
 
 void lui_plot_fit_data(lui_plot_t *plot)

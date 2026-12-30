@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/dopesheet.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -350,18 +351,18 @@ bool lui_dopesheet_init_ex(lui_dopesheet_t *ds, int max_channels,
     ds->key_size = 8;
     ds->ruler_height = 20;
 
-    ds->bg            = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    ds->bg            = LUI_STYLE_PANEL;
     ds->ruler_bg      = LVG_COLOR_RGB(0x24, 0x28, 0x30);
     ds->ruler_text    = LVG_COLOR_RGB(0x80, 0x84, 0x8A);
     ds->row_bg        = LVG_COLOR_RGB(0x22, 0x24, 0x2C);
     ds->row_bg_alt    = LVG_COLOR_RGB(0x26, 0x28, 0x30);
     ds->grid_color    = LVG_COLOR_RGB(0x30, 0x34, 0x3C);
-    ds->key_color     = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    ds->key_color     = LUI_STYLE_ACCENT;
     ds->key_selected  = LVG_COLOR_RGB(0xFF, 0xD0, 0x30);
     ds->key_hovered   = LVG_COLOR_RGB(0x80, 0xC0, 0xFF);
     ds->selection_box = LVG_COLOR_ARGB(0x30, 0x58, 0x9C, 0xE0);
-    ds->text_color    = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    ds->border_color  = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    ds->text_color    = LUI_STYLE_TEXT;
+    ds->border_color  = LUI_STYLE_BORDER;
 
     ds->on_change = NULL;
     ds->on_change_user = NULL;
@@ -441,6 +442,7 @@ void lui_dopesheet_set_view(lui_dopesheet_t *ds, int start_frame,
     ds->view_start = start_frame;
     if (pixels_per_frame > 0.1f)
         ds->pixels_per_frame = pixels_per_frame;
+    lui_widget_invalidate(&ds->widget);
 }
 
 void lui_dopesheet_select_range(lui_dopesheet_t *ds, int frame_start,

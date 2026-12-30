@@ -83,16 +83,10 @@ int register_bundled_fonts(const std::string& dir) {
 }
 
 
-bool PdfDocument::load_file(const std::string& path) {
-  loaded_ = false;
+bool PdfDocument::load_file(const std::string& path,
+                            const std::string& password) {
   error_.clear();
-  cache_.clear();
-  thumb_cache_.clear();
-  outline_.clear();
-  outline_built_ = false;
-  text_page_.reset();
-  text_page_index_ = -1;
-  pdf_.reset();
+  needs_password_ = false;
 
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) {
@@ -107,31 +101,42 @@ bool PdfDocument::load_file(const std::string& path) {
     error_ = "empty or unreadable file: " + path;
     return false;
   }
-  data_.resize((size_t)n);
-  size_t got = std::fread(data_.data(), 1, (size_t)n, f);
+  std::vector<uint8_t> data((size_t)n);
+  size_t got = std::fread(data.data(), 1, (size_t)n, f);
   std::fclose(f);
   if (got != (size_t)n) {
     error_ = "short read on file: " + path;
     return false;
   }
 
-  pdf_ = std::make_unique<nanopdf::Pdf>();
-  if (!nanopdf::parse_from_memory(data_.data(), data_.size(), pdf_.get())) {
-    error_ = "failed to parse PDF: " + path;
-    pdf_.reset();
+  auto pdf = std::make_unique<nanopdf::Pdf>();
+  pdf->password = password;
+  const nanopdf::ParseResult parsed =
+      nanopdf::parse_pdf(data.data(), data.size(), pdf.get());
+  if (!parsed.success) {
+    needs_password_ = parsed.kind == nanopdf::ErrorKind::Encrypted;
+    error_ = (needs_password_ ? "password required: " : "failed to parse PDF: ") +
+             path;
     return false;
   }
-  pdf_->load_document_structure();
+  pdf->load_document_structure();
 
   if (!backend_) {
     backend_ = nanopdf::make_backend(nanopdf::BackendKind::LightVG);
     if (!backend_) {
       error_ = "LightVG backend not available in this nanopdf build";
-      pdf_.reset();
       return false;
     }
   }
 
+  clear_cache();
+  outline_.clear();
+  outline_built_ = false;
+  text_page_.reset();
+  text_page_index_ = -1;
+  pdf_ = std::move(pdf);     // refers to the bytes in data, so move both
+  data_ = std::move(data);
+  password_ = password;
   path_ = path;
   loaded_ = true;
   return true;
@@ -206,7 +211,8 @@ void flatten_outline(const nanopdf::OutlineItem* it, int depth,
     out.push_back(std::move(b));
   }
   for (const auto& child : it->children)
-    flatten_outline(child.get(), depth + 1, out);
+    flatten_outline(child.get(), child->top_level_sibling ? depth : depth + 1,
+                    out);
 }
 }  // namespace
 
@@ -302,7 +308,8 @@ bool PdfDocument::render_external(const nanopdf::Pdf& doc, int page_index,
     }
   }
   out->surface =
-      lvg_surface_wrap(out->argb.data(), out->width, out->height, out->width);
+      lvg_surface_wrap(out->argb.data(), out->argb.size(), out->width,
+                       out->height, out->width);
   return true;
 }
 
@@ -380,8 +387,8 @@ const RenderedPage* PdfDocument::render_into(
       rp->argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
     }
   }
-  rp->surface = lvg_surface_wrap(rp->argb.data(), rp->width, rp->height,
-                                 rp->width);
+  rp->surface = lvg_surface_wrap(rp->argb.data(), rp->argb.size(), rp->width,
+                                 rp->height, rp->width);
 
   const RenderedPage* ret = rp.get();
   cache.push_back(std::move(rp));

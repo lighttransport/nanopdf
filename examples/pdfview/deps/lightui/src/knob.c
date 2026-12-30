@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/knob.h>
 #include <lightvg/canvas.h>
 
@@ -176,9 +177,9 @@ void lui_knob_init(lui_knob_t *k, float min_val, float max_val, float value)
     k->drag_start_val = 0.0f;
 
     k->knob_color      = LVG_COLOR_RGB(0x3A, 0x3D, 0x42);
-    k->indicator_color  = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    k->track_color      = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    k->border_color     = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
+    k->indicator_color  = LUI_STYLE_ACCENT;
+    k->track_color      = LUI_STYLE_BORDER;
+    k->border_color     = LUI_STYLE_MUTED;
 
     k->on_change      = NULL;
     k->on_change_user = NULL;
@@ -188,4 +189,5 @@ void lui_knob_set_value(lui_knob_t *k, float value)
 {
     if (!k) return;
     k->value = lui__k_clampf(value, k->min_val, k->max_val);
+    lui_widget_invalidate(&k->widget);
 }

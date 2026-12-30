@@ -10,6 +10,7 @@
 #define LIGHTUI_TOOLBAR_H
 
 #include "layout.h"
+#include "font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,10 @@ typedef void (*lui_toolbar_click_fn)(int item_id, bool active, void *user);
 
 typedef struct {
     lui_widget_t      widget;
+    lui_font_t *font; /* borrowed, optional */
+    /* Optional vector/custom icon painter; otherwise font labels are used. */
+    void (*draw_icon)(lvg_canvas_t *, const lui_tb_item_t *, lvg_rect_t, lvg_color_t, void *);
+    void *icon_user;
 
     /* Items */
     lui_tb_item_t     items[LUI_TOOLBAR_MAX_ITEMS];

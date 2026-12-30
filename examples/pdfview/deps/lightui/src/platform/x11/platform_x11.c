@@ -8,6 +8,10 @@
  */
 #ifdef LUI_PLATFORM_X11
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "../platform_internal.h"
 #include "../../internal/lui_log.h"
 
@@ -19,10 +23,16 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 
 /* -------------------------------------------------------------------------
  * Platform-specific window struct
  * ------------------------------------------------------------------------- */
+#define X11_MAX_DROPS 32
+
 typedef struct {
     lui_window_t  base;          /* MUST be first — enables safe casting */
 
@@ -34,25 +44,47 @@ typedef struct {
     int           depth;
 
     XImage       *ximage;        /* wraps base.surface.pixels            */
+    bool          shm_active;    /* pixels live in a MIT-SHM segment     */
+    bool          shm_pending;   /* server may still read the segment    */
+    XShmSegmentInfo shminfo;
 
     /* WM_DELETE_WINDOW atom for close-button detection */
     Atom          wm_delete_window;
 
-    /* XDND (drag-and-drop) atoms + per-drag state */
+    /* Clipboard (CLIPBOARD selection) ownership */
+    Atom          clipboard_atom;
+    Atom          utf8_atom;
+    Atom          targets_atom;
+    Atom          prop_atom;      /* property used for paste round-trips */
+    char         *clipboard;      /* owned UTF-8 payload, or NULL */
+    int           clipboard_len;
+
+    /* Raw XEvents captured while blocking on a clipboard paste, replayed
+     * by the event loop so nothing is lost. */
+    XEvent        queued[32];
+    int           n_queued;
+
+    /* File drop (XDND receiver) */
     Atom          xdnd_aware, xdnd_enter, xdnd_position, xdnd_status,
                   xdnd_leave, xdnd_drop, xdnd_finished, xdnd_selection,
                   xdnd_action_copy, xdnd_type_list, xdnd_uri_list;
+    bool          file_drop;     /* set by lui_window_set_file_drop()      */
     Window        xdnd_source;   /* source window of the current drag      */
-    Atom          xdnd_type;     /* negotiated data type (uri-list) or None */
-    int           xdnd_version;  /* source's XDND protocol version          */
-
-    /* Clipboard (CLIPBOARD selection ownership) */
-    Atom          clipboard, utf8_string, targets_atom;
-    char         *clipboard_text;  /* owned copy served on SelectionRequest  */
+    bool          xdnd_has_uris; /* the source offers text/uri-list        */
+    char         *drops[X11_MAX_DROPS]; /* owned paths, oldest first       */
+    int           drop_count;
+    int           drop_events;   /* LUI_EVENT_FILE_DROP still to deliver   */
 
     /* Previous mouse position for delta computation */
     int           last_mouse_x;
     int           last_mouse_y;
+
+    /* Double-click detection */
+    Time          last_click_time;
+    int           last_click_x;
+    int           last_click_y;
+    unsigned int  last_click_button;
+    int           click_count;
 
     bool          has_pending_text;
     lui_event_t   pending_text;
@@ -73,7 +105,17 @@ static void           x11_window_get_physical_size(const lui_window_t *win, int 
 static lvg_surface_t *x11_window_get_surface(lui_window_t *win);
 static void           x11_window_present(lui_window_t *win);
 static void           x11_window_present_rect(lui_window_t *win, const lvg_rect_t *dirty);
+static void           x11_window_present_rects(lui_window_t *win,
+                                                const lvg_rect_t *rects,
+                                                int count);
+static void           x11_window_set_file_drop(lui_window_t *win, bool enabled);
+static char          *x11_window_take_dropped_file(lui_window_t *win);
+static bool           x11_window_clipboard_set_text(lui_window_t *win,
+                                                    const char *text);
+static char          *x11_window_clipboard_get_text(lui_window_t *win);
 static bool           x11_window_poll_event(lui_window_t *win, lui_event_t *ev);
+
+static bool           x11_handle_selection(lui_window_x11_t *xw, XEvent *xe);
 static bool           x11_window_wait_event(lui_window_t *win, lui_event_t *ev);
 
 /* -------------------------------------------------------------------------
@@ -92,24 +134,149 @@ static int x11_host_byte_order(void)
     return (*(const unsigned char *)&value != 0u) ? LSBFirst : MSBFirst;
 }
 
-/* Allocate (or re-allocate) the XImage that wraps the pixel buffer. */
-static bool x11_create_ximage(lui_window_x11_t *w)
-{
-    int phys_w = (int)(w->base.logical_w * w->base.dpi_scale);
-    int phys_h = (int)(w->base.logical_h * w->base.dpi_scale);
+/* Set while an XShmAttach round-trip is in flight so a BadAccess from a
+ * remote/unusable server does not invoke Xlib's default fatal handler. */
+static int g_x11_shm_error = 0;
 
-    /* (Re-)allocate the pixel buffer */
-    if (!lvg_surface_resize(&w->base.surface, phys_w, phys_h))
+static int x11_shm_error_handler(Display *display, XErrorEvent *event)
+{
+    (void)display;
+    (void)event;
+    g_x11_shm_error = 1;
+    return 0;
+}
+
+static bool x11_shm_available(void)
+{
+    /* Escape hatch for broken drivers / remote displays. */
+    if (getenv("LUI_X11_NO_SHM") != NULL)
         return false;
-    /* Propagate the window's DPI scale into the surface so callers can read it. */
-    w->base.surface.dpi_scale = w->base.dpi_scale;
+    return XShmQueryExtension &&
+           XShmCreateImage &&
+           XShmAttach &&
+           XShmDetach &&
+           XShmPutImage;
+}
+
+/* Tear down the current surface (shared-memory or heap) and XImage. */
+static void x11_release_backing(lui_window_x11_t *w)
+{
+    if (!w) return;
+
+    if (w->shm_pending) {
+        XSync(w->display, False);
+        w->shm_pending = false;
+    }
 
     if (w->ximage) {
-        /* Detach the old XImage without freeing the data pointer we own */
         w->ximage->data = NULL;
         XDestroyImage(w->ximage);
         w->ximage = NULL;
     }
+
+    if (w->shm_active) {
+        XShmDetach(w->display, &w->shminfo);
+        XSync(w->display, False);
+        if (w->shminfo.shmaddr)
+            shmdt(w->shminfo.shmaddr);
+        memset(&w->shminfo, 0, sizeof(w->shminfo));
+        w->shm_active = false;
+        w->base.surface.pixels = NULL;
+    } else if (w->base.surface.pixels) {
+        free(w->base.surface.pixels);
+        w->base.surface.pixels = NULL;
+    }
+    w->base.surface.pixel_count = 0;
+    w->base.surface._opaque = 0;
+}
+
+/* Allocate (or re-allocate) the pixel buffer and XImage.
+ *
+ * When MIT-SHM is available the surface pixels live directly in a SysV
+ * shared-memory segment that the X server reads without copying through the
+ * socket.  That removes the dominant cost of a large-window present.  If
+ * anything about SHM fails (remote display, missing libXext, permission
+ * error) we fall back to a heap buffer + XPutImage. */
+static bool x11_create_ximage(lui_window_x11_t *w)
+{
+    int phys_w = (int)(w->base.logical_w * w->base.dpi_scale);
+    int phys_h = (int)(w->base.logical_h * w->base.dpi_scale);
+    if (phys_w <= 0 || phys_h <= 0)
+        return false;
+
+    x11_release_backing(w);
+
+    /* ---- Try MIT-SHM first ------------------------------------------- */
+    if (x11_shm_available() && XShmQueryExtension(w->display)) {
+        size_t row = (size_t)phys_w * sizeof(uint32_t);
+        if (row <= SIZE_MAX / (size_t)phys_h) {
+            size_t bytes = row * (size_t)phys_h;
+            int shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+            if (shmid >= 0) {
+                char *addr = (char *)shmat(shmid, NULL, 0);
+                if (addr != (char *)-1) {
+                    /* XShmCreateImage stores this pointer inside the XImage
+                     * (obdata), so it must live as long as the image.  Keep it
+                     * in the window, never in a stack local. */
+                    XShmSegmentInfo *info = &w->shminfo;
+                    memset(info, 0, sizeof(*info));
+                    info->shmid    = shmid;
+                    info->shmaddr  = addr;
+                    info->readOnly = False;
+
+                    XImage *img = XShmCreateImage(
+                        w->display, w->visual, (unsigned int)w->depth,
+                        ZPixmap, addr, info,
+                        (unsigned int)phys_w, (unsigned int)phys_h);
+                    if (img) {
+                        /* Drain any earlier errors before installing the
+                         * temporary handler; otherwise an unrelated queued
+                         * error would look like an SHM failure. */
+                        XSync(w->display, False);
+
+                        XErrorHandler old = XSetErrorHandler(x11_shm_error_handler);
+                        g_x11_shm_error = 0;
+                        Bool attached = XShmAttach(w->display, info);
+                        XSync(w->display, False);
+                        XSetErrorHandler(old);
+
+                        if (attached && !g_x11_shm_error) {
+                            /* Mark the segment for removal once detached. */
+                            shmctl(shmid, IPC_RMID, NULL);
+                            img->byte_order = x11_host_byte_order();
+
+                            w->ximage      = img;
+                            w->shm_active  = true;
+                            w->shm_pending = false;
+
+                            w->base.surface.pixels = (uint32_t *)addr;
+                            w->base.surface.width  = phys_w;
+                            w->base.surface.height = phys_h;
+                            w->base.surface.stride =
+                                img->bytes_per_line > 0
+                                    ? img->bytes_per_line / 4
+                                    : phys_w;
+                            if (w->base.surface.stride < phys_w)
+                                w->base.surface.stride = phys_w;
+                            w->base.surface.pixel_count =
+                                (size_t)w->base.surface.stride * (size_t)phys_h;
+                            w->base.surface.dpi_scale = w->base.dpi_scale;
+                            return true;
+                        }
+                        img->data = NULL;
+                        XDestroyImage(img);
+                    }
+                    shmdt(addr);
+                }
+                shmctl(shmid, IPC_RMID, NULL);
+            }
+        }
+    }
+
+    /* ---- Heap buffer fallback ---------------------------------------- */
+    if (!lvg_surface_resize(&w->base.surface, phys_w, phys_h))
+        return false;
+    w->base.surface.dpi_scale = w->base.dpi_scale;
 
     w->ximage = XCreateImage(
         w->display,
@@ -132,25 +299,29 @@ static bool x11_create_ximage(lui_window_x11_t *w)
 
 static void x11_sync_configured_size(lui_window_x11_t *xw)
 {
-    XEvent xe;
+    /* Query the actual client area directly.  Blocking on XNextEvent
+     * here deadlocks on bare X servers without a window manager (e.g.
+     * Xvfb in CI), where mapping the window may never generate a
+     * ConfigureNotify.  Later resizes are still picked up through the
+     * normal event loop. */
+    Window root;
+    int x, y;
+    unsigned int w, h, bw, depth;
 
-    /* Drain startup events until the first ConfigureNotify is observed so the
-     * backing store matches the actual client area before the app renders. */
-    for (;;) {
-        XNextEvent(xw->display, &xe);
-        if (xe.type == ConfigureNotify) {
-            float s = xw->base.dpi_scale;
-            int new_log_w = (int)(xe.xconfigure.width  / s + 0.5f);
-            int new_log_h = (int)(xe.xconfigure.height / s + 0.5f);
-            if (new_log_w > 0 && new_log_h > 0 &&
-                (new_log_w != xw->base.logical_w ||
-                 new_log_h != xw->base.logical_h)) {
-                xw->base.logical_w = new_log_w;
-                xw->base.logical_h = new_log_h;
-                x11_create_ximage(xw);
-            }
-            return;
-        }
+    if (!XGetGeometry(xw->display, xw->xwindow, &root, &x, &y,
+                      &w, &h, &bw, &depth)) {
+        return;
+    }
+
+    float s = xw->base.dpi_scale;
+    int new_log_w = (int)(w / s + 0.5f);
+    int new_log_h = (int)(h / s + 0.5f);
+    if (new_log_w > 0 && new_log_h > 0 &&
+        (new_log_w != xw->base.logical_w ||
+         new_log_h != xw->base.logical_h)) {
+        xw->base.logical_w = new_log_w;
+        xw->base.logical_h = new_log_h;
+        x11_create_ximage(xw);
     }
 }
 
@@ -162,8 +333,20 @@ static int x11_map_keysym(KeySym ks)
     return (int)ks;
 }
 
-static int x11_keysym_to_text(KeySym ks, unsigned int state, char out[8])
+/* Map an X11 modifier state mask to lui_mod_flags_t. */
+static uint32_t x11_state_to_mods(unsigned int state)
 {
+    uint32_t mods = 0;
+    if (state & ShiftMask)   mods |= LUI_MOD_SHIFT;
+    if (state & ControlMask) mods |= LUI_MOD_CTRL;
+    if (state & Mod1Mask)    mods |= LUI_MOD_ALT;
+    if (state & Mod4Mask)    mods |= LUI_MOD_SUPER;
+    if (state & LockMask)    mods |= LUI_MOD_CAPS;
+    if (state & Mod2Mask)    mods |= LUI_MOD_NUM;
+    return mods;
+}
+
+static int x11_keysym_to_text(KeySym ks, unsigned int state, char out[8]){
     memset(out, 0, 8);
     if (ks < 32 || ks >= 127)
         return 0;
@@ -205,68 +388,174 @@ static int x11_keysym_to_text(KeySym ks, unsigned int state, char out[8])
     return 1;
 }
 
-/* ---- XDND (drag-and-drop) receiver helpers ----------------------------- */
-
-/* Decode one file:// URI from a text/uri-list into an absolute path.
- * Returns 1 on success. Handles %XX percent-encoding and stops at CR/LF. */
-static int xdnd_uri_to_path(const char *uri, char *out, size_t out_sz)
+/* -------------------------------------------------------------------------
+ * File drop: the receiving side of the XDND protocol
+ * ------------------------------------------------------------------------- */
+static int x11_hex_digit(char c)
 {
-    /* Skip a leading "file://host" prefix, keeping the path from the first
-     * '/'. Plain paths (no scheme) are accepted as-is. */
-    const char *p = uri;
-    if (strncmp(p, "file://", 7) == 0) {
-        p += 7;
-        const char *slash = strchr(p, '/');
-        if (slash) p = slash;  /* drop the optional host component */
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Turn one text/uri-list line into a newly allocated path, or NULL when it is
+ * not a local file. */
+static char *x11_uri_to_path(const char *uri, size_t len)
+{
+    if (len >= 7 && memcmp(uri, "file://", 7) == 0) {
+        const char *slash = memchr(uri + 7, '/', len - 7);
+        if (!slash) return NULL;
+        len -= (size_t)(slash - uri);
+        uri = slash;            /* drops the optional host name */
     }
-    size_t o = 0;
-    for (; *p && *p != '\r' && *p != '\n' && o + 1 < out_sz; ++p) {
-        if (*p == '%' && p[1] && p[2]) {
-            char hex[3] = { p[1], p[2], 0 };
-            char *end = NULL;
-            long v = strtol(hex, &end, 16);
-            if (end == hex + 2) { out[o++] = (char)v; p += 2; continue; }
+    if (len == 0 || uri[0] != '/') return NULL;
+
+    char *path = (char *)malloc(len + 1);
+    if (!path) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (uri[i] == '%' && i + 2 < len) {
+            int hi = x11_hex_digit(uri[i + 1]);
+            int lo = x11_hex_digit(uri[i + 2]);
+            if (hi >= 0 && lo >= 0 && (hi | lo)) {
+                path[n++] = (char)(hi * 16 + lo);
+                i += 2;
+                continue;
+            }
         }
-        out[o++] = *p;
+        path[n++] = uri[i];
     }
-    out[o] = '\0';
-    return o > 0;
+    path[n] = '\0';
+    return path;
 }
 
-/* Reply to an XdndPosition with an XdndStatus (accept iff we have a type). */
-static void xdnd_send_status(lui_window_x11_t *xw)
+/* Queue every local file in a uri-list; returns how many were added. */
+static int x11_queue_drops(lui_window_x11_t *xw, const char *list)
+{
+    int added = 0;
+    while (*list && xw->drop_count < X11_MAX_DROPS) {
+        size_t len = strcspn(list, "\r\n");
+        char *path = x11_uri_to_path(list, len);
+        if (path) {
+            xw->drops[xw->drop_count++] = path;
+            added++;
+        }
+        list += len;
+        list += strspn(list, "\r\n");
+    }
+    return added;
+}
+
+/* Send an XdndStatus or XdndFinished message back to the drag source. */
+static void x11_xdnd_reply(lui_window_x11_t *xw, Atom type, long flags,
+                           long action)
 {
     XEvent e;
-    memset(&e, 0, sizeof(e));
+    memset(&e, 0, sizeof e);
     e.xclient.type         = ClientMessage;
     e.xclient.display      = xw->display;
     e.xclient.window       = xw->xdnd_source;
-    e.xclient.message_type = xw->xdnd_status;
+    e.xclient.message_type = type;
     e.xclient.format       = 32;
     e.xclient.data.l[0]    = (long)xw->xwindow;
-    e.xclient.data.l[1]    = (xw->xdnd_type != None) ? 1 : 0;  /* accept */
-    e.xclient.data.l[2]    = 0;  /* empty rect: keep sending XdndPosition */
-    e.xclient.data.l[3]    = 0;
-    e.xclient.data.l[4]    = (long)xw->xdnd_action_copy;
+    e.xclient.data.l[1]    = flags;
+    if (type == xw->xdnd_status)
+        e.xclient.data.l[4] = action;  /* l[2..3]: empty "no motion" rect */
+    else
+        e.xclient.data.l[2] = action;
     XSendEvent(xw->display, xw->xdnd_source, False, 0, &e);
     XFlush(xw->display);
 }
 
-/* Tell the source the drop is complete (accepted = 1, rejected = 0). */
-static void xdnd_send_finished(lui_window_x11_t *xw, int accepted)
+/* Handle an XDND client message. Returns false when @xe is something else. */
+static bool x11_handle_xdnd(lui_window_x11_t *xw, const XEvent *xe)
 {
-    XEvent e;
-    memset(&e, 0, sizeof(e));
-    e.xclient.type         = ClientMessage;
-    e.xclient.display      = xw->display;
-    e.xclient.window       = xw->xdnd_source;
-    e.xclient.message_type = xw->xdnd_finished;
-    e.xclient.format       = 32;
-    e.xclient.data.l[0]    = (long)xw->xwindow;
-    e.xclient.data.l[1]    = accepted ? 1 : 0;
-    e.xclient.data.l[2]    = accepted ? (long)xw->xdnd_action_copy : 0;
-    XSendEvent(xw->display, xw->xdnd_source, False, 0, &e);
-    XFlush(xw->display);
+    Atom msg = (Atom)xe->xclient.message_type;
+    if (msg != xw->xdnd_enter && msg != xw->xdnd_position &&
+        msg != xw->xdnd_leave && msg != xw->xdnd_drop)
+        return false;
+    if (!xw->file_drop) return true;
+
+    Window source = (Window)xe->xclient.data.l[0];
+    if (msg == xw->xdnd_enter) {
+        xw->xdnd_source   = source;
+        xw->xdnd_has_uris = false;
+        if (!(xe->xclient.data.l[1] & 1)) {
+            /* Up to three types are listed in the message itself. */
+            for (int i = 2; i <= 4; i++)
+                if ((Atom)xe->xclient.data.l[i] == xw->xdnd_uri_list)
+                    xw->xdnd_has_uris = true;
+        } else {
+            Atom type = 0;
+            int format = 0;
+            unsigned long n = 0, after = 0;
+            unsigned char *data = NULL;
+            if (XGetWindowProperty(xw->display, source, xw->xdnd_type_list,
+                                   0, 64, False, XA_ATOM, &type, &format, &n,
+                                   &after, &data) == 0 && data) {
+                const Atom *types = (const Atom *)data;
+                for (unsigned long i = 0; format == 32 && i < n; i++)
+                    if (types[i] == xw->xdnd_uri_list)
+                        xw->xdnd_has_uris = true;
+            }
+            if (data) XFree(data);
+        }
+    } else if (msg == xw->xdnd_position) {
+        xw->xdnd_source = source;
+        x11_xdnd_reply(xw, xw->xdnd_status, xw->xdnd_has_uris ? 1 : 0,
+                       xw->xdnd_has_uris ? (long)xw->xdnd_action_copy : 0);
+    } else if (msg == xw->xdnd_leave) {
+        xw->xdnd_source   = None;
+        xw->xdnd_has_uris = false;
+    } else if (xw->xdnd_has_uris) {          /* drop */
+        xw->xdnd_source = source;
+        XConvertSelection(xw->display, xw->xdnd_selection, xw->xdnd_uri_list,
+                          xw->xdnd_selection, xw->xwindow,
+                          (Time)xe->xclient.data.l[2]);
+        XFlush(xw->display);    /* the paths arrive with SelectionNotify */
+    } else {
+        xw->xdnd_source = source;
+        x11_xdnd_reply(xw, xw->xdnd_finished, 0, 0);
+        xw->xdnd_source = None;
+    }
+    return true;
+}
+
+/* The dropped data has arrived: queue the paths and close the drag. */
+static void x11_finish_drop(lui_window_x11_t *xw, const XEvent *xe)
+{
+    int added = 0;
+    if (xe->xselection.property == xw->xdnd_selection) {
+        Atom type = 0;
+        int format = 0;
+        unsigned long n = 0, after = 0;
+        unsigned char *data = NULL;
+        /* Xlib NUL-terminates 8-bit property data. INCR transfers, used
+         * only for very large lists, have format 32 and are refused. */
+        if (XGetWindowProperty(xw->display, xw->xwindow, xw->xdnd_selection,
+                               0, 0x10000, True, AnyPropertyType, &type,
+                               &format, &n, &after, &data) == 0 &&
+            data && format == 8)
+            added = x11_queue_drops(xw, (const char *)data);
+        if (data) XFree(data);
+    }
+    if (xw->xdnd_source != None)
+        x11_xdnd_reply(xw, xw->xdnd_finished, added ? 1 : 0,
+                       added ? (long)xw->xdnd_action_copy : 0);
+    xw->xdnd_source   = None;
+    xw->xdnd_has_uris = false;
+    xw->drop_events  += added;
+}
+
+/* Deliver one queued drop as an event. */
+static bool x11_next_drop_event(lui_window_x11_t *xw, lui_event_t *out)
+{
+    if (xw->drop_events <= 0) return false;
+    xw->drop_events--;
+    memset(out, 0, sizeof *out);
+    out->type = LUI_EVENT_FILE_DROP;
+    return true;
 }
 
 /* Translate a raw XEvent into a lui_event_t.
@@ -278,124 +567,17 @@ static bool x11_translate_event(lui_window_x11_t *xw,
     memset(out, 0, sizeof(*out));
 
     switch (xe->type) {
+    case SelectionNotify:
+        if (xe->xselection.selection != xw->xdnd_selection) return false;
+        x11_finish_drop(xw, xe);
+        return x11_next_drop_event(xw, out);
+
     case ClientMessage:
+        if (x11_handle_xdnd(xw, xe)) return false;
         if ((Atom)xe->xclient.data.l[0] == xw->wm_delete_window) {
             out->type            = LUI_EVENT_QUIT;
             xw->base.should_close = true;
             return true;
-        }
-        /* --- XDND receiver protocol --- */
-        if ((Atom)xe->xclient.message_type == xw->xdnd_enter) {
-            xw->xdnd_source  = (Window)xe->xclient.data.l[0];
-            xw->xdnd_version = (int)((unsigned long)xe->xclient.data.l[1] >> 24);
-            xw->xdnd_type    = None;
-            if (!(xe->xclient.data.l[1] & 1)) {
-                /* Up to three types listed inline in data.l[2..4]. */
-                for (int i = 2; i <= 4; i++)
-                    if ((Atom)xe->xclient.data.l[i] == xw->xdnd_uri_list)
-                        xw->xdnd_type = xw->xdnd_uri_list;
-            } else {
-                /* More than three types: read the XdndTypeList property. */
-                Atom rtype; int rfmt;
-                unsigned long n, after; unsigned char *data = NULL;
-                if (XGetWindowProperty(xw->display, xw->xdnd_source,
-                        xw->xdnd_type_list, 0, 64, False, XA_ATOM, &rtype,
-                        &rfmt, &n, &after, &data) == Success && data) {
-                    Atom *types = (Atom *)data;
-                    for (unsigned long i = 0; i < n; i++)
-                        if (types[i] == xw->xdnd_uri_list)
-                            xw->xdnd_type = xw->xdnd_uri_list;
-                    XFree(data);
-                }
-            }
-            return false;
-        }
-        if ((Atom)xe->xclient.message_type == xw->xdnd_position) {
-            xw->xdnd_source = (Window)xe->xclient.data.l[0];
-            xdnd_send_status(xw);
-            return false;
-        }
-        if ((Atom)xe->xclient.message_type == xw->xdnd_leave) {
-            xw->xdnd_source = None;
-            xw->xdnd_type   = None;
-            return false;
-        }
-        if ((Atom)xe->xclient.message_type == xw->xdnd_drop) {
-            if (xw->xdnd_type != None) {
-                Time t = (Time)xe->xclient.data.l[2];
-                XConvertSelection(xw->display, xw->xdnd_selection,
-                                  xw->xdnd_type, xw->xdnd_selection,
-                                  xw->xwindow, t);
-                XFlush(xw->display);  /* path arrives via SelectionNotify */
-            } else {
-                xdnd_send_finished(xw, 0);
-            }
-            return false;
-        }
-        return false;
-
-    case SelectionNotify:
-        if (xe->xselection.property == xw->xdnd_selection) {
-            Atom rtype; int rfmt;
-            unsigned long n, after; unsigned char *data = NULL;
-            int got = 0;
-            if (XGetWindowProperty(xw->display, xw->xwindow, xw->xdnd_selection,
-                    0, 0x10000, False, AnyPropertyType, &rtype, &rfmt, &n,
-                    &after, &data) == Success && data) {
-                got = xdnd_uri_to_path((const char *)data, out->data.drop.path,
-                                       sizeof(out->data.drop.path));
-                XFree(data);
-            }
-            xdnd_send_finished(xw, got);
-            xw->xdnd_source = None;
-            xw->xdnd_type   = None;
-            if (got) {
-                out->type = LUI_EVENT_FILE_DROP;
-                return true;
-            }
-            return false;
-        }
-        return false;
-
-    case SelectionRequest: {
-        /* Serve the CLIPBOARD selection we own (set via set_clipboard_text). */
-        const XSelectionRequestEvent *rq = &xe->xselectionrequest;
-        XEvent note;
-        memset(&note, 0, sizeof(note));
-        note.xselection.type      = SelectionNotify;
-        note.xselection.display   = xw->display;
-        note.xselection.requestor = rq->requestor;
-        note.xselection.selection = rq->selection;
-        note.xselection.target    = rq->target;
-        note.xselection.property  = None;  /* None = refused, unless filled in */
-        note.xselection.time      = rq->time;
-        if (xw->clipboard_text && rq->selection == xw->clipboard) {
-            Atom prop = rq->property ? rq->property : rq->target;
-            if (rq->target == xw->targets_atom) {
-                Atom targets[3] = { xw->targets_atom, xw->utf8_string,
-                                    XA_STRING };
-                XChangeProperty(xw->display, rq->requestor, prop, XA_ATOM, 32,
-                                PropModeReplace, (unsigned char *)targets, 3);
-                note.xselection.property = prop;
-            } else if (rq->target == xw->utf8_string ||
-                       rq->target == XA_STRING) {
-                XChangeProperty(xw->display, rq->requestor, prop, rq->target, 8,
-                                PropModeReplace,
-                                (const unsigned char *)xw->clipboard_text,
-                                (int)strlen(xw->clipboard_text));
-                note.xselection.property = prop;
-            }
-        }
-        XSendEvent(xw->display, rq->requestor, False, 0, &note);
-        XFlush(xw->display);
-        return false;
-    }
-
-    case SelectionClear:
-        /* Lost CLIPBOARD ownership (another app copied something). */
-        if (xe->xselectionclear.selection == xw->clipboard) {
-            free(xw->clipboard_text);
-            xw->clipboard_text = NULL;
         }
         return false;
 
@@ -425,6 +607,15 @@ static bool x11_translate_event(lui_window_x11_t *xw,
         return false;
     }
 
+    case UnmapNotify:
+        xw->base.minimized=true;
+        out->type=LUI_EVENT_WINDOW_FOCUS_OUT;
+        return true;
+    case MapNotify:
+        xw->base.minimized=false;
+        out->type=LUI_EVENT_WINDOW_EXPOSE;
+        return true;
+
     case FocusIn:
         out->type = LUI_EVENT_WINDOW_FOCUS_IN;
         return true;
@@ -439,14 +630,7 @@ static bool x11_translate_event(lui_window_x11_t *xw,
         if (ks == NoSymbol)
             ks = (KeySym)xe->xkey.keycode;
 
-        uint32_t mods = 0;
-        unsigned int state = xe->xkey.state;
-        if (state & ShiftMask)   mods |= LUI_MOD_SHIFT;
-        if (state & ControlMask) mods |= LUI_MOD_CTRL;
-        if (state & Mod1Mask)    mods |= LUI_MOD_ALT;
-        if (state & Mod4Mask)    mods |= LUI_MOD_SUPER;
-        if (state & LockMask)    mods |= LUI_MOD_CAPS;
-        if (state & Mod2Mask)    mods |= LUI_MOD_NUM;
+        uint32_t mods = x11_state_to_mods(xe->xkey.state);
 
         if (xe->type == KeyPress) {
             out->type           = LUI_EVENT_KEY_DOWN;
@@ -455,7 +639,8 @@ static bool x11_translate_event(lui_window_x11_t *xw,
             out->data.key.mods     = mods;
             out->data.key.repeat   = false; /* TODO: detect repeat */
             if (!(mods & (LUI_MOD_CTRL | LUI_MOD_ALT | LUI_MOD_SUPER)) &&
-                x11_keysym_to_text(ks, state, xw->pending_text.data.text.text)) {
+                x11_keysym_to_text(ks, xe->xkey.state,
+                                   xw->pending_text.data.text.text)) {
                 xw->pending_text.type = LUI_EVENT_TEXT_INPUT;
                 xw->has_pending_text = true;
             }
@@ -495,6 +680,8 @@ static bool x11_translate_event(lui_window_x11_t *xw,
                 out->data.scroll.x      = xe->xbutton.x;
                 out->data.scroll.y      = xe->xbutton.y;
                 out->data.scroll.delta_y = (btn == 4) ? -1.0f : 1.0f;
+                out->data.scroll.mods    =
+                    x11_state_to_mods(xe->xbutton.state);
             }
             return xe->type == ButtonPress;
         }
@@ -509,7 +696,27 @@ static bool x11_translate_event(lui_window_x11_t *xw,
         out->data.mouse_button.x       = xe->xbutton.x;
         out->data.mouse_button.y       = xe->xbutton.y;
         out->data.mouse_button.button  = mb;
-        out->data.mouse_button.clicks  = 1;
+        out->data.mouse_button.mods    = x11_state_to_mods(xe->xbutton.state);
+
+        /* Double-click detection: same button, small movement, <=400 ms.
+         * Multi-click restarts the run after a double-click. */
+        if (xe->type == ButtonPress) {
+            Time dt = xe->xbutton.time - xw->last_click_time;
+            int  dx = xe->xbutton.x - xw->last_click_x;
+            int  dy = xe->xbutton.y - xw->last_click_y;
+            bool same = (xw->last_click_button == (unsigned int)btn)
+                     && dx <= 4 && dx >= -4 && dy <= 4 && dy >= -4
+                     && dt <= 400;
+            xw->click_count = same
+                ? (xw->click_count >= 2 ? 1 : xw->click_count + 1)
+                : 1;
+            xw->last_click_button = (unsigned int)btn;
+            xw->last_click_x      = xe->xbutton.x;
+            xw->last_click_y      = xe->xbutton.y;
+            xw->last_click_time    = xe->xbutton.time;
+        }
+        out->data.mouse_button.clicks = xw->click_count > 0
+                                      ? xw->click_count : 1;
         return true;
     }
 
@@ -535,16 +742,15 @@ static bool x11_translate_event(lui_window_x11_t *xw,
 static float x11_detect_dpi_scale(void)
 {
     float dpi = 96.0f;
-    int   have_xft_dpi = 0;
+    bool  have_xft_dpi = false;
 
-    /* Method 1: Xft.dpi (set by most desktop environments; reflects the user's
-     * configured display scale, including fractional scales like 1.25x). */
+    /* Method 1: Xft.dpi */
     const char *xft = XGetDefault(g_display, "Xft", "dpi");
     if (xft) {
         float v = 0.0f;
         if (sscanf(xft, "%f", &v) == 1 && v > 0.0f) {
             dpi = v;
-            have_xft_dpi = 1;
+            have_xft_dpi = true;
         }
     }
     if (!have_xft_dpi) {
@@ -563,10 +769,9 @@ static float x11_detect_dpi_scale(void)
     if (scale < 1.0f) scale = 1.0f;
     if (scale > 4.0f) scale = 4.0f;
 
-    /* Only guess from desktop width when we had NO explicit Xft.dpi: many X11
-     * setups report a generic 96 DPI even on 4K panels. When Xft.dpi WAS set we
-     * trust it — otherwise a wide multi-monitor desktop at, say, 1.25x would be
-     * wrongly forced to 2.0. */
+    /* Many X11 setups report a generic 96 DPI even on 4K panels, so guess 2x
+     * for a 3840px-wide desktop. An explicit Xft.dpi is trusted instead: it
+     * may ask for a fractional scale such as 1.25x. */
     if (!have_xft_dpi && DisplayWidth(g_display, g_screen) >= 3840 &&
         scale < 2.0f)
         scale = 2.0f;
@@ -675,7 +880,13 @@ static lui_window_t *x11_window_create(const char *title,
     xw->wm_delete_window = XInternAtom(g_display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(g_display, xw->xwindow, &xw->wm_delete_window, 1);
 
-    /* XDND: advertise drop support (protocol version 5) and intern atoms. */
+    /* Clipboard atoms */
+    xw->clipboard_atom = XInternAtom(g_display, "CLIPBOARD", False);
+    xw->utf8_atom      = XInternAtom(g_display, "UTF8_STRING", False);
+    xw->targets_atom   = XInternAtom(g_display, "TARGETS", False);
+    xw->prop_atom      = XInternAtom(g_display, "LIGHTUI_CLIP", False);
+
+    /* XDND atoms; the window advertises itself in set_file_drop() */
     xw->xdnd_aware       = XInternAtom(g_display, "XdndAware", False);
     xw->xdnd_enter       = XInternAtom(g_display, "XdndEnter", False);
     xw->xdnd_position    = XInternAtom(g_display, "XdndPosition", False);
@@ -687,19 +898,6 @@ static lui_window_t *x11_window_create(const char *title,
     xw->xdnd_action_copy = XInternAtom(g_display, "XdndActionCopy", False);
     xw->xdnd_type_list   = XInternAtom(g_display, "XdndTypeList", False);
     xw->xdnd_uri_list    = XInternAtom(g_display, "text/uri-list", False);
-    xw->xdnd_source      = None;
-    xw->xdnd_type        = None;
-    {
-        Atom version = 5;
-        XChangeProperty(g_display, xw->xwindow, xw->xdnd_aware, XA_ATOM, 32,
-                        PropModeReplace, (const unsigned char *)&version, 1);
-    }
-
-    /* Clipboard atoms */
-    xw->clipboard    = XInternAtom(g_display, "CLIPBOARD", False);
-    xw->utf8_string  = XInternAtom(g_display, "UTF8_STRING", False);
-    xw->targets_atom = XInternAtom(g_display, "TARGETS", False);
-    xw->clipboard_text = NULL;
 
     /* GC */
     xw->gc = XCreateGC(g_display, xw->xwindow, 0, NULL);
@@ -718,6 +916,10 @@ static lui_window_t *x11_window_create(const char *title,
     XFlush(g_display);
     if (!(flags & LUI_WINDOW_HIDDEN))
         x11_sync_configured_size(xw);
+    xw->base.native_kind = 1;
+    xw->base.native_surface = xw->visual;
+    xw->base.native_display = xw->display;
+    xw->base.native_window = (uintptr_t)xw->xwindow;
     return (lui_window_t *)xw;
 }
 
@@ -726,18 +928,14 @@ static void x11_window_destroy(lui_window_t *win)
     lui_window_x11_t *xw = (lui_window_x11_t *)win;
     if (!xw) return;
 
-    if (xw->ximage) {
-        xw->ximage->data = NULL;
-        XDestroyImage(xw->ximage);
-    }
-    /* Free the pixel buffer (owned by the surface, not the XImage) */
-    free(xw->base.surface.pixels);
-    xw->base.surface.pixels = NULL;
+    /* Detach the SHM segment (if any) and free the heap buffer otherwise. */
+    x11_release_backing(xw);
 
-    free(xw->clipboard_text);
     if (xw->gc)      XFreeGC(xw->display, xw->gc);
     if (xw->xwindow) XDestroyWindow(xw->display, xw->xwindow);
     XFlush(xw->display);
+    free(xw->clipboard);
+    for (int i = 0; i < xw->drop_count; i++) free(xw->drops[i]);
     free(xw);
 }
 
@@ -762,22 +960,6 @@ static void x11_window_set_title(lui_window_t *win, const char *title)
     XFlush(xw->display);
 }
 
-static void x11_window_set_clipboard_text(lui_window_t *win, const char *utf8)
-{
-    lui_window_x11_t *xw = (lui_window_x11_t *)win;
-    free(xw->clipboard_text);
-    xw->clipboard_text = NULL;
-    if (utf8 && *utf8) {
-        size_t n = strlen(utf8);
-        xw->clipboard_text = (char *)malloc(n + 1);
-        if (xw->clipboard_text) memcpy(xw->clipboard_text, utf8, n + 1);
-    }
-    /* Own the CLIPBOARD selection so other apps fetch our text on paste. */
-    XSetSelectionOwner(xw->display, xw->clipboard,
-                       xw->clipboard_text ? xw->xwindow : None, CurrentTime);
-    XFlush(xw->display);
-}
-
 static void x11_window_get_size(const lui_window_t *win, int *w, int *h)
 {
     if (w) *w = win->logical_w;
@@ -793,6 +975,15 @@ static void x11_window_get_physical_size(const lui_window_t *win,
 
 static lvg_surface_t *x11_window_get_surface(lui_window_t *win)
 {
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    /* With shared memory the server reads the surface asynchronously.  Wait
+     * for the previous present before the caller starts drawing into it.
+     * By the time a normal frame loop gets here the server has usually
+     * finished already, so this is effectively free. */
+    if (xw->shm_pending) {
+        XSync(xw->display, False);
+        xw->shm_pending = false;
+    }
     return &win->surface;
 }
 
@@ -801,27 +992,33 @@ static void x11_window_present(lui_window_t *win)
     lui_window_x11_t *xw = (lui_window_x11_t *)win;
     if (!xw->ximage) return;
 
-    /* Update the XImage data pointer in case the buffer was reallocated */
-    xw->ximage->data = (char *)xw->base.surface.pixels;
-
     int phys_w = xw->base.surface.width;
     int phys_h = xw->base.surface.height;
 
-    XPutImage(xw->display, xw->xwindow, xw->gc,
-              xw->ximage,
-              0, 0, 0, 0,
-              (unsigned int)phys_w,
-              (unsigned int)phys_h);
+    if (xw->shm_active) {
+        XShmPutImage(xw->display, xw->xwindow, xw->gc, xw->ximage,
+                     0, 0, 0, 0,
+                     (unsigned int)phys_w, (unsigned int)phys_h,
+                     False);
+        xw->shm_pending = true;
+    } else {
+        /* Update the XImage data pointer in case the buffer was reallocated */
+        xw->ximage->data = (char *)xw->base.surface.pixels;
+        XPutImage(xw->display, xw->xwindow, xw->gc,
+                  xw->ximage,
+                  0, 0, 0, 0,
+                  (unsigned int)phys_w,
+                  (unsigned int)phys_h);
+    }
     XFlush(xw->display);
 }
 
-static void x11_window_present_rect(lui_window_t *win, const lvg_rect_t *dirty)
+/* Queue one clipped present.  The caller flushes once for the frame. */
+static void x11_present_rect_nofush(lui_window_x11_t *xw,
+                                     const lvg_rect_t *dirty)
 {
-    lui_window_x11_t *xw = (lui_window_x11_t *)win;
-    if (!xw->ximage || !dirty || dirty->width <= 0 || dirty->height <= 0) {
-        x11_window_present(win);
+    if (!xw->ximage || !dirty || dirty->width <= 0 || dirty->height <= 0)
         return;
-    }
 
     int x0 = dirty->x;
     int y0 = dirty->y;
@@ -837,15 +1034,227 @@ static void x11_window_present_rect(lui_window_t *win, const lvg_rect_t *dirty)
     if (x1 <= x0 || y1 <= y0)
         return;
 
-    /* Update the XImage data pointer in case the buffer was reallocated. */
-    xw->ximage->data = (char *)xw->base.surface.pixels;
+    if (xw->shm_active) {
+        XShmPutImage(xw->display, xw->xwindow, xw->gc, xw->ximage,
+                     x0, y0, x0, y0,
+                     (unsigned int)(x1 - x0), (unsigned int)(y1 - y0),
+                     False);
+        xw->shm_pending = true;
+    } else {
+        XPutImage(xw->display, xw->xwindow, xw->gc,
+                  xw->ximage,
+                  x0, y0, x0, y0,
+                  (unsigned int)(x1 - x0),
+                  (unsigned int)(y1 - y0));
+    }
+}
 
-    XPutImage(xw->display, xw->xwindow, xw->gc,
-              xw->ximage,
-              x0, y0, x0, y0,
-              (unsigned int)(x1 - x0),
-              (unsigned int)(y1 - y0));
+static void x11_window_present_rect(lui_window_t *win, const lvg_rect_t *dirty)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (!xw->ximage || !dirty || dirty->width <= 0 || dirty->height <= 0) {
+        x11_window_present(win);
+        return;
+    }
+
+    if (!xw->shm_active)
+        xw->ximage->data = (char *)xw->base.surface.pixels;
+    x11_present_rect_nofush(xw, dirty);
     XFlush(xw->display);
+}
+
+static void x11_window_present_rects(lui_window_t *win,
+                                      const lvg_rect_t *rects, int count)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (!xw->ximage || !rects || count <= 0) {
+        x11_window_present(win);
+        return;
+    }
+
+    if (!xw->shm_active)
+        xw->ximage->data = (char *)xw->base.surface.pixels;
+    for (int i = 0; i < count; i++)
+        x11_present_rect_nofush(xw, &rects[i]);
+    XFlush(xw->display);
+}
+
+static bool x11_window_clipboard_set_text(lui_window_t *win, const char *text)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (!xw) return false;
+
+    int len = text ? (int)strlen(text) : 0;
+    char *copy = NULL;
+    if (len > 0) {
+        copy = (char *)malloc((size_t)len + 1);
+        if (!copy) return false;
+        memcpy(copy, text, (size_t)len + 1);
+    }
+    free(xw->clipboard);
+    xw->clipboard     = copy;
+    xw->clipboard_len = len;
+
+    XSetSelectionOwner(xw->display, xw->clipboard_atom, xw->xwindow,
+                       CurrentTime);
+    XFlush(xw->display);
+    return XGetSelectionOwner(xw->display, xw->clipboard_atom) == xw->xwindow;
+}
+
+/* Buffer a raw event for later replay (bounded; overflow is dropped). */
+static void x11_queue_event(lui_window_x11_t *xw, const XEvent *xe)
+{
+    if (xw->n_queued < (int)(sizeof xw->queued / sizeof xw->queued[0]))
+        xw->queued[xw->n_queued++] = *xe;
+}
+
+static char *x11_window_clipboard_get_text(lui_window_t *win)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (!xw) return NULL;
+
+    XConvertSelection(xw->display, xw->clipboard_atom, xw->utf8_atom,
+                      xw->prop_atom, xw->xwindow, CurrentTime);
+    XFlush(xw->display);
+
+    /* Bounded wait for SelectionNotify, servicing requests from other
+     * clipboard owners and buffering user events so none are lost. */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool got = false;
+    for (;;) {
+        while (XPending(xw->display)) {
+            XEvent xe;
+            XNextEvent(xw->display, &xe);
+            if (x11_handle_selection(xw, &xe))
+                continue;
+            if (xe.type == SelectionNotify &&
+                xe.xselection.selection == xw->clipboard_atom) {
+                got = (xe.xselection.property != None);
+                goto done;
+            }
+            x11_queue_event(xw, &xe);
+        }
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000
+                + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        if (ms > 500)
+            break;
+        struct timespec nap = { 0, 1000000 };   /* 1 ms */
+        nanosleep(&nap, NULL);
+    }
+done:;
+    if (!got)
+        return NULL;
+
+    Atom type = None;
+    int  fmt  = 0;
+    unsigned long nitems = 0, after = 0;
+    unsigned char *prop = NULL;
+    if (XGetWindowProperty(xw->display, xw->xwindow, xw->prop_atom,
+                           0, 0x7fffffff / 4, True, AnyPropertyType,
+                           &type, &fmt, &nitems, &after, &prop) != 0)
+        return NULL;
+    if (!prop)
+        return NULL;
+    if (fmt != 8 || (type != xw->utf8_atom && type != XA_STRING)) {
+        XFree(prop);
+        return NULL;
+    }
+
+    char *out = (char *)malloc((size_t)nitems + 1);
+    if (out) {
+        memcpy(out, prop, (size_t)nitems);
+        out[nitems] = '\0';
+    }
+    XFree(prop);
+    return out;
+}
+
+/*
+ * Service clipboard protocol events.  Returns true if @xe was an internal
+ * selection event and has been fully handled (so the caller should not
+ * translate it into a user event).
+ */
+static bool x11_handle_selection(lui_window_x11_t *xw, XEvent *xe)
+{
+    if (xe->type == SelectionRequest) {
+        XSelectionRequestEvent *req = &xe->xselectionrequest;
+        XSelectionEvent res;
+        memset(&res, 0, sizeof res);
+        res.type      = SelectionNotify;
+        res.display   = req->display;
+        res.requestor = req->requestor;
+        res.selection = req->selection;
+        res.target    = req->target;
+        res.time      = req->time;
+        res.property  = None;
+
+        Atom prop = (req->property != None) ? req->property : req->target;
+
+        if (req->target == xw->targets_atom) {
+            Atom avail[3] = { xw->utf8_atom, XA_STRING, xw->targets_atom };
+            XChangeProperty(req->display, req->requestor, prop, XA_ATOM, 32,
+                            PropModeReplace, (unsigned char *)avail, 3);
+            res.property = prop;
+        } else if (req->target == xw->utf8_atom ||
+                   req->target == XA_STRING) {
+            Atom type = (req->target == XA_STRING) ? XA_STRING : xw->utf8_atom;
+            XChangeProperty(req->display, req->requestor, prop, type, 8,
+                            PropModeReplace,
+                            (const unsigned char *)(xw->clipboard
+                                                        ? xw->clipboard : ""),
+                            xw->clipboard_len);
+            res.property = prop;
+        }
+
+        XSendEvent(req->display, req->requestor, False, 0, (XEvent *)&res);
+        XFlush(req->display);
+        return true;
+    }
+
+    if (xe->type == SelectionClear) {
+        if (xe->xselectionclear.selection == xw->clipboard_atom) {
+            free(xw->clipboard);
+            xw->clipboard     = NULL;
+            xw->clipboard_len = 0;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+static Bool x11_own_event(Display *display,XEvent *event,char *user)
+{
+    (void)display;
+    return event->xany.window==((lui_window_x11_t *)user)->xwindow;
+}
+
+static void x11_window_set_file_drop(lui_window_t *win, bool enabled)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    xw->file_drop = enabled;
+    if (enabled) {
+        Atom version = 5;       /* highest XDND version understood */
+        XChangeProperty(xw->display, xw->xwindow, xw->xdnd_aware, XA_ATOM, 32,
+                        PropModeReplace, (const unsigned char *)&version, 1);
+    } else {
+        XDeleteProperty(xw->display, xw->xwindow, xw->xdnd_aware);
+    }
+    XFlush(xw->display);
+}
+
+static char *x11_window_take_dropped_file(lui_window_t *win)
+{
+    lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (xw->drop_count == 0) return NULL;
+    char *first = xw->drops[0];
+    xw->drop_count--;
+    memmove(xw->drops, xw->drops + 1,
+            sizeof(char *) * (size_t)xw->drop_count);
+    return first;
 }
 
 static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
@@ -856,9 +1265,20 @@ static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
         xw->has_pending_text = false;
         return true;
     }
-    while (XPending(xw->display)) {
+    if (x11_next_drop_event(xw, ev)) return true;
+    for (;;) {
         XEvent xe;
-        XNextEvent(xw->display, &xe);
+        if (xw->n_queued > 0) {
+            xe = xw->queued[0];
+            xw->n_queued--;
+            if (xw->n_queued > 0)
+                memmove(xw->queued, xw->queued + 1,
+                        sizeof(XEvent) * (size_t)xw->n_queued);
+        } else {
+            if (!XCheckIfEvent(xw->display,&xe,x11_own_event,(char *)xw))break;
+        }
+        if (x11_handle_selection(xw, &xe))
+            continue;
         if (xe.type == MotionNotify) {
             XEvent latest = xe;
             while (XCheckTypedWindowEvent(xw->display, xw->xwindow,
@@ -874,9 +1294,20 @@ static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
 static bool x11_window_wait_event(lui_window_t *win, lui_event_t *ev)
 {
     lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (x11_next_drop_event(xw, ev)) return true;
     for (;;) {
         XEvent xe;
-        XNextEvent(xw->display, &xe);
+        if (xw->n_queued > 0) {
+            xe = xw->queued[0];
+            xw->n_queued--;
+            if (xw->n_queued > 0)
+                memmove(xw->queued, xw->queued + 1,
+                        sizeof(XEvent) * (size_t)xw->n_queued);
+        } else {
+            XIfEvent(xw->display,&xe,x11_own_event,(char *)xw);
+        }
+        if (x11_handle_selection(xw, &xe))
+            continue;
         if (x11_translate_event(xw, &xe, ev))
             return true;
     }
@@ -893,12 +1324,16 @@ const lui_platform_ops_t lui_platform_ops = {
     .window_show             = x11_window_show,
     .window_hide             = x11_window_hide,
     .window_set_title        = x11_window_set_title,
-    .window_set_clipboard_text = x11_window_set_clipboard_text,
     .window_get_size         = x11_window_get_size,
     .window_get_physical_size = x11_window_get_physical_size,
     .window_get_surface      = x11_window_get_surface,
     .window_present          = x11_window_present,
     .window_present_rect     = x11_window_present_rect,
+    .window_present_rects    = x11_window_present_rects,
+    .window_clipboard_set_text = x11_window_clipboard_set_text,
+    .window_clipboard_get_text = x11_window_clipboard_get_text,
+    .window_set_file_drop    = x11_window_set_file_drop,
+    .window_take_dropped_file = x11_window_take_dropped_file,
     .window_poll_event       = x11_window_poll_event,
     .window_wait_event       = x11_window_wait_event,
 };

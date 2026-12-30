@@ -38,7 +38,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    lvg_surface_t *surface;    /* off-screen pixel buffer (owned)            */
+    lvg_surface_t *LVG_OWNED LVG_NULLABLE surface;    /* off-screen pixel buffer (owned)            */
     int            x, y;       /* position in parent/scene coordinates       */
     uint8_t        alpha;      /* layer opacity: 0 = invisible, 255 = opaque */
     int            visible;    /* 0 = skip during composite                  */
@@ -46,10 +46,10 @@ typedef struct {
 } lvg_layer_t;
 
 /* Allocate a layer with a pixel buffer of the given size. */
-lvg_layer_t *lvg_layer_create(int width, int height);
+lvg_layer_t *LVG_OWNED LVG_NULLABLE lvg_layer_create(int width, int height);
 
 /* Free a layer and its pixel buffer. */
-void lvg_layer_destroy(lvg_layer_t *layer);
+void lvg_layer_destroy(lvg_layer_t *LVG_OWNED LVG_NULLABLE layer);
 
 /* Resize the layer's pixel buffer. Content is undefined after resize. */
 int  lvg_layer_resize(lvg_layer_t *layer, int width, int height);
@@ -61,7 +61,7 @@ int  lvg_layer_needs_redraw(const lvg_layer_t *layer);
  * Mark a region of the layer dirty (needs redraw by the application).
  * Pass NULL to mark the entire layer dirty.
  */
-void lvg_layer_invalidate(lvg_layer_t *layer, const lvg_rect_t *rect);
+void lvg_layer_invalidate(lvg_layer_t *layer, const lvg_rect_t *LVG_NULLABLE rect);
 
 /*
  * Begin drawing into the layer.

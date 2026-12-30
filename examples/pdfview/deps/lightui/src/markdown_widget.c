@@ -6,6 +6,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/markdown.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -20,7 +21,8 @@
 /* Rebuild layout from the parsed document if dirty. */
 static void md_ensure_layout(lui_markdown_t *md, int width)
 {
-    if (!md->layout_dirty) return;
+    if (!md->layout_dirty && width == md->layout.max_width)
+        return;
 
     md->layout.max_width = width;
     lui_md_render(&md->layout, &md->doc, &md->style, &md->render_state,
@@ -28,6 +30,43 @@ static void md_ensure_layout(lui_markdown_t *md, int width)
     lui_text_layout_build(&md->layout);
     md->content_height = md->layout.total_height;
     md->layout_dirty = false;
+
+    /* Resolve decoration span ranges → line ranges.
+       Spans and runs are 1:1 in build order, so span index ≈ run index.
+       We use a cursor-based approach (O(decos + lines)) instead of
+       resetting the line walk for each decoration (O(decos × lines)). */
+    int li = 0;
+    for (int i = 0; i < md->render_state.deco_count; i++) {
+        lui_md_deco_t *deco = &md->render_state.decos[i];
+        int s0 = deco->span_start;
+        int s1 = deco->span_end;
+        if (s1 <= s0) { deco->span_start = deco->span_end = 0; continue; }
+
+        /* Advance cursor to the line containing s0. */
+        while (li < md->layout.line_count) {
+            const lui_line_t *line = &md->layout.lines[li];
+            if (s0 < line->run_start + line->run_count)
+                break;
+            li++;
+        }
+        int first_line = li;
+
+        /* Find the last line containing runs up to s1-1. */
+        int last_run = s1 - 1;
+        if (last_run >= md->layout.run_count)
+            last_run = md->layout.run_count - 1;
+        int last_line = first_line;
+        for (int lj = first_line; lj < md->layout.line_count; lj++) {
+            const lui_line_t *line = &md->layout.lines[lj];
+            if (last_run < line->run_start + line->run_count) {
+                last_line = lj;
+                break;
+            }
+        }
+
+        deco->span_start = first_line;
+        deco->span_end   = last_line + 1;
+    }
 }
 
 /* Clamp scroll_y to valid range. */
@@ -85,10 +124,10 @@ static void md_draw(lui_widget_t *w, lvg_canvas_t *canvas)
         /* Compute top/bottom from line indices */
         int deco_top = 0;
         int deco_bottom = 0;
-        if (deco->line_start < md->layout.line_count)
-            deco_top = md->layout.lines[deco->line_start].y;
-        if (deco->line_end > 0 && deco->line_end <= md->layout.line_count) {
-            const lui_line_t *last = &md->layout.lines[deco->line_end - 1];
+        if (deco->span_start < md->layout.line_count)
+            deco_top = md->layout.lines[deco->span_start].y;
+        if (deco->span_end > 0 && deco->span_end <= md->layout.line_count) {
+            const lui_line_t *last = &md->layout.lines[deco->span_end - 1];
             deco_bottom = last->y + last->height;
         }
 
@@ -115,6 +154,8 @@ static void md_draw(lui_widget_t *w, lvg_canvas_t *canvas)
                                      r.width - 16, 1,
                                      deco->color);
             }
+            break;
+        case LUI_MD_DECO_TABLE_BORDER:
             break;
         }
     }
@@ -188,7 +229,7 @@ void lui_markdown_init(lui_markdown_t *md, lui_font_t *font)
     md->scroll_y       = 0;
     md->content_height = 0;
 
-    md->bg              = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    md->bg              = LUI_STYLE_PANEL;
     md->scrollbar_color = LVG_COLOR_ARGB(0x80, 0x80, 0x84, 0x8A);
     md->scrollbar_width = 6;
 
@@ -238,6 +279,7 @@ void lui_markdown_set_text(lui_markdown_t *md, const char *src, int len)
     }
 
     md->layout_dirty = true;
+    lui_widget_invalidate(&md->widget);
 }
 
 void lui_markdown_scroll_to(lui_markdown_t *md, int y)

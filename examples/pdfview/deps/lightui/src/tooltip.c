@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/tooltip.h>
 #include <lightvg/canvas.h>
 
@@ -74,8 +75,8 @@ void lui_tooltip_init(lui_tooltip_t *tt)
     tt->offset_y     = 16;
 
     tt->bg           = LVG_COLOR_RGB(0x28, 0x2C, 0x34);
-    tt->text_color   = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    tt->border_color = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
+    tt->text_color   = LUI_STYLE_TEXT;
+    tt->border_color = LUI_STYLE_BORDER;
 }
 
 void lui_tooltip_set_text(lui_tooltip_t *tt, const char *text)
@@ -86,6 +87,7 @@ void lui_tooltip_set_text(lui_tooltip_t *tt, const char *text)
     memcpy(tt->text, text, len);
     tt->text[len] = '\0';
     tt->text_len = len;
+    lui_widget_invalidate(&tt->widget);
 }
 
 void lui_tooltip_show(lui_tooltip_t *tt, int x, int y)

@@ -20,10 +20,12 @@ extern "C" {
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -171,6 +173,16 @@ struct Viewer {
   int mouse_x = 0;         // last cursor position in physical px
   int mouse_y = 0;
 
+  // Password prompt, for a file that would not open without one.
+  bool interactive = false;       // there is a window to ask in
+  bool password_active = false;
+  bool password_wrong = false;    // the last attempt was refused
+  std::string password_path;      // the file to open
+  std::string password_buf;
+  int password_page = 0;          // page to show once it is open
+  lvg_rect_t password_open_btn{};
+  lvg_rect_t password_cancel_btn{};
+
   // Go-to-page input.
   bool goto_active = false;
   std::string goto_buf;
@@ -234,7 +246,7 @@ struct Viewer {
     double w, h;            // display size in page points
     std::vector<uint32_t> argb;  // image pixels
     int img_w = 0, img_h = 0;
-    lvg_surface_t surf{};   // wrapping surface for rendering
+    lvg_surface_view_t surf{};   // wrapping surface for rendering
     bool surf_valid = false;
   };
   std::vector<ImageStamp> image_stamps;
@@ -367,7 +379,7 @@ struct Viewer {
   uint64_t last_fps_time = 0;
   float current_fps = 0.0f;
   std::vector<uint32_t> rot_argb;   // rotated copy of the current page
-  lvg_surface_t rot_surface{};
+  lvg_surface_view_t rot_surface{};
   int rot_rotation = -1;
   const uint32_t* rot_src = nullptr;  // source buffer the cache was built from
 
@@ -448,7 +460,7 @@ std::string fit_text(lui_font_t* f, const std::string& s, int maxw) {
   return s.substr(0, len) + ell;
 }
 
-void dump_surface_ppm(const lvg_surface_t* s, const char* path) {
+void dump_surface_ppm(const lvg_surface_view_t* s, const char* path) {
   if (!s || !s->pixels || s->width <= 0 || s->height <= 0) return;
   FILE* f = std::fopen(path, "wb");
   if (!f) return;
@@ -466,6 +478,11 @@ void dump_surface_ppm(const lvg_surface_t* s, const char* path) {
   std::fclose(f);
 }
 
+void dump_surface_ppm(const lvg_surface_t* s, const char* path) {
+  const lvg_surface_view_t view = lvg_surface_as_view(s);
+  dump_surface_ppm(&view, path);
+}
+
 // Lower-cased file extension (without the dot), e.g. "out.PNG" -> "png".
 std::string file_ext_lower(const std::string& path) {
   size_t dot = path.find_last_of('.');
@@ -478,7 +495,7 @@ std::string file_ext_lower(const std::string& path) {
 // Save a surface as PNG or JPG (chosen by @path extension; PNG default). The
 // surface holds 0xAARRGGBB pixels with a row stride that may exceed width, so
 // pack a tight RGB buffer first. Returns false on failure.
-bool save_surface_image(const lvg_surface_t* s, const std::string& path) {
+bool save_surface_image(const lvg_surface_view_t* s, const std::string& path) {
   if (!s || !s->pixels || s->width <= 0 || s->height <= 0) return false;
   const int w = s->width, h = s->height;
   std::vector<unsigned char> rgb((size_t)w * h * 3);
@@ -562,13 +579,13 @@ void rotate_argb(const uint32_t* src, int sw, int sh, int rot,
 
 // Ensure v.rot_surface holds @rp rotated by v.rotation; returns the surface to
 // display (the original when rotation == 0). Cached by (page, rotation, scale).
-const lvg_surface_t* rotated_surface(Viewer& v, const pdfview::RenderedPage* rp) {
+const lvg_surface_view_t* rotated_surface(Viewer& v, const pdfview::RenderedPage* rp) {
   if (v.rotation == 0 || !rp || !rp->valid()) return rp ? &rp->surface : nullptr;
   if (v.rot_src != rp->argb.data() || v.rot_rotation != v.rotation) {
     int dw = 0, dh = 0;
     rotate_argb(rp->argb.data(), rp->width, rp->height, v.rotation, v.rot_argb,
                 &dw, &dh);
-    v.rot_surface = lvg_surface_wrap(v.rot_argb.data(), dw, dh, dw);
+    v.rot_surface = lvg_surface_wrap(v.rot_argb.data(), v.rot_argb.size(), dw, dh, dw);
     v.rot_rotation = v.rotation;
     v.rot_src = rp->argb.data();
   }
@@ -657,6 +674,14 @@ bool has_outline(Viewer& v) {
 // Y at which the sidebar panel content (below the tab bar) begins.
 int sidebar_panel_y() { return kToolbarH + kTabH; }
 
+// Draw @len bytes of @text with the top of the line at @y. lightui's own
+// function takes the baseline.
+void draw_text_top(lvg_canvas_t* c, int x, int y, const char* text, int len,
+                   lui_font_t* font, lvg_color_t color) {
+  if (!font) return;
+  lui_canvas_draw_text(c, x, y + lui_font_ascent(font), text, len, font, color);
+}
+
 void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   const int sb_w = kSidebarW;
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
@@ -668,14 +693,14 @@ void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
     lvg_canvas_fill_rect(c, 4, panel_y - filter_h, sb_w - 8, filter_h - 2,
                          LVG_COLOR_RGB(0x35, 0x3A, 0x40));
     std::string fb = "Filter: " + v.bookmark_filter + "_";
-    lui_canvas_draw_text(c, 8, panel_y - filter_h + 4, fb.c_str(),
+    draw_text_top(c, 8, panel_y - filter_h + 4, fb.c_str(),
                          (int)fb.size(), v.font, kAccent);
   }
   const int list_y = panel_y + filter_h;
   if (bm.empty()) {
     if (v.font) {
       const char* msg = "No bookmarks in this document";
-      lui_canvas_draw_text(c, 12, list_y + 10, msg, (int)std::strlen(msg),
+      draw_text_top(c, 12, list_y + 10, msg, (int)std::strlen(msg),
                            v.font, kTextDim);
     }
     return;
@@ -734,18 +759,18 @@ void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
       // Draw +/- toggle.
       if (has_children && v.font) {
         const char* icon = expanded ? "\xe2\x96\xbc" : "\xe2\x96\xb6";  // ▼ / ▶
-        lui_canvas_draw_text(c, 12 + indent, ty, icon, 3, v.font, kTextDim);
+        draw_text_top(c, 12 + indent, ty, icon, 3, v.font, kTextDim);
       }
       int num_w = 0;
       char num[16] = {0};
       if (bm[i].page >= 0) {
         std::snprintf(num, sizeof(num), "%d", bm[i].page + 1);
         num_w = lui_font_measure_text(v.font, num, (int)std::strlen(num));
-        lui_canvas_draw_text(c, sb_w - num_w - 12, ty, num,
+        draw_text_top(c, sb_w - num_w - 12, ty, num,
                              (int)std::strlen(num), v.font, kTextDim);
       }
       std::string t = fit_text(v.font, bm[i].title, sb_w - tx - num_w - 24);
-      lui_canvas_draw_text(c, tx, ty, t.c_str(), (int)t.size(), v.font,
+      draw_text_top(c, tx, ty, t.c_str(), (int)t.size(), v.font,
                            current ? kTextColor : kSidebarText);
     }
   }
@@ -794,7 +819,7 @@ void draw_thumb_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
         std::snprintf(num, sizeof(num), "%d", i + 1);
       }
       int nw = lui_font_measure_text(v.font, num, (int)std::strlen(num));
-      lui_canvas_draw_text(c, (sb_w - nw) / 2, cy + kThumbImgH + 6, num,
+      draw_text_top(c, (sb_w - nw) / 2, cy + kThumbImgH + 6, num,
                            (int)std::strlen(num), v.font,
                            current ? kTextColor : kTextDim);
     }
@@ -810,7 +835,7 @@ void draw_tab(Viewer& v, lvg_canvas_t* c, int x, int w, int y, const char* label
     int tw = lui_font_measure_text(v.font, label, (int)std::strlen(label));
     lvg_color_t col = enabled ? (active ? kTextColor : kTextDim)
                               : LVG_COLOR_RGB(0x55, 0x59, 0x5E);
-    lui_canvas_draw_text(c, x + (w - tw) / 2, y + (kTabH - lh) / 2, label,
+    draw_text_top(c, x + (w - tw) / 2, y + (kTabH - lh) / 2, label,
                          (int)std::strlen(label), v.font, col);
   }
 }
@@ -824,7 +849,8 @@ void scroll_to_selected_annotation(Viewer& v, int content_h);
 void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
                                                 const std::string& q);
-bool load_document(Viewer& v, lui_window_t* win, const char* path);
+bool load_document(Viewer& v, lui_window_t* win, const char* path,
+                   const std::string& password = "");
 void draw_sidebar(Viewer& v, lvg_canvas_t* c, int H) {
   const int sb_w = kSidebarW;
   const int y0 = kToolbarH;
@@ -874,7 +900,7 @@ void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   if (nfiles == 0) {
     if (v.font) {
       const char* msg = v.embedded_files_loaded ? "No embedded files" : "Loading...";
-      lui_canvas_draw_text(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
+      draw_text_top(c, 12, panel_y + 10, msg, (int)std::strlen(msg),
                            v.font, kTextDim);
     }
     return;
@@ -892,7 +918,7 @@ void draw_files_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
       else if (f.size >= 1024) sz = std::to_string(f.size / 1024) + " KB";
       else sz = std::to_string(f.size) + " B";
       std::snprintf(buf, sizeof(buf), "%s  (%s)", f.name.c_str(), sz.c_str());
-      lui_canvas_draw_text(c, 12, ry + (row_h - lh) / 2, buf,
+      draw_text_top(c, 12, ry + (row_h - lh) / 2, buf,
                            (int)std::strlen(buf), v.font, kSidebarText);
     }
   }
@@ -906,7 +932,7 @@ void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   if (v.bookmark_filtering) {
     lvg_canvas_fill_rect(c, 4, fy, kSidebarW - 8, lh + 6, LVG_COLOR_RGB(0x35, 0x3A, 0x40));
     std::string fb = "Filter: " + v.bookmark_filter + "_";
-    lui_canvas_draw_text(c, 8, fy + 3, fb.c_str(), (int)fb.size(), v.font, kAccent);
+    draw_text_top(c, 8, fy + 3, fb.c_str(), (int)fb.size(), v.font, kAccent);
     fy += lh + 8;
   }
   int avail = std::max(0, H - fy);
@@ -915,7 +941,7 @@ void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
   if (!v.font) return;
   if (total == 0) {
     const char* msg = v.bookmark_filtering ? "No matching annotations" : "No annotations yet";
-    lui_canvas_draw_text(c, 12, fy + 10, msg, (int)std::strlen(msg),
+    draw_text_top(c, 12, fy + 10, msg, (int)std::strlen(msg),
                          v.font, kTextDim);
     return;
   }
@@ -940,7 +966,7 @@ void draw_marks_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
       char buf[128];
       std::snprintf(buf, sizeof(buf), "%s  p.%d", label, page + 1);
       lvg_color_t col = is_current ? kTextColor : kSidebarText;
-      lui_canvas_draw_text(c, 24, ry + (row_h - lh) / 2, buf,
+      draw_text_top(c, 24, ry + (row_h - lh) / 2, buf,
                            (int)std::strlen(buf), v.font, col);
     }
   };
@@ -1177,7 +1203,7 @@ void draw_info_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
     const InfoLine& L = lines[i];
     if (L.text.empty()) continue;
     std::string t = fit_text(v.font, L.text, w - 24);
-    lui_canvas_draw_text(c, x0 + 12, ry, t.c_str(), (int)t.size(), v.font,
+    draw_text_top(c, x0 + 12, ry, t.c_str(), (int)t.size(), v.font,
                          L.header ? kAccent : kSidebarText);
   }
 }
@@ -1211,10 +1237,10 @@ void draw_revisions_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
                     r.signer_name.empty() ? "" : "  signed: ",
                     r.signer_name.c_str());
     }
-    lui_canvas_draw_text(c, x0 + 12, ry + 6, l1, (int)std::strlen(l1), v.font,
+    draw_text_top(c, x0 + 12, ry + 6, l1, (int)std::strlen(l1), v.font,
                          sel ? kTextColor : kSidebarText);
     if (l2[0])
-      lui_canvas_draw_text(c, x0 + 12, ry + 6 + lh + 2, l2,
+      draw_text_top(c, x0 + 12, ry + 6 + lh + 2, l2,
                            (int)std::strlen(l2), v.font, kTextDim);
   }
 }
@@ -1229,7 +1255,7 @@ void draw_debug_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   const char* hdr = v.debug_hits.empty()
                         ? "Debug: drag a region on the page"
                         : "Debug: region hits (click to dump)";
-  lui_canvas_draw_text(c, x0 + 12, y, hdr, (int)std::strlen(hdr), v.font,
+  draw_text_top(c, x0 + 12, y, hdr, (int)std::strlen(hdr), v.font,
                        kAccent);
   y += lh + 8;
   // Hit rows.
@@ -1239,7 +1265,7 @@ void draw_debug_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
       if ((int)i == v.debug_sel)
         lvg_canvas_fill_rect(c, x0, ry - 4, w, kRowH, kSidebarSel);
       std::string t = fit_text(v.font, v.debug_hits[i].label, w - 24);
-      lui_canvas_draw_text(c, x0 + 12, ry, t.c_str(), (int)t.size(), v.font,
+      draw_text_top(c, x0 + 12, ry, t.c_str(), (int)t.size(), v.font,
                            (int)i == v.debug_sel ? kTextColor : kSidebarText);
     }
   }
@@ -1254,7 +1280,7 @@ void draw_debug_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
           start, nl == std::string::npos ? std::string::npos : nl - start);
       if (y + lh > y0 && y < H) {
         std::string t = fit_text(v.font, line, w - 20);
-        lui_canvas_draw_text(c, x0 + 10, y, t.c_str(), (int)t.size(), v.font,
+        draw_text_top(c, x0 + 10, y, t.c_str(), (int)t.size(), v.font,
                              kTextDim);
       }
       y += lh + 1;
@@ -1286,11 +1312,11 @@ void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   const char* hdr = v.extract_search_active
                         ? "Search text: "
                         : "Text Extraction  ·  Ctrl+Shift+C copy MD";
-  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  draw_text_top(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
   int hdr_h = lh + 16;
   if (v.extract_search_active) {
     std::string sb = "Search: " + v.extract_search + "_";
-    lui_canvas_draw_text(c, x0 + 80, y0 + 8, sb.c_str(), (int)sb.size(), v.font, kAccent);
+    draw_text_top(c, x0 + 80, y0 + 8, sb.c_str(), (int)sb.size(), v.font, kAccent);
     hdr_h = lh + 16;
   }
   int avail = std::max(0, H - y0 - hdr_h);
@@ -1322,13 +1348,13 @@ void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   if (!lines.empty()) {
     for (const auto& line : lines) {
       if (y + lh > y0 + hdr_h && y < H) {
-        lui_canvas_draw_text(c, x0 + 10, y, line.c_str(), (int)line.size(), v.font, kSidebarText);
+        draw_text_top(c, x0 + 10, y, line.c_str(), (int)line.size(), v.font, kSidebarText);
       }
       y += line_h;
     }
   } else {
     const char* msg = v.extract_search.empty() ? "(no text on this page)" : "(no matching lines)";
-    lui_canvas_draw_text(c, x0 + 12, y0 + hdr_h + 8, msg, (int)std::strlen(msg),
+    draw_text_top(c, x0 + 12, y0 + hdr_h + 8, msg, (int)std::strlen(msg),
                          v.font, kTextDim);
   }
 }
@@ -1338,7 +1364,7 @@ void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
   const int lh = v.font ? lui_font_line_height(v.font) : 14;
   if (!v.font) return;
   const char* hdr = "Search Results";
-  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  draw_text_top(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
   const int hdr_h = lh + 16;
   int avail = std::max(0, H - y0 - hdr_h);
   int row_h = kRowH;
@@ -1383,13 +1409,13 @@ void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
     for (char& ch : txt) if (ch == '\n') ch = ' ';
     std::snprintf(buf, sizeof(buf), "p.%d: %s", v.all_match_pages[i] + 1,
                   txt.c_str());
-    lui_canvas_draw_text(c, x0 + 10, ry + (row_h - lh) / 2, buf,
+    draw_text_top(c, x0 + 10, ry + (row_h - lh) / 2, buf,
                          (int)std::strlen(buf), v.font,
                          v.match_page == v.all_match_pages[i] ? kTextColor : kSidebarText);
   }
   if (total == 0 && !v.query.empty()) {
     const char* msg = "No matches found";
-    lui_canvas_draw_text(c, x0 + 12, y0 + hdr_h + 8, msg,
+    draw_text_top(c, x0 + 12, y0 + hdr_h + 8, msg,
                          (int)std::strlen(msg), v.font, kTextDim);
   }
 }
@@ -1436,12 +1462,12 @@ void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
     bool found = get_anno_color(v, v.anno_sel, cr, cg, cb, ca, has_col);
     if (found) {
       const char* hdr = "Annotation Properties";
-      lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+      draw_text_top(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
       int y = y0 + lh + 20;
       auto line = [&](const char* label, const char* val) {
         if (y + lh > y0 && y < H) {
-          lui_canvas_draw_text(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
-          lui_canvas_draw_text(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
+          draw_text_top(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
+          draw_text_top(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
         }
         y += lh + 4;
       };
@@ -1458,23 +1484,23 @@ void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
         const char* hint1 = "1-6: change color";
         const char* hint2 = ",.: adjust line width";
         const char* hint3 = "Delete: remove annotation";
-        lui_canvas_draw_text(c, x0 + 12, y, hint1, (int)std::strlen(hint1), v.font, kTextDim);
+        draw_text_top(c, x0 + 12, y, hint1, (int)std::strlen(hint1), v.font, kTextDim);
         y += lh + 2;
-        lui_canvas_draw_text(c, x0 + 12, y, hint2, (int)std::strlen(hint2), v.font, kTextDim);
+        draw_text_top(c, x0 + 12, y, hint2, (int)std::strlen(hint2), v.font, kTextDim);
         y += lh + 2;
-        lui_canvas_draw_text(c, x0 + 12, y, hint3, (int)std::strlen(hint3), v.font, kTextDim);
+        draw_text_top(c, x0 + 12, y, hint3, (int)std::strlen(hint3), v.font, kTextDim);
       }
       return;
     }
   }
   // Default: show global settings.
   const char* hdr = "Settings";
-  lui_canvas_draw_text(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
+  draw_text_top(c, x0 + 12, y0 + 8, hdr, (int)std::strlen(hdr), v.font, kAccent);
   int y = y0 + lh + 20;
   auto line = [&](const char* label, const char* val) {
     if (y + lh > y0 && y < H) {
-      lui_canvas_draw_text(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
-      lui_canvas_draw_text(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
+      draw_text_top(c, x0 + 12, y, label, (int)std::strlen(label), v.font, kTextDim);
+      draw_text_top(c, x0 + 120, y, val, (int)std::strlen(val), v.font, kTextColor);
     }
     y += lh + 4;
   };
@@ -1566,7 +1592,7 @@ void build_diff(const pdfview::RenderedPage& after,
       }
     }
   }
-  out->surface = lvg_surface_wrap(out->argb.data(), w, h, w);
+  out->surface = lvg_surface_wrap(out->argb.data(), out->argb.size(), w, h, w);
 }
 
 // Render the Before (revision snapshot) of the current page and its diff vs the
@@ -1581,6 +1607,7 @@ void ensure_rev_render(Viewer& v, const pdfview::RenderedPage* after) {
   const std::vector<uint8_t>& data = v.doc.data();
   if (end == 0 || end > data.size()) return;
   nanopdf::Pdf rev_pdf;
+  rev_pdf.password = v.doc.password();
   if (!nanopdf::parse_from_memory(data.data(), end, &rev_pdf)) return;
   rev_pdf.load_document_structure();
   if (v.page >= (int)rev_pdf.catalog.pages.size()) {
@@ -1600,9 +1627,71 @@ void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
                         int* sw, int* sh);
 void pdf_to_screen(Viewer& v, double gx, double gy, int* sx, int* sy);
 
+int utf8_char_count(const std::string& s);
+void open_password_prompt(Viewer& v, const std::string& path, bool wrong);
+
+void draw_password_prompt(Viewer& v, lvg_canvas_t* c, int W, int H) {
+  lvg_canvas_fill_rect(c, 0, 0, W, H, LVG_COLOR_ARGB(0xA0, 0x00, 0x00, 0x00));
+  if (!v.font) return;
+  const int lh = lui_font_line_height(v.font);
+  const int pad = ui_px(20);
+  const int gap = ui_px(12);
+  const int row = lh + ui_px(14);  // height of the field and the buttons
+  const int bw = std::min(ui_px(420), W - ui_px(20));
+  const int bh = pad * 2 + lh * 3 + row * 2 + gap * 4;
+  const int bx = (W - bw) / 2;
+  const int by = std::max(0, (H - bh) / 2);
+  const int inner = bw - pad * 2;
+  auto text = [&](int x, int y, const std::string& s, lvg_color_t color) {
+    draw_text_top(c, x, y, s.c_str(), (int)s.size(), v.font, color);
+  };
+  auto width = [&](const std::string& s) {
+    return lui_font_measure_text(v.font, s.c_str(), (int)s.size());
+  };
+  lvg_canvas_fill_rect(c, bx, by, bw, bh, kToolbarColor);
+  lvg_canvas_fill_rect(c, bx, by, bw, ui_px(2), kAccent);
+
+  int y = by + pad;
+  text(bx + pad, y, "Password required", kTextColor);
+  y += lh + gap;
+  const std::string name =
+      v.password_path.substr(v.password_path.find_last_of('/') + 1);
+  text(bx + pad, y, fit_text(v.font, name, inner), kTextDim);
+  y += lh + gap;
+
+  // The field shows one star per character, the last ones if they don't fit.
+  lvg_canvas_fill_rect(c, bx + pad, y, inner, row, kAccent);
+  lvg_canvas_fill_rect(c, bx + pad + 1, y + 1, inner - 2, row - 2, kBgColor);
+  std::string stars((size_t)utf8_char_count(v.password_buf), '*');
+  while (!stars.empty() && width(stars) > inner - ui_px(20)) stars.pop_back();
+  const int ty = y + (row - lh) / 2;
+  text(bx + pad + ui_px(8), ty, stars, kTextColor);
+  lvg_canvas_fill_rect(c, bx + pad + ui_px(9) + width(stars), ty, ui_px(1), lh,
+                       kTextColor);
+  y += row + gap;
+  if (v.password_wrong) {
+    text(bx + pad, y, "Wrong password. Try again.",
+         LVG_COLOR_RGB(0xFF, 0x7B, 0x72));
+  }
+  y += lh + gap;
+
+  auto button = [&](int x, int w, const char* label, lvg_color_t fill) {
+    const lvg_rect_t r = lvg_rect_make(x, y, w, row);
+    const bool hover = v.mouse_x >= x && v.mouse_x < x + w && v.mouse_y >= y &&
+                       v.mouse_y < y + row;
+    lvg_canvas_fill_rect(c, x, y, w, row, hover ? kAccent : fill);
+    text(x + (w - width(label)) / 2, y + (row - lh) / 2, label, kTextColor);
+    return r;
+  };
+  const int btn_w = ui_px(90);
+  const int right = bx + bw - pad;
+  v.password_open_btn = button(right - btn_w, btn_w, "Open", kSidebarSel);
+  v.password_cancel_btn =
+      button(right - btn_w * 2 - ui_px(10), btn_w, "Cancel", kToolbarLine);
+}
+
 void draw(Viewer& v, lvg_surface_t* surf) {
-  lvg_canvas_t c;
-  lvg_canvas_init(&c, surf);
+  lvg_canvas_t c = lvg_canvas_begin(surf);
   lvg_canvas_clear(&c, kBgColor);
 
   const int W = surf->width;
@@ -1749,7 +1838,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         float rs = std::max(kMinZoom, pzoom);
         const pdfview::RenderedPage* prp = v.doc.render(pi, rs);
         if (!prp || !prp->valid()) continue;
-        const lvg_surface_t* pdisp = rotated_surface(v, prp);
+        const lvg_surface_view_t* pdisp = rotated_surface(v, prp);
         double pw_disp = pdisp->width, ph_disp = pdisp->height;
         double page_top = page_ys[pi] - v.scroll_y;
         double page_bot = page_top + ph_disp;
@@ -1774,7 +1863,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       }
       lvg_canvas_reset_clip(&c);
     } else if (rp && rp->valid() && show && show->valid()) {
-      const lvg_surface_t* disp = rotated_surface(v, show);
+      const lvg_surface_view_t* disp = rotated_surface(v, show);
       const int pw = disp->width;   // displayed (post-rotation) dimensions
       const int ph = disp->height;
 
@@ -1971,7 +2060,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
               std::string val = value_to_string(f->field_value);
               if (!val.empty() && v.font) {
                 std::string label = fit_text(v.font, val, fw - 6);
-                lui_canvas_draw_text(&c, fx + 3, fy + 2, label.c_str(),
+                draw_text_top(&c, fx + 3, fy + 2, label.c_str(),
                                      (int)label.size(), v.font, kTextColor);
               }
             }
@@ -1993,7 +2082,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
             bool editing = v.freetext_typing && i == v.freetexts.size() - 1;
             std::string txt = editing ? ft.text + "_" : ft.text;
             if (!txt.empty()) {
-              lui_canvas_draw_text(&c, fx + 2, fy + 2, txt.c_str(),
+              draw_text_top(&c, fx + 2, fy + 2, txt.c_str(),
                                    (int)txt.size(), v.font, fc);
             }
           }
@@ -2111,7 +2200,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
                                LVG_COLOR_RGB(0xB0, 0x80, 0x00));
           if (editing && v.font) {  // show the in-progress note text
             std::string t = v.notes[i].text + "_";
-            lui_canvas_draw_text(&c, nx + sz + ui_px(4), ny - sz, t.c_str(),
+            draw_text_top(&c, nx + sz + ui_px(4), ny - sz, t.c_str(),
                                  (int)t.size(), v.font, kAccent);
           }
         }
@@ -2169,9 +2258,9 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       char gb[96];
       std::snprintf(gb, sizeof(gb), "Go to page: %s_   (1-%d)",
                     v.goto_buf.c_str(), v.doc.page_count());
-      lui_canvas_draw_text(&c, 14, ty, gb, (int)std::strlen(gb), v.font, kAccent);
+      draw_text_top(&c, 14, ty, gb, (int)std::strlen(gb), v.font, kAccent);
     } else if (!v.toast.empty()) {
-      lui_canvas_draw_text(&c, 14, ty, v.toast.c_str(), (int)v.toast.size(),
+      draw_text_top(&c, 14, ty, v.toast.c_str(), (int)v.toast.size(),
                            v.font, kAccent);
     } else if (v.search_active || !v.query.empty()) {
       // Search box (left) + page/zoom status (right).
@@ -2180,11 +2269,11 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       std::snprintf(sb, sizeof(sb), "Search: %s%s    [%s%d match%s]",
                     v.query.c_str(), v.search_active ? "_" : "",
                     nmatch ? "" : "no ", nmatch, nmatch == 1 ? "" : "es");
-      lui_canvas_draw_text(&c, 14, ty, sb, (int)std::strlen(sb), v.font,
+      draw_text_top(&c, 14, ty, sb, (int)std::strlen(sb), v.font,
                            v.search_active ? kAccent : kTextColor);
     } else {
       update_status(v);
-      lui_canvas_draw_text(&c, 14, ty, v.status, (int)std::strlen(v.status),
+      draw_text_top(&c, 14, ty, v.status, (int)std::strlen(v.status),
                            v.font, kTextColor);
     }
   }
@@ -2257,12 +2346,12 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         v.page_next_btn_x + std::max(0, (btn_w - lui_font_measure_text(v.font, ">", 1)) / 2);
     const int page_label_x = v.page_num_btn_x + std::max(0, (num_w - text_w) / 2);
 
-    lui_canvas_draw_text(&c, prev_label_x, label_y, "<", 1, v.font,
+    draw_text_top(&c, prev_label_x, label_y, "<", 1, v.font,
                          can_prev ? kTextColor : kTextDim);
-    lui_canvas_draw_text(&c, page_label_x, label_y, page_text,
+    draw_text_top(&c, page_label_x, label_y, page_text,
                          (int)std::strlen(page_text), v.font,
                          num_hover ? kTextColor : kTextDim);
-    lui_canvas_draw_text(&c, next_label_x, label_y, ">", 1, v.font,
+    draw_text_top(&c, next_label_x, label_y, ">", 1, v.font,
                          can_next ? kTextColor : kTextDim);
   } else {
     v.page_prev_btn_x = v.page_prev_btn_y = 0;
@@ -2306,7 +2395,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     lvg_canvas_fill_rect(&c, bx, by, bw, bh, LVG_COLOR_ARGB(0xF0, 0x20, 0x23, 0x28));
     lvg_canvas_fill_rect(&c, bx, by, bw, ui_px(2), kAccent);
     for (int i = 0; i < n; ++i)
-      lui_canvas_draw_text(&c, bx + ui_px(16), by + ui_px(12) + i * lh,
+      draw_text_top(&c, bx + ui_px(16), by + ui_px(12) + i * lh,
                            kHelp[i], (int)std::strlen(kHelp[i]), v.font,
                            i == 0 ? kAccent : kTextColor);
   }
@@ -2331,7 +2420,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     lvg_canvas_fill_rect(&c, bx, by, bw, ui_px(2), kAccent);
     const char* hdr = "Recent files  (click to open, Esc to close)";
     int hdr_w = lui_font_measure_text(v.font, hdr, (int)std::strlen(hdr));
-    lui_canvas_draw_text(&c, bx + (bw - hdr_w) / 2, by + ui_px(6), hdr,
+    draw_text_top(&c, bx + (bw - hdr_w) / 2, by + ui_px(6), hdr,
                          (int)std::strlen(hdr), v.font, kAccent);
     for (int i = 0; i < n; ++i) {
       const char* slash = std::strrchr(v.recent_files[i].c_str(), '/');
@@ -2340,7 +2429,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
       bool hover = v.mouse_x >= bx + pad && v.mouse_x < bx + bw - pad &&
                    v.mouse_y >= iy && v.mouse_y < iy + item_h;
       if (hover) lvg_canvas_fill_rect(&c, bx + pad, iy, bw - pad * 2, item_h, kSidebarSel);
-      lui_canvas_draw_text(&c, bx + pad + ui_px(4), iy + ui_px(4), name,
+      draw_text_top(&c, bx + pad + ui_px(4), iy + ui_px(4), name,
                            (int)std::strlen(name), v.font, kTextColor);
     }
     // Store clickable regions in the toolbar area? No - handle click in MOUSE_DOWN.
@@ -2365,16 +2454,17 @@ void draw(Viewer& v, lvg_surface_t* surf) {
     const bool hover = v.mouse_x >= bx && v.mouse_x < bx + bw &&
                        v.mouse_y >= by && v.mouse_y < by + bh;
     lvg_canvas_fill_rect(&c, bx, by, bw, bh, hover ? kAccent : kSidebarSel);
-    lui_canvas_draw_text(&c, bx + padx, by + pady, label, (int)std::strlen(label),
+    draw_text_top(&c, bx + padx, by + pady, label, (int)std::strlen(label),
                          v.font, kTextColor);
     const char* hint = "or drag a PDF here  ·  press 'o' to browse";
     const int hw = lui_font_measure_text(v.font, hint, (int)std::strlen(hint));
-    lui_canvas_draw_text(&c, content_x + (std::max(0, W - content_x) - hw) / 2,
+    draw_text_top(&c, content_x + (std::max(0, W - content_x) - hw) / 2,
                          by + bh + ui_px(16), hint, (int)std::strlen(hint),
                          v.font, kTextDim);
   } else {
     v.open_btn_w = v.open_btn_h = 0;  // not shown
   }
+  if (v.password_active) draw_password_prompt(v, &c, W, H);
 }
 
 void go_to_page(Viewer& v, int page) {
@@ -2648,7 +2738,8 @@ void take_screenshot(Viewer& v, const lvg_surface_t* surf) {
   char name[320];
   std::snprintf(name, sizeof(name), "%s_p%02d_%d.png", base.c_str(),
                 v.page + 1, ++v.screenshot_seq);
-  if (save_surface_image(surf, name)) {
+  const lvg_surface_view_t view = lvg_surface_as_view(surf);
+  if (save_surface_image(&view, name)) {
     v.toast = std::string("Saved screenshot: ") + name;
     std::printf("pdfview: saved screenshot %s (%dx%d)\n", name, surf->width,
                 surf->height);
@@ -2683,14 +2774,21 @@ bool reorder_pages(Viewer& v, lui_window_t* win, const std::vector<int>& new_ord
   return load_document(v, win, tmp.c_str());
 }
 
+nanopdf::Value deref(const nanopdf::Pdf& pdf, const nanopdf::Value& v) {
+  if (v.type != nanopdf::Value::REFERENCE) return v;
+  nanopdf::ResolvedObject obj =
+      pdf.load_object(v.ref_object_number, v.ref_generation_number);
+  return obj.success ? obj.value : nanopdf::Value();
+}
+
 // Walk a name tree array (pairs of string, Value) looking for file specs.
-void collect_embedded_files(const nanopdf::Value& arr, std::vector<Viewer::EmbeddedFile>& files) {
+void collect_embedded_files(const nanopdf::Pdf& pdf, const nanopdf::Value& arr, std::vector<Viewer::EmbeddedFile>& files) {
   if (arr.array.size() < 2) return;
   for (size_t i = 0; i + 1 < arr.array.size(); i += 2) {
     std::string fname;
     if (!arr.array[i].str.empty()) fname = arr.array[i].str;
     else if (!arr.array[i].name.empty()) fname = arr.array[i].name;
-    const auto& val = arr.array[i + 1];
+    const nanopdf::Value val = deref(pdf, arr.array[i + 1]);
     if (val.type != nanopdf::Value::DICTIONARY) continue;
     uint32_t obj_num = 0;
     int64_t fsize = 0;
@@ -2700,19 +2798,21 @@ void collect_embedded_files(const nanopdf::Value& arr, std::vector<Viewer::Embed
       if (key.empty()) continue;
       if (key[0] == '/') key = key.substr(1);
       if (key == "EF") {
-        for (const auto& ef : kv.second.dict) {
+        const nanopdf::Value streams = deref(pdf, kv.second);
+        for (const auto& ef : streams.dict) {
           std::string efkey = ef.first;
           if (!efkey.empty() && efkey[0] == '/') efkey = efkey.substr(1);
           if (efkey == "F" || efkey == "UF") {
             if (ef.second.type == nanopdf::Value::REFERENCE) {
               obj_num = ef.second.ref_object_number;
-            }
-          }
-          if (efkey == "Params") {
-            for (const auto& p : ef.second.dict) {
-              std::string pk = p.first;
-              if (!pk.empty() && pk[0] == '/') pk = pk.substr(1);
-              if (pk == "Size") fsize = (int64_t)p.second.number;
+              // /Params lives in the embedded file stream's dictionary.
+              const nanopdf::Value file = deref(pdf, ef.second);
+              auto params = file.stream.dict.find("Params");
+              if (params != file.stream.dict.end()) {
+                const nanopdf::Value p = deref(pdf, params->second);
+                auto size = p.dict.find("Size");
+                if (size != p.dict.end()) fsize = (int64_t)size->second.number;
+              }
             }
           }
         }
@@ -2733,23 +2833,87 @@ void collect_embedded_files(const nanopdf::Value& arr, std::vector<Viewer::Embed
 }
 
 // Recursively walk a name tree node (/Kids or /Names).
-void walk_name_tree(const nanopdf::Value& node, std::vector<Viewer::EmbeddedFile>& files) {
+void walk_name_tree(const nanopdf::Pdf& pdf, const nanopdf::Value& node_ref,
+                    std::vector<Viewer::EmbeddedFile>& files,
+                    std::set<uint32_t>& seen, int depth = 0) {
+  // Malformed trees can point back at themselves.
+  if (depth > 32) return;
+  if (node_ref.type == nanopdf::Value::REFERENCE &&
+      !seen.insert(node_ref.ref_object_number).second) {
+    return;
+  }
+  const nanopdf::Value node = deref(pdf, node_ref);
   if (node.type != nanopdf::Value::DICTIONARY) return;
   if (node.dict.empty()) return;
   // Process /Names array.
   auto nit = node.dict.find("Names");
   if (nit == node.dict.end()) nit = node.dict.find("/Names");
-  if (nit != node.dict.end() && !nit->second.array.empty()) {
-    collect_embedded_files(nit->second, files);
+  if (nit != node.dict.end()) {
+    collect_embedded_files(pdf, deref(pdf, nit->second), files);
   }
   // Process /Kids array (recursive).
   auto kit = node.dict.find("Kids");
   if (kit == node.dict.end()) kit = node.dict.find("/Kids");
   if (kit != node.dict.end()) {
-    for (const auto& kid : kit->second.array) {
-      walk_name_tree(kid, files);
+    const nanopdf::Value kids = deref(pdf, kit->second);
+    for (const auto& kid : kids.array) {
+      walk_name_tree(pdf, kid, files, seen, depth + 1);
     }
   }
+}
+
+// Open a new file named after @name in the current directory. The name comes
+// from the PDF: drop any folders and odd characters, and number it rather than
+// replace a file that exists. The name used goes to @path.
+FILE* create_extracted_file(const std::string& name, std::string* path) {
+  std::string base = name.substr(name.find_last_of("/\\") + 1);
+  for (char& ch : base) {
+    if ((unsigned char)ch < 32 || ch == 127 || ch == ':') ch = '_';
+  }
+  if (base.empty() || base[0] == '.') base = "attachment" + base;
+  size_t dot = base.find_last_of('.');
+  if (dot == std::string::npos) dot = base.size();
+  for (int i = 0; i < 1000; ++i) {
+    *path = base;
+    if (i > 0) path->insert(dot, " (" + std::to_string(i) + ")");
+    // "x": fail if it exists, checked and created in one step.
+    FILE* f = std::fopen(path->c_str(), "wbx");
+    if (f || errno != EEXIST) return f;
+  }
+  return nullptr;
+}
+
+void extract_embedded_file(Viewer& v, const Viewer::EmbeddedFile& file) {
+  const nanopdf::Pdf* pdf = v.doc.pdf();
+  if (!pdf || file.obj_num == 0) {
+    v.toast = "Not stored in this PDF: " + file.name;
+    return;
+  }
+  nanopdf::ResolvedObject obj = pdf->load_object(file.obj_num, 0);
+  if (!obj.success || obj.value.type != nanopdf::Value::STREAM) {
+    v.toast = "Cannot load stream object " + std::to_string(file.obj_num);
+    return;
+  }
+  nanopdf::DecodedStream ds = nanopdf::decode_stream(*pdf, obj.value);
+  if (!ds.success) {
+    v.toast = "Decode failed: " + ds.error;
+    return;
+  }
+  std::string path;
+  FILE* out = create_extracted_file(file.name, &path);
+  if (!out) {
+    v.toast = "Cannot write: " + path;
+    return;
+  }
+  bool ok = std::fwrite(ds.data.data(), 1, ds.data.size(), out) == ds.data.size();
+  ok = std::fclose(out) == 0 && ok;
+  if (!ok) {
+    v.toast = "Cannot write: " + path;
+    return;
+  }
+  v.toast = "Extracted: " + path + " (" + std::to_string(ds.data.size()) + " bytes)";
+  std::printf("pdfview: extracted '%s' -> %s (%zu bytes)\n", file.name.c_str(),
+              path.c_str(), ds.data.size());
 }
 
 // Parse embedded files from the PDF catalog.
@@ -2763,7 +2927,8 @@ void load_embedded_files(Viewer& v) {
   if (names_it == pdf->catalog.names.end())
     names_it = pdf->catalog.names.find("/EmbeddedFiles");
   if (names_it == pdf->catalog.names.end()) return;
-  walk_name_tree(names_it->second, v.embedded_files);
+  std::set<uint32_t> seen;
+  walk_name_tree(*pdf, names_it->second, v.embedded_files, seen);
   std::printf("pdfview: found %zu embedded file(s)\n", v.embedded_files.size());
 }
 
@@ -2779,9 +2944,10 @@ void save_flattened(Viewer& v) {
     if (!rp || !rp->valid()) continue;
     // Copy ARGB pixels and draw annotation overlays.
     std::vector<uint32_t> pixels = rp->argb;  // copy
-    lvg_surface_t surf = lvg_surface_wrap(pixels.data(), rp->width, rp->height, rp->width);
-    lvg_canvas_t c;
-    lvg_canvas_init(&c, &surf);
+    lvg_surface_view_t surf = lvg_surface_wrap(pixels.data(), pixels.size(),
+                                               rp->width, rp->height,
+                                               rp->width);
+    lvg_canvas_t c = lvg_canvas_begin_view(&surf);
     // Temporarily set v.page to p so pdf_to_screen works correctly.
     int saved_page = v.page;
     v.page = p;
@@ -2853,7 +3019,7 @@ void save_flattened(Viewer& v) {
       if (v.font) {
         lvg_color_t fc = LVG_COLOR_ARGB(
             0xFF, (int)(ft.r * 255), (int)(ft.g * 255), (int)(ft.b * 255));
-        lui_canvas_draw_text(&c, fx + 2, fy + 2, ft.text.c_str(),
+        draw_text_top(&c, fx + 2, fy + 2, ft.text.c_str(),
                              (int)ft.text.size(), v.font, fc);
       }
     }
@@ -2904,10 +3070,12 @@ void save_flattened(Viewer& v) {
 
 // Apply redaction marks to a Pdf and return the redacted output.
 bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
+                              const std::string& password,
                               const std::vector<Viewer::RedactionMark>& marks,
                               std::vector<uint8_t>& output,
                               std::string& err) {
   nanopdf::Pdf pdf;
+  pdf.password = password;
   if (!nanopdf::parse_from_memory(src_data.data(), src_data.size(), &pdf)) {
     err = "parse failed"; return false;
   }
@@ -2938,7 +3106,8 @@ void save_markups(Viewer& v) {
   if (!v.redactions.empty()) {
     std::vector<uint8_t> redacted;
     std::string err;
-    if (apply_redactions_to_doc(v.doc.data(), v.redactions, redacted, err)) {
+    if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
+                                redacted, err)) {
       std::string out = v.doc_path;
       size_t dot = out.find_last_of('.');
       out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".redacted.pdf";
@@ -2958,7 +3127,7 @@ void save_markups(Viewer& v) {
   }
   nanopdf::PdfWriter w;
   std::string err;
-  if (!w.load_existing(v.doc.data(), &err)) {
+  if (!w.load_existing(v.doc.data(), &err, v.doc.password())) {
     v.toast = "Save failed (load): " + err;
     return;
   }
@@ -3115,7 +3284,7 @@ void do_export(Viewer& v, const std::string& raw) {
       }
     }
     stbi_image_free(data);
-    is.surf = lvg_surface_wrap(is.argb.data(), w, h, w);
+    is.surf = lvg_surface_wrap(is.argb.data(), is.argb.size(), w, h, w);
     is.surf_valid = true;
     v.image_stamps.push_back(is);
     // Enter placement mode - click on page to place.
@@ -3179,7 +3348,7 @@ void do_export(Viewer& v, const std::string& raw) {
     if (v.sel_page >= 0 && !v.sel_quads.empty() && !raw.empty()) {
       nanopdf::PdfWriter w;
       std::string err;
-      if (w.load_existing(v.doc.data(), &err)) {
+      if (w.load_existing(v.doc.data(), &err, v.doc.password())) {
         // Compute bounding rect of all selected quads.
         double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
         for (const auto& q : v.sel_quads) {
@@ -3239,6 +3408,8 @@ void do_export(Viewer& v, const std::string& raw) {
       schedule_page_render(v);
       v.toast = std::string("Opened: ") + v.title;
       std::printf("pdfview: loaded %s (%d pages)\n", v.title.c_str(), v.doc.page_count());
+    } else if (v.doc.needs_password() && v.interactive) {
+      open_password_prompt(v, tmp, false);
     } else {
       v.toast = "Downloaded PDF failed to load";
     }
@@ -3286,7 +3457,8 @@ void do_export(Viewer& v, const std::string& raw) {
     // Apply redactions and export.
     std::vector<uint8_t> redacted;
     std::string err;
-    if (apply_redactions_to_doc(v.doc.data(), v.redactions, redacted, err)) {
+    if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
+                                redacted, err)) {
       std::string path = raw.empty() ? v.doc_path : raw;
       size_t dot = path.find_last_of('.');
       if (dot == std::string::npos) path += ".redacted.pdf";
@@ -3307,7 +3479,7 @@ void do_export(Viewer& v, const std::string& raw) {
     // Save annotated PDF as default.
     nanopdf::PdfWriter w;
     std::string err;
-    if (!w.load_existing(v.doc.data(), &err)) {
+    if (!w.load_existing(v.doc.data(), &err, v.doc.password())) {
       v.toast = "Export failed (load): " + err;
       return;
     }
@@ -3356,11 +3528,35 @@ void do_export(Viewer& v, const std::string& raw) {
 }
 
 // Load a document and reset view state. @win may be null (headless modes).
-bool load_document(Viewer& v, lui_window_t* win, const char* path) {
-  if (!v.doc.load_file(path)) {
+void close_password_prompt(Viewer& v) {
+  v.password_active = false;
+  v.password_wrong = false;
+  std::fill(v.password_buf.begin(), v.password_buf.end(), '\0');
+  v.password_buf.clear();
+}
+
+// Ask for the password of @path; the current document stays open meanwhile.
+void open_password_prompt(Viewer& v, const std::string& path, bool wrong) {
+  close_password_prompt(v);
+  v.password_active = true;
+  v.password_wrong = wrong;
+  v.password_path = path;
+  v.password_page = 0;
+}
+
+bool load_document(Viewer& v, lui_window_t* win, const char* path,
+                   const std::string& password) {
+  if (!v.doc.load_file(path, password)) {
     std::fprintf(stderr, "pdfview: %s\n", v.doc.error().c_str());
+    if (v.doc.needs_password() && v.interactive) {
+      open_password_prompt(v, path, !password.empty());
+    } else {
+      close_password_prompt(v);
+      v.toast = "Cannot open: " + v.doc.error();
+    }
     return false;
   }
+  close_password_prompt(v);
   const char* slash = std::strrchr(path, '/');
   v.title = slash ? slash + 1 : path;
   v.doc_path = path;
@@ -3386,8 +3582,7 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   v.bookmarks.assign(v.doc.page_count(), false);
   v.extract_text.clear();
   v.extract_dirty = true;
-  v.embedded_files_loaded = false;
-  v.embedded_files.clear();
+  load_embedded_files(v);  // the Files tab is enabled only if there are some
   v.page = 0;
   v.scroll_x = 0;
   v.scroll_y = 0;
@@ -3409,6 +3604,83 @@ bool load_document(Viewer& v, lui_window_t* win, const char* path) {
   if (win) lui_window_set_title(win, v.title.c_str());
   std::printf("pdfview: loaded %s (%d pages)\n", path, v.doc.page_count());
   return true;
+}
+
+// Try the password typed into the prompt.
+void submit_password(Viewer& v, lui_window_t* win) {
+  if (v.password_buf.empty()) return;
+  const std::string path = v.password_path;
+  const std::string password = v.password_buf;
+  const int page = v.password_page;
+  if (load_document(v, win, path.c_str(), password)) {
+    if (page > 0) go_to_page(v, page);
+  } else {
+    v.password_page = page;
+  }
+}
+
+// Handle @event while the password prompt is open. Returns true if it was
+// input meant for the prompt, which then hides it from everything behind.
+bool password_prompt_event(Viewer& v, lui_window_t* win,
+                           const lui_event_t& event) {
+  auto pop_char = [&v] {
+    while (!v.password_buf.empty()) {
+      const unsigned char last = (unsigned char)v.password_buf.back();
+      v.password_buf.pop_back();
+      if ((last & 0xC0) != 0x80) break;  // the first byte of the character
+    }
+  };
+  auto type = [&v](const char* text) {
+    for (; *text; ++text) {
+      if ((unsigned char)*text >= 0x20 && *text != 0x7F)
+        v.password_buf += *text;
+    }
+  };
+  switch (event.type) {
+    case LUI_EVENT_KEY_DOWN: {
+      const int k = event.data.key.key;
+      const bool ctrl = (event.data.key.mods & LUI_MOD_CTRL) != 0;
+      if (k == LUI_KEY_ESCAPE) {
+        close_password_prompt(v);
+      } else if (k == LUI_KEY_RETURN) {
+        submit_password(v, win);
+      } else if (k == LUI_KEY_BACKSPACE) {
+        pop_char();
+      } else if (ctrl && (k == 'v' || k == 'V')) {
+        if (char* text = lui_window_clipboard_get_text(win)) {
+          type(text);
+          std::free(text);
+        }
+      }
+      return true;
+    }
+    case LUI_EVENT_TEXT_INPUT:
+      type(event.data.text.text);
+      return true;
+    case LUI_EVENT_MOUSE_DOWN: {
+      const int x = (int)event.data.mouse_button.x;
+      const int y = (int)event.data.mouse_button.y;
+      auto hit = [x, y](const lvg_rect_t& r) {
+        return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+      };
+      if (event.data.mouse_button.button != LUI_MOUSE_LEFT) return true;
+      if (hit(v.password_open_btn)) {
+        submit_password(v, win);
+      } else if (hit(v.password_cancel_btn)) {
+        close_password_prompt(v);
+      }
+      return true;
+    }
+    case LUI_EVENT_MOUSE_MOVE:
+      v.mouse_x = (int)event.data.mouse_move.x;
+      v.mouse_y = (int)event.data.mouse_move.y;
+      return true;
+    case LUI_EVENT_MOUSE_UP:
+    case LUI_EVENT_SCROLL:
+      return true;
+    default:
+      return false;
+  }
 }
 
 // Show a native Open dialog (xdg-desktop-portal) and load the chosen PDF.
@@ -3549,6 +3821,10 @@ void tool_open(const char* a, int al, void* u, char** out, int* olen) {
     res = "opened " + std::string(path) + " (" +
           std::to_string(m->v->doc.page_count()) + " pages)";
     *m->dirty = true;
+  } else if (path && m->v->doc.needs_password()) {
+    res = std::string(path) + " needs a password";
+    if (m->v->password_active) res += "; the viewer window is asking for it";
+    *m->dirty = true;
   } else {
     res = "failed to open: " + std::string(path ? path : "(no path)");
   }
@@ -3643,7 +3919,8 @@ void tool_clear_highlight(const char*, int, void* u, char** out, int* olen) {
   *olen = -1;
 }
 
-void tool_sign(const char* a, int al, void* /*u*/, char** out, int* olen) {
+void tool_sign(const char* a, int al, void* u, char** out, int* olen) {
+  const Viewer& v = *((McpCtx*)u)->v;
   lui_json_t* j = lui_json_parse(a, al);
   auto str = [&](const char* k) -> std::string {
     const char* s = lui_json_string(lui_json_get(j, k));
@@ -3656,6 +3933,10 @@ void tool_sign(const char* a, int al, void* /*u*/, char** out, int* olen) {
   o.cert_pem_path = str("cert");
   o.key_pem_path = str("key");
   o.key_password = str("keypass");
+  o.pdf_password = str("pdf_pass");
+  if (o.pdf_password.empty() && in == v.doc.path()) {
+    o.pdf_password = v.doc.password();
+  }
   if (!str("reason").empty()) o.reason = str("reason");
   if (!str("location").empty()) o.location = str("location");
   if (!str("field").empty()) o.field_name = str("field");
@@ -3791,6 +4072,7 @@ lui_mcp_t* mcp_start(Viewer& v, bool* dirty, int port, lvg_surface_t* surface) {
       "\"out\":{\"type\":\"string\"},\"p12\":{\"type\":\"string\"},"
       "\"pass\":{\"type\":\"string\"},\"cert\":{\"type\":\"string\"},"
       "\"key\":{\"type\":\"string\"},\"keypass\":{\"type\":\"string\"},"
+      "\"pdf_pass\":{\"type\":\"string\"},"
       "\"reason\":{\"type\":\"string\"},\"location\":{\"type\":\"string\"},"
       "\"field\":{\"type\":\"string\"},\"tsa\":{\"type\":\"string\"},"
       "\"tsa_user\":{\"type\":\"string\"},\"tsa_pass\":{\"type\":\"string\"}},"
@@ -3820,8 +4102,7 @@ int main(int argc, char** argv) {
     const char* out = (argc > 2) ? argv[2] : "/tmp/pdfview_selftest.ppm";
     lvg_surface_t* s = lvg_surface_create(kInitialWidth, kInitialHeight);
     if (!s) return 1;
-    lvg_canvas_t c;
-    lvg_canvas_init(&c, s);
+    lvg_canvas_t c = lvg_canvas_begin(s);
     lvg_canvas_clear(&c, kBgColor);
     lvg_canvas_fill_rect(&c, 0, 0, s->width, kToolbarH, kToolbarColor);
     const lvg_pointf_t pts[] = {{100, 100}, {300, 100}, {300, 300}, {100, 300},
@@ -3896,7 +4177,7 @@ int main(int argc, char** argv) {
 
   // Headless digital signing.
   //   pdfview --sign <in.pdf> <out.pdf> (--p12 F --pass P | --cert C --key K
-  //           [--keypass P]) [--reason R] [--location L] [--field N] [--visible]
+  //           [--keypass P]) [--pdf-pass P] [--reason R] [--location L] [--field N] [--visible]
   //           [--page N] [--tsa <preset|url>] [--tsa-user U] [--tsa-pass P]
   // TSA presets: digicert, globalsign, sectigo, freetsa, opentimestamps.
   if (argc > 1 && std::strcmp(argv[1], "--sign") == 0) {
@@ -3921,6 +4202,7 @@ int main(int argc, char** argv) {
       else if (a == "--cert") o.cert_pem_path = val(i);
       else if (a == "--key") o.key_pem_path = val(i);
       else if (a == "--keypass") o.key_password = val(i);
+      else if (a == "--pdf-pass") o.pdf_password = val(i);
       else if (a == "--reason") o.reason = val(i);
       else if (a == "--location") o.location = val(i);
       else if (a == "--field") o.field_name = val(i);
@@ -4258,6 +4540,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   lui_window_show(win);
+  lui_window_set_file_drop(win, true);
 
   // HiDPI: the surface is physical-resolution (logical * dpi_scale). Scale the
   // UI chrome metrics and the font to match so the UI isn't half-size on a 2x
@@ -4281,6 +4564,7 @@ int main(int argc, char** argv) {
                  kUiFontPath);
   }
 
+  viewer.interactive = true;
   bool has_initial = (initial_path != nullptr);
   if (initial_path) load_document(viewer, win, initial_path);
   // Restore last session if no file was specified on the command line.
@@ -4291,6 +4575,8 @@ int main(int argc, char** argv) {
       if (load_document(viewer, win, sess_path.c_str())) {
         viewer.page = std::min(sess_page, std::max(0, viewer.doc.page_count() - 1));
         schedule_page_render(viewer);
+      } else if (viewer.password_active) {
+        viewer.password_page = sess_page;
       }
     }
   }
@@ -4385,6 +4671,11 @@ int main(int argc, char** argv) {
       const int content_h = std::max(1, H - kToolbarH);
       const int scroll_step = std::max(40, (int)(content_h * 0.9f));
 
+      if (viewer.password_active &&
+          password_prompt_event(viewer, win, event)) {
+        dirty = true;
+        continue;  // with the next queued event
+      }
       switch (event.type) {
         case LUI_EVENT_QUIT:
           running = false;
@@ -4404,8 +4695,11 @@ int main(int argc, char** argv) {
         }
         case LUI_EVENT_FILE_DROP:
           // A PDF was dragged onto the window.
-          load_document(viewer, win, event.data.drop.path);
-          dirty = true;
+          if (char* path = lui_window_take_dropped_file(win)) {
+            load_document(viewer, win, path);
+            std::free(path);
+            dirty = true;
+          }
           break;
         case LUI_EVENT_WINDOW_EXPOSE:
           dirty = true;
@@ -4508,7 +4802,8 @@ int main(int argc, char** argv) {
               if (!viewer.edit_field_name.empty()) {
                 nanopdf::PdfWriter w;
                 std::string err;
-                if (w.load_existing(viewer.doc.data(), &err)) {
+                if (w.load_existing(viewer.doc.data(), &err,
+                                    viewer.doc.password())) {
                   w.set_field_value(viewer.edit_field_name, viewer.edit_field_buf);
                   std::string out = viewer.doc_path;
                   size_t dot = out.find_last_of('.');
@@ -4571,7 +4866,7 @@ int main(int argc, char** argv) {
           // Ctrl+C: copy the current text selection to the system clipboard.
           if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'c' || k == 'C')) {
             if (!viewer.sel_text.empty()) {
-              lui_window_set_clipboard_text(win, viewer.sel_text.c_str());
+              lui_window_clipboard_set_text(win, viewer.sel_text.c_str());
               viewer.toast = "Copied " +
                               std::to_string(utf8_char_count(viewer.sel_text)) +
                               " chars to clipboard";
@@ -4602,7 +4897,7 @@ int main(int argc, char** argv) {
                 viewer.doc.page_box(viewer.page, &left, &bottom, &right, &top);
                 nanopdf::TextSelectionResult sel = tp->select_text_in_rect(left, bottom, right, top);
                 if (!sel.text.empty()) {
-                  lui_window_set_clipboard_text(win, sel.text.c_str());
+                  lui_window_clipboard_set_text(win, sel.text.c_str());
                   size_t nchars = 0;
                   for (char ch : sel.text) if ((ch & 0xC0) != 0x80) ++nchars;
                   viewer.toast = "Copied " + std::to_string(nchars) + " chars to clipboard";
@@ -5666,35 +5961,7 @@ int main(int argc, char** argv) {
                 int row = (my - panel_y + viewer.sidebar_scroll) / kRowH;
                 if (row >= 0 && row < (int)viewer.embedded_files.size()) {
                   const auto& fe = viewer.embedded_files[row];
-                  std::string out_name = fe.name;
-                  size_t slash = out_name.find_last_of('/');
-                  if (slash != std::string::npos) out_name = out_name.substr(slash + 1);
-                  // Resolve the stream object.
-                  const nanopdf::Pdf* pdf = viewer.doc.pdf();
-                  if (pdf && fe.obj_num > 0) {
-                    nanopdf::ResolvedObject ro = pdf->load_object(fe.obj_num, 0);
-                    if (ro.success && ro.value.type == nanopdf::Value::STREAM) {
-                      nanopdf::DecodedStream ds = nanopdf::decode_stream(*pdf, ro.value);
-                      if (ds.success && !ds.data.empty()) {
-                        std::string out_path = out_name;
-                        FILE* fout = std::fopen(out_path.c_str(), "wb");
-                        if (fout) {
-                          std::fwrite(ds.data.data(), 1, ds.data.size(), fout);
-                          std::fclose(fout);
-                          viewer.toast = std::string("Extracted: ") + out_path +
-                                         " (" + std::to_string(ds.data.size()) + " bytes)";
-                          std::printf("pdfview: extracted '%s' -> %s (%zu bytes)\n",
-                                      fe.name.c_str(), out_path.c_str(), ds.data.size());
-                        } else {
-                          viewer.toast = "Cannot write: " + out_path;
-                        }
-                      } else {
-                        viewer.toast = "Decode failed: " + ds.error;
-                      }
-                    } else {
-                      viewer.toast = "Cannot load stream object " + std::to_string(fe.obj_num);
-                    }
-                  }
+                  extract_embedded_file(viewer, fe);
                 }
                 dirty = true;
               } else if (viewer.sidebar_mode == 2) {

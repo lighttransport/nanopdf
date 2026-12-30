@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/slider.h>
 #include <stddef.h>
 
@@ -87,6 +88,7 @@ static void slider_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 static int slider_event(lui_widget_t *w, const lui_event_t *event)
 {
     lui_slider_t *s = (lui_slider_t *)w;
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){s->dragging=false;return 0;}
 
     switch (event->type) {
     case LUI_EVENT_MOUSE_DOWN:
@@ -145,10 +147,10 @@ void lui_slider_init(lui_slider_t *s, float min_val, float max_val, float value)
 
     s->thumb_radius     = 7;
     s->track_height     = 4;
-    s->track_color      = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    s->track_fill_color = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    s->track_color      = LUI_STYLE_SURFACE;
+    s->track_fill_color = LUI_STYLE_ACCENT;
     s->thumb_color      = LVG_COLOR_WHITE;
-    s->thumb_active     = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
+    s->thumb_active     = LUI_STYLE_ACTIVE;
     s->on_change      = NULL;
     s->on_change_user = NULL;
 }
@@ -157,4 +159,5 @@ void lui_slider_set_value(lui_slider_t *s, float value)
 {
     if (!s) return;
     s->value = lui__s_clampf(value, s->min_val, s->max_val);
+    lui_widget_invalidate(&s->widget);
 }

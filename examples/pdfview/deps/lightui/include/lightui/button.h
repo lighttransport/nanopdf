@@ -56,11 +56,13 @@ lui_button_result_t lui_button_handle_event(lui_button_t *button,
                                             const lui_event_t *event);
 
 /* Initialise a flat dark-grey style inspired by legacy DCC tools. */
+void lui_button_style_flat(lui_button_style_t *style);
+
 void lui_button_style_softimage(lui_button_style_t *style);
 
 /*
  * Draw the button using the provided style. Pass style == NULL to use the
- * default Softimage-inspired style.
+ * default flat editor style.
  */
 void lui_button_draw(lvg_canvas_t *canvas,
                      const lui_button_t *button,

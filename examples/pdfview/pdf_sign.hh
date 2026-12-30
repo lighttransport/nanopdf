@@ -42,6 +42,8 @@ struct SignOptions {
   std::string key_pem_path;   // alternative: PEM private key
   std::string key_password;   // password for an encrypted PEM key
 
+  std::string pdf_password;   // opens the input PDF, if it needs one
+
   // Signature metadata.
   std::string field_name = "Signature1";
   std::string reason;

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/checkbox.h>
 #include <stddef.h>
 
@@ -108,9 +109,9 @@ void lui_checkbox_init(lui_checkbox_t *cb, bool checked)
 
     cb->checked           = checked;
     cb->box_size          = 18;
-    cb->box_color         = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    cb->box_checked_color = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    cb->border_color      = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
+    cb->box_color         = LUI_STYLE_SURFACE;
+    cb->box_checked_color = LUI_STYLE_ACCENT;
+    cb->border_color      = LUI_STYLE_MUTED;
     cb->check_color       = LVG_COLOR_WHITE;
     cb->bevel_light       = LVG_COLOR_TRANSPARENT;
     cb->bevel_shadow      = LVG_COLOR_TRANSPARENT;
@@ -125,4 +126,5 @@ void lui_checkbox_set_checked(lui_checkbox_t *cb, bool checked)
 {
     if (!cb) return;
     cb->checked = checked;
+    lui_widget_invalidate(&cb->widget);
 }

@@ -6,6 +6,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/html.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -20,8 +21,9 @@
 /* Rebuild layout from the parsed document if dirty. */
 static void html_ensure_layout(lui_html_t *html, int width)
 {
-    if (!html->layout_dirty) return;
+    if (!html->layout_dirty && width == html->max_width) return;
 
+    html->max_width = width;
     html->layout.max_width = width;
     lui_html_render(&html->layout, &html->doc, &html->style, &html->render_state,
                     html->resolve_image, html->resolve_image_user);
@@ -195,7 +197,7 @@ void lui_html_init(lui_html_t *html, lui_font_t *font)
     html->scroll_y       = 0;
     html->content_height = 0;
 
-    html->bg              = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    html->bg              = LUI_STYLE_PANEL;
     html->scrollbar_color = LVG_COLOR_ARGB(0x80, 0x80, 0x84, 0x8A);
     html->scrollbar_width = 6;
 
@@ -245,6 +247,7 @@ void lui_html_set_text(lui_html_t *html, const char *src, int len)
     }
 
     html->layout_dirty = true;
+    lui_widget_invalidate(&html->widget);
 }
 
 void lui_html_scroll_to(lui_html_t *html, int y)

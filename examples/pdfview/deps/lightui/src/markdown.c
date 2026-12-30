@@ -187,6 +187,17 @@ static lui_md_node_t *make_text_node(lui_md_doc_t *doc,
 static void parse_inlines(lui_md_doc_t *doc, lui_md_node_t *parent,
                           const char *text, int len);
 
+/* Recursively sum text_len of all TEXT descendants. */
+static int content_width(const lui_md_node_t *n)
+{
+    int w = 0;
+    if (n->type == LUI_MD_TEXT && n->text)
+        w += n->text_len;
+    for (const lui_md_node_t *c = n->first_child; c; c = c->next_sibling)
+        w += content_width(c);
+    return w;
+}
+
 /* Find closing delimiter matching 'delim' of length 'dlen' starting from p.
  * Returns pointer to the start of the closing delimiter, or NULL. */
 static const char *find_closing(const char *p, const char *end,
@@ -305,6 +316,29 @@ static void parse_inlines(lui_md_doc_t *doc, lui_md_node_t *parent,
                                   (int)(close - p - 2));
                 }
                 p = close + 2;
+                run_start = p;
+                continue;
+            }
+        }
+
+        /* Underline: <u>text</u> */
+        if (*p == '<' && end - p >= 3 && p[1] == 'u' && p[2] == '>') {
+            const char *close = (const char *)memchr(p + 3, '<',
+                                                     (size_t)(end - p - 3));
+            if (close && end - close >= 4 && close[1] == '/' &&
+                close[2] == 'u' && close[3] == '>') {
+                if (p > run_start) {
+                    lui_md_node_t *tn = make_text_node(doc, run_start,
+                                                       (int)(p - run_start));
+                    if (tn) append_child(parent, tn);
+                }
+                lui_md_node_t *ul = alloc_node(doc, LUI_MD_UNDERLINE);
+                if (ul) {
+                    append_child(parent, ul);
+                    parse_inlines(doc, ul, p + 3,
+                                  (int)(close - p - 3));
+                }
+                p = close + 4;
                 run_start = p;
                 continue;
             }
@@ -431,8 +465,8 @@ int lui_md_parse(lui_md_doc_t *doc, const char *src, int len)
     doc->source[len] = '\0';
     doc->source_len  = len;
 
-    /* Pre-allocate arena. */
-    doc->node_cap = len / 2 + 16;
+    /* Pre-allocate arena (tables need many nodes: 1 row + N cells per data row). */
+    doc->node_cap = len + 64;
     doc->nodes = (lui_md_node_t *)calloc((size_t)doc->node_cap,
                                           sizeof(lui_md_node_t));
     if (!doc->nodes) {
@@ -700,6 +734,170 @@ int lui_md_parse(lui_md_doc_t *doc, const char *src, int len)
                     }
                 }
                 continue;
+            }
+        }
+
+        /* ---- Table ---- */
+        {
+            /* Check if this line starts a table: begins with | and next
+             * line looks like a separator row. */
+            const char *tp = p;
+            while (tp < line_end && *tp == ' ') tp++;
+            if (tp < line_end && *tp == '|') {
+                /* Look ahead to the next non-blank line. */
+                const char *nl = next;
+                const char *nle = NULL;
+                while (nl < s_end) {
+                    const char *tmp_le;
+                    const char *tmp_n = next_line(nl, s_end, &tmp_le);
+                    if (!is_blank_line(nl, tmp_le)) {
+                        nle = tmp_le;
+                        break;
+                    }
+                    nl = tmp_n;
+                }
+                /* Check if the next content line is a table separator. */
+                if (nle && nle > nl) {
+                    const char *np = nl;
+                    while (np < nle && *np == ' ') np++;
+                    if (np < nle && *np == '|') {
+                        int sep_ok = 1;
+                        const char *sp = np;
+                        while (sp < nle && sep_ok) {
+                            while (sp < nle && *sp == ' ') sp++;
+                            if (sp >= nle) break;
+                            if (*sp == '|') { sp++; continue; }
+                            int has_cl = (*sp == ':') ? 1 : 0;
+                            if (has_cl) sp++;
+                            int dashes = 0;
+                            while (sp < nle && *sp == '-') { dashes++; sp++; }
+                            if (dashes < 1) { sep_ok = 0; break; }
+                            if (sp < nle && *sp == ':') sp++;
+                            while (sp < nle && *sp == ' ') sp++;
+                            if (sp < nle && *sp != '|') { sep_ok = 0; break; }
+                        }
+                        if (sep_ok) {
+                            FLUSH_PARA();
+                            /* Parse alignment from separator row. */
+                            int col_align[64];
+                            int col_count = 0;
+                            {
+                                const char *ap = np;
+                                while (ap < nle) {
+                                    while (ap < nle && *ap == ' ') ap++;
+                                    if (ap >= nle || *ap != '|') break;
+                                    ap++;
+                                    while (ap < nle && *ap == ' ') ap++;
+                                    if (ap >= nle) break;
+                                    int has_left = 0, has_right = 0;
+                                    if (*ap == ':') { has_left = 1; ap++; }
+                                    while (ap < nle && *ap == '-') ap++;
+                                    if (ap < nle && *ap == ':') { has_right = 1; ap++; }
+                                    int al = 0; /* left */
+                                    if (has_left && has_right)
+                                        al = 1; /* center */
+                                    else if (has_right)
+                                        al = 2; /* right */
+                                    if (col_count < 64)
+                                        col_align[col_count++] = al;
+                                    while (ap < nle && *ap == ' ') ap++;
+                                    if (ap < nle && *ap == '|') continue;
+                                }
+                            }
+
+                            /* Create TABLE node. */
+                            lui_md_node_t *table = alloc_node(doc, LUI_MD_TABLE);
+                            if (table) {
+                                append_child(root, table);
+
+                                /* Parse header row. */
+                                {
+                                    const char *hp = tp;
+                                    lui_md_node_t *hrow = alloc_node(doc, LUI_MD_TABLE_ROW);
+                                    if (hrow) {
+                                        append_child(table, hrow);
+                                        int ci = 0;
+                                        while (hp < line_end) {
+                                            while (hp < line_end && *hp == ' ') hp++;
+                                            if (hp >= line_end || *hp != '|') break;
+                                            hp++; /* skip | */
+                                            while (hp < line_end && *hp == ' ') hp++;
+                                            if (hp >= line_end) break;
+                                            /* Find end of cell. */
+                                            const char *cell_start = hp;
+                                            while (hp < line_end && *hp != '|') hp++;
+                                            const char *cell_end = hp;
+                                            /* Trim trailing spaces. */
+                                            while (cell_end > cell_start && cell_end[-1] == ' ')
+                                                cell_end--;
+                                            if (cell_end > cell_start) {
+                                                lui_md_node_t *cell = alloc_node(doc, LUI_MD_TABLE_CELL);
+                                                if (cell) {
+                                                    cell->align = (ci < col_count) ? (uint8_t)col_align[ci] : 0;
+                                                    append_child(hrow, cell);
+                                                    parse_inlines(doc, cell, cell_start,
+                                                                  (int)(cell_end - cell_start));
+                                                    cell->content_width = content_width(cell);
+                                                }
+                                            }
+                                            ci++;
+                                        }
+                                    }
+                                }
+
+                                /* Parse body rows (skip separator line). */
+                                const char *sle;
+                                const char *bp = next_line(nl, s_end, &sle);
+                                while (bp < s_end) {
+                                    const char *ble;
+                                    const char *bnext = next_line(bp, s_end, &ble);
+                                    if (is_blank_line(bp, ble)) {
+                                        bp = bnext;
+                                        break;
+                                    }
+                                    const char *bbp = bp;
+                                    while (bbp < ble && *bbp == ' ') bbp++;
+                                    if (bbp >= ble || *bbp != '|') {
+                                        /* Leave bp pointing here for main loop. */
+                                        break;
+                                    }
+                                    /* Parse row. */
+                                    lui_md_node_t *row = alloc_node(doc, LUI_MD_TABLE_ROW);
+                                    if (row) {
+                                        append_child(table, row);
+                                        int ci = 0;
+                                        const char *rp = bbp;
+                                        while (rp < ble) {
+                                            while (rp < ble && *rp == ' ') rp++;
+                                            if (rp >= ble || *rp != '|') break;
+                                            rp++; /* skip | */
+                                            while (rp < ble && *rp == ' ') rp++;
+                                            if (rp >= ble) break;
+                                            const char *cs = rp;
+                                            while (rp < ble && *rp != '|') rp++;
+                                            const char *ce = rp;
+                                            while (ce > cs && ce[-1] == ' ') ce--;
+                                            if (ce > cs) {
+                                                lui_md_node_t *cell = alloc_node(doc, LUI_MD_TABLE_CELL);
+                                                if (cell) {
+                                                    cell->align = (ci < col_count) ? (uint8_t)col_align[ci] : 0;
+                                                    append_child(row, cell);
+                                                    parse_inlines(doc, cell, cs,
+                                                                  (int)(ce - cs));
+                                                    cell->content_width = content_width(cell);
+                                                }
+                                            }
+                                            ci++;
+                                        }
+                                    }
+                                    bp = bnext;
+                                }
+                                p = bp;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
 

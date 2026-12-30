@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/theme.h>
 
 /* =========================================================================
@@ -14,39 +15,39 @@ void lui_theme_flat(lui_theme_t *t)
     if (!t) return;
 
     /* General */
-    t->window_bg    = LVG_COLOR_RGB(0x35, 0x39, 0x3F);
-    t->panel_bg     = LVG_COLOR_RGB(0x30, 0x34, 0x3A);
-    t->panel_bg_alt = LVG_COLOR_RGB(0x38, 0x3C, 0x42);
+    t->window_bg    = LUI_STYLE_WINDOW;
+    t->panel_bg     = LUI_STYLE_PANEL;
+    t->panel_bg_alt = LUI_STYLE_SURFACE;
 
     /* Text */
-    t->text     = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    t->text_dim = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
+    t->text     = LUI_STYLE_TEXT;
+    t->text_dim = LUI_STYLE_MUTED;
 
     /* Accent */
-    t->accent        = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    t->accent_active = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
+    t->accent        = LUI_STYLE_ACCENT;
+    t->accent_active = LUI_STYLE_ACTIVE;
 
     /* Button */
-    t->button_style.face           = LVG_COLOR_RGB(0x65, 0x6A, 0x71);
-    t->button_style.face_pressed   = LVG_COLOR_RGB(0x57, 0x6A, 0x7D);
-    t->button_style.face_highlight = LVG_COLOR_RGB(0x74, 0x82, 0x92);
-    t->button_style.border         = LVG_COLOR_RGB(0x22, 0x25, 0x29);
-    t->button_style.edge_light     = LVG_COLOR_RGB(0x91, 0x98, 0xA1);
-    t->button_style.edge_shadow    = LVG_COLOR_RGB(0x3B, 0x40, 0x47);
-    t->button_style.accent         = LVG_COLOR_RGB(0x88, 0xB2, 0xDA);
+    t->button_style.face           = LUI_STYLE_SURFACE;
+    t->button_style.face_pressed   = LUI_STYLE_SELECTION;
+    t->button_style.face_highlight = LUI_STYLE_HOVER;
+    t->button_style.border         = LUI_STYLE_BORDER;
+    t->button_style.edge_light     = LVG_COLOR_TRANSPARENT;
+    t->button_style.edge_shadow    = LVG_COLOR_TRANSPARENT;
+    t->button_style.accent         = LUI_STYLE_ACCENT;
 
     /* Slider */
-    t->slider_track        = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    t->slider_fill         = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    t->slider_track        = LUI_STYLE_SURFACE;
+    t->slider_fill         = LUI_STYLE_ACCENT;
     t->slider_thumb        = LVG_COLOR_WHITE;
-    t->slider_thumb_active = LVG_COLOR_RGB(0x89, 0xB4, 0xFA);
+    t->slider_thumb_active = LUI_STYLE_ACTIVE;
     t->slider_track_height = 4;
     t->slider_thumb_radius = 7;
 
     /* Checkbox */
-    t->checkbox_bg           = LVG_COLOR_RGB(0x40, 0x44, 0x4B);
-    t->checkbox_checked_bg   = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    t->checkbox_border       = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
+    t->checkbox_bg           = LUI_STYLE_SURFACE;
+    t->checkbox_checked_bg   = LUI_STYLE_ACCENT;
+    t->checkbox_border       = LUI_STYLE_MUTED;
     t->checkbox_mark         = LVG_COLOR_WHITE;
     t->checkbox_bevel_light  = LVG_COLOR_TRANSPARENT;
     t->checkbox_bevel_shadow = LVG_COLOR_TRANSPARENT;
@@ -54,12 +55,12 @@ void lui_theme_flat(lui_theme_t *t)
     t->checkbox_corner_radius = 3;
 
     /* Text input */
-    t->input_bg           = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    t->input_text         = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    t->input_placeholder  = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
-    t->input_border       = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    t->input_border_focus = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    t->input_cursor       = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    t->input_bg           = LUI_STYLE_PANEL;
+    t->input_text         = LUI_STYLE_TEXT;
+    t->input_placeholder  = LUI_STYLE_MUTED;
+    t->input_border       = LUI_STYLE_BORDER;
+    t->input_border_focus = LUI_STYLE_ACCENT;
+    t->input_cursor       = LUI_STYLE_ACCENT;
     t->input_bevel_light  = LVG_COLOR_TRANSPARENT;
     t->input_bevel_shadow = LVG_COLOR_TRANSPARENT;
     t->input_cursor_width = 2;
@@ -71,7 +72,7 @@ void lui_theme_flat(lui_theme_t *t)
     t->scrollbar_width = 8;
 
     /* Label */
-    t->label_color = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    t->label_color = LUI_STYLE_TEXT;
     t->label_bg    = LVG_COLOR_TRANSPARENT;
 }
 
@@ -226,4 +227,90 @@ void lui_theme_apply_label(lui_label_t *label, const lui_theme_t *theme)
     if (!label || !theme) return;
     label->color = theme->label_color;
     label->bg    = theme->label_bg;
+}
+
+void lui_theme_apply_tabs(lui_tabs_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg = t->panel_bg;
+    w->tab_bg = t->panel_bg;
+    w->tab_active_bg = t->panel_bg_alt;
+    w->tab_hover_bg = t->button_style.face_highlight;
+    w->text_color = t->text_dim;
+    w->text_active = t->text;
+    w->close_color = t->text_dim;
+    w->close_hover = t->text;
+    w->border_color = t->input_border;
+}
+
+void lui_theme_apply_toolbar(lui_toolbar_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg = t->panel_bg;
+    w->button_bg = t->button_style.face;
+    w->button_hover = t->button_style.face_highlight;
+    w->button_active = t->accent;
+    w->button_pressed = t->accent_active;
+    w->border_color = t->input_border;
+    w->icon_default = t->text;
+    w->disabled_color = t->text_dim;
+    w->separator_color = t->input_border;
+}
+
+void lui_theme_apply_treeview(lui_treeview_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg = t->panel_bg;
+    w->text_color = t->text;
+    w->text_selected = t->text;
+    w->hover_bg = t->panel_bg_alt;
+    w->selected_bg = t->accent;
+    w->arrow_color = t->text_dim;
+    w->guide_color = t->input_border;
+    w->scrollbar_color = t->scrollbar_thumb;
+}
+
+void lui_theme_apply_layerstack(lui_layerstack_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg_color = t->panel_bg;
+    w->item_bg = t->panel_bg_alt;
+    w->item_selected_bg = t->accent;
+    w->text_color = t->text;
+    w->border_color = t->input_border;
+    w->eye_color = t->text_dim;
+    w->lock_color = t->text_dim;
+}
+
+void lui_theme_apply_propgrid(lui_propgrid_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg_color = t->panel_bg;
+    w->name_bg = t->panel_bg;
+    w->value_bg = t->panel_bg_alt;
+    w->text_color = t->text;
+    w->separator_color = t->input_border;
+    w->border_color = t->input_border;
+    w->bool_true_color = t->accent;
+    w->bool_false_color = t->text_dim;
+}
+
+void lui_theme_apply_timeline(lui_timeline_t *w, const lui_theme_t *t)
+{
+    if (!w || !t)
+        return;
+    w->bg = t->window_bg;
+    w->ruler_bg = t->panel_bg;
+    w->ruler_text = t->text_dim;
+    w->track_bg = t->panel_bg;
+    w->track_bg_alt = t->panel_bg_alt;
+    w->track_border = t->input_border;
+    w->playhead_color = t->accent;
+    w->selection_color = t->accent_active;
+    w->range_color = t->panel_bg_alt;
 }

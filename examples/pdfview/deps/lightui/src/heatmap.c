@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/heatmap.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -265,9 +266,9 @@ bool lui_heatmap_init_ex(lui_heatmap_t *hm,
     hm->hover_row = -1;
     hm->hover_col = -1;
 
-    hm->bg           = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    hm->text_color   = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    hm->border_color = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    hm->bg           = LUI_STYLE_PANEL;
+    hm->text_color   = LUI_STYLE_TEXT;
+    hm->border_color = LUI_STYLE_BORDER;
     hm->hover_border = LVG_COLOR_RGB(0xFF, 0xFF, 0x00);
 
     return true;
@@ -302,12 +303,14 @@ void lui_heatmap_set_size(lui_heatmap_t *hm, int rows, int cols)
     if (cols < 0) cols = 0;
     hm->rows = rows;
     hm->cols = cols;
+    lui_widget_invalidate(&hm->widget);
 }
 
 void lui_heatmap_set_cell(lui_heatmap_t *hm, int row, int col, float value)
 {
     if (!hm || row < 0 || row >= hm->rows || col < 0 || col >= hm->cols) return;
     hm->data[row][col] = value;
+    lui_widget_invalidate(&hm->widget);
 }
 
 void lui_heatmap_set_row_label(lui_heatmap_t *hm, int row, const char *label)
@@ -317,6 +320,7 @@ void lui_heatmap_set_row_label(lui_heatmap_t *hm, int row, const char *label)
     if (len > LUI_HEATMAP_MAX_LABEL) len = LUI_HEATMAP_MAX_LABEL;
     memcpy(hm->row_labels[row], label, len);
     hm->row_labels[row][len] = '\0';
+    lui_widget_invalidate(&hm->widget);
 }
 
 void lui_heatmap_set_col_label(lui_heatmap_t *hm, int col, const char *label)
@@ -326,6 +330,7 @@ void lui_heatmap_set_col_label(lui_heatmap_t *hm, int col, const char *label)
     if (len > LUI_HEATMAP_MAX_LABEL) len = LUI_HEATMAP_MAX_LABEL;
     memcpy(hm->col_labels[col], label, len);
     hm->col_labels[col][len] = '\0';
+    lui_widget_invalidate(&hm->widget);
 }
 
 void lui_heatmap_set_range(lui_heatmap_t *hm, float min_val, float max_val)
@@ -333,6 +338,7 @@ void lui_heatmap_set_range(lui_heatmap_t *hm, float min_val, float max_val)
     if (!hm) return;
     hm->data_min = min_val;
     hm->data_max = max_val;
+    lui_widget_invalidate(&hm->widget);
 }
 
 void lui_heatmap_auto_range(lui_heatmap_t *hm)

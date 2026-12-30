@@ -7,13 +7,16 @@
  * Algorithm:
  *   1. Scale outline points to pixel coordinates
  *   2. Walk contours, decompose curves into monotone edges
- *   3. For each scanline, accumulate signed coverage deltas per pixel
- *   4. Prefix-sum deltas to get 0-255 coverage values
+ *   3. Convert edges once to 1/256 sub-pixel fixed point
+ *   4. For each scanline, accumulate AGG-style cover/area cells with an
+ *      incremental (Bresenham) column walk — no per-column divides
+ *   5. Sweep the running cover to get 0-255 coverage values
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "rasterize.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,16 +310,150 @@ static void decompose_outline(const ttf_outline_t *outline, float scale,
 }
 
 /* =========================================================================
- * Scanline rasterization — coverage accumulation
+ * Fixed-point scanline rasterization — coverage accumulation
+ *
+ * Edges are converted once to 1/256 sub-pixel fixed point. Each scanline
+ * clips the edge to the row, computes the two endpoints with a pre-computed
+ * slope (no per-column divides), then walks the pixel columns incrementally
+ * with an integer Bresenham step (one initial p/dx, then adds/subtracts).
+ * Coverage is accumulated into AGG-style cover/area cells (same math as
+ * lightvg's dense fill path) and the row sweep derives per-pixel 0-255 alpha
+ * from the running cover. Only the written cell range is reset each row
+ * (dirty-range memset), replacing the old full-width float deltas memset.
  * ========================================================================= */
 
-static int edge_cmp_y(const void *a, const void *b)
+#define RAST_FIX_SHIFT 8
+#define RAST_FIX_1     (1 << RAST_FIX_SHIFT)
+
+typedef struct {
+    int     ymin_sub, ymax_sub;  /* sub-pixel y span (ymin < ymax)      */
+    int     x_at_ymin;           /* sub-pixel x at ymin                 */
+    int     dx;                  /* sub-pixel x span                    */
+    int     winding;             /* +1 if y1 > y0, -1 else              */
+    double  dx_per_dy;           /* slope for endpoint interpolation    */
+} rast_fixed_edge_t;
+
+static int fixed_edge_cmp_y(const void *a, const void *b)
 {
-    const rast_edge_t *ea = (const rast_edge_t *)a;
-    const rast_edge_t *eb = (const rast_edge_t *)b;
-    if (ea->y0 < eb->y0) return -1;
-    if (ea->y0 > eb->y0) return  1;
+    const rast_fixed_edge_t *ea = (const rast_fixed_edge_t *)a;
+    const rast_fixed_edge_t *eb = (const rast_fixed_edge_t *)b;
+    if (ea->ymin_sub < eb->ymin_sub) return -1;
+    if (ea->ymin_sub > eb->ymin_sub) return  1;
     return 0;
+}
+
+/* Accumulate one edge's contribution within row [row_y_lo, row_y_lo+256)
+ * (sub-pixel y) into cover_arr/area_arr. Cells left of the bitmap seed
+ * row_pre_cover (full winding to column 0); cells right of the bitmap are
+ * dropped. Mirrors lightvg's lvg__dense_emit_edge_row. */
+static void rast_emit_edge_row(const rast_fixed_edge_t *e, int row_y_lo,
+                               int *cover_arr, int *area_arr,
+                               int w, int *dirty_lo, int *dirty_hi,
+                               int *row_pre_cover)
+{
+    int row_y_hi = row_y_lo + RAST_FIX_1;
+    int y_top = e->ymin_sub > row_y_lo ? e->ymin_sub : row_y_lo;
+    int y_bot = e->ymax_sub < row_y_hi ? e->ymax_sub : row_y_hi;
+    if (y_top >= y_bot) return;
+
+    int x_top, x_bot;
+    if (y_top == e->ymin_sub) {
+        x_top = e->x_at_ymin;
+    } else {
+        x_top = e->x_at_ymin
+              + (int)((double)(y_top - e->ymin_sub) * e->dx_per_dy);
+    }
+    if (y_bot == e->ymax_sub) {
+        x_bot = e->x_at_ymin + e->dx;
+    } else {
+        x_bot = e->x_at_ymin
+              + (int)((double)(y_bot - e->ymin_sub) * e->dx_per_dy);
+    }
+
+    int y1 = y_top - row_y_lo;
+    int y2 = y_bot - row_y_lo;
+    int sign = e->winding;
+    int sdy = sign * (y2 - y1);  /* signed dy contribution (cover unit) */
+
+    int ex1 = x_top >> RAST_FIX_SHIFT;
+    int ex2 = x_bot >> RAST_FIX_SHIFT;
+    int fx1 = x_top & (RAST_FIX_1 - 1);
+    int fx2 = x_bot & (RAST_FIX_1 - 1);
+
+/* Cells with x left of the bitmap accumulate to row_pre_cover (used as
+ * the starting running-cover during the sweep); cells right of it are
+ * dropped — they contribute no coverage to any bitmap pixel. */
+#define RAST_EMIT(EX, COVER, AREA) do {                                 \
+    int _xx = (EX);                                                     \
+    if (_xx < 0) {                                                      \
+        *row_pre_cover += (COVER);                                      \
+    } else if (_xx < w) {                                               \
+        cover_arr[_xx] += (COVER);                                      \
+        area_arr[_xx]  += (AREA);                                       \
+        if (_xx < *dirty_lo) *dirty_lo = _xx;                           \
+        if (_xx > *dirty_hi) *dirty_hi = _xx;                           \
+    }                                                                   \
+} while (0)
+
+    if (y1 == y2) return;
+
+    if (ex1 == ex2) {
+        RAST_EMIT(ex1, sdy, sign * (fx1 + fx2) * (y2 - y1));
+        return;
+    }
+
+    /* Multi-cell walk — same fixed-point step as the AGG dense rasterizer:
+     * the slope's division is done once up front, then each column exit
+     * is an integer add/subtract of a single lifted delta. */
+    int p, first, dx, incr, lift, mod, rem, delta;
+
+    p = (RAST_FIX_1 - fx1) * (y2 - y1);
+    first = RAST_FIX_1;
+    incr = 1;
+    dx = x_bot - x_top;
+    if (dx < 0) {
+        p = fx1 * (y2 - y1);
+        first = 0;
+        incr = -1;
+        dx = -dx;
+    }
+
+    delta = p / dx;
+    mod = p % dx;
+    if (mod < 0) { delta--; mod += dx; }
+
+    /* First cell. */
+    RAST_EMIT(ex1, sign * delta, sign * (fx1 + first) * delta);
+
+    ex1 += incr;
+    int y = y1 + delta;
+
+    if (ex1 != ex2) {
+        p = RAST_FIX_1 * (y2 - y + delta);
+        lift = p / dx;
+        rem = p % dx;
+        if (rem < 0) { lift--; rem += dx; }
+        mod -= dx;
+
+        while (ex1 != ex2) {
+            delta = lift;
+            mod += rem;
+            if (mod >= 0) { mod -= dx; delta++; }
+            if (delta) {
+                RAST_EMIT(ex1, sign * delta, sign * RAST_FIX_1 * delta);
+                y += delta;
+            }
+            ex1 += incr;
+        }
+    }
+
+    /* Last cell. */
+    delta = y2 - y;
+    if (delta) {
+        RAST_EMIT(ex1, sign * delta, sign * (fx2 + RAST_FIX_1 - first) * delta);
+    }
+
+#undef RAST_EMIT
 }
 
 static void rasterize_edges(const edge_list_t *el, int w, int h,
@@ -324,142 +461,88 @@ static void rasterize_edges(const edge_list_t *el, int w, int h,
 {
     if (el->count == 0) return;
 
-    /* Sort edges by y_min */
-    rast_edge_t *edges = (rast_edge_t *)malloc((size_t)el->count * sizeof(rast_edge_t));
-    if (!edges) return;
-    memcpy(edges, el->edges, (size_t)el->count * sizeof(rast_edge_t));
-    qsort(edges, (size_t)el->count, sizeof(rast_edge_t), edge_cmp_y);
+    /* Convert edges once to fixed-point, then sort by y_min. Conversion is
+     * order-independent, so the float edge array is not copied. */
+    rast_fixed_edge_t *fedges = (rast_fixed_edge_t *)malloc(
+        (size_t)el->count * sizeof(rast_fixed_edge_t));
+    if (!fedges) return;
+    for (int i = 0; i < el->count; i++) {
+        const rast_edge_t *e = &el->edges[i];
+        rast_fixed_edge_t *fe = &fedges[i];
+        int x0s = (int)lrintf(e->x0 * (float)RAST_FIX_1);
+        int y0s = (int)lrintf(e->y0 * (float)RAST_FIX_1);
+        int x1s = (int)lrintf(e->x1 * (float)RAST_FIX_1);
+        int y1s = (int)lrintf(e->y1 * (float)RAST_FIX_1);
+        fe->ymin_sub = y0s;
+        fe->ymax_sub = y1s;
+        if (fe->ymax_sub <= fe->ymin_sub)  /* degenerate sliver after rounding */
+            fe->ymax_sub = fe->ymin_sub + 1;
+        fe->x_at_ymin = x0s;
+        fe->dx = x1s - x0s;
+        fe->winding = e->dir;
+        fe->dx_per_dy = (double)fe->dx / (double)(fe->ymax_sub - fe->ymin_sub);
+    }
+    qsort(fedges, (size_t)el->count, sizeof(rast_fixed_edge_t), fixed_edge_cmp_y);
 
-    /* Allocate a row of coverage deltas (+2 for right-side overflow) */
-    float *deltas = (float *)calloc((size_t)(w + 2), sizeof(float));
-    if (!deltas) { free(edges); return; }
+    int *cover = (int *)calloc((size_t)w, sizeof(int));
+    int *area  = (int *)calloc((size_t)w, sizeof(int));
+    if (!cover || !area) {
+        free(cover); free(area); free(fedges);
+        return;
+    }
 
-    int ei_start = 0; /* first edge that might still be active */
+    int fei = 0;  /* first edge that might still be active */
+
+    int dirty_lo = INT_MAX, dirty_hi = INT_MIN;
+    int row_pre_cover = 0;
 
     for (int y = 0; y < h; y++) {
-        float y_top = (float)y;
-        float y_bot = (float)(y + 1);
+        int row_y_lo = y << RAST_FIX_SHIFT;
 
-        memset(deltas, 0, (size_t)(w + 2) * sizeof(float));
+        /* Reset only the previous row's written range, not the whole row. */
+        if (dirty_hi >= dirty_lo) {
+            size_t span = (size_t)(dirty_hi - dirty_lo + 1) * sizeof(int);
+            memset(&cover[dirty_lo], 0, span);
+            memset(&area[dirty_lo],  0, span);
+            dirty_lo = INT_MAX; dirty_hi = INT_MIN;
+        }
+        row_pre_cover = 0;
 
-        for (int e = ei_start; e < el->count; e++) {
-            const rast_edge_t *edge = &edges[e];
+        for (int e = fei; e < el->count; e++) {
+            const rast_fixed_edge_t *fe = &fedges[e];
 
             /* Advance start pointer past finished edges */
-            if (edge->y1 <= y_top) {
-                if (e == ei_start) ei_start++;
+            if (fe->ymax_sub <= row_y_lo) {
+                if (e == fei) fei++;
                 continue;
             }
-            /* Edges are sorted by y0; all remaining start after this row */
-            if (edge->y0 >= y_bot) break;
+            /* Edges are sorted by ymin; all remaining start after this row */
+            if (fe->ymin_sub >= row_y_lo + RAST_FIX_1) break;
 
-            /* Clip edge to this scanline row */
-            float ey0 = edge->y0 < y_top ? y_top : edge->y0;
-            float ey1 = edge->y1 > y_bot ? y_bot : edge->y1;
-            float dy  = ey1 - ey0;
-            if (dy <= 0.0f) continue;
-
-            /* Compute x at clipped y positions using linear interpolation */
-            float edge_dy = edge->y1 - edge->y0;
-            float t0 = (ey0 - edge->y0) / edge_dy;
-            float t1 = (ey1 - edge->y0) / edge_dy;
-            float ex0 = edge->x0 + t0 * (edge->x1 - edge->x0);
-            float ex1 = edge->x0 + t1 * (edge->x1 - edge->x0);
-
-            int dir = edge->dir;
-
-            /* Which pixel columns does this edge segment span? */
-            float x_lo = ex0 < ex1 ? ex0 : ex1;
-            float x_hi = ex0 > ex1 ? ex0 : ex1;
-            int ixl = (int)floorf(x_lo);
-            int ixr = (int)floorf(x_hi);
-
-            if (ixl == ixr) {
-                /* Edge is within a single pixel column */
-                if (ixl >= 0 && ixl < w) {
-                    float xmid = (ex0 + ex1) * 0.5f;
-                    float sign = (float)dir * dy;
-                    float area = (xmid - (float)ixl) * sign;
-                    deltas[ixl]     += sign - area;
-                    deltas[ixl + 1] += area;
-                } else if (ixr < 0) {
-                    /* Entirely left of bitmap — full winding to pixel 0 */
-                    deltas[0] += (float)dir * dy;
-                }
-            } else {
-                /* Edge spans multiple pixel columns.
-                 * Walk column boundaries in the direction the edge actually
-                 * traverses (top-to-bottom in y, following dxdy in x). */
-                float dxdy = (ex1 - ex0) / dy;
-
-                int col = (int)floorf(ex0);
-                /* When going left and exactly on a column boundary,
-                 * the edge is about to enter the column to the left. */
-                if (dxdy < 0.0f && ex0 == (float)col)
-                    col--;
-
-                float y_prev = ey0;
-                float x_prev = ex0;
-                int max_iter = ixr - ixl + 2;
-
-                for (int iter = 0; iter <= max_iter; iter++) {
-                    /* Find the y where the edge exits this column */
-                    float y_exit;
-                    int next_col;
-
-                    if (dxdy > 0.0f) {
-                        /* Going right: exits at right boundary (col + 1) */
-                        float bnd = (float)(col + 1);
-                        y_exit   = ey0 + (bnd - ex0) / dxdy;
-                        next_col = col + 1;
-                    } else if (dxdy < 0.0f) {
-                        /* Going left: exits at left boundary (col) */
-                        float bnd = (float)col;
-                        y_exit   = ey0 + (bnd - ex0) / dxdy;
-                        next_col = col - 1;
-                    } else {
-                        /* Vertical edge — stays in this column */
-                        y_exit   = ey1;
-                        next_col = col;
-                    }
-
-                    if (y_exit > ey1) y_exit = ey1;
-
-                    float sub_dy = y_exit - y_prev;
-                    if (sub_dy > 0.0f) {
-                        float x_exit = x_prev + dxdy * sub_dy;
-                        if (col >= 0 && col < w) {
-                            float xmid = (x_prev + x_exit) * 0.5f;
-                            float sign = (float)dir * sub_dy;
-                            float area = (xmid - (float)col) * sign;
-                            deltas[col]     += sign - area;
-                            deltas[col + 1] += area;
-                        } else if (col < 0) {
-                            deltas[0] += (float)dir * sub_dy;
-                        }
-                        y_prev = y_exit;
-                        x_prev = x_exit;
-                    }
-
-                    if (y_exit >= ey1) break;
-                    col = next_col;
-                }
-            }
+            rast_emit_edge_row(fe, row_y_lo, cover, area, w,
+                               &dirty_lo, &dirty_hi, &row_pre_cover);
         }
 
-        /* Prefix-sum the deltas and convert to 0-255 coverage */
-        float accum = 0.0f;
+        /* Sweep the running cover branchlessly: empty cells have area 0, so
+         * |((cover << 9) - area) >> 9| is the uniform span alpha for
+         * interiors and 0 for the untouched exterior. (Gap-skipping with
+         * memset only pays off for very wide bitmaps and was slower for the
+         * small bitmaps typical of UI text.) */
+        int run = row_pre_cover;
         uint8_t *row = pixels + y * w;
         for (int x = 0; x < w; x++) {
-            accum += deltas[x];
-            float cov = fabsf(accum);
-            if (cov > 1.0f) cov = 1.0f;
-            row[x] = (uint8_t)(cov * 255.0f + 0.5f);
+            run += cover[x];
+            int area_value = (run << 9) - area[x];
+            int v = area_value >> 9;
+            if (v < 0) v = -v;
+            if (v > 255) v = 255;
+            row[x] = (uint8_t)v;
         }
     }
 
-    free(deltas);
-    free(edges);
+    free(area);
+    free(cover);
+    free(fedges);
 }
 
 /* =========================================================================

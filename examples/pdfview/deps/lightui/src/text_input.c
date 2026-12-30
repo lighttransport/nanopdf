@@ -3,11 +3,14 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/text_input.h>
 #include "utf8_util.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include "internal/lui_grow.h"
 
 #ifdef LUI_HAVE_FONTS
 
@@ -23,14 +26,8 @@ static void lui__ti_scroll_to_cursor(lui_text_input_t *ti);
 
 static int lui__ti_ensure_cap(lui_text_input_t *ti, int needed)
 {
-    if (needed + 1 <= ti->cap) return 1;
-    int new_cap = ti->cap * 2;
-    if (new_cap < needed + 1) new_cap = needed + 1;
-    char *new_buf = (char *)realloc(ti->buf, new_cap);
-    if (!new_buf) return 0;
-    ti->buf = new_buf;
-    ti->cap = new_cap;
-    return 1;
+    if (needed < 0 || needed == INT_MAX) return 0;
+    return lui_grow_scratch((void **)&ti->buf, &ti->cap, needed + 1, 1) != NULL;
 }
 
 static void lui__ti_clear_selection(lui_text_input_t *ti)
@@ -73,11 +70,17 @@ static int lui__ti_delete_selection(lui_text_input_t *ti)
 
 static void lui__ti_insert(lui_text_input_t *ti, const char *text, int text_len)
 {
-    if (text_len <= 0) return;
-    if (lui__ti_has_selection(ti))
-        lui__ti_delete_selection(ti);
-    if (ti->max_len > 0 && ti->len + text_len > ti->max_len) return;
-    if (!lui__ti_ensure_cap(ti, ti->len + text_len)) return;
+    if (text_len <= 0 || ti->len > INT_MAX - 1 - text_len) return;
+    int selected = 0;
+    if (lui__ti_has_selection(ti)) {
+        int a, b;
+        lui__ti_selection_range(ti, &a, &b);
+        selected = b - a;
+    }
+    int needed = ti->len - selected + text_len;
+    if (ti->max_len > 0 && needed > ti->max_len) return;
+    if (!lui__ti_ensure_cap(ti, needed)) return;
+    if (selected) lui__ti_delete_selection(ti);
 
     /* Shift tail right */
     memmove(ti->buf + ti->cursor + text_len,
@@ -365,6 +368,8 @@ static int ti_event(lui_widget_t *w, const lui_event_t *event)
         return 1;
     }
 
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_IN){ti->focused=true;return 0;}
+    if(event->type==LUI_EVENT_WINDOW_FOCUS_OUT){ti->focused=false;ti->selecting=false;return 0;}
     if (!ti->focused) return 0;
 
     if (event->type == LUI_EVENT_TEXT_INPUT) {
@@ -488,12 +493,12 @@ void lui_text_input_init(lui_text_input_t *ti, lui_font_t *font, int initial_cap
     ti->focused = false;
     ti->cursor_width = 2;
 
-    ti->text_color        = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
-    ti->placeholder_color = LVG_COLOR_RGB(0x6C, 0x70, 0x76);
-    ti->bg_color          = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
-    ti->border_color      = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    ti->border_focus_color = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
-    ti->cursor_color      = LVG_COLOR_RGB(0x58, 0x9C, 0xE0);
+    ti->text_color        = LUI_STYLE_TEXT;
+    ti->placeholder_color = LUI_STYLE_MUTED;
+    ti->bg_color          = LUI_STYLE_PANEL;
+    ti->border_color      = LUI_STYLE_BORDER;
+    ti->border_focus_color = LUI_STYLE_ACCENT;
+    ti->cursor_color      = LUI_STYLE_ACCENT;
     ti->selection_color   = LVG_COLOR_ARGB(0x80, 0x58, 0x9C, 0xE0);
     ti->bevel_light       = LVG_COLOR_TRANSPARENT;
     ti->bevel_shadow      = LVG_COLOR_TRANSPARENT;
@@ -516,8 +521,10 @@ void lui_text_input_destroy(lui_text_input_t *ti)
 
 void lui_text_input_set_text(lui_text_input_t *ti, const char *text)
 {
-    if (!ti || !ti->buf) return;
-    int new_len = text ? (int)strlen(text) : 0;
+    if (!ti) return;
+    size_t size = text ? strlen(text) : 0;
+    if (size >= INT_MAX) return;
+    int new_len = (int)size;
     if (ti->max_len > 0 && new_len > ti->max_len)
         new_len = ti->max_len;
     if (!lui__ti_ensure_cap(ti, new_len)) return;
@@ -530,6 +537,7 @@ void lui_text_input_set_text(lui_text_input_t *ti, const char *text)
     lui__ti_clear_selection(ti);
     ti->selecting = false;
     ti->scroll_offset = 0;
+    lui_widget_invalidate(&ti->widget);
 }
 
 bool lui_text_input_has_selection(const lui_text_input_t *ti)

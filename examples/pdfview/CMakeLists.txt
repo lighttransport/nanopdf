@@ -36,6 +36,11 @@ set(LIGHTUI_SOURCES
   ${LIGHTUI_CORE_SOURCES}
   ${LUI}/src/internal/lui_log.c
   ${LUI}/src/platform/x11/platform_x11.c
+  # lightui.c tears down the GPU runtime, so it is always linked; it loads
+  # GL/Vulkan only when a GPU window is asked for.
+  ${LUI}/src/gpu/gpu.c
+  ${LUI}/src/gpu/gl.c
+  ${LUI}/src/gpu/vulkan.c
   ${LUI}/lighttype/src/ttf_parse.c
   ${LUI}/lighttype/src/rasterize.c
   ${LUI}/lighttype/src/font.c

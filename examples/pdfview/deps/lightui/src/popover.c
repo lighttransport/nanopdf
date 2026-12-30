@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/popover.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -222,9 +223,9 @@ void lui_popover_init(lui_popover_t *po)
     po->arrow_size      = 8;
     po->padding         = 8;
 
-    po->bg_color        = LVG_COLOR_RGB(0x30, 0x34, 0x3A);
-    po->border_color    = LVG_COLOR_RGB(0x50, 0x54, 0x5A);
-    po->arrow_color     = LVG_COLOR_RGB(0x30, 0x34, 0x3A);
+    po->bg_color        = LUI_STYLE_PANEL;
+    po->border_color    = LUI_STYLE_BORDER;
+    po->arrow_color     = LUI_STYLE_PANEL;
     po->shadow_color    = LVG_COLOR_ARGB(0x60, 0x00, 0x00, 0x00);
 
     po->on_dismiss      = NULL;
@@ -251,6 +252,7 @@ void lui_popover_set_content(lui_popover_t *po, lui_widget_t *content)
 {
     if (!po) return;
     po->content = content;
+    lui_widget_invalidate(&po->widget);
 }
 
 bool lui_popover_is_visible(const lui_popover_t *po)

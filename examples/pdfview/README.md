@@ -81,6 +81,11 @@ With no document, the window shows an **Open PDF…** button (click it, press `o
 **drag-and-drop** a PDF file onto the window). Drag-and-drop works any time to open a
 different file.
 
+A PDF that needs a password brings up a prompt; either the user or the owner password
+works (`Enter` to open, `Esc` to cancel, `Ctrl+V` to paste). Annotated copies stay
+encrypted with the same passwords. Redacted, extracted and reordered copies are written
+**without** encryption.
+
 ## Controls
 
 | Key | Action | Key | Action |

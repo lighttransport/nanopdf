@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/tabs.h>
 #include <lightvg/canvas.h>
 #include <lightui/event.h>
@@ -229,15 +230,15 @@ void lui_tabs_init(lui_tabs_t *tabs)
     tabs->close_size    = 12;
     tabs->corner_radius = 4;
 
-    tabs->bg            = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
+    tabs->bg            = LUI_STYLE_PANEL;
     tabs->tab_bg        = LVG_COLOR_RGB(0x28, 0x2C, 0x34);
-    tabs->tab_active_bg = LVG_COLOR_RGB(0x2A, 0x2D, 0x32);
+    tabs->tab_active_bg = LUI_STYLE_PANEL;
     tabs->tab_hover_bg  = LVG_COLOR_RGB(0x34, 0x38, 0x40);
     tabs->text_color    = LVG_COLOR_RGB(0x90, 0x94, 0x9A);
-    tabs->text_active   = LVG_COLOR_RGB(0xD0, 0xD3, 0xD7);
+    tabs->text_active   = LUI_STYLE_TEXT;
     tabs->close_color   = LVG_COLOR_RGB(0x70, 0x74, 0x7A);
     tabs->close_hover   = LVG_COLOR_RGB(0xE0, 0x50, 0x50);
-    tabs->border_color  = LVG_COLOR_RGB(0x40, 0x44, 0x4C);
+    tabs->border_color  = LUI_STYLE_BORDER;
     tabs->font          = NULL;
 
     tabs->on_change      = NULL;
@@ -291,6 +292,7 @@ void lui_tabs_set_active(lui_tabs_t *tabs, int tab_id)
 {
     if (!tabs) return;
     tabs->active_id = tab_id;
+    lui_widget_invalidate(&tabs->widget);
 }
 
 int lui_tabs_get_active(const lui_tabs_t *tabs)

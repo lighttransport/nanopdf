@@ -184,6 +184,14 @@ struct lui_widget {
 #define LUI_WIDGET_CACHE           (1u << 4)  /* opt-in pixel cache enabled     */
 #define LUI_WIDGET_CACHE_VALID     (1u << 5)  /* cache surface holds current px */
 
+#define LUI_WIDGET_HOVERED (1u << 6)
+#define LUI_WIDGET_FOCUSED (1u << 7)
+#define LUI_WIDGET_DISABLED (1u << 8)
+/* A descendant is dirty; lets collect_dirty skip clean subtrees instead of
+ * walking the whole widget tree every frame.  Maintained by
+ * lui_widget_invalidate(). */
+#define LUI_WIDGET_SUBTREE_DIRTY (1u << 9)
+
 /* ---- API ---------------------------------------------------------------- */
 
 /**
@@ -304,6 +312,29 @@ void lui_widget_draw_tree_dirty(lui_widget_t *root, lvg_canvas_t *canvas,
                                 const lvg_dirty_t *dirty,
                                 lui_draw_stats_t *stats);
 
+/**
+ * Draw one frame with automatic dirty-region redraw, the recommended
+ * default frame path.  Encapsulates the clear-then-redraw-dirty sequence:
+ *
+ *  - @force_full (pass true on the very first frame / after a resize) or
+ *    @dirty->all : clear the whole canvas to @background and draw the
+ *    full tree.
+ *  - otherwise, if @dirty has any rect: clear exactly those rects to
+ *    @background and redraw only the widgets overlapping them.
+ *  - otherwise: draw nothing.
+ *
+ * @dirty should be built by the caller with lvg_dirty_reset() +
+ * lui_widget_collect_dirty() (plus any always-animated overlay rects).
+ *
+ * @return the surface-space bounding box that was redrawn (empty when
+ *         nothing was), for a partial present.
+ */
+lvg_rect_t lui_widget_draw_frame(lui_widget_t *root, lvg_canvas_t *canvas,
+                                 lvg_color_t background,
+                                 const lvg_dirty_t *dirty,
+                                 bool force_full,
+                                 lui_draw_stats_t *stats);
+
 /* ---- Animation ---------------------------------------------------------- */
 
 /**
@@ -360,6 +391,9 @@ lui_widget_t *lui_widget_dispatch_event(lui_widget_t *root,
 typedef struct {
     lui_widget_t *root;
     lui_widget_t *focus;    /* currently focused widget (or NULL)  */
+    lui_widget_t *capture;
+    lui_widget_t *hover;
+    int capture_button;
 } lui_ui_ctx_t;
 
 void lui_ui_ctx_init(lui_ui_ctx_t *ctx, lui_widget_t *root);
@@ -378,6 +412,8 @@ lui_widget_t *lui_ui_ctx_dispatch(lui_ui_ctx_t *ctx, const lui_event_t *event);
 
 /** Explicitly set focus to @widget (may be NULL to clear). */
 void lui_ui_ctx_set_focus(lui_ui_ctx_t *ctx, lui_widget_t *widget);
+/* Call before removing a subtree that contains focus/capture/hover. */
+void lui_ui_ctx_cancel(lui_ui_ctx_t *ctx);
 
 #ifdef __cplusplus
 } /* extern "C" */

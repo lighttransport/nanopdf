@@ -34,26 +34,33 @@ extern "C" {
 #define LVG_SCENE_MAX_LAYERS 64
 
 typedef struct {
-    lvg_layer_t *layers[LVG_SCENE_MAX_LAYERS];
+    lvg_layer_t *LVG_OWNED LVG_NULLABLE layers[LVG_SCENE_MAX_LAYERS];
     int          count;
     lvg_dirty_t  dirty;   /* scene-space aggregate dirty */
 } lvg_scene_t;
 
 /* Optional deadline callback for interruptible compositing. Return non-zero
  * to stop before compositing the next layer. */
-typedef int (*lvg_deadline_fn)(void *userdata);
+typedef int (*lvg_deadline_fn)(void *LVG_NULLABLE userdata);
 
-/* Initialise a scene (stack allocation OK). */
+/* Initialise a scene (stack allocation OK). The scene owns its layers; end it
+ * with lvg_scene_destroy(). */
 void lvg_scene_init(lvg_scene_t *scene);
 
-/*
- * Append a layer to the scene (drawn last = on top).
- * Returns the layer index, or -1 if the scene is full.
- */
-int lvg_scene_add_layer(lvg_scene_t *scene, lvg_layer_t *layer);
+/* Destroy all layers still in the scene and leave it empty. */
+void lvg_scene_destroy(lvg_scene_t *scene);
 
-/* Remove a layer by index.  Remaining layers shift down. */
-void lvg_scene_remove_layer(lvg_scene_t *scene, int index);
+/*
+ * Append a layer to the scene (drawn last = on top) and give it to the scene:
+ * *layer becomes NULL. Reach it again through scene->layers[index].
+ * Returns the layer index, or -1 if the scene is full or *layer is NULL; then
+ * the caller still owns the layer.
+ */
+int lvg_scene_add_layer(lvg_scene_t *scene, lvg_layer_t *LVG_OWNED LVG_NULLABLE *layer);
+
+/* Take a layer out by index and give it back to the caller, who destroys it.
+ * Remaining layers shift down. NULL if there is no such layer. */
+lvg_layer_t *LVG_OWNED LVG_NULLABLE lvg_scene_remove_layer(lvg_scene_t *scene, int index);
 
 /*
  * Invalidate a rect in layer-local coordinates.
@@ -61,7 +68,7 @@ void lvg_scene_remove_layer(lvg_scene_t *scene, int index);
  * Pass rect==NULL to invalidate the entire layer.
  */
 void lvg_scene_invalidate_layer(lvg_scene_t *scene, int index,
-                                 const lvg_rect_t *rect);
+                                 const lvg_rect_t *LVG_NULLABLE rect);
 
 /* Mark the entire scene dirty (forces full re-composite). */
 void lvg_scene_invalidate_all(lvg_scene_t *scene);
@@ -80,8 +87,8 @@ void lvg_scene_invalidate_all(lvg_scene_t *scene);
  * the scene's dirty list is NOT cleared for those layers.
  */
 int lvg_scene_composite(lvg_scene_t *scene, lvg_canvas_t *canvas,
-                        lvg_deadline_fn deadline_fn,
-                        void *deadline_userdata);
+                        lvg_deadline_fn LVG_NULLABLE deadline_fn,
+                        void *LVG_NULLABLE deadline_userdata);
 
 /*
  * Clear the scene dirty list after the frame has been presented.

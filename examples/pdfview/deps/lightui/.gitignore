@@ -57,8 +57,13 @@ dkms.conf
 # Build directories
 build/
 build-*/
+build_*/
 builddir/
 _build/
+out/
+
+# Downloaded reference dependencies (fetch/build scripts populate these)
+ref/
 
 # CMake artifacts
 CMakeCache.txt
@@ -78,8 +83,14 @@ src/platform/wayland/xdg-shell-client-protocol.c
 
 # Render test outputs (actual renders + diffs; golden/ is committed to git)
 tests/output/
+benchmarks/output/
+benchmarks/assets/lottie/web/
+bench_results*.json
 
 # Downloaded fonts (fetch with scripts/fetch-fonts.sh)
 fonts/*
 # ...except Hack, which is committed (embedded into widget_demo, not fetched)
 !fonts/hack/
+
+# Inter is embedded in the editor demo (SIL Open Font License).
+!fonts/inter/

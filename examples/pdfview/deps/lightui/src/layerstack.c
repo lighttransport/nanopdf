@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <lightui/style.h>
 #include <lightui/layerstack.h>
 #include <stddef.h>
 #include <string.h>
@@ -19,10 +20,20 @@ static inline int ls_clampi(int v, int lo, int hi)
 }
 
 /* Draw a string as 5x10 filled rectangles with 7px advance. */
-static void ls_draw_text(lvg_canvas_t *canvas, int x, int y,
+static void ls_draw_text(lvg_canvas_t *canvas, lui_font_t *font, int x, int y,
                          const char *text, lvg_color_t color, int max_x)
 {
     if (!text) return;
+#ifdef LUI_HAVE_FONTS
+    if (font) {
+        lvg_rect_t old=canvas->_clip, r=lvg_rect_make(x,y,max_x-x,lui_font_line_height(font));
+        canvas->_clip=lvg_rect_intersect(&old,&r);
+        lui_canvas_draw_text(canvas,x,y+lui_font_ascent(font),text,-1,font,color);
+        canvas->_clip=old; return;
+    }
+#else
+    (void)font;
+#endif
     for (int i = 0; text[i] && x + 5 <= max_x; i++) {
         if (text[i] != ' ')
             lvg_canvas_fill_rect(canvas, x, y, 5, 10, color);
@@ -105,7 +116,7 @@ static void layerstack_draw(lui_widget_t *w, lvg_canvas_t *canvas)
 
         /* Name text */
         int text_y = row_y + (ls->item_height - 10) / 2;
-        ls_draw_text(canvas, cx, text_y, layer->name, ls->text_color,
+        ls_draw_text(canvas, ls->font, cx, text_y, layer->name, ls->text_color,
                      r.x + r.width - 40);
 
         /* Opacity bar (small horizontal bar at the bottom of the row) */
@@ -204,6 +215,7 @@ void lui_layerstack_init(lui_layerstack_t *ls)
     if (!ls) return;
 
     lui_widget_init(&ls->widget);
+    ls->font = NULL;
     ls->widget.width    = lvg_size_hug(200);
     ls->widget.height   = lvg_size_hug(0);
     ls->widget.measure  = layerstack_measure;
@@ -215,11 +227,11 @@ void lui_layerstack_init(lui_layerstack_t *ls)
     ls->item_height   = 36;
     ls->scroll_offset = 0;
 
-    ls->bg_color         = LVG_COLOR_RGB(0x1E, 0x1E, 0x2E);
-    ls->item_bg          = LVG_COLOR_RGB(0x28, 0x28, 0x3C);
-    ls->item_selected_bg = LVG_COLOR_RGB(0x45, 0x47, 0x5A);
-    ls->text_color       = LVG_COLOR_RGB(0xCD, 0xD6, 0xF4);
-    ls->border_color     = LVG_COLOR_RGB(0x58, 0x5B, 0x70);
+    ls->bg_color         = LUI_STYLE_PANEL;
+    ls->item_bg          = LUI_STYLE_SURFACE;
+    ls->item_selected_bg = LUI_STYLE_BORDER;
+    ls->text_color       = LUI_STYLE_TEXT;
+    ls->border_color     = LUI_STYLE_BORDER;
     ls->eye_color        = LVG_COLOR_RGB(0xA6, 0xE3, 0xA1);
     ls->lock_color       = LVG_COLOR_RGB(0xF9, 0xE2, 0xAF);
 
@@ -263,6 +275,7 @@ void lui_layerstack_set_active(lui_layerstack_t *ls, int index)
     ls->active_layer = index;
     for (int i = 0; i < ls->layer_count; i++)
         ls->layers[i].selected = (i == index);
+    lui_widget_invalidate(&ls->widget);
 }
 
 void lui_layerstack_move(lui_layerstack_t *ls, int from, int to)
