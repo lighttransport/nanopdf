@@ -16,6 +16,8 @@
 #define LVG_INTERNAL_PIXEL_BLEND_H
 
 #include <stdint.h>
+#include <string.h>
+#include <lightvg/safec_compat.h>
 
 /*
  * Optional SIMD, mirroring the knobs used by lightvg/src/canvas.c. Undefined here
@@ -60,7 +62,7 @@ static inline uint32_t lvg_px_div255(uint32_t x)
  * display surface. For general translucent destinations the full Porter-Duff
  * formula is used.
  */
-static inline uint32_t lvg_px_blend_over(uint32_t dst, uint32_t src)
+static inline __attribute__((always_inline)) uint32_t lvg_px_blend_over(uint32_t dst, uint32_t src)
 {
     uint32_t sa = src >> 24;
     if (sa == 0)   return dst;
@@ -93,14 +95,15 @@ static inline uint32_t lvg_px_blend_over(uint32_t dst, uint32_t src)
     out_a = sa + da_inv_sa;
     if (out_a == 0) return 0;
     uint32_t half = out_a >> 1;
-    out_r = (((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * da_inv_sa + half) / out_a;
-    out_g = (((src >>  8) & 0xFF) * sa + ((dst >>  8) & 0xFF) * da_inv_sa + half) / out_a;
-    out_b = (( src        & 0xFF) * sa + ( dst        & 0xFF) * da_inv_sa + half) / out_a;
+    uint32_t rb_num = (src & LVG_RB_MASK) * sa +
+                      (dst & LVG_RB_MASK) * da_inv_sa +
+                      half + (half << 16);
+    out_b = (rb_num & 0xFFFF) / out_a;
+    out_r = (rb_num >> 16) / out_a;
+    out_g = (((src >> 8) & 0xFF) * sa +
+             ((dst >> 8) & 0xFF) * da_inv_sa + half) / out_a;
 
-    return ((out_a & 0xFF) << 24) |
-           ((out_r & 0xFF) << 16) |
-           ((out_g & 0xFF) <<  8) |
-            (out_b & 0xFF);
+    return (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
 }
 
 /*
@@ -110,10 +113,11 @@ static inline uint32_t lvg_px_blend_over(uint32_t dst, uint32_t src)
  *
  *   - Alpha 0   : no-op
  *   - Alpha 255 : plain memset-style copy (caller may prefer its own fill)
- *   - 0 < A < 255 : SWAR scalar, with an SSE2 4-at-a-time path that
- *                   engages when all four destination alphas are 0xFF.
+ *   - 0 < A < 255 : SWAR scalar, with SSE2 and AArch64 NEON
+ *                   4-at-a-time paths that engage when all four
+ *                   destination alphas are 0xFF.
  */
-static inline void lvg_px_blend_over_constant_row(uint32_t *dst,
+static inline __attribute__((always_inline)) void lvg_px_blend_over_constant_row(uint32_t *LVG_SPAN dst,
                                                   uint32_t color,
                                                   int n)
 {
@@ -121,7 +125,23 @@ static inline void lvg_px_blend_over_constant_row(uint32_t *dst,
     uint32_t sa = color >> 24;
     if (sa == 0) return;
     if (sa == 255) {
+        if (color == 0xFFFFFFFFu) {
+            memset(dst, 0xFF, (size_t)n * 4u);
+            return;
+        }
+#if LVG_USE_SSE2
+        int i = 0;
+        const __m128i v = _mm_set1_epi32((int)color);
+        for (; i + 8 <= n; i += 8) {
+            _mm_storeu_si128((__m128i *)(dst + i), v);
+            _mm_storeu_si128((__m128i *)(dst + i + 4), v);
+        }
+        for (; i + 4 <= n; i += 4)
+            _mm_storeu_si128((__m128i *)(dst + i), v);
+        for (; i < n; i++) dst[i] = color;
+#else
         for (int i = 0; i < n; i++) dst[i] = color;
+#endif
         return;
     }
 
@@ -165,6 +185,37 @@ static inline void lvg_px_blend_over_constant_row(uint32_t *dst,
                              _mm_or_si128(res, alpha_ff));
         }
     }
+#elif LVG_USE_NEON && defined(__aarch64__)
+    {
+        /* The same sums as the scalar code, one 16-bit lane per channel.
+         * src * sa + 128 + dst * inv_sa <= 255 * 255 + 128 fits. */
+        const uint8x8_t  inv_sa_v = vdup_n_u8((uint8_t)inv_sa);
+        const uint16x8_t bias     = vaddq_u16(
+            vmull_u8(vreinterpret_u8_u32(vdup_n_u32(color)), vdup_n_u8((uint8_t)sa)),
+            vdupq_n_u16(128));
+        const uint32x4_t alpha_ff = vdupq_n_u32(0xFF000000u);
+
+        for (; i + 4 <= n; i += 4) {
+            uint32x4_t px = vld1q_u32(dst + i);
+            /* All four destination alphas must be 0xFF. Otherwise blend up
+             * to 16 pixels one by one: testing again after four made
+             * translucent destinations slower than plain scalar code. */
+            if (vminvq_u32(px) < 0xFF000000u) {
+                int end = n - i < 16 ? n : i + 16;
+                for (; i < end; i++)
+                    dst[i] = lvg_px_blend_over(dst[i], color);
+                i -= 4;   /* the loop adds it back */
+                continue;
+            }
+            uint8x16_t b = vreinterpretq_u8_u32(px);
+            uint16x8_t lo = vmlal_u8(bias, vget_low_u8(b), inv_sa_v);
+            uint16x8_t hi = vmlal_u8(bias, vget_high_u8(b), inv_sa_v);
+            lo = vsraq_n_u16(lo, lo, 8);
+            hi = vsraq_n_u16(hi, hi, 8);
+            uint8x16_t res = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+            vst1q_u32(dst + i, vorrq_u32(vreinterpretq_u32_u8(res), alpha_ff));
+        }
+    }
 #endif
 
     for (; i < n; i++) {
@@ -182,5 +233,100 @@ static inline void lvg_px_blend_over_constant_row(uint32_t *dst,
         }
     }
 }
+
+#if LVG_USE_NEON && defined(__aarch64__)
+/* Rows whose source changes from pixel to pixel, eight pixels at a time and
+ * with the same result as lvg_px_blend_over. Each function returns how many
+ * pixels it did; the caller's scalar loop does the rest. */
+
+/* s * sa + d * (255 - sa) over 255, rounded as lvg_px_blend_over does. It is
+ * exact for sa = 0 and 255 too. */
+static inline uint8x8_t lvg_px_neon_mix(uint8x8_t s, uint8x8_t d, uint8x8_t sa)
+{
+    uint16x8_t t = vmlal_u8(vmull_u8(s, sa), d, vmvn_u8(sa));
+    t = vaddq_u16(t, vdupq_n_u16(128));
+    return vshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+}
+
+/* A block must not write a source pixel that it still has to read. */
+static inline int lvg_px_neon_rows_ok(const uint32_t *dst, const uint32_t *src)
+{
+    return (uintptr_t)dst - (uintptr_t)src >= 8 * sizeof(*dst);
+}
+
+static inline int lvg_px_neon_blend_row(uint32_t *dst, const uint32_t *src, int n)
+{
+    int i = 0;
+    if (!lvg_px_neon_rows_ok(dst, src)) return 0;
+    while (i + 8 <= n) {
+        uint8x8x4_t s = vld4_u8((const uint8_t *)(src + i));
+        if (vmaxv_u8(s.val[3]) == 0) { i += 8; continue; }
+        if (vminv_u8(s.val[3]) == 255) {
+            vst4_u8((uint8_t *)(dst + i), s);
+            i += 8;
+            continue;
+        }
+        uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + i));
+        if (vminv_u8(d.val[3]) != 255) {
+            /* Not opaque: 64 pixels one by one before the next test. */
+            for (int end = n - i < 64 ? n : i + 64; i < end; i++)
+                dst[i] = lvg_px_blend_over(dst[i], src[i]);
+            continue;
+        }
+        for (int c = 0; c < 3; c++)
+            d.val[c] = lvg_px_neon_mix(s.val[c], d.val[c], s.val[3]);
+        vst4_u8((uint8_t *)(dst + i), d);
+        i += 8;
+    }
+    return i;
+}
+
+/* One colour through an 8-bit mask, as lvg_canvas_blend_mask8. */
+static inline int lvg_px_neon_mask_row(uint32_t *dst, const uint8_t *mask,
+                                       uint32_t color, int n)
+{
+    const uint8x8_t ca = vdup_n_u8((uint8_t)(color >> 24));
+    const uint8x8_t c[3] = { vdup_n_u8((uint8_t)color), vdup_n_u8((uint8_t)(color >> 8)),
+                             vdup_n_u8((uint8_t)(color >> 16)) };
+    int i = 0;
+    while (i + 8 <= n) {
+        uint8x8_t m = vld1_u8(mask + i);
+        if (vget_lane_u64(vreinterpret_u64_u8(m), 0) == 0) { i += 8; continue; }
+        uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + i));
+        if (vminv_u8(d.val[3]) != 255) {
+            for (int end = n - i < 16 ? n : i + 16; i < end; i++) {
+                uint32_t sa = lvg_px_div255(mask[i] * (color >> 24));
+                dst[i] = lvg_px_blend_over(dst[i], (sa << 24) | (color & 0x00FFFFFFu));
+            }
+            continue;
+        }
+        uint8x8_t sa = lvg_px_neon_mix(m, vdup_n_u8(0), ca);
+        for (int k = 0; k < 3; k++)
+            d.val[k] = lvg_px_neon_mix(c[k], d.val[k], sa);
+        vst4_u8((uint8_t *)(dst + i), d);
+        i += 8;
+    }
+    return i;
+}
+
+/* A layer with one alpha for all pixels over a destination taken as opaque,
+ * as lvg_scene_composite. */
+static inline int lvg_px_neon_layer_row(uint32_t *dst, const uint32_t *src,
+                                        uint8_t alpha, int n)
+{
+    const uint8x8_t sa = vdup_n_u8(alpha);
+    int i = 0;
+    if (!lvg_px_neon_rows_ok(dst, src)) return 0;
+    for (; i + 8 <= n; i += 8) {
+        uint8x8x4_t s = vld4_u8((const uint8_t *)(src + i));
+        uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + i));
+        for (int c = 0; c < 3; c++)
+            d.val[c] = lvg_px_neon_mix(s.val[c], d.val[c], sa);
+        d.val[3] = vdup_n_u8(255);
+        vst4_u8((uint8_t *)(dst + i), d);
+    }
+    return i;
+}
+#endif
 
 #endif /* LVG_INTERNAL_PIXEL_BLEND_H */

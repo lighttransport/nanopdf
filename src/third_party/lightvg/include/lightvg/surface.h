@@ -7,17 +7,12 @@
  *
  * Portability notes
  * -----------------
- * The core rasterizer never allocates.  Only the convenience constructors
- * `lvg_surface_create` / `lvg_surface_resize` call a malloc-style allocator.
- * To run in environments without libc heap, either:
- *   (a) use `lvg_surface_wrap()` on caller-owned memory and skip create/destroy;
- *   (b) pass allocator callbacks to `lvg_surface_create_ex()`;
- *   (c) compile the module with `-DLVG_MALLOC=... -DLVG_FREE=...` macros
- *       to override the default malloc/free globally.
+ * Memory comes from calloc/free, or from the macros LVG_CALLOC(count, size)
+ * and LVG_FREE(ptr) when the module is compiled with both defined. Pixels that
+ * live elsewhere are drawn through a view, see lvg_surface_wrap().
  *
- * Similarly, PNG/PPM writers are exposed in both "write-callback" and "save-
- * to-path" flavors.  The callback flavor has no stdio dependency.  The path
- * flavor is compiled only when `LVG_NO_STDIO` is not defined (default on).
+ * The PPM writer needs no libc. The PNG/JPEG writers and the ones that take a
+ * path are in surface_export.c; `LVG_NO_STDIO` drops the latter.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -25,6 +20,8 @@
 #define LIGHTVG_SURFACE_H
 
 #include <stddef.h>
+#include <stdint.h>
+#include "safec_compat.h"
 #include "types.h"
 
 #ifdef __cplusplus
@@ -32,123 +29,129 @@ extern "C" {
 #endif
 
 /**
- * lvg_surface_t — an owned or borrowed pixel buffer.
+ * lvg_surface_t — a pixel buffer that owns its pixels.
  *
  * Layout: row-major, top-to-bottom.
  * pixels[y * stride + x] is the pixel at logical coordinate (x, y).
  * stride >= width (in uint32_t units, not bytes).
+ * Code that fills in the struct itself must set pixel_count too.
  */
 typedef struct {
-    uint32_t  *pixels;      /* pixel data: ARGB packed as 0xAARRGGBB  */
+    uint32_t *LVG_OWNED LVG_NULLABLE LVG_COUNTED(pixel_count) pixels;
+                            /* pixel data: ARGB packed as 0xAARRGGBB  */
     int        width;       /* logical width  (columns)                */
     int        height;      /* logical height (rows)                   */
     int        stride;      /* row stride in uint32_t units            */
     float      dpi_scale;   /* HiDPI backing-store scale (1.0 = 1x)   */
+    /* Cached whole-surface opacity: 0 = unknown, 1 = all alpha == 255,
+     * 2 = contains non-opaque pixels. Reset when a canvas is started on the
+     * surface; see lvg_surface_update_opacity(). */
+    uint8_t    _opaque;
+    size_t     pixel_count; /* elements in pixels, >= height * stride  */
 } lvg_surface_t;
 
 /**
- * lvg_surface_view_t — frozen POD snapshot of a surface's pixel storage.
+ * lvg_surface_view_t — borrowed pixels: of a surface, or of any buffer.
  *
- * The long-term plan is to make `lvg_surface_t` opaque; tight hot loops
- * that need raw access to `pixels` / `stride` / dimensions should read
- * them through this view so they keep compiling when that flip happens.
- *
- * Layout of this struct is guaranteed stable across minor versions.
- * Obtain via `lvg_surface_as_view()`.
+ * Keep one only while the pixels stay alive and in place: a surface that is
+ * resized or destroyed leaves its views dangling. Safe C checks this.
  */
-typedef struct {
-    uint32_t  *pixels;
+typedef struct LVG_VIEW {
+    uint32_t *LVG_NULLABLE LVG_COUNTED(pixel_count) pixels;
     int        width;
     int        height;
     int        stride;
     float      dpi_scale;
+    uint8_t    _opaque;     /* as in lvg_surface_t */
+    size_t     pixel_count;
 } lvg_surface_view_t;
 
+/** Validate geometry against the storage the view says it has. */
+static inline bool lvg_surface_view_valid(const lvg_surface_view_t *LVG_NULLABLE v)
+{
+    return v && v->pixels && v->width > 0 && v->height > 0 &&
+           v->stride >= v->width &&
+           (size_t)v->height <= SIZE_MAX / sizeof(uint32_t) / (size_t)v->stride &&
+           (size_t)(v->height - 1) * (size_t)v->stride + (size_t)v->width <= v->pixel_count;
+}
+
 /* -------------------------------------------------------------------------
- * Allocator and writer callbacks
+ * Writer callback
  * ------------------------------------------------------------------------- */
-
-/** Allocator: returns `size` bytes (zero-initialised semantics NOT required).
- *  Must return NULL on failure. `userdata` is passed through unchanged. */
-typedef void *(*lvg_alloc_fn)(void *userdata, size_t size);
-
-/** Deallocator paired with lvg_alloc_fn. Passing NULL `ptr` is a no-op. */
-typedef void  (*lvg_free_fn)(void *userdata, void *ptr);
 
 /** Byte-stream writer: called with each chunk emitted by PPM/PNG encoders.
  *  Return value: number of bytes actually consumed (usually `len`); any
  *  short-write is treated as an error and aborts encoding. */
-typedef size_t (*lvg_write_fn)(void *userdata, const void *data, size_t len);
+typedef size_t (*lvg_write_fn)(void *LVG_NULLABLE userdata,
+                               const unsigned char *LVG_COUNTED(len) data,
+                               size_t len);
 
 /* -------------------------------------------------------------------------
  * Surface lifecycle
  * ------------------------------------------------------------------------- */
 
 /**
- * Allocate a new surface of the given dimensions using the default allocator
- * (malloc/free, overridable at compile time via LVG_MALLOC / LVG_FREE).
+ * Allocate a new surface of the given dimensions.
  * Pixels are zero-initialised (fully transparent black).
  * Returns NULL on allocation failure or invalid dimensions.
  */
-lvg_surface_t *lvg_surface_create(int width, int height);
-
-/**
- * Same as lvg_surface_create() but uses caller-supplied allocator callbacks.
- * The same free_cb/userdata must later be passed to lvg_surface_destroy_ex().
- * `alloc_cb` / `free_cb` may be NULL to use the compile-time defaults.
- */
-lvg_surface_t *lvg_surface_create_ex(int width, int height,
-                                     lvg_alloc_fn alloc_cb,
-                                     lvg_free_fn  free_cb,
-                                     void *userdata);
+lvg_surface_t *LVG_OWNED LVG_NULLABLE lvg_surface_create(int width, int height);
 
 /**
  * Destroy a surface allocated with lvg_surface_create().
  * Passing NULL is a no-op.
  */
-void lvg_surface_destroy(lvg_surface_t *surface);
+void lvg_surface_destroy(lvg_surface_t *LVG_OWNED LVG_NULLABLE surface);
 
 /**
- * Destroy a surface allocated with lvg_surface_create_ex(), using the
- * matching free callback.
+ * View an existing buffer of @pixel_count pixels — no ownership is taken.
+ * Drawing does nothing when the count is too small for the geometry.
  */
-void lvg_surface_destroy_ex(lvg_surface_t *surface,
-                            lvg_free_fn free_cb, void *userdata);
+lvg_surface_view_t lvg_surface_wrap(uint32_t *LVG_NULLABLE LVG_COUNTED(pixel_count) pixels,
+                                    size_t pixel_count,
+                                    int width, int height, int stride);
 
 /**
- * Wrap an existing pixel buffer — no ownership is taken.
- * The caller is responsible for keeping the buffer alive as long as the
- * returned surface value is used.
+ * Declare whether every pixel in @surface is opaque (alpha == 255).
+ *
+ * Image drawing scans the source for transparency to choose a fast opaque
+ * resampler.  That scan is O(source area) on every draw; call this, or
+ * lvg_surface_update_opacity(), after filling an image to skip it.  Only
+ * lvg_canvas_begin() forgets the answer: a canvas does not know its surface.
+ * So call it when you are done with the canvas, not between two draws on it;
+ * direct writes to `surface->pixels` should be followed by
+ * lvg_surface_invalidate_opacity() when alpha may have changed.
  */
-lvg_surface_t lvg_surface_wrap(uint32_t *pixels,
-                                int width, int height, int stride);
+void lvg_surface_set_opaque(lvg_surface_t *LVG_NULLABLE surface, bool opaque);
+
+/** Look at every pixel and remember whether all are opaque. */
+void lvg_surface_update_opacity(lvg_surface_t *LVG_NULLABLE surface);
+
+/** Forget any cached opacity hint (after writing pixels directly). */
+void lvg_surface_invalidate_opacity(lvg_surface_t *LVG_NULLABLE surface);
 
 /**
- * Take a POD snapshot of the surface's pixel storage. The returned view
- * is valid for as long as the surface's backing buffer is alive.
- * Returns a zero-initialised view when `surface` is NULL.
+ * View the surface's pixels. The view is valid for as long as the surface's
+ * buffer is. Returns a zero-initialised view when `surface` is NULL.
  */
-static inline lvg_surface_view_t lvg_surface_as_view(const lvg_surface_t *surface)
+static inline lvg_surface_view_t lvg_surface_as_view(const lvg_surface_t *LVG_NULLABLE surface)
 {
-    lvg_surface_view_t v;
-    if (!surface) {
-        v.pixels = 0; v.width = 0; v.height = 0; v.stride = 0; v.dpi_scale = 0.0f;
-        return v;
+    if (!surface || !surface->pixels) {
+        lvg_surface_view_t none = { 0, 0, 0, 0, 0.0f, 0, 0 };
+        return none;
     }
-    v.pixels    = surface->pixels;
-    v.width     = surface->width;
-    v.height    = surface->height;
-    v.stride    = surface->stride;
-    v.dpi_scale = surface->dpi_scale;
+    lvg_surface_view_t v = { surface->pixels, surface->width, surface->height,
+                             surface->stride, surface->dpi_scale,
+                             surface->_opaque, surface->pixel_count };
     return v;
 }
 
 /**
- * Resize an owned surface (re-allocates the pixel buffer via the default
- * allocator). Pixel contents after resize are undefined.
+ * Resize a surface (re-allocates the pixel buffer). An unchanged size is a no-op. Pixel contents after a size change
+ * are undefined.
  * Returns false on allocation failure; the surface is not modified.
  */
-bool lvg_surface_resize(lvg_surface_t *surface, int new_width, int new_height);
+bool lvg_surface_resize(lvg_surface_t *LVG_NULLABLE surface, int new_width, int new_height);
 
 /* -------------------------------------------------------------------------
  * Writers — callback flavor (no stdio dependency)
@@ -158,8 +161,9 @@ bool lvg_surface_resize(lvg_surface_t *surface, int new_width, int new_height);
  * Encode the surface as binary PPM (P6, RGB, no alpha) and stream it through
  * `write_cb`. Returns 0 on success, -1 on I/O (short-write) or argument error.
  */
-int lvg_surface_write_ppm(const lvg_surface_t *surface,
-                          lvg_write_fn write_cb, void *userdata);
+int lvg_surface_write_ppm(const lvg_surface_view_t *LVG_NULLABLE surface,
+                          lvg_write_fn LVG_NULLABLE write_cb,
+                          void *LVG_NULLABLE userdata);
 
 /**
  * Encode the surface as PNG (RGBA) and stream it through `write_cb`.
@@ -167,8 +171,9 @@ int lvg_surface_write_ppm(const lvg_surface_t *surface,
  * Returns 0 on success, -1 on error. When PNG support is disabled at
  * compile time this always returns -1.
  */
-int lvg_surface_write_png(const lvg_surface_t *surface,
-                          lvg_write_fn write_cb, void *userdata);
+int lvg_surface_write_png(const lvg_surface_view_t *LVG_NULLABLE surface,
+                          lvg_write_fn LVG_NULLABLE write_cb,
+                          void *LVG_NULLABLE userdata);
 
 /**
  * Encode the surface as JPEG and stream it through `write_cb`.
@@ -179,8 +184,9 @@ int lvg_surface_write_png(const lvg_surface_t *surface,
  * Returns 0 on success, -1 on error. When JPEG support is disabled at
  * compile time this always returns -1.
  */
-int lvg_surface_write_jpeg(const lvg_surface_t *surface,
-                           lvg_write_fn write_cb, void *userdata,
+int lvg_surface_write_jpeg(const lvg_surface_view_t *LVG_NULLABLE surface,
+                           lvg_write_fn LVG_NULLABLE write_cb,
+                          void *LVG_NULLABLE userdata,
                            int quality);
 
 /* -------------------------------------------------------------------------
@@ -193,21 +199,21 @@ int lvg_surface_write_jpeg(const lvg_surface_t *surface,
  * Save surface to a PPM file (binary P6 format, no alpha).
  * Returns 0 on success, -1 on error.
  */
-int lvg_surface_save_ppm(const lvg_surface_t *surface, const char *path);
+int lvg_surface_save_ppm(const lvg_surface_view_t *LVG_NULLABLE surface, const char *path);
 
 /**
  * Save surface to a PNG file (RGBA, lossless).
  * Requires LVG_ENABLE_PNG at compile time.
  * Returns 0 on success, -1 on error.
  */
-int lvg_surface_save_png(const lvg_surface_t *surface, const char *path);
+int lvg_surface_save_png(const lvg_surface_view_t *LVG_NULLABLE surface, const char *path);
 
 /**
  * Save surface to a JPEG file (RGB, lossy). `quality` is clamped to [1, 100].
  * Requires LVG_ENABLE_JPEG at compile time.
  * Returns 0 on success, -1 on error.
  */
-int lvg_surface_save_jpeg(const lvg_surface_t *surface, const char *path,
+int lvg_surface_save_jpeg(const lvg_surface_view_t *LVG_NULLABLE surface, const char *path,
                           int quality);
 
 /**
@@ -217,7 +223,7 @@ int lvg_surface_save_jpeg(const lvg_surface_t *surface, const char *path,
  * back to PPM.
  * Returns 0 on success, -1 on error.
  */
-int lvg_surface_save(const lvg_surface_t *surface, const char *path);
+int lvg_surface_save(const lvg_surface_view_t *LVG_NULLABLE surface, const char *path);
 #endif /* LVG_NO_STDIO */
 
 #ifdef __cplusplus

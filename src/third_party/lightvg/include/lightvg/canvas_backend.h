@@ -28,7 +28,7 @@ extern "C" {
  *
  *   - `name` is a short identifier shown by lvg_canvas_backend_name().
  *   - `init` is invoked by lvg_canvas_init_backend() AFTER the canvas
- *     has been zero-initialised by lvg_canvas_init(). The callback is
+ *     has been started by lvg_canvas_begin(). The callback is
  *     responsible for installing canvas->_ops and any backend state.
  *     Return true on success; false leaves the canvas on the software
  *     fast path.

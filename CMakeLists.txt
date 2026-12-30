@@ -233,8 +233,8 @@ list(APPEND NANOPDF_SOURCES src/render-cache.cc)
 if(NANOPDF_USE_LIGHTVG)
   # scene.c/dirty.c/layer.c are the UI-side compositor (not needed for raster
   # output) so we skip them. nanopdf only uses the lvg_canvas software path.
-  # This vendored copy tracks lightui's current lightvg (lvg_* API); it carries
-  # no logging module, so there is no lui_log.c to compile.
+  # Vendored unmodified from lightui's lightvg/ (commit cd2ed80). It has no
+  # logging module, so there is no lui_log.c to compile.
   list(APPEND NANOPDF_SOURCES
     src/lightvg-backend.cc
     src/lvg-compat.cc
@@ -242,6 +242,12 @@ if(NANOPDF_USE_LIGHTVG)
     src/third_party/lightvg/src/surface.c
     src/third_party/lightvg/src/backend_registry.c
   )
+  # As upstream: no multiply-add fusion, so arm64 and x86 round alike.
+  if(NOT MSVC)
+    set_source_files_properties(src/third_party/lightvg/src/canvas.c
+      src/third_party/lightvg/src/surface.c
+      PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  endif()
 endif()
 
 if(NANOPDF_USE_THORVG)

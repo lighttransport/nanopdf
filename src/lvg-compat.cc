@@ -631,9 +631,9 @@ std::vector<uint8_t> rasterize_contours_to_mask(
   std::vector<uint8_t> mask(static_cast<size_t>(bbox_w) * bbox_h, 0u);
   if (bbox_w <= 0 || bbox_h <= 0) return mask;
   std::vector<uint32_t> pixels(static_cast<size_t>(bbox_w) * bbox_h, 0u);
-  lvg_surface_t s = lvg_surface_wrap(pixels.data(), bbox_w, bbox_h, bbox_w);
-  lvg_canvas_t  c;
-  lvg_canvas_init(&c, &s);
+  lvg_surface_view_t s = lvg_surface_wrap(pixels.data(), pixels.size(),
+                                          bbox_w, bbox_h, bbox_w);
+  lvg_canvas_t c = lvg_canvas_begin_view(&s);
   std::vector<lvg_pointf_t> flat;
   std::vector<int> lens;
   for (Contour contour : contours) {
@@ -669,7 +669,8 @@ void fill_polygon_with_source(lvg_canvas_t* canvas,
                               FillRule rule, ColorFn color_at,
                               BlendMethod blend_mode) {
   if (!canvas || contours.empty()) return;
-  lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+  const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+  const lvg_surface_view_t* dst = &dst_view;
   if (!dst || !dst->pixels) return;
 
   // Compute bbox of all contours, clip to canvas clip rect.
@@ -802,9 +803,9 @@ std::vector<uint8_t> rasterize_path_to_mask(
   if (bbox_w <= 0 || bbox_h <= 0) return mask;
 
   std::vector<uint32_t> pixels(static_cast<size_t>(bbox_w) * bbox_h, 0u);
-  lvg_surface_t s = lvg_surface_wrap(pixels.data(), bbox_w, bbox_h, bbox_w);
-  lvg_canvas_t  c;
-  lvg_canvas_init(&c, &s);
+  lvg_surface_view_t s = lvg_surface_wrap(pixels.data(), pixels.size(),
+                                          bbox_w, bbox_h, bbox_w);
+  lvg_canvas_t c = lvg_canvas_begin_view(&s);
 
   std::vector<Contour> contours;
   flatten_path(cmds, pts, contours);
@@ -890,7 +891,8 @@ static void draw_with_soft_mask(lvg_canvas_t* canvas,
     draw(canvas);
     return;
   }
-  lvg_surface_t* surf = lvg_canvas_get_surface(canvas);
+  const lvg_surface_view_t surf_view = lvg_canvas_view(canvas);
+  const lvg_surface_view_t* surf = &surf_view;
   if (!surf || !surf->pixels) {
     draw(canvas);
     return;
@@ -1196,7 +1198,8 @@ void Shape::draw_on(lvg_canvas_t* canvas) {
   std::vector<uint32_t> snapshot;
   std::vector<uint8_t>  mask;
   if (clip_mode == 2) {
-    lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+    const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+    const lvg_surface_view_t* dst = &dst_view;
     if (dst && dst->pixels) {
       snapshot.resize(static_cast<size_t>(clip_bbox.width) * clip_bbox.height);
       for (int y = 0; y < clip_bbox.height; ++y) {
@@ -1354,9 +1357,9 @@ void Shape::draw_on(lvg_canvas_t* canvas) {
         int th = y1 - y0;
         if (tw > 0 && th > 0) {
           std::vector<uint32_t> tmp(static_cast<size_t>(tw) * th, 0u);
-          lvg_surface_t ts = lvg_surface_wrap(tmp.data(), tw, th, tw);
-          lvg_canvas_t  tc;
-          lvg_canvas_init(&tc, &ts);
+          lvg_surface_view_t ts =
+              lvg_surface_wrap(tmp.data(), tmp.size(), tw, th, tw);
+          lvg_canvas_t tc = lvg_canvas_begin_view(&ts);
           for (Contour c : contours) {
             if (c.pts.size() < 2) continue;
             for (lvg_pointf_t& p : c.pts) {
@@ -1384,7 +1387,8 @@ void Shape::draw_on(lvg_canvas_t* canvas) {
                 0xFFFFFFFFu, sw, closed, to_cap, to_join);
           }
           // Composite temp onto canvas with per-pixel gradient color.
-          lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+          const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+          const lvg_surface_view_t* dst = &dst_view;
           if (dst && dst->pixels) {
             for (int y = 0; y < th; ++y) {
               uint32_t* dst_row = dst->pixels + (y0 + y) * dst->stride + x0;
@@ -1446,7 +1450,8 @@ void Shape::draw_on(lvg_canvas_t* canvas) {
 
   // -- Mask-based clip: composite drawn pixels with snapshot via mask.
   if (clip_mode == 2 && !mask.empty() && !snapshot.empty()) {
-    lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+    const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+    const lvg_surface_view_t* dst = &dst_view;
     if (dst && dst->pixels) {
       for (int y = 0; y < clip_bbox.height; ++y) {
         uint32_t* dst_row = dst->pixels +
@@ -1521,7 +1526,8 @@ static void draw_opaque_nearest_image(lvg_canvas_t* canvas,
   int y1 = std::min(dst_y + dst_h, clip.y + clip.height);
   if (x0 >= x1 || y0 >= y1) return;
 
-  lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+  const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+  const lvg_surface_view_t* dst = &dst_view;
   if (!dst || !dst->pixels) return;
 
   if (dst_w == src_w && dst_h == src_h) {
@@ -1747,7 +1753,8 @@ void Picture::draw_on(lvg_canvas_t* canvas) {
   std::vector<uint32_t> snapshot;
   std::vector<uint8_t> mask;
   if (clip_mode == 2) {
-    lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+    const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+    const lvg_surface_view_t* dst = &dst_view;
     if (dst && dst->pixels) {
       snapshot.resize(static_cast<size_t>(clip_bbox.width) * clip_bbox.height);
       for (int y = 0; y < clip_bbox.height; ++y) {
@@ -1766,7 +1773,8 @@ void Picture::draw_on(lvg_canvas_t* canvas) {
   draw_pixels(canvas);
 
   if (clip_mode == 2 && !mask.empty() && !snapshot.empty()) {
-    lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+    const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+    const lvg_surface_view_t* dst = &dst_view;
     if (dst && dst->pixels) {
       for (int y = 0; y < clip_bbox.height; ++y) {
         uint32_t* dst_row =
@@ -1821,8 +1829,8 @@ void Picture::draw_pixels(lvg_canvas_t* canvas) {
       transform_.e22 > 0.0f &&
       opacity_ == 255 &&
       blend_mode_ == BlendMethod::Normal) {
-    lvg_surface_t src = lvg_surface_wrap(pixels_.data(),
-                                         static_cast<int>(width_),
+    lvg_surface_view_t src = lvg_surface_wrap(pixels_.data(), pixels_.size(),
+                                              static_cast<int>(width_),
                                          static_cast<int>(height_),
                                          static_cast<int>(width_));
     float sx = transform_.e11;
@@ -1881,7 +1889,8 @@ void Picture::draw_transformed(lvg_canvas_t* canvas) {
   int iy1 = std::min(static_cast<int>(std::ceil(maxy)),  clip.y + clip.height);
   if (ix0 >= ix1 || iy0 >= iy1) return;
 
-  lvg_surface_t* dst = lvg_canvas_get_surface(canvas);
+  const lvg_surface_view_t dst_view = lvg_canvas_view(canvas);
+  const lvg_surface_view_t* dst = &dst_view;
   if (!dst || !dst->pixels) return;
 
   int sw_int = static_cast<int>(width_);
@@ -2184,10 +2193,12 @@ Result SwCanvas::target(uint32_t* buffer, uint32_t stride, uint32_t width,
     lvg_canvas_destroy(&canvas_);
     have_canvas_ = false;
   }
-  surface_ = lvg_surface_wrap(buffer, static_cast<int>(width),
+  surface_ = lvg_surface_wrap(buffer,
+                              static_cast<size_t>(stride) * height,
+                              static_cast<int>(width),
                               static_cast<int>(height),
                               static_cast<int>(stride));
-  lvg_canvas_init(&canvas_, &surface_);
+  canvas_ = lvg_canvas_begin_view(&surface_);
   have_canvas_ = true;
   cs_ = cs;
   return Result::Success;
@@ -2256,8 +2267,7 @@ Result SwCanvas::draw(bool clear_first) {
           int y1 = std::min(by1, y0 + band);
           if (y0 >= y1) break;
           pool.emplace_back([this, &base_clip, y0, y1]() {
-            lvg_canvas_t local;
-            lvg_canvas_init(&local, &surface_);
+            lvg_canvas_t local = lvg_canvas_begin_view(&surface_);
             lvg_rect_t bc{base_clip.x, y0, base_clip.width, y1 - y0};
             lvg_canvas_set_clip(&local, &bc);
             for (Paint* p : paints_) p->draw_on(&local);

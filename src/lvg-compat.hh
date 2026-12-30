@@ -477,15 +477,15 @@ class SwCanvas {
   // their gradient fills don't pick up tile band-boundary rounding.
   void setAllowTiling(bool enabled) { allow_tiling_ = enabled; }
 
-  // Returns the wrapped surface (for direct pixel access).
-  lvg_surface_t* surface() { return &surface_; }
+  // Returns the wrapped pixels (for direct pixel access).
+  const lvg_surface_view_t* surface() const { return &surface_; }
   ColorSpace colorspace() const { return cs_; }
 
  private:
   SwCanvas() = default;
 
   std::vector<Paint*> paints_;
-  lvg_surface_t surface_{};
+  lvg_surface_view_t surface_{};
   lvg_canvas_t  canvas_{};
   bool          have_canvas_{false};
   ColorSpace    cs_{ColorSpace::ABGR8888};
