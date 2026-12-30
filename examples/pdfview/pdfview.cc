@@ -3078,7 +3078,7 @@ bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
                               const std::string& password,
                               const std::vector<Viewer::RedactionMark>& marks,
                               std::vector<uint8_t>& output,
-                              std::string& err) {
+                              std::string& err, std::string& note) {
   nanopdf::Pdf pdf;
   pdf.password = password;
   if (!nanopdf::parse_from_memory(src_data.data(), src_data.size(), &pdf)) {
@@ -3096,7 +3096,19 @@ bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
     ra.has_overlay_color = true;
     page.redaction_annotations.push_back(ra);
   }
-  nanopdf::WriteResult wr = nanopdf::PdfWriter::apply_redactions(pdf, output);
+  std::vector<uint32_t> pictures;
+  nanopdf::RedactionOptions options;
+  options.font_dir = PDFVIEW_FONTS_DIR;
+  options.picture_pages = &pictures;
+  nanopdf::WriteResult wr =
+      nanopdf::PdfWriter::apply_redactions(pdf, output, options);
+  if (!pictures.empty()) {
+    note = pictures.size() == 1 ? "  (now a picture: page " : "  (now pictures: pages ";
+    for (size_t i = 0; i < pictures.size(); ++i) {
+      note += (i ? ", " : "") + std::to_string(pictures[i]);
+    }
+    note += ")";
+  }
   err = wr.error;
   return wr.success;
 }
@@ -3112,9 +3124,9 @@ void save_markups(Viewer& v) {
   // If we have redactions, use apply_redactions instead of incremental update.
   if (!v.redactions.empty()) {
     std::vector<uint8_t> redacted;
-    std::string err;
+    std::string err, note;
     if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
-                                redacted, err)) {
+                                redacted, err, note)) {
       std::string out = v.doc_path;
       size_t dot = out.find_last_of('.');
       out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".redacted.pdf";
@@ -3122,7 +3134,7 @@ void save_markups(Viewer& v) {
       if (f) {
         std::fwrite(redacted.data(), 1, redacted.size(), f);
         std::fclose(f);
-        v.toast = std::string("Redacted -> ") + out;
+        v.toast = std::string("Redacted -> ") + out + note;
         if (!v.markups.empty() || !v.notes.empty() || !v.shapes.empty() ||
             !v.ink_strokes.empty() || !v.freetexts.empty()) {
           v.toast += "  (without your other annotations)";
@@ -3467,9 +3479,9 @@ void do_export(Viewer& v, const std::string& raw) {
   } else if (!v.redactions.empty()) {
     // Apply redactions and export.
     std::vector<uint8_t> redacted;
-    std::string err;
+    std::string err, note;
     if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
-                                redacted, err)) {
+                                redacted, err, note)) {
       std::string path = raw.empty() ? v.doc_path : raw;
       size_t dot = path.find_last_of('.');
       if (dot == std::string::npos) path += ".redacted.pdf";
@@ -3479,7 +3491,7 @@ void do_export(Viewer& v, const std::string& raw) {
         std::fwrite(redacted.data(), 1, redacted.size(), f);
         std::fclose(f);
         const char* slash = std::strrchr(path.c_str(), '/');
-        v.toast = std::string("Redacted -> ") + (slash ? slash + 1 : path.c_str());
+        v.toast = std::string("Redacted -> ") + (slash ? slash + 1 : path.c_str()) + note;
       } else {
         v.toast = "Write failed";
       }

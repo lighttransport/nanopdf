@@ -107,6 +107,71 @@ TEST_SUITE("Redaction") {
     CHECK(!has(all, "PUBLIC"));
   }
 
+  // A tiling pattern with text in it, which is not cut.
+  TEST_CASE("A page with uncertain content becomes a picture") {
+    const std::string cell = "BT ET 0 0 0 rg 0 0 5 5 re f /X Do";
+    std::string content =
+        "/Pattern cs /P1 scn 0 0 300 200 re f 1 0 0 rg 20 140 60 20 re f "
+        "0 0 1 rg 200 20 40 40 re f";
+    std::string file = make_pdf(content,
+        "<< /Type /Annot /Subtype /Text /Rect [30 145 40 155] "
+        "/Contents (HIDDENNOTE) >> << /Type /Annot /Subtype /Text "
+        "/Rect [250 10 260 20] /Contents (OPENNOTE) >>");
+    // Object 6 is the font; use it as the pattern.
+    const std::string font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    file.replace(file.find(font), font.size(),
+                 "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] "
+                 "/XStep 9 /YStep 9 /Resources << >> /Length " +
+                     std::to_string(cell.size()) + " >>\nstream\n" + cell +
+                     "\nendstream");
+    for (size_t at; (at = file.find("/Font << /F1")) != std::string::npos;) {
+      file.replace(at, 12, "/Pattern << /P1");
+    }
+    file.replace(file.find("/Type /Catalog"), 14,
+                 "/Type /Catalog /StructTreeRoot << /K << /S /P /ActualText "
+                 "(TAGGEDTEXT) >> >>");
+    Pdf pdf;
+    REQUIRE(parse(file, &pdf));
+    RedactionAnnotation mark;
+    mark.rect = {20, 140, 80, 160};
+    pdf.catalog.pages[1].redaction_annotations.push_back(mark);
+    std::vector<uint8_t> out;
+    RedactionOptions options;
+    std::vector<uint32_t> pictures;
+    options.picture_pages = &pictures;
+    options.allow_pictures = false;
+    CHECK(!PdfWriter::apply_redactions(pdf, out, options).success);
+    CHECK(out.empty());
+    options.allow_pictures = true;
+    WriteResult r = PdfWriter::apply_redactions(pdf, out, options);
+    CHECK_EQ(r.error, std::string());
+    REQUIRE(r.success);
+    REQUIRE(pictures.size() == 1);
+    CHECK_EQ(pictures[0], 2u);
+    const std::string all = everything(out);
+    CHECK(!has(all, "scn"));
+    CHECK(!has(all, "HIDDENNOTE"));
+    CHECK(has(all, "OPENNOTE"));
+    CHECK(!has(all, "TAGGEDTEXT"));
+    // The red box is nowhere in the picture; the blue one is.
+    size_t red = 0, blue = 0;
+    Pdf copy;
+    REQUIRE(parse_from_memory(out.data(), out.size(), &copy));
+    CHECK_EQ(copy.catalog.pages.size(), size_t{2});
+    for (uint32_t num = 1; num < 20; ++num) {
+      ResolvedObject obj = resolve_reference(copy, num, 0);
+      if (!obj.success || obj.value.type != Value::STREAM) continue;
+      if (obj.value.stream.dict["Subtype"].name != "Image") continue;
+      const std::vector<uint8_t> d = decode_stream(copy, obj.value).data;
+      for (size_t i = 0; i + 2 < d.size(); i += 3) {
+        red += d[i] > 100 && d[i + 1] < 100 && d[i + 2] < 100;
+        blue += d[i] < 100 && d[i + 1] < 100 && d[i + 2] > 200;
+      }
+    }
+    CHECK_EQ(red, size_t{0});
+    CHECK(blue > 5000);
+  }
+
   TEST_CASE("Uncertain content fails without output") {
     RedactionAnnotation mark;
     mark.rect = {10, 140, 150, 175};
@@ -116,7 +181,9 @@ TEST_SUITE("Redaction") {
       Pdf pdf;
       REQUIRE(parse(file, &pdf));
       pdf.catalog.pages[1].redaction_annotations.push_back(mark);
-      WriteResult r = PdfWriter::apply_redactions(pdf, out);
+      RedactionOptions strict;
+      strict.allow_pictures = false;
+      WriteResult r = PdfWriter::apply_redactions(pdf, out, strict);
       CHECK(!r.success);
       CHECK(!r.error.empty());
       CHECK(out.empty());

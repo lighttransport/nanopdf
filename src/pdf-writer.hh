@@ -25,6 +25,18 @@ struct WriteResult {
   size_t bytes_written = 0;
 };
 
+/// How PdfWriter::apply_redactions deals with pages whose content is not certain
+struct RedactionOptions {
+  bool allow_pictures = true;  // make them pictures; otherwise fail
+  double picture_dpi = 200.0;
+  // Has arimo/, tinos/, ... as in fonts/ of the source tree, for text in those
+  // pages whose font is not embedded. Without the font it needs, a page cannot
+  // become a picture.
+  std::string font_dir;
+  // If set, receives the 1-based numbers of the pages that became pictures.
+  std::vector<uint32_t>* picture_pages = nullptr;
+};
+
 /// PDF version
 enum class PdfVersion {
   v1_4,  // PDF 1.4 (Acrobat 5) - default, widely compatible
@@ -1644,13 +1656,17 @@ class PdfWriter {
   /// annotations and form values in the redacted areas for good, and cover them
   /// with the overlay color. QuadPoints are redacted by their bounds.
   /// The rest of the document is kept, including outlines, metadata and
-  /// attachments, which may still tell what was in an area. Fails, with no
-  /// output, if it is not certain what is in an area.
+  /// attachments, which may still tell what was in an area.
+  /// If it is not certain what is in an area, the page becomes a picture without
+  /// it (see RedactionOptions), and the document loses its tags for screen
+  /// readers, which might repeat the text. Fails, with no output, if that is not
+  /// possible either.
   /// @param source_pdf   A parsed Pdf object containing redaction annotations
   /// @param output       Output buffer for the redacted PDF
   /// @return WriteResult indicating success or failure
   static WriteResult apply_redactions(const Pdf& source_pdf,
-                                       std::vector<uint8_t>& output);
+                                       std::vector<uint8_t>& output,
+                                       const RedactionOptions& options = {});
 
   // Low-level object authoring
   /// Add a pre-serialized indirect object body. Returns the object number.

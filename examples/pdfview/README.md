@@ -88,7 +88,8 @@ flattened, extracted and reordered copies stay encrypted with the same passwords
 **Redaction** (`'`, drag over each place, then `w`) writes `<name>.redacted.pdf` without the
 text, image pixels, shapes and form values under the marks. Bookmarks, document properties and
 attached files are kept as they are, so check that they do not repeat what you removed. If it is
-not certain what is under a mark, nothing is written and the message says why.
+not certain what is under a mark, that page becomes a picture without it: its text can no longer
+be searched, and the document loses its tags for screen readers. The message names those pages.
 
 ## Controls
 

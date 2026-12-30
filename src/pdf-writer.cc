@@ -44,7 +44,13 @@
 // CCITT Group 4 encoder for monochrome images
 #include "ccitt-encoder.hh"
 #include "npdf-document.h"
+#include "npdf-fallback-font.h"
+#include "npdf-flate.h"
+#include "npdf-forms.h"
+#include "npdf-jpeg-write.h"
 #include "npdf-redact.h"
+#include "npdf-render.h"
+#include "npdf-writer.h"
 
 // Cryptographic functions for encryption
 #include "crypto.hh"
@@ -9444,11 +9450,227 @@ bool PdfWriter::delete_annotation_from_existing_page(int page_index,
   return true;
 }
 
+namespace {
+
+struct CoreValue {
+  npdf_value v;
+  CoreValue() { npdf_value_init(&v); }
+  ~CoreValue() { npdf_value_destroy(&v); }
+  CoreValue(const CoreValue&) = delete;
+  CoreValue& operator=(const CoreValue&) = delete;
+};
+
+struct Freed {
+  uint8_t* data = nullptr;
+  size_t size = 0;
+  Freed() = default;
+  ~Freed() { std::free(data); }
+  Freed(const Freed&) = delete;
+  Freed& operator=(const Freed&) = delete;
+};
+
+bool drop_key(npdf_value* dict, const char* key) {
+  if (!npdf_value_dict_get_const(dict, key)) return true;
+  CoreValue none;
+  npdf_value_set_null(&none.v);
+  return npdf_value_dict_set(dict, key, &none.v) != 0;
+}
+
+uint32_t add_core_stream(npdf_writer* writer, const std::string& dict,
+                         const uint8_t* data, size_t size) {
+  std::string body = "<< " + dict + " /Length " + std::to_string(size) +
+                     " >>\nstream\n";
+  body.append(reinterpret_cast<const char*>(data), size);
+  body += "\nendstream";
+  return npdf_writer_add_object(
+      writer, reinterpret_cast<const uint8_t*>(body.data()), body.size());
+}
+
+// Paint the areas of page `index` over in a picture of it.
+void paint_areas(const std::vector<npdf_redact_area>& areas, uint32_t index,
+                 const npdf_page_view& view, uint8_t* rgb, uint32_t width,
+                 uint32_t height) {
+  const double* m = view.to_page;
+  const double det = m[0] * m[3] - m[1] * m[2];
+  for (const npdf_redact_area& area : areas) {
+    if (area.page != index) continue;
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int k = 0; k < 4; ++k) {
+      const double px = area.rect[k & 1 ? 2 : 0] - m[4];
+      const double py = area.rect[k & 2 ? 3 : 1] - m[5];
+      const double x = (m[3] * px - m[2] * py) / det * width / view.width;
+      const double y = (m[0] * py - m[1] * px) / det * height / view.height;
+      x0 = std::min(x0, x);
+      x1 = std::max(x1, x);
+      y0 = std::min(y0, y);
+      y1 = std::max(y1, y);
+    }
+    // One pixel more, as edges are smoothed.
+    auto limit = [](double v, uint32_t max) {
+      return static_cast<uint32_t>(
+          std::min(std::max(v, 0.0), static_cast<double>(max)));
+    };
+    const uint32_t left = limit(std::floor(x0) - 1, width);
+    const uint32_t right = limit(std::ceil(x1) + 1, width);
+    const uint32_t top = limit(std::floor(y0) - 1, height);
+    const uint32_t bottom = limit(std::ceil(y1) + 1, height);
+    uint8_t color[3];
+    for (int k = 0; k < 3; ++k) {
+      const double v = area.no_box ? 1.0 : area.color[k];
+      color[k] = static_cast<uint8_t>(std::min(std::max(v, 0.0), 1.0) * 255 + 0.5);
+    }
+    for (uint32_t y = top; y < bottom; ++y) {
+      for (uint32_t x = left; x < right; ++x) {
+        std::memcpy(rgb + (size_t{y} * width + x) * 3, color, 3);
+      }
+    }
+  }
+}
+
+// Replace the content of a page by a picture of it, without the areas.
+// Annotations stay as they are. Returns an error, or null.
+const char* make_page_picture(npdf_writer* writer, npdf_document* doc,
+                              uint32_t index,
+                              const std::vector<npdf_redact_area>& areas,
+                              double dpi) {
+  const uint32_t number = npdf_document_object_of_page(doc, index);
+  npdf_page_view view = {};
+  CoreValue page;
+  if (!number || !npdf_document_get_page(doc, index, &page.v) ||
+      !npdf_document_page_view(doc, index, &view)) {
+    return "a page cannot be read";
+  }
+
+  // Annotations are not part of the picture; they are redacted on their own.
+  Freed rgb;
+  uint32_t width = 0, height = 0;
+  {
+    CoreValue plain;
+    if (!npdf_document_get_page(doc, index, &plain.v) ||
+        !drop_key(&plain.v, "Annots")) {
+      return "a page cannot be read";
+    }
+    const double longest = std::max(view.width, view.height);
+    const double scale = std::min(dpi / 72.0, 6000.0 / longest);
+    npdf_fallback_font_take_missing(doc);
+    if (!npdf_page_render(doc, &plain.v, scale, &rgb.data, &width, &height,
+                          &rgb.size) ||
+        !rgb.data || rgb.size < size_t{width} * height * 3) {
+      return "a page cannot be drawn";
+    }
+    if (npdf_fallback_font_take_missing(doc)) {
+      return "a page needs a font that is not available";
+    }
+  }
+  paint_areas(areas, index, view, rgb.data, width, height);
+
+  // Lossless is best for text; use JPEG where that is much smaller, as with photos.
+  npdf_flate_out packed = {}, jpeg = {};
+  const size_t size = size_t{width} * height * 3;
+  uint32_t image = 0;
+  if (npdf_flate_deflate(rgb.data, size, &packed)) {
+    const bool use_jpeg =
+        packed.size > (size_t{1} << 20) &&
+        npdf_jpeg_encode(rgb.data, size, static_cast<int>(width),
+                         static_cast<int>(height), 3, 92, 0, &jpeg) &&
+        jpeg.size < packed.size / 2;
+    const npdf_flate_out& best = use_jpeg ? jpeg : packed;
+    image = add_core_stream(
+        writer,
+        "/Type /XObject /Subtype /Image /Width " + std::to_string(width) +
+            " /Height " + std::to_string(height) +
+            " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter " +
+            (use_jpeg ? "/DCTDecode" : "/FlateDecode"),
+        best.data, best.size);
+  }
+  std::free(packed.data);
+  std::free(jpeg.data);
+
+  // The unit square of the image, upwards, to the page's own coordinates.
+  const double* m = view.to_page;
+  std::ostringstream content;
+  content.imbue(std::locale::classic());
+  content << std::fixed << std::setprecision(5) << "q " << m[0] * view.width
+          << ' ' << m[1] * view.width << ' ' << -m[2] * view.height << ' '
+          << -m[3] * view.height << ' ' << m[2] * view.height + m[4] << ' '
+          << m[3] * view.height + m[5] << " cm /Im0 Do Q";
+  const std::string text = content.str();
+  const uint32_t stream =
+      image ? add_core_stream(writer, "",
+                              reinterpret_cast<const uint8_t*>(text.data()),
+                              text.size())
+            : 0;
+
+  CoreValue resources, objects, reference;
+  npdf_value_set_dict(&resources.v);
+  npdf_value_set_dict(&objects.v);
+  npdf_value_set_reference(&reference.v, image, 0);
+  bool ok = stream && npdf_value_dict_set(&objects.v, "Im0", &reference.v) &&
+            npdf_value_dict_set(&resources.v, "XObject", &objects.v) &&
+            npdf_value_dict_set(&page.v, "Resources", &resources.v);
+  npdf_value_set_reference(&reference.v, stream, 0);
+  ok = ok && npdf_value_dict_set(&page.v, "Contents", &reference.v);
+  for (const char* key : {"Group", "StructParents", "Thumb", "PieceInfo"}) {
+    ok = ok && drop_key(&page.v, key);
+  }
+  ok = ok && npdf_writer_replace_value(writer, number, &page.v);
+  return ok ? nullptr : "a picture of a page cannot be written";
+}
+
+// The file with pictures in place of the pages that are refused in `areas`.
+const char* make_pictures(const Pdf& source,
+                          const std::vector<npdf_redact_area>& areas,
+                          const RedactionOptions& options, Freed* out,
+                          std::set<uint32_t>* pages) {
+  std::unique_ptr<npdf_writer, void (*)(npdf_writer*)> writer(
+      npdf_writer_create(), npdf_writer_destroy);
+  if (!writer ||
+      !npdf_writer_load_existing_password(writer.get(), source.data,
+                                          source.data_size,
+                                          source.password.c_str())) {
+    return "the file cannot be opened";
+  }
+  size_t size = 0;
+  const uint8_t* base = npdf_writer_existing_data(writer.get(), &size);
+  npdf_document_out opened = {};
+  if (base) npdf_writer_open_revision(writer.get(), base, size, &opened);
+  std::unique_ptr<npdf_document, void (*)(npdf_document*)> doc(
+      opened.doc, npdf_document_close);
+  if (!doc) return "the file cannot be opened";
+  if (!options.font_dir.empty()) {
+    npdf_fallback_font_set_dir(doc.get(), options.font_dir.c_str());
+  }
+
+  const double dpi = std::min(std::max(options.picture_dpi, 36.0), 600.0);
+  for (const npdf_redact_area& area : areas) {
+    if (!area.refused || !pages->insert(area.page).second) continue;
+    const char* error =
+        make_page_picture(writer.get(), doc.get(), area.page, areas, dpi);
+    if (error) return error;
+  }
+
+  // Tags may repeat the text of the page, and nothing links them to a place now.
+  const uint32_t root = npdf_document_root_object(doc.get());
+  npdf_resolved_object catalog = {};
+  bool ok = npdf_document_load_object(doc.get(), root, 0, &catalog) &&
+            catalog.success && drop_key(&catalog.value, "StructTreeRoot") &&
+            drop_key(&catalog.value, "MarkInfo") &&
+            npdf_writer_replace_value(writer.get(), root, &catalog.value);
+  npdf_resolved_object_destroy(&catalog);
+  ok = ok && npdf_writer_write_incremental(writer.get(), &out->data, &out->size) &&
+       out->data;
+  return ok ? nullptr : "the changes cannot be written";
+}
+
+}  // namespace
+
 WriteResult PdfWriter::apply_redactions(const Pdf& source_pdf,
-                                         std::vector<uint8_t>& output) {
+                                         std::vector<uint8_t>& output,
+                                         const RedactionOptions& options) {
   WriteResult result;
   result.success = false;
   output.clear();
+  if (options.picture_pages) options.picture_pages->clear();
   if (!source_pdf.data || source_pdf.data_size == 0) {
     result.error = "The source PDF has no data";
     return result;
@@ -9518,19 +9740,41 @@ WriteResult PdfWriter::apply_redactions(const Pdf& source_pdf,
     return result;
   }
 
-  uint8_t* data = nullptr;
-  size_t size = 0;
+  Freed done;
   npdf_redact_report report = {};
-  const int done = npdf_redact(source_pdf.data, source_pdf.data_size,
-                               source_pdf.password.c_str(), areas.data(),
-                               areas.size(), 0, &data, &size, &report);
-  std::unique_ptr<uint8_t, void (*)(void*)> owned(data, std::free);
-  if (!done || !data) {
-    result.error = std::string("Cannot remove the content: ") +
-                   (report.error ? report.error : "unknown error");
+  const char* error = nullptr;
+  if (!npdf_redact(source_pdf.data, source_pdf.data_size,
+                   source_pdf.password.c_str(), areas.data(), areas.size(),
+                   options.allow_pictures, &done.data, &done.size, &report) ||
+      !done.data) {
+    error = report.error ? report.error : "unknown error";
+  }
+  std::set<uint32_t> pictures;
+  Freed again;
+  if (!error && report.refused) {
+    // Start over from a file where those pages are pictures, which then goes
+    // through the same steps, now without exceptions.
+    Freed drawn;
+    error = make_pictures(source_pdf, areas, options, &drawn, &pictures);
+    if (!error) {
+      report = {};
+      if (!npdf_redact(drawn.data, drawn.size, source_pdf.password.c_str(),
+                       areas.data(), areas.size(), 0, &again.data, &again.size,
+                       &report) ||
+          !again.data) {
+        error = report.error ? report.error : "unknown error";
+      }
+    }
+  }
+  if (error) {
+    result.error = std::string("Cannot remove the content: ") + error;
     return result;
   }
-  output.assign(data, data + size);
+  const Freed& final_file = again.data ? again : done;
+  output.assign(final_file.data, final_file.data + final_file.size);
+  if (options.picture_pages) {
+    for (uint32_t page : pictures) options.picture_pages->push_back(page + 1);
+  }
   result.success = true;
   return result;
 }
