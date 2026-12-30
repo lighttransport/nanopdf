@@ -82,6 +82,10 @@ class PdfDocument {
 
   int page_count() const;
 
+  // The page's own /Rotate: 0, 90, 180 or 270 degrees clockwise. Rendered pages
+  // are turned by it already.
+  int page_rotation(int page_index) const;
+
   // Page size in PDF points (user space), accounting for /Rotate.
   void page_size_points(int page_index, double* w_pt, double* h_pt) const;
 
@@ -93,7 +97,8 @@ class PdfDocument {
   const nanopdf::TextPage* text_page(int page_index);
 
   // Page media box in PDF points: left/bottom/right/top. Used to map text
-  // quads (PDF user space, y-up) to the rendered image (y-down).
+  // quads (PDF user space, y-up) to the rendered image (y-down), before it is
+  // turned by page_rotation().
   void page_box(int page_index, double* left, double* bottom, double* right,
                 double* top) const;
 

@@ -255,6 +255,45 @@ void PdfDocument::page_box(int page_index, double* left, double* bottom,
   if (top) *top = t;
 }
 
+static int rotation_of(const nanopdf::Page& page) {
+  const int rot = ((int)std::lround(page.rotate) % 360 + 360) % 360;
+  return rot % 90 == 0 ? rot : 0;
+}
+
+int PdfDocument::page_rotation(int page_index) const {
+  if (!pdf_ || page_index < 0 || page_index >= page_count()) return 0;
+  return rotation_of(pdf_->catalog.pages[(size_t)page_index]);
+}
+
+// Fill @out from a render of the unrotated page, turned by @rot degrees clockwise.
+// RenderResult.pixels is RGBA8888 (byte order R,G,B,A); lvg surfaces are ARGB32
+// packed 0xAARRGGBB.
+static void take_pixels(const nanopdf::RenderResult& result, int rot,
+                        RenderedPage* out) {
+  const int sw = (int)result.width, sh = (int)result.height;
+  const bool swap = rot == 90 || rot == 270;
+  out->width = swap ? sh : sw;
+  out->height = swap ? sw : sh;
+  const size_t npx = (size_t)sw * (size_t)sh;
+  out->argb.assign(npx, 0);
+  if (result.pixels.size() >= npx * 4) {
+    const uint8_t* src = result.pixels.data();
+    for (int y = 0; y < sh; ++y) {
+      for (int x = 0; x < sw; ++x, src += 4) {
+        int ox = x, oy = y;
+        if (rot == 90) { ox = sh - 1 - y; oy = x; }
+        else if (rot == 180) { ox = sw - 1 - x; oy = sh - 1 - y; }
+        else if (rot == 270) { ox = y; oy = sw - 1 - x; }
+        out->argb[(size_t)oy * (size_t)out->width + (size_t)ox] =
+            ((uint32_t)src[3] << 24) | ((uint32_t)src[0] << 16) |
+            ((uint32_t)src[1] << 8) | src[2];
+      }
+    }
+  }
+  out->surface = lvg_surface_wrap(out->argb.data(), out->argb.size(), out->width,
+                                  out->height, out->width);
+}
+
 void PdfDocument::page_size_points(int page_index, double* w_pt,
                                    double* h_pt) const {
   double w = 612.0, h = 792.0;  // US Letter fallback
@@ -265,7 +304,7 @@ void PdfDocument::page_size_points(int page_index, double* w_pt,
       h = page.media_box[3] - page.media_box[1];
     }
     // /Rotate of 90/270 swaps the visible aspect.
-    int rot = ((int)std::lround(page.rotate) % 360 + 360) % 360;
+    const int rot = rotation_of(page);
     if (rot == 90 || rot == 270) std::swap(w, h);
   }
   if (w_pt) *w_pt = w;
@@ -295,21 +334,7 @@ bool PdfDocument::render_external(const nanopdf::Pdf& doc, int page_index,
   if (!result.success) return false;
   out->page_index = page_index;
   out->scale = scale;
-  out->width = (int)result.width;
-  out->height = (int)result.height;
-  out->argb.assign((size_t)out->width * (size_t)out->height, 0);
-  const uint8_t* src = result.pixels.data();
-  const size_t npx = out->argb.size();
-  if (result.pixels.size() >= npx * 4) {
-    for (size_t i = 0; i < npx; ++i) {
-      uint32_t r = src[i * 4 + 0], g = src[i * 4 + 1];
-      uint32_t b = src[i * 4 + 2], a = src[i * 4 + 3];
-      out->argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
-    }
-  }
-  out->surface =
-      lvg_surface_wrap(out->argb.data(), out->argb.size(), out->width,
-                       out->height, out->width);
+  take_pixels(result, rotation_of(page), out);
   return true;
 }
 
@@ -370,25 +395,7 @@ const RenderedPage* PdfDocument::render_into(
   auto rp = std::make_unique<RenderedPage>();
   rp->page_index = page_index;
   rp->scale = scale;
-  rp->width = (int)result.width;
-  rp->height = (int)result.height;
-  rp->argb.resize((size_t)rp->width * (size_t)rp->height);
-
-  // RenderResult.pixels is RGBA8888 (byte order R,G,B,A); lvg surfaces are
-  // ARGB32 packed 0xAARRGGBB. Repack with the R/B swap.
-  const uint8_t* src = result.pixels.data();
-  const size_t npx = rp->argb.size();
-  if (result.pixels.size() >= npx * 4) {
-    for (size_t i = 0; i < npx; ++i) {
-      uint32_t r = src[i * 4 + 0];
-      uint32_t g = src[i * 4 + 1];
-      uint32_t b = src[i * 4 + 2];
-      uint32_t a = src[i * 4 + 3];
-      rp->argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
-    }
-  }
-  rp->surface = lvg_surface_wrap(rp->argb.data(), rp->argb.size(), rp->width,
-                                 rp->height, rp->width);
+  take_pixels(result, rotation_of(page), rp.get());
 
   const RenderedPage* ret = rp.get();
   cache.push_back(std::move(rp));

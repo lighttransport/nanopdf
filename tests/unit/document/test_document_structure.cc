@@ -3,6 +3,7 @@
 #include "nanopdf.hh"
 
 #include <memory>
+#include <string>
 
 using namespace nanopdf;
 
@@ -13,6 +14,34 @@ TEST_CASE("Document outline handles missing outline") {
   pdf.root = 1;
   parse_document_outline(pdf, pdf.catalog);
   CHECK(pdf.catalog.outline_root == nullptr);
+}
+
+TEST_CASE("Pages inherit /Rotate") {
+  std::string file =
+      "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+      "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 "
+      "/Rotate 90 /MediaBox [0 0 9 9] >>\nendobj\n"
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n"
+      "4 0 obj\n<< /Type /Page /Parent 2 0 R /Rotate 0 >>\nendobj\n"
+      "5 0 obj\n<< /Type /Page /Parent 2 0 R /Rotate 6 0 R >>\nendobj\n"
+      "6 0 obj\n180\nendobj\n";
+  const size_t xref = file.size();
+  std::string table = "xref\n0 7\n0000000000 65535 f \n";
+  for (int num = 1; num <= 6; ++num) {
+    const std::string at =
+        std::to_string(file.find("\n" + std::to_string(num) + " 0 obj") + 1);
+    table += std::string(10 - at.size(), '0') + at + " 00000 n \n";
+  }
+  file += table + "trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n" +
+          std::to_string(xref) + "\n%%EOF\n";
+  Pdf pdf;
+  REQUIRE(parse_from_memory(reinterpret_cast<const uint8_t*>(file.data()),
+                            file.size(), &pdf));
+  pdf.load_document_structure();
+  REQUIRE(pdf.catalog.pages.size() == 3);
+  CHECK_EQ(pdf.catalog.pages[0].rotate, 90.0);
+  CHECK_EQ(pdf.catalog.pages[1].rotate, 0.0);
+  CHECK_EQ(pdf.catalog.pages[2].rotate, 180.0);
 }
 
 TEST_CASE("Page labels generation") {

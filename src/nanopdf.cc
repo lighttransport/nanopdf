@@ -6686,6 +6686,21 @@ bool Pdf::load_document_structure() {
     bool has_media_box{false};
     std::vector<double> crop_box;
     bool has_crop_box{false};
+    double rotate{0.0};
+  };
+
+  auto extract_rotate = [&](const Dictionary& dict, double* out) {
+    auto it = dict.find("Rotate");
+    if (it == dict.end()) return;
+    if (it->second.type == Value::NUMBER) {
+      *out = it->second.number;
+    } else if (it->second.type == Value::REFERENCE) {
+      ResolvedObject resolved = load_object(it->second.ref_object_number,
+                                            it->second.ref_generation_number);
+      if (resolved.success && resolved.value.type == Value::NUMBER) {
+        *out = resolved.value.number;
+      }
+    }
   };
 
   auto extract_box = [&](const Value& value, std::vector<double>* out) -> bool {
@@ -6751,6 +6766,8 @@ bool Pdf::load_document_structure() {
       }
     }
 
+    extract_rotate(dict, &props.rotate);
+
     return props;
   };
 
@@ -6801,10 +6818,8 @@ bool Pdf::load_document_structure() {
       page.crop_box = inherited.crop_box;
     }
 
-    auto rotate_it = dict.find("Rotate");
-    if (rotate_it != dict.end() && rotate_it->second.type == Value::NUMBER) {
-      page.rotate = rotate_it->second.number;
-    }
+    page.rotate = inherited.rotate;
+    extract_rotate(dict, &page.rotate);
 
     auto contents_it = dict.find("Contents");
     if (contents_it != dict.end()) {

@@ -2491,20 +2491,30 @@ int utf8_char_count(const std::string& s) {
   return n;
 }
 
-// Map a PDF user-space point (y-up) to a screen pixel, honoring v.rotation.
-void pdf_to_screen(Viewer& v, double gx, double gy, int* sx, int* sy) {
+// How the current page is turned on screen: its own /Rotate, then the view's.
+int shown_rotation(const Viewer& v) {
+  return (v.doc.page_rotation(v.page) + v.rotation) % 360;
+}
+
+// Map a PDF user-space point (y-up) to a pixel of the page as it is shown.
+void pdf_to_shown(Viewer& v, double gx, double gy, double* x, double* y) {
   double left, bottom, right, top;
   v.doc.page_box(v.page, &left, &bottom, &right, &top);
   float s = (v.page_scale > 0) ? v.page_scale : 1.0f;
   double ix = (gx - left) * s, iy = (top - gy) * s;  // unrotated image px
   double pw0 = (right - left) * s, ph0 = (top - bottom) * s;
-  double dx, dy;
-  switch (v.rotation) {
-    case 90:  dx = ph0 - iy; dy = ix; break;
-    case 180: dx = pw0 - ix; dy = ph0 - iy; break;
-    case 270: dx = iy; dy = pw0 - ix; break;
-    default:  dx = ix; dy = iy; break;
+  switch (shown_rotation(v)) {
+    case 90:  *x = ph0 - iy; *y = ix; break;
+    case 180: *x = pw0 - ix; *y = ph0 - iy; break;
+    case 270: *x = iy; *y = pw0 - ix; break;
+    default:  *x = ix; *y = iy; break;
   }
+}
+
+// Map a PDF user-space point (y-up) to a screen pixel, honoring rotation.
+void pdf_to_screen(Viewer& v, double gx, double gy, int* sx, int* sy) {
+  double dx, dy;
+  pdf_to_shown(v, gx, gy, &dx, &dy);
   *sx = v.page_px + (int)dx;
   *sy = v.page_py + (int)dy;
 }
@@ -2571,16 +2581,8 @@ void scroll_to_selected_annotation(Viewer& v, int content_h) {
     }
   }
   if (found) {
-    double left = 0, bottom = 0, right = 612, top = 792;
-    v.doc.page_box(v.page, &left, &bottom, &right, &top);
-    float s = (v.page_scale > 0) ? v.page_scale : 1.0f;
-    // Convert the annotation center to page-image Y (y-up in PDF, y-down in image).
-    double img_y = (top - cy) * s;
-    double img_x = (cx - left) * s;
-    // Apply rotation.
-    if (v.rotation == 90) { std::swap(img_x, img_y); img_y = ((right-left) * s) - img_y; }
-    else if (v.rotation == 180) { img_x = ((right-left) * s) - img_x; img_y = ((top-bottom) * s) - img_y; }
-    else if (v.rotation == 270) { std::swap(img_x, img_y); img_x = ((top-bottom) * s) - img_x; }
+    double img_x, img_y;
+    pdf_to_shown(v, cx, cy, &img_x, &img_y);
     v.scroll_x = (int)(img_x - 150);
     v.scroll_y = (int)(img_y - content_h / 2);
     if (v.scroll_x < 0) v.scroll_x = 0;
@@ -2641,7 +2643,7 @@ void screen_to_page(Viewer& v, int sx, int sy, double* gx, double* gy) {
   double dx = sx - v.page_px, dy = sy - v.page_py;
   double pw0 = (right - left) * s, ph0 = (top - bottom) * s;
   double ix, iy;
-  switch (v.rotation) {
+  switch (shown_rotation(v)) {
     case 90:  iy = ph0 - dx; ix = dy; break;
     case 180: ix = pw0 - dx; iy = ph0 - dy; break;
     case 270: iy = dx; ix = pw0 - dy; break;  // dx=iy, dy=pw0-ix
@@ -2701,11 +2703,11 @@ void scroll_to_current_match(Viewer& v, int content_h) {
   if (v.match_page != v.page || v.match_index < 0 ||
       v.match_index >= (int)v.match_quads.size())
     return;
-  double left, bottom, right, top;
-  v.doc.page_box(v.page, &left, &bottom, &right, &top);
-  float s = (v.page_scale > 0) ? v.page_scale : v.zoom;
   const nanopdf::TextQuad& qd = v.match_quads[v.match_index];
-  int img_y = (int)((top - (qd.y + qd.height)) * s);
+  double x0, y0, x1, y1;
+  pdf_to_shown(v, qd.x, qd.y, &x0, &y0);
+  pdf_to_shown(v, qd.x + qd.width, qd.y + qd.height, &x1, &y1);
+  int img_y = (int)std::min(y0, y1);
   v.scroll_y = clampi(img_y - content_h / 3, 0, 1 << 30);  // draw re-clamps
 }
 
