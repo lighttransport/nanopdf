@@ -3192,7 +3192,7 @@ bool LightVGBackend::load_fallback_font_with_hint(const std::string& font_name, 
     }
     // Use weight/style-aware matching instead of first-match
     auto ws = parse_font_weight_style(hint_name);
-    const ProvidedFont* pf = provider.find_best_match(pcat, ws.first, ws.second);
+    const ProvidedFont* pf = provider.find_for(hint_name, pcat, ws.first, ws.second);
     // For CJK, fall back to CJK sans if specific variant not found
     if (!pf && category == 4) pf = provider.find_best_match(
         FontCategory::kCJKSans, ws.first, ws.second);

@@ -59,6 +59,11 @@ class FontProvider {
   // Find a registered font by name (returns match, or nullptr)
   const ProvidedFont* find_by_name(const std::string& name) const;
 
+  // The font to show @pdf_font_name, of this category, with: the one of
+  // dingbats if it asks for these, or find_best_match().
+  const ProvidedFont* find_for(const std::string& pdf_font_name, FontCategory cat,
+                               int weight, bool italic) const;
+
   // Check if any CJK fonts are registered
   bool has_cjk_fonts() const;
 
@@ -71,7 +76,6 @@ class FontProvider {
   FontProvider& operator=(const FontProvider&) = delete;
 
   std::map<FontCategory, std::vector<ProvidedFont>> fonts_;
-  std::map<std::string, const ProvidedFont*> by_name_;
 };
 
 }  // namespace nanopdf

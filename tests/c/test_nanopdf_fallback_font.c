@@ -105,7 +105,7 @@ int main(void) {
   CHECK(hidden.ok && hidden.dark == 0); /* Tr 3 */
   page_ink seen = render(doc, 2);
   CHECK(seen.dark > 500); /* Q restores Tr */
-  CHECK(render(doc, 3).dark > 1500); /* Symbol, ZapfDingbats */
+  CHECK(render(doc, 3).dark > 4000); /* Symbol, ZapfDingbats */
   page_ink mac = render(doc, 4), win = render(doc, 5);
   CHECK(mac.dark > 500 && mac.hash == win.hash);
   /* Four glyphs of 0.42 em at 40 pt, drawn at 2x from x = 10. */

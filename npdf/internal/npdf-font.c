@@ -353,7 +353,7 @@ static void base_encoding(npdf_font* f, const char *_Nullable __null_terminated 
     const char *__bidi_indexable bi = __null_terminated_to_indexable(base);
     size_t len = strlen(base), i = 0;
     while (i < len && bi[i] != '+') ++i;
-    if (i < len) ++i;
+    i = i < len ? i + 1 : 0; /* after the tag of a subset, if it has one */
     size_t rem = len - i;
     char suffix[64] = {0};
     if (rem < sizeof(suffix)) {
@@ -397,6 +397,13 @@ static void standard_widths(npdf_font* f, const npdf_value* descriptor) {
                                   (int)npdf_dict_number(descriptor, "FontWeight", 0), 0);
   if (face >= NPDF_FACE_MONO && face < NPDF_FACE_SYMBOL) {
     for (int i = 0; i < 256; ++i) f->simple_widths[i] = 600;
+    return;
+  }
+  if (face == NPDF_FACE_SYMBOL || face == NPDF_FACE_DINGBATS) {
+    for (int i = 0; i < 256; ++i) {
+      const int width = kSymbolWidths[face - NPDF_FACE_SYMBOL][i];
+      if (width) f->simple_widths[i] = width;
+    }
     return;
   }
   if (face >= NPDF_FACE_SYMBOL) return;

@@ -39,7 +39,7 @@ PDF14_MAPPING = {
     "Courier-Oblique": "cousine/Cousine-Italic.ttf",
     "Courier-BoldOblique": "cousine/Cousine-BoldItalic.ttf",
     "Symbol": "stix/STIXTwoMath-Regular.otf",
-    "ZapfDingbats": "noto-symbols/NotoSansSymbols-Regular.ttf",
+    "ZapfDingbats": "noto-symbols/NotoDingbats-Regular.ttf",
 }
 
 # Only include Regular weight for CJK to keep sizes reasonable

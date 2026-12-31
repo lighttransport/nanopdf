@@ -59,7 +59,7 @@ int main() {
     "Tinos-Bold",
     "Cousine-Italic",
     "STIXTwoMath-Regular",
-    "NotoSansSymbols-Regular",
+    "NotoDingbats-Regular",
     "NonExistent-Font"  // Should fail
   };
 

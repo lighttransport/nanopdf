@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <cstring>
 #include <limits>
 #include <set>
 
@@ -264,6 +265,42 @@ std::vector<std::vector<int>> group_into_lines(
   }
 
   return lines;
+}
+
+// In how many quarter turns, counterclockwise, the text of @ch goes.
+int quarter_turns(const TextChar& ch) {
+  if (ch.writing_mode == TextWritingMode::Vertical) return 0;
+  return static_cast<int>(std::lround(ch.rotation / 90.0)) & 3;
+}
+
+// @ch with its box turned back by @turn quarter turns.
+TextChar turned_upright(TextChar ch, int turn) {
+  const double x = ch.x, y = ch.y, w = ch.width, h = ch.height;
+  if (turn == 1) {
+    ch.x = y;
+    ch.y = -(x + w);
+  } else if (turn == 2) {
+    ch.x = -(x + w);
+    ch.y = -(y + h);
+  } else if (turn == 3) {
+    ch.x = -(y + h);
+    ch.y = x;
+  }
+  if (turn % 2) std::swap(ch.width, ch.height);
+  return ch;
+}
+
+// The space that fills the @gap behind @ch.
+TextChar space_after(TextChar ch, int turn, double gap) {
+  if (turn == 0) ch.x += ch.width;
+  if (turn == 1) ch.y += ch.height;
+  if (turn == 2) ch.x -= gap;
+  if (turn == 3) ch.y -= gap;
+  (turn % 2 ? ch.height : ch.width) = gap;
+  ch.quad = make_quad(ch.x, ch.y, ch.width, ch.height);
+  ch.unicode = ' ';
+  ch.generated = true;
+  return ch;
 }
 
 // Detect reading order for lines (handles multi-column layouts)
@@ -858,21 +895,59 @@ std::unique_ptr<TextPage> extract_text_layout_with_collector(
     return page;
   }
 
-  // Step 1: Sort characters geometrically
-  std::vector<TextChar> sorted_chars = page->chars;
-  sort_chars_geometric(sorted_chars);
+  // Step 1: Sort characters geometrically, those of each direction as if it
+  // went to the right.
+  std::vector<TextChar> sorted_chars, upright;
+  std::vector<std::vector<int>> line_groups;
+  for (int turn = 0; turn < 4; ++turn) {
+    std::vector<TextChar> chars;
+    for (size_t i = 0; i < page->chars.size(); ++i) {
+      if (quarter_turns(page->chars[i]) != turn) continue;
+      chars.push_back(turned_upright(page->chars[i], turn));
+      chars.back().char_index = i;
+    }
+    if (chars.empty()) continue;
+    sort_chars_geometric(chars);
 
-  // Step 2: Group into lines
-  auto line_groups = group_into_lines(sorted_chars, options);
+    // Step 2: Group into lines
+    const int first = static_cast<int>(upright.size());
+    for (auto& group : group_into_lines(chars, options)) {
+      for (int& idx : group) idx += first;
+      line_groups.push_back(std::move(group));
+    }
+    for (auto& ch : chars) {
+      sorted_chars.push_back(page->chars[ch.char_index]);
+      upright.push_back(std::move(ch));
+    }
+  }
 
   // Step 3: Create TextLine objects
+  std::vector<TextLine> upright_lines;  // only what the reading order needs
   for (const auto& group : line_groups) {
     if (group.empty()) continue;
 
     TextLine line;
 
+    int last = -1;
     for (int idx : group) {
+      const TextChar& ch = upright[idx];
+      if (last >= 0 && ch.writing_mode == TextWritingMode::Horizontal) {
+        const TextChar& before = upright[last];
+        // Bold may be made by drawing the same twice, slightly apart.
+        if (ch.unicode == before.unicode && ch.unicode != ' ' &&
+            std::fabs(ch.x - before.x) < 0.2 * ch.width) {
+          continue;
+        }
+        // A gap of this size is a space, even if none was drawn.
+        const double end = before.x + before.width;
+        const double gap = ch.x - end;
+        if (gap > 0.15 * std::min(ch.height, before.height) && ch.unicode != ' ' &&
+            before.unicode != ' ' && ch.unicode != 0x3000 && before.unicode != 0x3000) {
+          line.chars.push_back(space_after(sorted_chars[last], quarter_turns(ch), gap));
+        }
+      }
       line.chars.push_back(sorted_chars[idx]);
+      last = idx;
     }
 
     if (!line.chars.empty()) {
@@ -891,12 +966,23 @@ std::unique_ptr<TextPage> extract_text_layout_with_collector(
       line.width = bounds.width;
       line.height = bounds.height;
 
+      TextLine order;
+      order.writing_mode = line.writing_mode;
+      const TextChar& first = upright[group.front()];
+      order.x = first.x;
+      order.y = line.writing_mode == TextWritingMode::Vertical ? line.y : first.y;
+      order.width = order.height = 0;
+      if (line.writing_mode == TextWritingMode::Vertical) order.x = line.x;
+      upright_lines.push_back(order);
       page->lines.push_back(line);
     }
   }
 
   // Step 4: Assign reading order (handles multi-column)
-  page->num_columns = assign_reading_order(page->lines, options);
+  page->num_columns = assign_reading_order(upright_lines, options);
+  for (size_t i = 0; i < upright_lines.size(); ++i) {
+    page->lines[i].reading_order = upright_lines[i].reading_order;
+  }
 
   // Step 5: Segment into words
   page->words = segment_into_words(page->lines, options);
@@ -944,7 +1030,7 @@ public:
     }
 
     text_state_.reset();
-    process_content_stream(content.data);
+    process_content_stream(content.data, page_);
     return chars_;
   }
 
@@ -954,7 +1040,35 @@ private:
   TextState text_state_;
   std::vector<TextChar> chars_;
 
-  void process_content_stream(const std::vector<uint8_t>& data) {
+  // The transformation from user space to the page, and what q saves.
+  double ctm_[6] = {1, 0, 0, 1, 0, 0};
+  struct SavedState {
+    double ctm[6];
+    TextState text;
+  };
+  std::vector<SavedState> saved_;
+  // Whose resources names refer to: the page or a form in it.
+  const Page* scope_ = nullptr;
+  std::map<uint32_t, std::unique_ptr<Page>> forms_;
+  std::vector<std::unique_ptr<Page>> direct_forms_;
+  int depth_ = 0;
+  int forms_drawn_ = 0;
+
+  // @out = @first, then @then.
+  static void concat(const double* first, const double* then, double* out) {
+    const double m[6] = {first[0] * then[0] + first[1] * then[2],
+                         first[0] * then[1] + first[1] * then[3],
+                         first[2] * then[0] + first[3] * then[2],
+                         first[2] * then[1] + first[3] * then[3],
+                         first[4] * then[0] + first[5] * then[2] + then[4],
+                         first[4] * then[1] + first[5] * then[3] + then[5]};
+    std::copy(m, m + 6, out);
+  }
+
+  void process_content_stream(const std::vector<uint8_t>& data, const Page& scope) {
+    const Page* outer = scope_;
+    scope_ = &scope;
+    ++depth_;
     std::string content(data.begin(), data.end());
     std::vector<std::string> tokens = tokenize_content(content);
     std::vector<std::string> operand_stack;
@@ -967,6 +1081,82 @@ private:
         operand_stack.push_back(token);
       }
     }
+    --depth_;
+    scope_ = outer;
+  }
+
+  Value resolved(const Value& value) const {
+    if (value.type != Value::REFERENCE) return value;
+    ResolvedObject object =
+        resolve_reference(pdf_, value.ref_object_number, value.ref_generation_number);
+    return object.success ? object.value : Value();
+  }
+
+  // The text of a form drawn with Do.
+  void draw_form(const std::string& name) {
+    if (depth_ > 12 || ++forms_drawn_ > 5000) return;
+    const auto xobjects = scope_->resources.find("XObject");
+    if (xobjects == scope_->resources.end()) return;
+    const Value names = resolved(xobjects->second);
+    const auto entry = names.dict.find(name);
+    if (names.type != Value::DICTIONARY || entry == names.dict.end()) return;
+    const Value form = resolved(entry->second);
+    if (form.type != Value::STREAM) return;
+    const Dictionary& dict = form.stream.dict;
+    const auto subtype = dict.find("Subtype");
+    if (subtype == dict.end() || subtype->second.name != "Form") return;
+    const DecodedStream content = decode_stream(pdf_, form);
+    if (!content.success) return;
+
+    const Page* scope = nullptr;
+    const auto resources = dict.find("Resources");
+    if (resources == dict.end()) {
+      scope = scope_;
+    } else {
+      std::unique_ptr<Page> own;
+      const uint32_t number =
+          entry->second.type == Value::REFERENCE ? entry->second.ref_object_number : 0;
+      const auto known = forms_.find(number);
+      if (number && known != forms_.end()) {
+        scope = known->second.get();
+      } else {
+        own.reset(new Page());
+        own->resources = resolved(resources->second).dict;
+        scope = own.get();
+        if (number) {
+          forms_[number] = std::move(own);
+        } else {
+          direct_forms_.push_back(std::move(own));
+        }
+      }
+    }
+
+    const SavedState before = save_state();
+    const size_t saved = saved_.size();
+    const auto matrix = dict.find("Matrix");
+    if (matrix != dict.end()) {
+      const Value values = resolved(matrix->second);
+      if (values.type == Value::ARRAY && values.array.size() >= 6) {
+        double m[6];
+        for (int i = 0; i < 6; ++i) m[i] = resolved(values.array[i]).number;
+        concat(m, ctm_, ctm_);
+      }
+    }
+    process_content_stream(content.data, *scope);
+    saved_.resize(std::min(saved, saved_.size()));
+    restore_state(before);
+  }
+
+  SavedState save_state() const {
+    SavedState state;
+    std::copy(ctm_, ctm_ + 6, state.ctm);
+    state.text = text_state_;
+    return state;
+  }
+
+  void restore_state(const SavedState& state) {
+    std::copy(state.ctm, state.ctm + 6, ctm_);
+    text_state_ = state.text;
   }
 
   std::vector<std::string> tokenize_content(const std::string& content) {
@@ -974,12 +1164,14 @@ private:
     size_t pos = 0;
 
     while (pos < content.size()) {
-      while (pos < content.size() && std::isspace(content[pos])) {
+      while (pos < content.size() && is_space(content[pos])) {
         pos++;
       }
       if (pos >= content.size()) break;
 
-      if (content[pos] == '(') {
+      if (content[pos] == '%') {
+        while (pos < content.size() && content[pos] != '\r' && content[pos] != '\n') pos++;
+      } else if (content[pos] == '(') {
         std::string str = "(";
         pos++;
         int paren_depth = 1;
@@ -1014,43 +1206,98 @@ private:
           hex += content[pos++];
         }
         tokens.push_back(hex);
-      } else if (content[pos] == '[' || content[pos] == ']') {
-        tokens.push_back(std::string(1, content[pos]));
-        pos++;
+      } else if (content[pos] == '[') {
+        const size_t start = pos;
+        skip_array(content, &pos);
+        tokens.push_back(content.substr(start, pos - start));
       } else if (content[pos] == '/') {
         std::string name = "/";
         pos++;
-        while (pos < content.size() && !std::isspace(content[pos]) &&
-               content[pos] != '/' && content[pos] != '[' && content[pos] != ']' &&
-               content[pos] != '<' && content[pos] != '>' && content[pos] != '(') {
+        while (pos < content.size() && is_regular(content[pos])) {
           name += content[pos++];
         }
         tokens.push_back(name);
-      } else {
+      } else if (is_regular(content[pos])) {
         std::string token;
-        while (pos < content.size() && !std::isspace(content[pos]) &&
-               content[pos] != '/' && content[pos] != '[' && content[pos] != ']' &&
-               content[pos] != '<' && content[pos] != '>' && content[pos] != '(') {
+        while (pos < content.size() && is_regular(content[pos])) {
           token += content[pos++];
         }
         tokens.push_back(token);
+        if (token == "ID") {
+          // The data of an inline image, up to an EI between spaces.
+          while ((pos = content.find("EI", pos)) != std::string::npos &&
+                 !(is_space(content[pos - 1]) &&
+                   (pos + 2 >= content.size() || is_space(content[pos + 2])))) {
+            pos += 2;
+          }
+          if (pos == std::string::npos) break;
+          pos += 2;
+        }
+      } else {
+        pos++;  // a stray delimiter
       }
     }
     return tokens;
   }
 
+  static bool is_space(char c) {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == '\0';
+  }
+
+  static bool is_regular(char c) {
+    return !is_space(c) && std::strchr("()<>[]{}/%", c) == nullptr;
+  }
+
+  // Move past the array that starts at @pos.
+  static void skip_array(const std::string& content, size_t* pos) {
+    int depth = 0;
+    size_t at = *pos;
+    while (at < content.size()) {
+      const char c = content[at++];
+      if (c == '[') {
+        ++depth;
+      } else if (c == ']') {
+        if (--depth == 0) break;
+      } else if (c == '(') {
+        for (int parens = 1; at < content.size() && parens > 0; ++at) {
+          if (content[at] == '\\') {
+            ++at;
+          } else if (content[at] == '(') {
+            ++parens;
+          } else if (content[at] == ')') {
+            --parens;
+          }
+        }
+      }
+    }
+    *pos = std::min(at, content.size());
+  }
+
   bool is_operator(const std::string& token) {
-    static const std::set<std::string> operators = {
-      "BT", "ET", "Td", "TD", "Tm", "T*", "Tj", "TJ", "'", "\"",
-      "Tc", "Tw", "Tz", "TL", "Tf", "Tr", "Ts",
-      "q", "Q", "cm"
-    };
-    return operators.find(token) != operators.end();
+    const char c = token[0];
+    return c != '/' && c != '(' && c != '<' && c != '>' && c != '[' && c != '+' &&
+           c != '-' && c != '.' && !(c >= '0' && c <= '9') && token != "true" &&
+           token != "false" && token != "null";
   }
 
   void execute_operator(const std::string& op, const std::vector<std::string>& operands) {
-    if (op == "BT") {
-      text_state_.reset();
+    if (op == "q") {
+      if (saved_.size() < 10000) saved_.push_back(save_state());
+    } else if (op == "Q") {
+      if (!saved_.empty()) {
+        restore_state(saved_.back());
+        saved_.pop_back();
+      }
+    } else if (op == "cm" && operands.size() >= 6) {
+      double m[6];
+      for (int i = 0; i < 6; i++) m[i] = parse_number(operands[i]);
+      concat(m, ctm_, ctm_);
+    } else if (op == "Do" && operands.size() >= 1 && operands[0][0] == '/') {
+      draw_form(operands[0].substr(1));
+    } else if (op == "BT") {
+      const double identity[6] = {1, 0, 0, 1, 0, 0};
+      std::copy(identity, identity + 6, text_state_.text_matrix);
+      std::copy(identity, identity + 6, text_state_.line_matrix);
     } else if (op == "ET") {
       // End text block
     } else if (op == "Td" && operands.size() >= 2) {
@@ -1072,7 +1319,8 @@ private:
       }
       std::copy(text_state_.text_matrix, text_state_.text_matrix + 6, text_state_.line_matrix);
     } else if (op == "T*") {
-      text_state_.line_matrix[5] -= text_state_.leading;
+      text_state_.line_matrix[4] -= text_state_.leading * text_state_.line_matrix[2];
+      text_state_.line_matrix[5] -= text_state_.leading * text_state_.line_matrix[3];
       std::copy(text_state_.line_matrix, text_state_.line_matrix + 6, text_state_.text_matrix);
     } else if (op == "Tj" && operands.size() >= 1) {
       extract_characters_from_string(operands[0]);
@@ -1098,7 +1346,7 @@ private:
       text_state_.font_name = operands[0];
       text_state_.font_size = parse_number(operands[1]);
       std::string font_name = text_state_.font_name.substr(1);
-      text_state_.current_font = page_.get_font(font_name, pdf_);
+      text_state_.current_font = scope_->get_font(font_name, pdf_);
     } else if (op == "Tr" && operands.size() >= 1) {
       int mode = static_cast<int>(parse_number(operands[0]));
       if (mode >= 0 && mode <= 7) {
@@ -1133,11 +1381,14 @@ private:
       // Create TextChar
       TextChar ch;
       ch.unicode = unicode;
-      ch.font_size = text_state_.font_size;
+      double to_page[6];
+      concat(text_state_.text_matrix, ctm_, to_page);
+      ch.font_size = text_state_.font_size *
+                     std::sqrt(std::fabs(ctm_[0] * ctm_[3] - ctm_[1] * ctm_[2]));
       ch.font_name = text_state_.font_name.empty() ? "Unknown" : text_state_.font_name.substr(1);
       ch.char_spacing = text_state_.char_spacing;
       ch.word_spacing = text_state_.word_spacing;
-      std::copy(text_state_.text_matrix, text_state_.text_matrix + 6, ch.matrix);
+      std::copy(to_page, to_page + 6, ch.matrix);
       ch.rotation = calculate_rotation(ch.matrix);
       ch.writing_mode = is_vertical ? TextWritingMode::Vertical : TextWritingMode::Horizontal;
 
@@ -1161,10 +1412,9 @@ private:
                                         std::abs(w1_y) * text_state_.font_size * 0.001);
         const double local_x = v_x * text_state_.font_size * 0.001 - glyph_w * 0.5;
         const double local_y = v_y * text_state_.font_size * 0.001 - glyph_h;
-        ch.quad = make_transformed_quad(text_state_.text_matrix[4],
-                                        text_state_.text_matrix[5],
-                                        local_x, local_y, glyph_w, glyph_h,
-                                        text_state_.text_matrix);
+        ch.quad = make_transformed_quad(to_page[4], to_page[5],
+                                        local_x, local_y + text_state_.text_rise,
+                                        glyph_w, glyph_h, to_page);
         ch.x = ch.quad.x;
         ch.y = ch.quad.y;
         ch.width = ch.quad.width;
@@ -1174,11 +1424,9 @@ private:
 
         // Apply horizontal scaling
         const double scaled_width = glyph_width * text_state_.horizontal_scaling / 100.0;
-        ch.quad = make_transformed_quad(text_state_.text_matrix[4],
-                                        text_state_.text_matrix[5],
-                                        0.0, 0.0, scaled_width,
-                                        text_state_.font_size,
-                                        text_state_.text_matrix);
+        ch.quad = make_transformed_quad(to_page[4], to_page[5],
+                                        0.0, text_state_.text_rise, scaled_width,
+                                        text_state_.font_size, to_page);
         ch.x = ch.quad.x;
         ch.y = ch.quad.y;
         ch.width = ch.quad.width;
@@ -1196,16 +1444,17 @@ private:
             w1_y = vm_it->second.w1_y;
           }
         }
-        double ty = w1_y * text_state_.font_size * 0.001;
+        double ty = w1_y * text_state_.font_size * 0.001 - text_state_.char_spacing;
         text_state_.text_matrix[4] += ty * text_state_.text_matrix[2];
         text_state_.text_matrix[5] += ty * text_state_.text_matrix[3];
       } else {
-        double tx = (char_width * text_state_.font_size + text_state_.char_spacing) * text_state_.horizontal_scaling / 100.0;
-        if (unicode == ' ') {
+        double tx = char_width * text_state_.font_size * 0.001 + text_state_.char_spacing;
+        if (code_len == 1 && char_code == 32) {
           tx += text_state_.word_spacing;
         }
-        text_state_.text_matrix[4] += tx * text_state_.text_matrix[0] / 1000.0;
-        text_state_.text_matrix[5] += tx * text_state_.text_matrix[1] / 1000.0;
+        tx *= text_state_.horizontal_scaling / 100.0;
+        text_state_.text_matrix[4] += tx * text_state_.text_matrix[0];
+        text_state_.text_matrix[5] += tx * text_state_.text_matrix[1];
       }
 
       i += code_len;
@@ -1226,9 +1475,9 @@ private:
         double adjustment = parse_number(elem);
         const Type0Font* type0_font = as_type0_font(text_state_.current_font);
         if (type0_font && type0_font->is_vertical) {
-          double ty = adjustment * text_state_.font_size / 1000.0;
-          text_state_.text_matrix[4] += ty * text_state_.text_matrix[2] / 100.0;
-          text_state_.text_matrix[5] += ty * text_state_.text_matrix[3] / 100.0;
+          double ty = -adjustment * text_state_.font_size / 1000.0;
+          text_state_.text_matrix[4] += ty * text_state_.text_matrix[2];
+          text_state_.text_matrix[5] += ty * text_state_.text_matrix[3];
         } else {
           double tx = -adjustment * text_state_.font_size * text_state_.horizontal_scaling / 100000.0;
           text_state_.text_matrix[4] += tx * text_state_.text_matrix[0];
@@ -1243,7 +1492,7 @@ private:
     size_t pos = 0;
 
     while (pos < content.size()) {
-      while (pos < content.size() && std::isspace(content[pos])) pos++;
+      while (pos < content.size() && is_space(content[pos])) pos++;
       if (pos >= content.size()) break;
 
       if (content[pos] == '(') {
@@ -1270,9 +1519,10 @@ private:
         elements.push_back(content.substr(start, pos - start));
       } else {
         size_t start = pos;
-        while (pos < content.size() && !std::isspace(content[pos]) &&
-               content[pos] != '(' && content[pos] != '<') {
-          pos++;
+        while (pos < content.size() && is_regular(content[pos])) pos++;
+        if (pos == start) {
+          pos++;  // a stray delimiter
+          continue;
         }
         elements.push_back(content.substr(start, pos - start));
       }
@@ -1331,7 +1581,10 @@ private:
     if (!font->widths.empty() && char_code >= font->first_char) {
       size_t index = char_code - font->first_char;
       if (index < font->widths.size()) {
-        return static_cast<double>(font->widths[index]);
+        const Type3Font* type3 = as_type3_font(font);
+        const double unit =
+            type3 && !type3->font_matrix.empty() ? type3->font_matrix[0] * 1000.0 : 1.0;
+        return font->widths[index] * unit;
       }
     }
 
@@ -1376,7 +1629,10 @@ private:
       }
       return result;
     } else if (str[0] == '<') {
-      std::string hex = str.substr(1, str.size() - 2);
+      std::string hex;
+      for (char c : str) {
+        if (std::isxdigit(static_cast<unsigned char>(c))) hex += c;
+      }
       std::string result;
       for (size_t i = 0; i < hex.size(); i += 2) {
         std::string byte = hex.substr(i, 2);

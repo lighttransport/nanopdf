@@ -105,12 +105,12 @@
       "size": 308360
     },
     {
-      "name": "NotoSansSymbols-Regular",
+      "name": "NotoDingbats-Regular",
       "category": 3,
       "weight": 400,
       "italic": false,
-      "file": "noto-symbols/NotoSansSymbols-Regular.ttf",
-      "size": 297877
+      "file": "noto-symbols/NotoDingbats-Regular.ttf",
+      "size": 36848
     }
   ],
   "pdf14_mapping": {
@@ -127,6 +127,6 @@
     "Courier-Oblique": "cousine/Cousine-Italic.ttf",
     "Courier-BoldOblique": "cousine/Cousine-BoldItalic.ttf",
     "Symbol": "stix/STIXTwoMath-Regular.otf",
-    "ZapfDingbats": "noto-symbols/NotoSansSymbols-Regular.ttf"
+    "ZapfDingbats": "noto-symbols/NotoDingbats-Regular.ttf"
   }
 }

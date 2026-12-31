@@ -4911,10 +4911,10 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             if (is_markup) {
               const double ox = mk_minx, oy = mk_miny;
               std::ostringstream ap;
+              ap << "/GS gs\n";
               if (markup_cfg.type == MarkupType::Highlight) {
                 ap << format_number(markup_cfg.r) << " " << format_number(markup_cfg.g)
                    << " " << format_number(markup_cfg.b) << " rg\n";
-                ap << "/GS gs\n";
                 for (const auto& q : markup_cfg.quads) {
                   double x = std::min({q.x1, q.x2, q.x3, q.x4}) - ox;
                   double y = std::min({q.y1, q.y2, q.y3, q.y4}) - oy;
@@ -4966,6 +4966,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                   }
                 }
               }
+              fill_alpha = stroke_alpha = markup_cfg.alpha;
               bbox_w = mk_maxx - mk_minx;
               bbox_h = mk_maxy - mk_miny;
               ap_content = ap.str();
@@ -5153,10 +5154,10 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                                                    std::to_string(image_obj_id) +
                                                    " 0 R >>"
                                              : std::string())
-                            << (need_multiply ? "/ExtGState << /GS << /Type /ExtGState /BM /Multiply >> >>"
-                                : margin > 0
-                                    ? "/ExtGState << /GS << /Type /ExtGState /ca " +
-                                          format_number(fill_alpha) + " /CA " +
+                            << (is_markup || margin > 0
+                                    ? "/ExtGState << /GS << /Type /ExtGState " +
+                                          std::string(need_multiply ? "/BM /Multiply " : "") +
+                                          "/ca " + format_number(fill_alpha) + " /CA " +
                                           format_number(stroke_alpha) + " >> >>"
                                     : std::string())
                             << (upd->update_type == Impl::AnnotationUpdateType::AddFreeText

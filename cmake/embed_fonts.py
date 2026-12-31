@@ -311,7 +311,7 @@ def generate_header(fonts_dir, output_file, opts=None):
             f.write('  { "Courier-Oblique",     "Cousine-Italic" },\n')
             f.write('  { "Courier-BoldOblique", "Cousine-BoldItalic" },\n')
             f.write('  { "Symbol",              "STIXTwoMath-Regular" },\n')
-            f.write('  { "ZapfDingbats",        "NotoSansSymbols-Regular" }\n')
+            f.write('  { "ZapfDingbats",        "NotoDingbats-Regular" }\n')
             f.write("};\n\n")
 
             f.write("static const size_t pdf_mapping_count = sizeof(pdf_standard_14_mapping) / sizeof(pdf_standard_14_mapping[0]);\n\n")

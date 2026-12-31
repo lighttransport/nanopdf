@@ -44,6 +44,12 @@ GridStructure detect_grid_structure(
     return grid;
   }
 
+  // Without the spaces that only stand for the gaps between columns.
+  std::vector<TextChar> page_chars;
+  for (const auto& ch : text_page.chars) {
+    if (!ch.generated || ch.width <= ch.height) page_chars.push_back(ch);
+  }
+
   // Step 1: Detect row boundaries from lines
   // Each line represents a table row, so use line Y positions as row boundaries
   grid.row_positions.push_back(text_page.lines.front().y);
@@ -66,17 +72,17 @@ GridStructure detect_grid_structure(
   // Step 2: Detect column boundaries by finding large horizontal gaps
   // Collect all character x positions sorted
   std::vector<std::pair<double, double>> char_spans;  // (x_start, x_end) for each char
-  for (const auto& ch : text_page.chars) {
+  for (const auto& ch : page_chars) {
     char_spans.push_back({ch.x, ch.x + ch.width});
   }
   std::sort(char_spans.begin(), char_spans.end());
 
   // Find gaps larger than average character width (indicates column boundaries)
   double avg_char_width = 0.0;
-  for (const auto& ch : text_page.chars) {
+  for (const auto& ch : page_chars) {
     avg_char_width += ch.width;
   }
-  avg_char_width /= text_page.chars.size();
+  avg_char_width /= page_chars.size();
   double gap_threshold = avg_char_width * 2.0;  // Gap must be at least 2x char width
 
   grid.col_positions.push_back(char_spans.front().first);

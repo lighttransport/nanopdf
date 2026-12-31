@@ -43,6 +43,8 @@
 #include "text-layout.hh"
 #include "type1-parser.hh"
 #include "string-parse.hh"
+#include "npdf-fallback-font.h"
+#include "npdf-std-widths.h"
 
 namespace nanopdf {
 
@@ -10013,6 +10015,20 @@ std::unique_ptr<BaseFont> Pdf::parse_font(const Pdf& pdf, const Value& font_val)
     };
     resolve_int("FirstChar", font->first_char);
     resolve_int("LastChar",  font->last_char);
+
+    // Symbol and ZapfDingbats have widths of their own, by character code.
+    const bool embedded =
+        font->descriptor && font->descriptor->font_file_type != FontFileType::None;
+    if (font->widths.empty() && !embedded) {
+      const int face = npdf_fallback_font_match(font->base_font.c_str(), 0, 0, 0);
+      if (face == NPDF_FACE_SYMBOL || face == NPDF_FACE_DINGBATS) {
+        for (int width : kSymbolWidths[face - NPDF_FACE_SYMBOL]) {
+          font->widths.push_back(width ? width : 500);
+        }
+        font->first_char = 0;
+        font->last_char = 255;
+      }
+    }
 
     // For Type1 fonts with embedded font program, try to extract encoding
     // ONLY when the PDF provides no encoding information of its own. Per

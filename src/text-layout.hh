@@ -38,6 +38,7 @@ struct TextChar {
   TextWritingMode writing_mode;  // Horizontal or vertical writing mode
   TextQuad quad;                 // Glyph bounds in page coordinates
   size_t char_index;             // Character index in reading-order text
+  bool generated = false;        // A space that stands for a gap, not in the file
 
   TextChar()
       : unicode(0), x(0), y(0), width(0), height(0),

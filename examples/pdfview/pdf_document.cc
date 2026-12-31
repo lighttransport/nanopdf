@@ -60,7 +60,7 @@ int register_bundled_fonts(const std::string& dir) {
       {"cousine", "Cousine-BoldItalic.ttf", "Cousine", FC::kMono, 700, true},
       // Symbol / math.
       {"stix", "STIXTwoMath-Regular.otf", "STIXTwoMath", FC::kSymbol, 400, false},
-      {"noto-symbols", "NotoSansSymbols-Regular.ttf", "NotoSansSymbols",
+      {"noto-symbols", "NotoDingbats-Regular.ttf", "NotoDingbats",
        FC::kSymbol, 400, false},
       // CJK (Japanese). Regular + Bold cover most documents.
       {"noto-sans-jp", "NotoSansJP-Regular.otf", "NotoSansJP", FC::kCJKSans, 400,

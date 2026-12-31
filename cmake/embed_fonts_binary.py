@@ -226,7 +226,7 @@ def generate(fonts_dir, out_dir, base_name, opts):
         cc.append('  { "Courier-Oblique",       "Cousine-Italic" },\n')
         cc.append('  { "Courier-BoldOblique",   "Cousine-BoldItalic" },\n')
         cc.append('  { "Symbol",                "STIXTwoMath-Regular" },\n')
-        cc.append('  { "ZapfDingbats",          "NotoSansSymbols-Regular" },\n')
+        cc.append('  { "ZapfDingbats",          "NotoDingbats-Regular" },\n')
         cc.append("};\n")
         cc.append("const std::size_t pdf_mapping_count = sizeof(pdf_standard_14_mapping) / sizeof(pdf_standard_14_mapping[0]);\n\n")
 

@@ -36,7 +36,6 @@ bool FontProvider::register_font_blob(const std::string& name,
   pf.italic = italic;
   pf.data.assign(data, data + size);
 
-  by_name_[name] = &pf;
   return true;
 }
 
@@ -108,11 +107,30 @@ const ProvidedFont* FontProvider::find_best_match(FontCategory cat, int weight,
 }
 
 const ProvidedFont* FontProvider::find_by_name(const std::string& name) const {
-  auto it = by_name_.find(name);
-  if (it != by_name_.end()) {
-    return it->second;
+  // The latest one, if several have the name.
+  const ProvidedFont* found = nullptr;
+  for (const auto& entry : fonts_) {
+    for (const auto& font : entry.second) {
+      if (font.name == name) found = &font;
+    }
   }
-  return nullptr;
+  return found;
+}
+
+const ProvidedFont* FontProvider::find_for(const std::string& pdf_font_name,
+                                           FontCategory cat, int weight,
+                                           bool italic) const {
+  const ProvidedFont* best = find_best_match(cat, weight, italic);
+  const auto symbols = fonts_.find(cat);
+  if (cat != FontCategory::kSymbol || symbols == fonts_.end()) return best;
+  const auto has_dingbats = [](const std::string& name) {
+    return name.find("ingbat") != std::string::npos ||
+           name.find("INGBAT") != std::string::npos;
+  };
+  for (const auto& font : symbols->second) {
+    if (has_dingbats(font.name) == has_dingbats(pdf_font_name)) return &font;
+  }
+  return best;
 }
 
 bool FontProvider::has_cjk_fonts() const {
@@ -122,7 +140,6 @@ bool FontProvider::has_cjk_fonts() const {
 
 void FontProvider::clear() {
   fonts_.clear();
-  by_name_.clear();
 }
 
 }  // namespace nanopdf

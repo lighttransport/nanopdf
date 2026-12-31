@@ -12,7 +12,7 @@ const FACE_FILES = [
   ...['arimo/Arimo', 'tinos/Tinos', 'cousine/Cousine'].flatMap((name) =>
     ['Regular', 'Bold', 'Italic', 'BoldItalic'].map((style) => `${name}-${style}.ttf`)),
   'stix/STIXTwoMath-Regular.otf',
-  'stix/STIXTwoMath-Regular.otf',
+  'noto-symbols/NotoDingbats-Regular.ttf',
   'noto-sans-jp/NotoSansJP-Regular.otf',
   'noto-serif-jp/NotoSerifJP-Regular.otf',
 ];

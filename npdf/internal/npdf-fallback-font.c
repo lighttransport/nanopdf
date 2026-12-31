@@ -29,7 +29,7 @@ static const char *const _Static kFaceFiles[NPDF_FACE_COUNT] = {
     "cousine/Cousine-Italic.ttf",
     "cousine/Cousine-BoldItalic.ttf",
     "stix/STIXTwoMath-Regular.otf",
-    "stix/STIXTwoMath-Regular.otf",
+    "noto-symbols/NotoDingbats-Regular.ttf",
     "noto-sans-jp/NotoSansJP-Regular.otf",
     "noto-serif-jp/NotoSerifJP-Regular.otf"};
 

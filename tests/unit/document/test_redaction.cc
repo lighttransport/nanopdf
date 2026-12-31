@@ -143,7 +143,8 @@ TEST_SUITE("Redaction") {
     struct { const char* font; double width; } cases[] = {
         {"Helvetica", 0.556 + 0.222 + 0.833},
         {"Times-Bold", 0.500 + 0.278 + 0.833},
-        {"Courier", 3 * 0.600}};
+        {"Courier", 3 * 0.600},
+        {"Symbol", 0.631 + 0.329 + 0.576}};
     for (const auto& c : cases) {
       std::string file = make_pdf("BT /F1 100 Tf 10 50 Td (aim) Tj ET", "");
       // Same length, so that the offsets stay right.
@@ -155,10 +156,38 @@ TEST_SUITE("Redaction") {
       REQUIRE(parse(file, &pdf));
       auto text = extract_text_layout(pdf, pdf.catalog.pages[1]);
       REQUIRE(text != nullptr);
-      TextSelectionResult all = text->select_text_range(0, 3);
-      CHECK_EQ(all.text, std::string("aim"));
+      TextSelectionResult all = text->select_text_range(0, name == "/Symbol   " ? 6 : 3);
+      if (name != "/Symbol   ") CHECK_EQ(all.text, std::string("aim"));
       CHECK(std::abs(all.bounds.width - 100 * c.width) < 0.5);
     }
+  }
+
+  TEST_CASE("Text is found where the page shows it") {
+    // Transformed, in arrays, in a form's graphics state, after stray brackets,
+    // with gaps for spaces, drawn twice, and going up.
+    const std::string file = make_pdf(
+        "1 0 0 rg ) q 2 0 0 2 20 30 cm BT /F1 10 Tf 5 40 Td "
+        "[(big) -400 (gap)] TJ 0.3 0 Td [(big) -400 (gap)] TJ ET Q % ( comment\n"
+        "q 1 0 0 -1 0 200 cm BT /F1 10 Tf 1 0 0 -1 200 50 Tm (down) Tj ET Q "
+        "BT /F1 10 Tf 0 1 -1 0 280 20 Tm (go up) Tj ET", "");
+    Pdf pdf;
+    REQUIRE(parse(file, &pdf));
+    auto text = extract_text_layout(pdf, pdf.catalog.pages[1]);
+    REQUIRE(text != nullptr);
+    auto box = [&](const std::string& what) {
+      const std::vector<int> at = text->find_text(what);
+      CHECK_EQ(at.size(), size_t{1});
+      return at.empty() ? TextQuad()
+                        : text->select_text_range(static_cast<size_t>(at[0]), what.size()).bounds;
+    };
+    const TextQuad big = box("big gap");
+    CHECK(std::abs(big.x - 30) < 1 && std::abs(big.y - 110) < 1);
+    CHECK(std::abs(big.height - 20) < 1);
+    const TextQuad down = box("down");
+    CHECK(std::abs(down.x - 200) < 1 && std::abs(down.y - 150) < 1);
+    const TextQuad up = box("go up");
+    CHECK(std::abs(up.x - 270) < 1 && std::abs(up.y - 20) < 1);
+    CHECK(up.height > 20 && up.width < 11);
   }
 
   TEST_CASE("QuadPoints and marks added in memory") {
@@ -341,6 +370,12 @@ TEST_SUITE("Redaction") {
         square.fill_b = 1;
         square.fill_alpha = 0.1;
         CHECK(writer.add_square_to_existing_page(0, square));
+        TextMarkupConfig mark;  // a light tint, over nothing and over the line
+        mark.quads = {quad_from_rect(200, 140, 40, 60)};
+        mark.r = mark.g = 0;
+        mark.b = 1;
+        mark.alpha = 0.2;
+        CHECK(writer.add_text_markup_to_existing_page(0, mark));
         std::vector<uint8_t> out;
         REQUIRE(writer.write_incremental(out).success);
 
@@ -366,9 +401,11 @@ TEST_SUITE("Redaction") {
         CHECK_EQ(color(250, 100), 2);
         CHECK_EQ(color(238, 90), 2);
         CHECK_EQ(color(262, 110), 2);
-        CHECK_EQ(color(240, 172), 4);
-        CHECK_EQ(color(240, 167), 4);
-        CHECK_EQ(color(240, 175), 7);
+        CHECK_EQ(color(220, 190), 7);
+        CHECK(pixels[(size_t{199 - 190} * 300 + 220) * 4] < 215);
+        CHECK_EQ(color(250, 172), 4);
+        CHECK_EQ(color(250, 167), 4);
+        CHECK_EQ(color(250, 175), 7);
         CHECK_EQ(color(210, 32), 4);
         CHECK_EQ(color(258, 38), 4);
         CHECK_EQ(color(276, 38), 7);

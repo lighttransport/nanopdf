@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Write npdf/internal/npdf-std-widths.h: the glyph widths of Helvetica and Times, for fonts
 that a PDF neither embeds nor gives widths for. Taken from the metric-compatible fonts in
-fonts/. Usage: gen-std-font-widths.py > npdf/internal/npdf-std-widths.h"""
+fonts/, and those of Symbol and ZapfDingbats from the URW fonts that replace them.
+Usage: gen-std-font-widths.py [dir of the .afm files] > npdf/internal/npdf-std-widths.h"""
 import os
+import re
+import sys
 from fontTools.ttLib import TTFont
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fonts")
@@ -25,4 +28,15 @@ print(f"static const uint16_t kStdWidths[{len(chars)}][{len(FACES) + 1}] = {{")
 for c in chars:
     w = [round(f["hmtx"][m[c]][0] * 1000 / f["head"].unitsPerEm) for f, m in zip(fonts, maps)]
     print("    {0x%04x, %s}," % (c, ", ".join(map(str, w))))
+print("};\n")
+AFM = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/fonts/type1/urw-base35"
+print("/* The widths in Symbol and in ZapfDingbats by character code; 0 where these have none. */")
+print("static const uint16_t kSymbolWidths[2][256] = {")
+for name in ("StandardSymbolsPS", "D050000L"):
+    widths = [0] * 256
+    with open(os.path.join(AFM, name + ".afm")) as f:
+        for code, width in re.findall(r"^C (\d+) ; WX (\d+) ;", f.read(), re.M):
+            widths[int(code)] = int(width)
+    rows = [", ".join(map(str, widths[i:i + 16])) for i in range(0, 256, 16)]
+    print("    {" + ",\n     ".join(rows) + "},")
 print("};\n\n#endif")

@@ -229,7 +229,7 @@ All 14 PDF Standard fonts are mapped to open-source alternatives:
 | Courier-Oblique | Cousine-Italic | Apache 2.0 | 264 KB |
 | Courier-BoldOblique | Cousine-BoldItalic | Apache 2.0 | 266 KB |
 | Symbol | STIXTwoMath-Regular | SIL OFL 1.1 | 819 KB |
-| ZapfDingbats | NotoSansSymbols-Regular | SIL OFL 1.1 | 291 KB |
+| ZapfDingbats | NotoDingbats-Regular | SIL OFL 1.1 | 37 KB |
 
 **Total**: 14 fonts, ~3.4 MB
 

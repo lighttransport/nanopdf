@@ -121,7 +121,7 @@ The following PDF Standard 14 fonts are mapped to open-source alternatives:
 | Courier-Oblique       | Cousine-Italic         | 264 KB   | 158 KB     | Apache 2.0   |
 | Courier-BoldOblique   | Cousine-BoldItalic     | 267 KB   | 160 KB     | Apache 2.0   |
 | Symbol                | STIXTwoMath-Regular    | 819 KB   | 629 KB     | SIL OFL 1.1  |
-| ZapfDingbats          | NotoSansSymbols-Regular| 291 KB   | 121 KB     | SIL OFL 1.1  |
+| ZapfDingbats          | NotoDingbats-Regular   | 37 KB    | 23 KB      | SIL OFL 1.1  |
 
 ## API Reference
 

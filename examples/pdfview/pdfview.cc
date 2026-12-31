@@ -455,6 +455,7 @@ const std::vector<std::string> kTextFontPaths = {
     PDFVIEW_FONTS_DIR "/noto-sans-jp/NotoSansCJKjp-Regular.otf",
     PDFVIEW_FONTS_DIR "/stix/STIXTwoMath-Regular.otf",  // symbols
 };
+constexpr float kHighlightAlpha = 0.4f;
 constexpr double kNoteFontSize = 14;  // of added text, in points
 int g_ui_font_px = 16;  // size of Viewer::font
 
@@ -2491,7 +2492,7 @@ void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen) {
       if (m.type == nanopdf::MarkupType::Highlight) {
         int sx, sy, sw, sh;
         map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
-        lvg_canvas_fill_rect(c, sx, sy, sw, sh, color(0.4f, m.r, m.g, m.b));
+        lvg_canvas_fill_rect(c, sx, sy, sw, sh, color(kHighlightAlpha, m.r, m.g, m.b));
         continue;
       }
       const double length = std::hypot(q.x2 - q.x1, q.y2 - q.y1);
@@ -2757,7 +2758,7 @@ std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
   const nanopdf::TextPage* tp = v.doc.text_page(page);
   if (!tp) return out;
   std::vector<int> starts = tp->find_text(q);
-  int qlen = utf8_char_count(q);
+  const size_t qlen = q.size();  // the text page counts in bytes
   for (int s : starts) {
     // If case-sensitive, verify the actual text matches case.
     if (v.search_case_sensitive) {
@@ -3158,7 +3159,7 @@ void add_session_annotations(const Viewer& v, nanopdf::PdfWriter& w) {
     cfg.quads = quads;
     cfg.type = m.type;
     cfg.r = m.r; cfg.g = m.g; cfg.b = m.b;
-    cfg.alpha = (m.type == nanopdf::MarkupType::Highlight) ? 0.5 : 1.0;
+    cfg.alpha = (m.type == nanopdf::MarkupType::Highlight) ? kHighlightAlpha : 1.0;
     w.add_text_markup_to_existing_page(m.page, cfg);
   }
   for (const auto& s : v.shapes) {

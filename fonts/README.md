@@ -47,13 +47,14 @@ When embedded in builds, fonts are **compressed with zlib** (level 9) to reduce 
 - **Files**:
   - `stix/STIXTwoMath-Regular.otf`
 
-### Noto Sans Symbols (ZapfDingbats Alternative)
+### Noto Dingbats (ZapfDingbats Alternative)
 - **License**: SIL Open Font License 1.1
 - **Replaces**: ZapfDingbats
-- **Features**: Wide coverage of decorative symbols and dingbats
-- **Original Size**: 291 KB → **Compressed**: 121 KB (58.5% reduction)
+- **Features**: Every character of ZapfDingbats, taken from Noto Sans Symbols 2 and
+  Noto Sans Symbols by `scripts/make-dingbats-font.py`
+- **Original Size**: 37 KB → **Compressed**: 23 KB
 - **Files**:
-  - `noto-symbols/NotoSansSymbols-Regular.ttf`
+  - `noto-symbols/NotoDingbats-Regular.ttf`
 
 ### Noto Sans JP (CJK Sans-Serif / Gothic)
 - **License**: SIL Open Font License 1.1
@@ -167,7 +168,7 @@ Decompression is fast (~1-2ms per font) and only done when fonts are actually us
 | Courier-Oblique | Cousine-Italic | Cousine | Italic | 158 KB |
 | Courier-BoldOblique | Cousine-BoldItalic | Cousine | Bold Italic | 160 KB |
 | Symbol | STIXTwoMath-Regular | STIX | Regular | 629 KB |
-| ZapfDingbats | NotoSansSymbols-Regular | Noto | Regular | 121 KB |
+| ZapfDingbats | NotoDingbats-Regular | Noto | Regular | 23 KB |
 
 ## File Format
 

@@ -97,7 +97,7 @@ for (size_t i = 0; i < nanopdf::embedded_fonts::font_count; ++i) {
 | Courier-Oblique | Cousine-Italic |
 | Courier-BoldOblique | Cousine-BoldItalic |
 | Symbol | STIXTwoMath-Regular |
-| ZapfDingbats | NotoSansSymbols-Regular |
+| ZapfDingbats | NotoDingbats-Regular |
 
 ## CMake Variables
 
