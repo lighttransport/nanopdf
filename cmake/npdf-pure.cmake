@@ -303,21 +303,21 @@ else()
     # Fuzz-harness replay: run each harness over its seed corpus (and any
     # checked-in crash reproducers) without libFuzzer. In the Safe-C build
     # this replays under Safe-C runtime bounds/nullability checks.
-    file(GLOB _npdf_fuzz_pdf_seeds ${PROJECT_SOURCE_DIR}/data/*.pdf
+    file(GLOB _npdf_fuzz_pdf_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/data/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/visual/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/jbig2/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/jpx/*.pdf
       ${PROJECT_SOURCE_DIR}/tests/fixtures/forms/*.pdf
       ${PROJECT_SOURCE_DIR}/fuzz/corpus/document/*)
-    file(GLOB _npdf_fuzz_jbig2_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jbig2/*)
-    file(GLOB _npdf_fuzz_jpx_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpx/*)
-    file(GLOB _npdf_fuzz_jpeg_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpeg/*)
-    file(GLOB _npdf_fuzz_sfnt_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/sfnt/*)
-    file(GLOB _npdf_fuzz_fdf_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/fdf/*)
-    file(GLOB _npdf_fuzz_xmp_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/xmp/*)
-    file(GLOB _npdf_fuzz_cms_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/cms/*)
-    file(GLOB _npdf_fuzz_revocation_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/revocation/*)
-    file(GLOB _npdf_fuzz_pkcs12_seeds ${PROJECT_SOURCE_DIR}/fuzz/corpus/pkcs12/*)
+    file(GLOB _npdf_fuzz_jbig2_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/jbig2/*)
+    file(GLOB _npdf_fuzz_jpx_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpx/*)
+    file(GLOB _npdf_fuzz_jpeg_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/jpeg/*)
+    file(GLOB _npdf_fuzz_sfnt_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/sfnt/*)
+    file(GLOB _npdf_fuzz_fdf_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/fdf/*)
+    file(GLOB _npdf_fuzz_xmp_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/xmp/*)
+    file(GLOB _npdf_fuzz_cms_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/cms/*)
+    file(GLOB _npdf_fuzz_revocation_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/revocation/*)
+    file(GLOB _npdf_fuzz_pkcs12_seeds CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/fuzz/corpus/pkcs12/*)
     foreach(harness IN ITEMS document render jbig2 jpx jpeg sfnt fdf pdfa xmp shrink export pages redact marks changes cms revocation pkcs12)
       if(harness STREQUAL "revocation" AND NPDF_IS_SAFE_C)
         continue() # plain C, which is the same in both builds
@@ -385,6 +385,10 @@ if(NANOPDF_BUILD_FUZZERS)
   add_library(nanopdf-c-fuzz STATIC ${NPDF_READER_SOURCES} ${NPDF_RASTER_SOURCES} ${NPDF_WRITER_SOURCES})
   npdf_configure_c(nanopdf-c-fuzz)
   target_compile_options(nanopdf-c-fuzz PRIVATE -fsanitize=fuzzer-no-link ${_npdf_fuzz_flags})
+  # miniz's LZ77 match-search loop spends most cycles calling trace-cmp hooks on
+  # hash-chain probes for multi-MB streams; keep edge coverage and ASan/UBSan.
+  set_property(SOURCE third_party/npdf/miniz.c APPEND PROPERTY
+    COMPILE_OPTIONS -fno-sanitize-coverage=trace-cmp)
   # stb_truetype assembles 32-bit values with `byte << 24` on int, which UBSan
   # reports for bytes above 127, and converts scaled composite coordinates to
   # short, which only misshapes a damaged glyph. Other checks stay on for it.
