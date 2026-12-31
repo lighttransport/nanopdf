@@ -202,7 +202,7 @@ MS-PGothic/HGGothicE subsets in
 `data/7392(ライトトランスポートエンタテインメント様).pdf`.
 **Phase 4 status:** blend modes and transparency groups (W5), shadings (W6),
 the visual gate (W7), JBIG2 and JPX are done (below). Known gaps: knockout
-groups, blend modes used inside an isolated group, JPX `/SMaskInData`.
+groups, blend modes used inside an isolated group.
 
 **W7 visual gate (done):** ctest `nanopdf_c11_visual`
 (`tests/c/test_nanopdf_visual.c`) renders every page-1 fixture in
@@ -268,9 +268,10 @@ shift. Lossless streams decode bit-exact; irreversible (9/7) ones are within
 Output is 8-bit interleaved samples with the component count from the
 codestream: when the image dictionary has no `/ColorSpace` (allowed for JPX,
 PDF 32000-1 7.4.9) the renderer and image extraction pick Gray/RGB/CMYK from
-it, and channels beyond the colour space (alpha) are dropped. Not yet
-handled: `/SMaskInData` (the alpha channel is dropped, not used as a soft
-mask), ICC/palette colour from the JP2 header, and samples deeper than 16
+it, and channels beyond the colour space (alpha) are dropped. `/SMaskInData`
+modes 1 and 2 are handled (mode 2 straightened via `npdf_jpx_straight`, test
+fixture `tests/fixtures/jpx/alpha.pdf` in `nanopdf_c11_jpx`); remaining not
+handled: ICC/palette colour from the JP2 header, and samples deeper than 16
 bits (rejected). Fixtures: `tests/fixtures/jpx/` and `jpx.pdf`
 (`scripts/gen-jpx-fixtures.sh`, OpenJPEG + Pillow, test-only), test
 `nanopdf_c11_jpx`; fuzzed by `fuzz/fuzz_jpx.c`. The C++ `src/jpx-decoder.cc`
@@ -315,8 +316,7 @@ TrueType or OpenType/CFF font and `npdf_writer_font_text` turns UTF-8 into the
 string for `Tj`; only the characters used are embedded (`npdf-font-subset`), with
 a ToUnicode map. `npdf_writer_add_font` (WinAnsi) cuts TrueType fonts down too and
 refuses damaged ones. Glyphs are renumbered; CFF subsets are CID-keyed. Not yet:
-shaping, vertical text, font collections, subsets of CFF fonts for WinAnsi text,
-use of these fonts for form fields and annotations.
+shaping, vertical text, font collections, subsets of CFF fonts for WinAnsi text.
 
 **Smooth fills, clips and text modes (done):** fills and clips use the coverage
 code of `npdf-stroke`; clips hold 0 to 255 per pixel. Upright rectangles take
@@ -361,7 +361,7 @@ a split may fall between operands and their operator.
 `npdf_content_inline_image` (`npdf-content.c`) turns `BI`..`EI` into an image
 stream; `npdf-render.c` runs Type 3 glyphs as content streams. Image masks,
 color-key and stencil `/Mask` entries and padded sample rows follow the spec.
-Not yet: inline images in the image list API, patterns as a stencil's color.
+Inline images are included in `npdf_page_collect_images` (resource `ColorSpace` names resolved). Patterns as a stencil's color are not yet used.
 
 **Annotations and form fields on rendered pages (done):** `npdf-render.c` draws
 appearance streams; `npdf-annot-appearance.{h,c}` makes a drawing for fields and
@@ -418,10 +418,12 @@ after signing. The web viewer uses them for
 
 `npdf_writer_sign_pkcs12` (`npdf-sign-pkcs12.h`) signs with a .p12 file in one call. It
 is a library of its own, `nanopdf-c-sign`, with ncrypto's CMS and RSA code, so nanopdf-c
-stays free of public-key code. RSA with SHA-256 only; .p12 files must use AES (not RC2 or
-3DES). The .p12 checksum, the certificate's dates and its issuer are not checked. Not
-ported: RFC 3161 timestamps in this call (ncrypto's TSA callback can add one), DocMDP,
-images in the appearance. Test `nanopdf_c11_form_data`.
+stays free of public-key code. RSA, P-256 or P-384 keys; .p12 files may use AES, 3DES or RC2
+encryption. The .p12 checksum, the certificate's dates and its issuer are not checked.
+DocMDP is set with `options.certify` (forwarded to `npdf_writer_prepare_signature_ex`). A
+trusted timestamp is added by setting `timestamp_capacity` and calling
+`npdf_signature_timestamp_request` afterwards. Images in the appearance are not supported.
+Test `nanopdf_c11_form_data`.
 
 **Metadata and PDF/A (done):** `npdf-xmp.{h,c}`, on a small XML reader
 (`npdf-xml.{h,c}`: namespaces, UTF-8/16/32, no DTDs), reads XMP into `npdf_xmp`
@@ -607,9 +609,7 @@ checked; public via `npdf.h`) reads the `/Names /EmbeddedFiles` name tree:
 `/UF`/`/F` filename and `/Desc` as UTF-8, MIME `/Subtype`,
 `/AFRelationship`, `/Params` size, dates and MD5 checksum as hex) and
 `npdf_document_get_attachment_data` (decoded through the filter pipeline).
-Kids are followed once each to depth 64. Not covered: FileAttachment
-annotations' own `/FS` (the C++ extractor does not read them either), and
-the C++ lookup by name (iterate and compare `key` instead).
+Kids are followed once each to depth 64. `npdf_document_find_attachment` finds by exact UTF-8 name-tree key and `npdf_document_get_annotation_attachment_info` / `npdf_document_get_annotation_attachment_data` read a FileAttachment annotation's own `/FS`. Fixture `tests/fixtures/attachments/attachments.pdf` (`scripts/gen-attachment-fixture.py`), test `nanopdf_c11_attachments`; the document fuzz harness reads every attachment.
 
 **Table export (done):** table detection already lives in the C layout
 pipeline (`npdf_page_layout.tables`, ruled and whitespace-aligned grids with
@@ -627,8 +627,7 @@ type and its `/RoleMap`-resolved standard type (bounded hops, so role cycles
 end), `/Pg` page inherited from ancestors, MCID count and first MCID (integer
 and MCR kids), OBJR count, and `/ID /T /Lang /Alt /ActualText /E` as UTF-8
 in one text arena. Kids are followed once each, depth 256, at most 262144
-elements. Not ported: attribute dictionaries (`/A`, `/C` class map), the
-ParentTree number tree and the IDTree. Fixture
+elements. `npdf_document_struct_attributes` (`/C` through `/ClassMap`, then `/A`), `npdf_document_struct_parent` (ParentTree by MCID) and `npdf_document_struct_id` (IDTree by exact PDF byte string) are public via `npdf.h` and tested in `tests/c/test_nanopdf_structure.c`. Fixture
 `tests/fixtures/structure/tagged.pdf` (`scripts/gen-structure-fixture.py`),
 test `nanopdf_c11_structure`; the document fuzz harness walks the tree.
 
@@ -644,9 +643,7 @@ is checked bit-for-bit against libtiff, and covers table clears, both
 EarlyChange values and both predictor families. The C++ decoder
 (`src/nanopdf.cc` `LZWDecoder`) has the same `/EarlyChange` bug and is left
 unchanged here (C++ core is out of scope).
-Fixture `tests/fixtures/attachments/attachments.pdf`
-(`scripts/gen-attachment-fixture.py`), test `nanopdf_c11_attachments`; the
-document fuzz harness reads every attachment.
+
 ## Build targets
 
 | Target | Description | Status |
@@ -654,6 +651,8 @@ document fuzz harness reads every attachment.
 | `nanopdf` | C++17 core (`src/`) | unchanged, green |
 | `nanopdf-capi` | C++-backed C API wrapper (renamed from `nanopdf-c`) | unchanged, green |
 | `nanopdf-c` | **pure-C11 core** (`npdf/` + `ncrypto` AES/SHA + miniz) | new; compiles ~4.7× faster and in ~1/7 the RAM of the C++ parse+security TUs |
+
+With default `NANOPDF_PURE_C=ON` only the C11 targets exist (`nanopdf-c`, `nanopdf-extract-core`, `nanopdf-c-sign`, and CMake ALIAS `nanopdf` → `nanopdf-c`, which cannot be passed to `cmake --build --target`); the `nanopdf` C++17 core and `nanopdf-capi` in the table require `-DNANOPDF_PURE_C=OFF`.
 
 The pure-C core also builds with Safe C (`safecc`) bounds/nullability/ownership
 checking; see [SAFE_C.md](SAFE_C.md).
@@ -685,7 +684,7 @@ both cores:
 | --- | --- |
 | Object model / parser (Phase 2) | Foundation for everything; subtle pointer/lifetime bugs |
 | CMap / Type0 / font loading (Phase 3) | Complex state machines; Unicode correctness |
-| JPX (Phase 4) | Decoder is large and was fuzzed only briefly; `/SMaskInData` and JP2 ICC/palette colour not handled |
+| JPX (Phase 4) | JP2 ICC/palette colour not handled |
 | Writer + signatures (Phase 5) | Byte-exact output + cryptographic correctness |
 
 ## Scope note
@@ -699,9 +698,9 @@ nanopdf-c, and the `nanopdf` web target links none of the C++ library. The modul
 to 1.6 MB, 3 MB of that by fetching fonts when a page needs them. New in the library for this:
 marks drawn into a page (`npdf_writer_draw_marks`), JPEGs stored as they are, new passwords
 (`npdf_new_passwords` in the shrinker's options, AES-256), and the versions in a file with the
-objects that each adds (`npdf_revisions`, `npdf_document_new_objects`). Compared with the old
+objects that each adds, replaces or deletes (`npdf_revisions`, `npdf_document_new_objects`,
+`npdf_document_deleted_objects`). Compared with the old
 module on all fixtures and 16 other files, the answers are the same or better, except that:
-- objects that an update deletes are not listed,
 - tables are detected by the C library's rules, which find fewer false ones,
 - search has no fuzzy matching (the viewer never used it).
 

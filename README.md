@@ -120,17 +120,24 @@ and layers; signatures are cleared. Rendered reduction also removes searchable t
 
 Requirements:
 - CMake 3.16+
-- C++17 compiler
+- C11 compiler for the default `NANOPDF_PURE_C=ON` build (C++17 compiler when `NANOPDF_PURE_C=OFF`)
+
+By default `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` builds the C11 library and needs only a C11 compiler. The C++17 core, C bridge and C++ tests build with `-DNANOPDF_PURE_C=OFF`:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+# C++17 core, C bridge and C++ tests:
+cmake -S . -B build-cpp -DNANOPDF_PURE_C=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpp -j
 ```
 
 ### Optional build flags
 
+`NANOPDF_PURE_C` defaults to `ON`. The `NANOPDF_USE_*`, `NANOPDF_NO_*`, `NANOPDF_BUILD_VALIDATION_TESTS` and `SANITIZE_ADDRESS` options are read in the `NANOPDF_PURE_C=OFF` build.
+
 | Flag | Default | Description |
 | --- | --- | --- |
+| `NANOPDF_PURE_C` | `ON` | Build only the C11 core and standalone profiles; OFF builds the C++17 core, C API bridge and C++ tests |
 | `NANOPDF_USE_CCACHE` | `ON` | Use ccache for faster incremental builds |
 | `NANOPDF_USE_NANOSTL` | `OFF` | Use bundled nanostl instead of system STL |
 | `NANOPDF_USE_STB_TRUETYPE` | `ON` | Include stb_truetype for TrueType font parsing |
@@ -154,7 +161,7 @@ Both WebAssembly modules stand on the C library alone, without the C++ one:
   size, text, tables, and in the first one drawing. They are built from C sources only.
 
 ```bash
-emcmake cmake -S . -B build_wasm -DNANOPDF_BUILD_WASM=ON -DNANOPDF_BUILD_TESTS=OFF \
+emcmake cmake -S . -B build_wasm -DNANOPDF_PURE_C=OFF -DNANOPDF_BUILD_WASM=ON -DNANOPDF_BUILD_TESTS=OFF \
   -DNANOPDF_NO_EXCEPTIONS=ON -DNANOPDF_NO_RTTI=ON
 cmake --build build_wasm --target nanopdf
 emcmake cmake -S . -B build_wasm_c -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Release
@@ -177,9 +184,12 @@ and the smaller WASM profiles, see [the C11 guide](npdf/README.md).
 
 ### Unit, integration, and validation tests
 
+`ctest --test-dir build` runs the default C11 build's tests; the `-L unit`, `-L integration` and `-L validation` labels belong to a `-DNANOPDF_PURE_C=OFF` build.
+
 ```bash
 cmake --build build
-ctest --test-dir build                        # Run all tests
+ctest --test-dir build                        # Run all tests (default C11 build or -DNANOPDF_PURE_C=OFF)
+# With -DNANOPDF_PURE_C=OFF:
 ctest --test-dir build -L unit                # Unit tests only (~500 test cases)
 ctest --test-dir build -L integration         # Integration tests (real PDF parsing)
 ctest --test-dir build -L validation          # Validation tests

@@ -1,8 +1,7 @@
 # C11 extraction, RAG, and rendering
 
 The standalone C11 build does not configure a C++ compiler or embed fallback
-font files. Existing C++ targets and the older C bridge remain available in the
-default build.
+font files. The C11 build is now the default in CMake (`NANOPDF_PURE_C=ON`) and Meson (`pure_c` defaults to true). Existing C++ targets and the older C bridge are built with CMake `-DNANOPDF_PURE_C=OFF` or Meson `-Dpure_c=false`.
 
 ```sh
 cmake -S . -B build-c11 -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Release
@@ -170,7 +169,7 @@ rendering, with `npdf_fallback_font_set_dir(doc, dir)`, or register a font from
 memory with `npdf_fallback_font_set(doc, face, data, size)`. WASM builds have
 no font files and need the latter (`nanopdf_set_fallback_font`). Without a
 substitute the text is left out. Known gaps: STIX has only 40 of the
-ZapfDingbats glyphs, and CJK fonts without `/ToUnicode` or a `Uni*` CMap are not
+ZapfDingbats glyphs, and CJK codes that neither `/ToUnicode` nor the Adobe-Japan1/GB1/CNS1/Korea1 collection character tables map are not
 mapped. Text render modes 3 and 7 are invisible; the others are drawn filled.
 
 `npdf_render_context_create(doc, budget)` retains font programs, Unicode maps,

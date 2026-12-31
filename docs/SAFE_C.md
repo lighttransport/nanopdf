@@ -46,15 +46,16 @@ other diagnostics are suppressed.
 
 ## Owned vs vendored sources
 
-`cmake/npdf-sources.cmake` splits each source list into `*_OWNED` and
-`*_VENDORED`. `safecc` always enforces Safe C and there is no usable per-file
+`npdf/sources.txt` is the source manifest shared by CMake and Meson, split by
+`cmake/npdf-sources.cmake` into owned and vendored source groups (`*_OWNED` and
+`*_VENDORED`). `safecc` always enforces Safe C and there is no usable per-file
 opt-out, so vendored third-party code is compiled by `NPDF_HOST_C_COMPILER`
 into the `npdf-vendored-objects` object library.
 
 | Vendored (host cc) | Why |
 | --- | --- |
-| `src/third_party/miniz.c` | third-party |
-| `src/third_party/ttf_parse.c`, `rasterize.c` | third-party |
+| `third_party/npdf/miniz.c` | third-party |
+| `third_party/npdf/ttf_parse.c`, `third_party/npdf/rasterize.c` | third-party |
 
 `ncrypto/src/nc_aes.c` and `nc_hash.c` are Safe-C-owned; their public headers
 include `ncrypto/nc_safec.h`, which turns the annotations into no-ops for plain

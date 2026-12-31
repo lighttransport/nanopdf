@@ -17,7 +17,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 | `fuzz_redact.c` | removing what is in two areas of page 0: the result must open undamaged with as many pages, and have no character or comment left there |
 | `fuzz_marks.c` | adding every kind of mark to page 0, at places and with texts from the last 64 bytes: the update must open, and the page must have all of them |
 | `fuzz_changes.c` | what was changed after signing: the file up to each `%%EOF`, compared to all of it |
-| `fuzz_pkcs12.c` | reading certificate files (.p12) and signing with them |
+| `fuzz_pkcs12.c` | reading certificate files (.p12) and signing with them; selector bit `0x40` selects PEM RSA private-key parsing via `nc_rsa_parse_privkey_pem` (password `"test"` when bit 0 is clear, `""` when bit 0 is set) |
 | `fuzz_shrink.c` | making PDFs smaller: the result must open, keep its pages and shrink again |
 | `fuzz_export.c` | page 0 as SVG or as a canvas script (by input size), limited to 16 MB of output |
 | `fuzz_xmp.c` | XMP metadata: what is read must be written so that it reads the same again |
@@ -27,12 +27,17 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 ## Replay (always on, every build)
 
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
-`fuzz/replay_main.c` and registered as a ctest
-(`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,pages,redact,cms,revocation}`). The tests replay the seed
-corpus: `data/*.pdf`, `tests/fixtures/{visual,jbig2,jpx}/*.pdf`,
-`fuzz/corpus/document/*`, `fuzz/corpus/jbig2/*`, `fuzz/corpus/jpx/*`,
-`fuzz/corpus/jpeg/*`, `fuzz/corpus/sfnt/*`, `fuzz/corpus/fdf/*`,
-`fuzz/corpus/xmp/*`, `fuzz/corpus/cms/*` and `fuzz/corpus/revocation/*`.
+`fuzz/replay_main.c` and registered as a ctest: all 18 of
+`npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,pages,redact,marks,changes,cms,revocation,pkcs12}`.
+`revocation` is skipped in Safe-C builds (plain C, `cmake/npdf-pure.cmake`).
+The tests replay the seed corpus: the PDF seed set (`data/*.pdf`,
+`tests/fixtures/{visual,jbig2,jpx,forms}/*.pdf` and `fuzz/corpus/document/*`)
+feeds `document render pdfa shrink export pages redact marks changes` (with
+`data/` excluded for `shrink`, `pages` and `redact`); the other 9
+(`jbig2 jpx jpeg sfnt fdf xmp cms revocation pkcs12`) use
+`fuzz/corpus/<name>/*`, and `pkcs12` includes the PEM mode seeds
+`pem-pkcs8`, `pem-pkcs1` and `pem-pbes2-aes`. All `file(GLOB)` seed lists use
+`CONFIGURE_DEPENDS`, so adding a seed re-runs replay without manual reconfiguration.
 
 In the **Safe-C build** the replay runs under Safe-C's runtime bounds and
 nullability checks. A panic there fails the test. On its first run this
@@ -47,17 +52,31 @@ safecc ships no fuzzer runtime, so fuzz with a regular clang (ASan + UBSan):
 cmake -S . -B build-fuzz -DNANOPDF_PURE_C=ON -DNANOPDF_BUILD_TESTS=OFF \
   -DNANOPDF_BUILD_FUZZERS=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-fuzz --target npdf-fuzzers -j
-mkdir -p /tmp/corpus && cp data/*.pdf fuzz/corpus/document/* /tmp/corpus/
-./build-fuzz/npdf_fuzz_document /tmp/corpus -timeout=10 -rss_limit_mb=4096 -max_len=1048576
-./build-fuzz/npdf_fuzz_jbig2 fuzz/corpus/jbig2 -timeout=10
-./build-fuzz/npdf_fuzz_jpx fuzz/corpus/jpx -timeout=10 -max_len=65536
-./build-fuzz/npdf_fuzz_jpeg fuzz/corpus/jpeg -timeout=10 -max_len=16384
-./build-fuzz/npdf_fuzz_sfnt fuzz/corpus/sfnt -timeout=10 -max_len=16384
-./build-fuzz/npdf_fuzz_fdf fuzz/corpus/fdf -timeout=10 -max_len=16384
-./build-fuzz/npdf_fuzz_pdfa /tmp/corpus -timeout=10 -rss_limit_mb=4096 -max_len=1048576
-./build-fuzz/npdf_fuzz_xmp fuzz/corpus/xmp -timeout=10 -max_len=16384
-./build-fuzz/npdf_fuzz_cms fuzz/corpus/cms -timeout=10 -max_len=8192
-./build-fuzz/npdf_fuzz_revocation fuzz/corpus/revocation -timeout=10 -max_len=8192
+```
+
+Run libFuzzer on a scratch copy of seeds outside the repo (libFuzzer writes new
+corpus inputs into its first corpus directory, which would otherwise add
+untracked files to `fuzz/corpus/`):
+
+```bash
+for d in document jbig2 jpx jpeg sfnt fdf xmp cms revocation pkcs12; do
+  mkdir -p "/tmp/npdf-corpus/$d" && cp "fuzz/corpus/$d"/* "/tmp/npdf-corpus/$d/"
+done
+for d in pdfa shrink export pages redact marks changes; do
+  mkdir -p "/tmp/npdf-corpus/$d" && cp data/*.pdf fuzz/corpus/document/* "/tmp/npdf-corpus/$d/"
+done
+for h in document pdfa shrink export pages redact marks changes; do
+  ./build-fuzz/npdf_fuzz_$h "/tmp/npdf-corpus/$h" -timeout=10 -rss_limit_mb=4096 -max_len=1048576
+done
+./build-fuzz/npdf_fuzz_jbig2 /tmp/npdf-corpus/jbig2 -timeout=10
+./build-fuzz/npdf_fuzz_jpx /tmp/npdf-corpus/jpx -timeout=10 -max_len=65536
+./build-fuzz/npdf_fuzz_jpeg /tmp/npdf-corpus/jpeg -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_sfnt /tmp/npdf-corpus/sfnt -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_fdf /tmp/npdf-corpus/fdf -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_xmp /tmp/npdf-corpus/xmp -timeout=10 -max_len=16384
+./build-fuzz/npdf_fuzz_cms /tmp/npdf-corpus/cms -timeout=10 -max_len=8192
+./build-fuzz/npdf_fuzz_revocation /tmp/npdf-corpus/revocation -timeout=10 -max_len=8192
+./build-fuzz/npdf_fuzz_pkcs12 /tmp/npdf-corpus/pkcs12 -timeout=10 -max_len=65536
 ```
 
 The JPX harness is slow (about 20 runs/s under ASan on 64 KB inputs), so it
@@ -65,7 +84,10 @@ needs long runs; the session that added it ran 10 minutes (about 12k inputs)
 clean after the four fixes below.
 
 Two UBSan checks (`shift-base`, `float-cast-overflow`) are off for the vendored
-stb_truetype only; see the comment in `cmake/npdf-pure.cmake`.
+stb_truetype only; see the comment in `cmake/npdf-pure.cmake`. `trace-cmp` value
+profiling is off for vendored `miniz.c` in `nanopdf-c-fuzz` (edge coverage and
+ASan/UBSan stay on) because its LZ77 match loop otherwise spends most cycles in
+trace-cmp hooks on multi-MB streams.
 
 When a crash, leak or timeout is found:
 
@@ -110,3 +132,6 @@ When a crash, leak or timeout is found:
 | `document/regress-font-no-name.pdf` | cutting down a font without a `/BaseFont` followed a null pointer | check that the entry is there |
 | `document/regress-mesh-overpaint.pdf` | damaged coordinates made thousands of page-sized triangles in a mesh gradient: 30 s | visit only pixels in the triangle, and limit the pixels a mesh may paint |
 | Safe-C replay (seed PDFs) | zero-length buffers converted to single-element pointers: empty password, empty filter output, empty page text, empty content stream, empty stream data, empty parser input | targeted fixes in security, document, text, object and parser |
+| `jpx/regress-decomposition-levels.j2k` | COD decomposition levels above 30 reached shifts/divisors beyond 32 bits (`1 << (num_levels - r)` UBSan shift error) | reject `num_decomp_levels > 30` in tile-component setup (`npdf-jpx.c`; guard in `154b98c`, seed added now) |
+| `pkcs12/pem-pkcs8`, `pkcs12/pem-pkcs1`, `pkcs12/pem-pbes2-aes` (also `ncrypto` UBSan tests) | `nc_rsa.c` `pem_to_der` base64 loop accumulated in signed `int val` (`val << 6` signed-shift UB on normal PEM bodies); `ncrypto` UBSan suite also found signed-shift UB in `nc_x25519.c` `car25519` and `test_pkcs12.c` base64 `acc` | accumulate in `uint32_t` (`nc_rsa.c`, `test_pkcs12.c`) and shift via `uint64_t` (`nc_x25519.c`); PEM mode in `fuzz_pkcs12` and `ncrypto-ubsan` CI job |
+| `document/regress-shrink-large-stream-deflate.pdf` (1 MiB prefix of `pdfa_font_encoding.pdf`; libFuzzer `timeout` artifact) | multi-MB decoded image streams were deflated twice per pass (plain and PNG-filtered rows) at miniz level 10 (1500 lazy probes), and `fuzz_shrink` runs `npdf_shrink` twice: 107 s user CPU for one unit, libFuzzer `-timeout=10` timeout | streams over 1 MiB decoded get one level-4 pass (16 probes) without the second PNG-filter pass (`pack_stream` in `npdf-shrink.c`), and `trace-cmp` is disabled on vendored `miniz.c` in the fuzz build: same unit now runs in ~2.4 s CPU |
