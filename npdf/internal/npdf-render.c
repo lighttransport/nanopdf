@@ -3378,7 +3378,7 @@ __unsafe static void npdf_mesh_put(const npdf_mesh_ctx* m, uint32_t px, uint32_t
   uint8_t db = (uint8_t)(clamp01(bb) * 255 + 0.5);
   const double opacity = m->opacity * npdf_render_veil(r, mi);
   size_t off = mi * r->fb.channels;
-  uint8_t* _Unchecked fbp = npdf_fb_pixels(&r->fb);
+  uint8_t* __bidi_indexable fbp = npdf_fb_pixels(&r->fb);
   if (r->gs.blend_mode != 0) {
     npdf_blend_rgb(dr, dg, db, fbp[off], fbp[off + 1], fbp[off + 2], r->gs.blend_mode, &dr,
                    &dg, &db);

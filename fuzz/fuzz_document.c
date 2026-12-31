@@ -117,7 +117,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   if (attachments > 8u) attachments = 8u;
   for (uint32_t i = 0; i < attachments; i++) {
     npdf_attachment_info info;
-    npdf_document_get_attachment_info(doc, i, &info);
+    if (npdf_document_get_attachment_info(doc, i, &info)) {
+      uint32_t index = 0;
+      char key[256];
+      memcpy(key, info.key, sizeof(key));
+      key[sizeof(key) - 1] = '\0';
+      npdf_document_find_attachment(doc, key, &index);
+    }
     npdf_decoded_stream ds = {0};
     npdf_document_get_attachment_data(doc, i, &ds);
     npdf_decoded_stream_destroy(&ds);
@@ -238,6 +244,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
         npdf_annotation a = {0};
         npdf_page_get_annotation(doc, &page, k, &a);
         npdf_annotation_destroy(&a);
+        npdf_attachment_info info;
+        if (npdf_document_get_annotation_attachment_info(doc, i, k, &info)) {
+          npdf_decoded_stream file = {0};
+          npdf_document_get_annotation_attachment_data(doc, i, k, &file);
+          npdf_decoded_stream_destroy(&file);
+        }
       }
     }
     npdf_value_destroy(&page);

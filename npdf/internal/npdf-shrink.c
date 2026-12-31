@@ -460,7 +460,10 @@ __unsafe static int pack_stream(shrink *s, shrink_object *o) {
     bytes = npdf_bytes_view(decoded.data, size);
   }
   int ok = 1, changed = 0;
-  if (npdf_flate_deflate_level(bytes, size, NPDF_FLATE_SMALLEST, &packed) &&
+  /* Multi-MB streams get one level-4 pass (16 probes): two level-10 (1500-probe)
+   * passes plus a 5-filter PNG pass per row cost ~100 s CPU on a 1 MiB input. */
+  int large = size > (1024u * 1024u);
+  if (npdf_flate_deflate_level(bytes, size, large ? 4 : NPDF_FLATE_SMALLEST, &packed) &&
       keep_smaller(&o->packed, &packed, n)) {
     changed = 1;
     /* Flate data keeps its /DecodeParms: only the packing is new. */
@@ -470,7 +473,7 @@ __unsafe static int pack_stream(shrink *s, shrink_object *o) {
   int width = int_entry(dict, "Width"), height = int_entry(dict, "Height");
   size_t cells = (size_t)width * (size_t)height;
   size_t colors = cells ? size / cells : 0;
-  if (ok && (kind != 1 || !parms || parms->kind == NPDF_VALUE_NULL) &&
+  if (!large && ok && (kind != 1 || !parms || parms->kind == NPDF_VALUE_NULL) &&
       has_name(npdf_value_dict_get_const(dict, "Subtype"), "Image") &&
       int_entry(dict, "BitsPerComponent") == 8 &&
       (colors == 1 || colors == 3 || colors == 4) && size == cells * colors) {

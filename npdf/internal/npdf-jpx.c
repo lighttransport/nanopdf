@@ -3902,13 +3902,13 @@ static int jpx_read_num_passes(npdf_jpx_packet_header_reader* reader) {
       if (!SB->incl_trees || !cbs_) continue;                                              \
       int px_, py_, tx_, ty_;                                                              \
       if ((precinct) >= SB->prec_tree_count ||                                            \
-          jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].level_count == 0) { \
+          SB->incl_trees[(precinct)].level_count == 0) { \
         continue;                                                                          \
       }                                                                                    \
       px_ = (int)((precinct) % (size_t)(res)->num_precincts_x);                            \
       py_ = (int)((precinct) / (size_t)(res)->num_precincts_x);                            \
-      for (ty_ = 0; ty_ < jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].height; ++ty_) { \
-        for (tx_ = 0; tx_ < jpx_view_tag_tree(SB->incl_trees, SB->prec_tree_count)[(precinct)].width; ++tx_) { \
+      for (ty_ = 0; ty_ < SB->incl_trees[(precinct)].height; ++ty_) { \
+        for (tx_ = 0; tx_ < SB->incl_trees[(precinct)].width; ++tx_) { \
           int TREE_X = tx_, TREE_Y = ty_;                                                  \
           npdf_jpx_codeblock* BLOCK =                                                      \
               &cbs_[(size_t)(py_ * SB->prec_ycb + ty_) * (size_t)SB->num_xcb +             \

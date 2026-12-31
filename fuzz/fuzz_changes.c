@@ -13,8 +13,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
   for (size_t i = 5; i <= size && tried < 4; ++i) {
     if (memcmp(data + i - 5, "%%EOF", 5) != 0) continue;
     ++tried;
-    const size_t range[4] = {0, 4, 8, i - 8};
     if (i < 8) continue;
+    const size_t range[4] = {0, 4, 8, i - 8};
     npdf_signature_changes r;
     npdf_signature_check_changes(data, size, "", range, &r);
   }
@@ -26,6 +26,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) 
       npdf_revision_objects o = {0};
       npdf_document_new_objects(was.doc, is.doc, &o);
       free(_Take(o.objects));
+      npdf_object_list deleted = {0};
+      npdf_document_deleted_objects(was.doc, is.doc, &deleted);
+      free(_Take(deleted.keys));
     }
     npdf_document *_Owned _Nullable first = _Take(was.doc), *_Owned _Nullable second = _Take(is.doc);
     if (first) npdf_document_close(first);

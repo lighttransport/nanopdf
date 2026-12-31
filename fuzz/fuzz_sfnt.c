@@ -13,7 +13,7 @@
 #include "npdf-sfnt.h"
 #include "npdf-type1.h"
 #include "npdf-writer.h"
-#include "../src/third_party/stb_truetype.h"
+#include "../third_party/npdf/stb_truetype.h"
 
 #define SCALE 0.02f
 
