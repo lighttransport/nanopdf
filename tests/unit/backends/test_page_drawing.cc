@@ -23,13 +23,16 @@ std::string stream(const std::string& dict, const std::string& data) {
          "\nendstream";
 }
 
-// A page of 100 x 100; @objects are numbered from 5.
+// A page of 100 x 100; @objects are numbered from 5. @page and @catalog go into
+// those dictionaries.
 std::string make_pdf(const std::string& resources, const std::string& content,
-                     const std::vector<std::string>& objects) {
+                     const std::vector<std::string>& objects, const std::string& page = "",
+                     const std::string& catalog = "") {
   std::vector<std::string> all = {
-      "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
-      "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<<" + resources +
-          ">>>>",
+      "<</Type/Catalog/Pages 2 0 R" + catalog + ">>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+      std::string("<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]") +
+          (page.find("/Contents") == std::string::npos ? "/Contents 4 0 R" : "") + page +
+          "/Resources<<" + resources + ">>>>",
       stream("", content)};
   all.insert(all.end(), objects.begin(), objects.end());
   std::string out = "%PDF-1.4\n", xref;
@@ -166,6 +169,152 @@ TEST_CASE("the alpha of a group applies to all in it") {
   for (const Drawn& d : draw(pdf)) {
     CHECK(d.is(25, 50, 128, 128, 255));
     CHECK(d.is(75, 50, 255, 255, 255));
+  }
+}
+
+TEST_CASE("the cells of a pattern lie on its own grid") {
+  // Every 20: red at 0 to 10 across and up, whatever is filled with it.
+  const std::string cell = "/PatternType 1/TilingType 1/BBox[0 0 10 10]/XStep 20/YStep 20/Resources<<>>";
+  const std::string pdf = make_pdf(
+      "/Pattern<</P 5 0 R/U 6 0 R>>/ColorSpace<</C[/Pattern/DeviceRGB]>>",
+      "/Pattern cs /P scn 5 5 40 90 re f /C cs 0 0 1 /U scn 50 0 30 100 re f "
+      "/Pattern CS /P SCN 10 w 90 0 m 90 100 l S",
+      {stream(cell + "/PaintType 1", "1 0 0 rg 0 0 10 10 re f"),
+       stream(cell + "/PaintType 2/Matrix[1 0 0 1 10 0]", "0 0 10 10 re f")});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(7, 7, 255, 0, 0));
+    CHECK(d.is(2, 7, 255, 255, 255));  // Beside the rectangle
+    CHECK(d.is(15, 25, 255, 255, 255));
+    CHECK(d.is(25, 45, 255, 0, 0));
+    CHECK(d.is(55, 5, 0, 0, 255));
+    CHECK(d.is(65, 5, 255, 255, 255));
+    CHECK(d.is(87, 5, 255, 0, 0));
+    CHECK(d.is(87, 15, 255, 255, 255));
+    CHECK(d.is(97, 5, 255, 255, 255));
+  }
+}
+
+TEST_CASE("gradients end where they are not extended") {
+  const std::string function = "/Function<</FunctionType 2/Domain[0 1]/N 1/C0[1 0 0]/C1[0 0 1]>>";
+  const std::string pdf = make_pdf(
+      "/Shading<</A<</ShadingType 2/ColorSpace/DeviceRGB/Coords[20 0 80 0]" + function +
+          "/Extend[false true]>>/R<</ShadingType 3/ColorSpace/DeviceRGB/Coords[50 25 10 50 25 20]" +
+          function + ">>>>",
+      "q 0 50 100 50 re W n /A sh Q q 0 0 100 50 re W n /R sh Q", {});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(10, 75, 255, 255, 255));
+    CHECK(d.is(50, 75, 128, 0, 128));
+    CHECK(d.is(90, 75, 0, 0, 255));
+    CHECK(d.is(50, 25, 255, 255, 255));
+    CHECK(d.is(65, 25, 115, 0, 140));  // 15.5 from the center
+    CHECK(d.is(75, 25, 255, 255, 255));
+  }
+}
+
+TEST_CASE("a mesh is painted") {
+  // One triangle, 8 bits each: flag, x, y, red, green, blue.
+  const std::string pdf = make_pdf(
+      "/Shading<</M 5 0 R>>", "/M sh",
+      {stream("/ShadingType 4/ColorSpace/DeviceRGB/BitsPerCoordinate 8/BitsPerComponent 8"
+              "/BitsPerFlag 8/Decode[0 100 0 100 0 1 0 1 0 1]/Filter/ASCIIHexDecode",
+              "00000000FF00 00FF0000FF00 0000FF00FF00>")});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(20, 20, 0, 255, 0));
+    CHECK(d.is(80, 80, 255, 255, 255));
+  }
+}
+
+TEST_CASE("layers that are off do not show") {
+  const std::string pdf = make_pdf(
+      "/Properties<</On 5 0 R/Off 6 0 R/Not 7 0 R>>/XObject<</F 8 0 R>>",
+      "/OC /On BDC 1 0 0 rg 0 0 20 100 re f EMC /OC /Off BDC 20 0 20 100 re f "
+      "/Span BMC 40 0 10 100 re f EMC EMC /OC /Not BDC 50 0 20 100 re f EMC /F Do "
+      "0 0 1 rg 90 0 10 100 re f",
+      {"<</Type/OCG/Name(on)>>", "<</Type/OCG/Name(off)>>",
+       "<</Type/OCMD/OCGs[5 0 R 6 0 R]/P/AllOn>>",
+       stream("/Type/XObject/Subtype/Form/BBox[0 0 100 100]/OC 6 0 R", "70 0 20 100 re f")},
+      "", "/OCProperties<</OCGs[5 0 R 6 0 R]/D<</OFF[6 0 R]>>>>");
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(10, 50, 255, 0, 0));
+    for (int x : {30, 45, 60, 80}) CHECK(d.is(x, 50, 255, 255, 255));
+    CHECK(d.is(95, 50, 0, 0, 255));
+  }
+}
+
+TEST_CASE("colors follow their color space") {
+  const std::string pdf = make_pdf(
+      "/ColorSpace<</Spot[/Separation/Ink/DeviceRGB<</FunctionType 2/Domain[0 1]/N 1"
+      "/C0[1 1 1]/C1[1 0 0]>>]>>",
+      "/Spot cs 0 0 20 100 re f 0.5 scn 20 0 20 100 re f "
+      "/DeviceCMYK cs 1 0 0 0 scn 40 0 20 100 re f /DeviceGray cs 0.5 sc 60 0 20 100 re f", {});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(10, 50, 255, 0, 0));
+    CHECK(d.is(30, 50, 255, 128, 128));
+    CHECK(d.is(50, 50, 0, 255, 255));
+    CHECK(d.is(70, 50, 128, 128, 128));
+  }
+}
+
+TEST_CASE("images are read in any depth, with their range and mask") {
+  const std::string pdf = make_pdf(
+      "/XObject<</A 5 0 R/B 6 0 R/C 7 0 R>>",
+      // Two pixels, of 2 bits; the first is red by its table.
+      "q 40 0 0 20 0 0 cm /A Do Q "
+      "q 40 0 0 20 0 20 cm /B Do Q q 40 0 0 20 0 40 cm /C Do Q "
+      // A stencil whose data holds what looks like its end.
+      "0 0 1 rg q 40 0 0 20 0 60 cm BI /W 8 /H 5 /IM true /D[1 0] ID \xF0 EI\xF0 EI Q "
+      "1 0 0 rg 60 0 40 100 re f",
+      {stream("/Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 2/ColorSpace"
+              "[/Indexed/DeviceRGB 2<0000FFFFFFFFFF0000>]/Filter/ASCIIHexDecode", "80>"),
+       stream("/Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace"
+              "/DeviceGray/Decode[1 0]/Filter/ASCIIHexDecode", "00FF>"),
+       stream("/Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace"
+              "/DeviceRGB/Mask[0 10 0 10 250 255]/Filter/ASCIIHexDecode", "0000FF00FF00>")});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(10, 10, 255, 0, 0));
+    CHECK(d.is(30, 10, 0, 0, 255));
+    CHECK(d.is(10, 30, 255, 255, 255));
+    CHECK(d.is(30, 30, 0, 0, 0));
+    CHECK(d.is(10, 50, 255, 255, 255));
+    CHECK(d.is(30, 50, 0, 255, 0));
+    CHECK(d.is(10, 78, 0, 0, 255));
+    CHECK(d.is(30, 78, 255, 255, 255));
+    CHECK(d.is(80, 50, 255, 0, 0));
+  }
+}
+
+TEST_CASE("a large image does not change the order of the colors") {
+  const std::string pdf = make_pdf(
+      "/XObject<</I 5 0 R>>", "q 50 0 0 100 0 0 cm /I Do Q 0 0 1 rg 50 0 50 100 re f",
+      {stream("/Type/XObject/Subtype/Image/Width 2104/Height 2104/BitsPerComponent 1/ColorSpace"
+              "[/Indexed/DeviceRGB 1<FF000000FF00>]", std::string(263 * 2104, '\0'))});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(25, 50, 255, 0, 0));
+    CHECK(d.is(75, 50, 0, 0, 255));
+  }
+}
+
+TEST_CASE("the content may be split anywhere, its list be an object") {
+  const std::string pdf =
+      make_pdf("", "", {"[6 0 R 7 0 R]", stream("", "1 0 0 rg 0 0"), stream("", "50 100 re f")},
+               "/Contents 5 0 R");
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(25, 50, 255, 0, 0));
+    CHECK(d.is(75, 50, 255, 255, 255));
+  }
+}
+
+TEST_CASE("annotations without an appearance are drawn, hidden ones are not") {
+  const std::string square = "<</Type/Annot/Subtype/Square/C[1 0 0]/IC[1 0 0]/Rect";
+  const std::string pdf = make_pdf(
+      "", "",
+      {"[6 0 R 7 0 R 8 0 R]", square + "[0 0 40 40]/F 4>>", square + "[60 0 100 40]/F 2>>",
+       "<</Type/Annot/Subtype/Widget/FT/Sig/T(s)/Rect[0 60 100 100]/F 4>>"},
+      "/Annots 5 0 R", "/AcroForm<</Fields[8 0 R]>>");
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(20, 20, 255, 0, 0));
+    CHECK(d.is(80, 20, 255, 255, 255));
+    CHECK(d.is(50, 80, 255, 255, 255));  // Not signed yet: no box
   }
 }
 

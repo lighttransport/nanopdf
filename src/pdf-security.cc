@@ -939,7 +939,8 @@ SecurityHandler create_security_handler(const Pdf& pdf) {
 
   // Attempt authentication with empty password (for user-accessible PDFs)
   if (handler.algorithm != EncryptionAlgorithm::None) {
-    if (!handler.authenticate_user_password("") && !pdf.password.empty()) {
+    if (!handler.authenticate_user_password("") && !handler.authenticate_owner_password("") &&
+        !pdf.password.empty()) {
       // Before revision 5, passwords are in a single-byte encoding.
       std::string password = pdf.password;
       if (handler.encrypt_dict.r < 5) password = utf8_to_latin1(password);

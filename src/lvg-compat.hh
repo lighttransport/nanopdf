@@ -226,6 +226,8 @@ class Shape : public Paint {
     return Result::Success;
   }
 
+  FillRule fillRule() const { return fill_rule_; }
+
   Result strokeWidth(float w) {
     stroke_width_ = w;
     has_stroke_   = w > 0.0f;

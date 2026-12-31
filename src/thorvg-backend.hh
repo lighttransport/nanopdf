@@ -8,10 +8,12 @@
 #include <thorvg.h>
 #include <array>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <string>
 #include <map>
+#include <unordered_map>
 #include <unordered_map>
 
 // stb_truetype is kept only as a fallback for the rare font that
@@ -36,6 +38,7 @@ using namespace nanostl;
 
 #include "nanopdf.hh"
 #include "render-backend.hh"
+#include "type1-parser.hh"
 
 namespace nanopdf {
 
@@ -161,6 +164,7 @@ private:
     // Pattern support
     std::string fill_color_space;    // Current non-stroking color space name
     std::string stroke_color_space;  // Current stroking color space name
+    std::shared_ptr<const ColorSpace> fill_space, stroke_space;  // Null: by the operands
     std::string fill_pattern;        // Current fill pattern name (if cs = Pattern)
     std::string stroke_pattern;      // Current stroke pattern name (if CS = Pattern)
 
@@ -248,6 +252,13 @@ private:
     // ttf_parse context for kerning lookup (supports GPOS kerning)
     bool has_ttf_parse{false};
     ttf_font_t ttf{};                 // Zero-init POD; only read when has_ttf_parse is true
+
+    // An embedded Type 1 program. Its glyphs have names; type1_glyph_ids numbers
+    // them for the cache of outlines.
+    bool has_type1{false};
+    Type1FontData type1;
+    std::unordered_map<std::string, int> type1_glyph_ids;
+    int next_type1_glyph_id{1};
   };
 
   // Glyph bitmap cache key: font_name + glyph_id + quantized_size
@@ -301,6 +312,8 @@ private:
   };
 
   // Draw an outlined "tofu" box placeholder for a missing glyph
+  bool draw_type1_glyph_by_name(FontCache* font, const std::string& glyph_name, float x, float y,
+                                float size, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
   bool draw_missing_glyph_placeholder(float x, float y, float size,
                                       uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
@@ -358,12 +371,41 @@ private:
   // Draw a shading (gradient)
   bool draw_shading(const std::string& shading_name);
 
+  // Paint a shading that is not a gradient, over the page or, for a pattern, in
+  // the current path. @space leads from its space to that of the page.
+  bool paint_raster_shading(const Shading& shading, const GraphicsState::Matrix& space,
+                            const tvg::Shape* pattern_of, bool is_stroke);
+
+  // Add what @paint makes, given what leads from @space to its pixels, their width
+  // and height: 0xAARRGGBB, premultiplied, at most @limit of them (0: any).
+  bool paint_in_window(
+      const GraphicsState::Matrix& space, const tvg::Shape* pattern_of, bool is_stroke,
+      double limit,
+      const std::function<bool(const double[6], int, int, std::vector<uint32_t>&)>& paint);
+
+  // Add a shape that has all but the color of its stroke if that is a pattern.
+  void finish_stroke(tvg::Shape* shape);
+  std::vector<uint32_t> take_stroke_cover();  // Of stroke_, which it uses up
+  void drop_stroke();
+
+  // Marked content, which @oc (may be null) may hide.
+  void hide_marked_content(const Value* oc);
+  void end_marked_content();
+
+  // For cs/CS and sc/scn/SC/SCN.
+  void set_color_space(const std::string& name, bool is_stroke);
+  void set_color(const std::vector<double>& values, bool is_stroke);
+
+  // Add @paint, cut to the current path (of @shape) and to the clip.
+  void add_in_path(tvg::Paint* paint, const tvg::Shape* shape);
+
   // Apply pattern fill to a shape
   bool apply_pattern_fill(tvg::Shape* shape, const std::string& pattern_name, bool is_stroke);
 
   // Apply tiling pattern fill
   bool apply_tiling_pattern(tvg::Shape* shape, const TilingPattern* tiling,
-                            const std::vector<double>& matrix, bool is_stroke);
+                            const std::vector<double>& matrix, bool is_stroke,
+                            const std::string& pattern_key);
 
   // Apply clipping path and push shape to scene
   bool push_with_clip(tvg::Shape* shape);
@@ -493,6 +535,12 @@ private:
 
   // Color stop cache for gradient shadings.
   std::unordered_map<uint32_t, ThorVGColorStopCacheEntry> color_stop_cache_;
+
+  tvg::Shape* stroke_{nullptr};         // The stroke that waits for its pattern
+  int tiling_depth_{0};
+  std::vector<bool> marked_content_;    // Whether it hides, from the outermost
+  int hidden_depth_{0};
+  tvg::Scene* shown_scene_{nullptr};    // The scene_ to go back to
 };
 
 }  // namespace nanopdf

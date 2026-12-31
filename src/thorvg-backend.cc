@@ -20,6 +20,9 @@
 #include "font-unicode-map.hh"
 #include "shared-font-cache.hh"
 #include "render-cache.hh"
+#include "annotation-appearance.hh"
+#include "color-values.hh"
+#include "shading-raster.hh"
 #include "pdf-function.hh"
 #include "string-parse.hh"
 
@@ -526,306 +529,6 @@ static const uint16_t kMacRomanEncoding[256] = {
 // Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
 // ========================================================================
 
-// BitStream reader for reading packed bits from mesh data
-class BitStream {
-public:
-  BitStream(const uint8_t* data, size_t size) : data_(data), size_(size), bit_pos_(0) {}
-
-  bool is_eof() const { return bit_pos_ >= size_ * 8; }
-  size_t bits_remaining() const { return size_ * 8 - bit_pos_; }
-
-  uint32_t get_bits(uint32_t num_bits) {
-    if (num_bits == 0 || num_bits > 32) return 0;
-    if (bit_pos_ + num_bits > size_ * 8) return 0;
-
-    uint32_t result = 0;
-    while (num_bits > 0) {
-      size_t byte_pos = bit_pos_ / 8;
-      size_t bit_offset = bit_pos_ % 8;
-      size_t bits_in_byte = std::min(num_bits, 8 - static_cast<uint32_t>(bit_offset));
-
-      uint8_t mask = static_cast<uint8_t>((1 << bits_in_byte) - 1);
-      uint8_t value = (data_[byte_pos] >> (8 - bit_offset - bits_in_byte)) & mask;
-
-      result = (result << bits_in_byte) | value;
-      bit_pos_ += bits_in_byte;
-      num_bits -= bits_in_byte;
-    }
-    return result;
-  }
-
-  void byte_align() {
-    if (bit_pos_ % 8 != 0) {
-      bit_pos_ = ((bit_pos_ / 8) + 1) * 8;
-    }
-  }
-
-  void skip_bits(uint32_t num_bits) {
-    bit_pos_ += num_bits;
-  }
-
-private:
-  const uint8_t* data_;
-  size_t size_;
-  size_t bit_pos_;
-};
-
-// Mesh vertex with position and RGB color
-struct MeshVertex {
-  float x, y;
-  float r, g, b;  // RGB in [0,1] range
-};
-
-// Decode coordinate from bit-packed value
-static float decode_coord(uint32_t encoded, uint32_t bits_per_coord,
-                          float min_val, float max_val) {
-  if (bits_per_coord == 0) return min_val;
-  uint32_t max_encoded = (bits_per_coord == 32) ? 0xFFFFFFFF : (1u << bits_per_coord) - 1;
-  if (max_encoded == 0) return min_val;
-  return min_val + (encoded / static_cast<float>(max_encoded)) * (max_val - min_val);
-}
-
-// Decode color component from bit-packed value
-static float decode_component(uint32_t encoded, uint32_t bits_per_component,
-                               float min_val, float max_val) {
-  if (bits_per_component == 0) return min_val;
-  uint32_t max_encoded = (1u << bits_per_component) - 1;
-  if (max_encoded == 0) return min_val;
-  return min_val + (encoded / static_cast<float>(max_encoded)) * (max_val - min_val);
-}
-
-// Draw a Gouraud-shaded triangle to a bitmap (scanline algorithm)
-static void draw_gouraud_triangle(uint32_t* bitmap, int width, int height,
-                                   const MeshVertex& v0, const MeshVertex& v1, const MeshVertex& v2) {
-  // Find bounding box
-  float min_y = std::min({v0.y, v1.y, v2.y});
-  float max_y = std::max({v0.y, v1.y, v2.y});
-
-  if (min_y == max_y) return;  // Degenerate triangle
-
-  int min_yi = std::max(static_cast<int>(std::floor(min_y)), 0);
-  int max_yi = std::min(static_cast<int>(std::ceil(max_y)), height - 1);
-
-  // For each scanline
-  for (int y = min_yi; y <= max_yi; ++y) {
-    float fy = static_cast<float>(y);
-
-    // Find intersections with triangle edges
-    struct Intersection {
-      float x;
-      float r, g, b;
-    };
-    std::vector<Intersection> intersections;
-
-    // Check each edge
-    const MeshVertex* edges[3][2] = {{&v0, &v1}, {&v1, &v2}, {&v2, &v0}};
-
-    for (int i = 0; i < 3; ++i) {
-      const MeshVertex* a = edges[i][0];
-      const MeshVertex* b = edges[i][1];
-
-      if (a->y == b->y) continue;  // Horizontal edge
-
-      // Check if scanline intersects this edge
-      bool intersects = (a->y < b->y) ? (fy >= a->y && fy <= b->y) : (fy >= b->y && fy <= a->y);
-      if (!intersects) continue;
-
-      // Interpolate along edge
-      float t = (fy - a->y) / (b->y - a->y);
-      Intersection isect;
-      isect.x = a->x + t * (b->x - a->x);
-      isect.r = a->r + t * (b->r - a->r);
-      isect.g = a->g + t * (b->g - a->g);
-      isect.b = a->b + t * (b->b - a->b);
-      intersections.push_back(isect);
-    }
-
-    if (intersections.size() != 2) continue;  // Should have exactly 2 intersections
-
-    // Sort intersections by x
-    if (intersections[0].x > intersections[1].x) {
-      std::swap(intersections[0], intersections[1]);
-    }
-
-    int x_start = std::max(static_cast<int>(std::floor(intersections[0].x)), 0);
-    int x_end = std::min(static_cast<int>(std::ceil(intersections[1].x)), width - 1);
-
-    if (x_start >= x_end) continue;
-
-    // Interpolate color across scanline
-    float dx = intersections[1].x - intersections[0].x;
-    if (dx == 0) continue;
-
-    uint32_t* row = bitmap + y * width;
-    for (int x = x_start; x <= x_end; ++x) {
-      float t = (x - intersections[0].x) / dx;
-      float r = intersections[0].r + t * (intersections[1].r - intersections[0].r);
-      float g = intersections[0].g + t * (intersections[1].g - intersections[0].g);
-      float b = intersections[0].b + t * (intersections[1].b - intersections[0].b);
-
-      uint8_t ri = static_cast<uint8_t>(clamp14(r * 255.0f, 0.0f, 255.0f));
-      uint8_t gi = static_cast<uint8_t>(clamp14(g * 255.0f, 0.0f, 255.0f));
-      uint8_t bi = static_cast<uint8_t>(clamp14(b * 255.0f, 0.0f, 255.0f));
-
-      row[x] = 0xFF000000 | (bi << 16) | (gi << 8) | ri;  // BGRA format
-    }
-  }
-}
-
-// Cubic Bezier patch for Coons/Tensor-product patch meshes
-struct BezierPatch {
-  float points[4][4][2];  // 4x4 grid of control points (x, y)
-  float colors[4][3];     // 4 corner colors (r, g, b)
-
-  bool is_small() const {
-    // Check if patch is smaller than 2x2 pixels
-    float min_x = points[0][0][0], max_x = points[0][0][0];
-    float min_y = points[0][0][1], max_y = points[0][0][1];
-
-    for (int i = 0; i < 4; ++i) {
-      for (int j = 0; j < 4; ++j) {
-        min_x = std::min(min_x, points[i][j][0]);
-        max_x = std::max(max_x, points[i][j][0]);
-        min_y = std::min(min_y, points[i][j][1]);
-        max_y = std::max(max_y, points[i][j][1]);
-      }
-    }
-
-    return (max_x - min_x < 2.0f) && (max_y - min_y < 2.0f);
-  }
-
-  // Subdivide patch vertically (split into top and bottom)
-  void subdivide_vertical(BezierPatch& top, BezierPatch& bottom) const {
-    for (int x = 0; x < 4; ++x) {
-      // DeCasteljau subdivision for each row
-      float p0[2] = {points[x][0][0], points[x][0][1]};
-      float p1[2] = {points[x][1][0], points[x][1][1]};
-      float p2[2] = {points[x][2][0], points[x][2][1]};
-      float p3[2] = {points[x][3][0], points[x][3][1]};
-
-      float q0[2] = {(p0[0] + p1[0]) * 0.5f, (p0[1] + p1[1]) * 0.5f};
-      float q1[2] = {(p1[0] + p2[0]) * 0.5f, (p1[1] + p2[1]) * 0.5f};
-      float q2[2] = {(p2[0] + p3[0]) * 0.5f, (p2[1] + p3[1]) * 0.5f};
-
-      float r0[2] = {(q0[0] + q1[0]) * 0.5f, (q0[1] + q1[1]) * 0.5f};
-      float r1[2] = {(q1[0] + q2[0]) * 0.5f, (q1[1] + q2[1]) * 0.5f};
-
-      float s[2] = {(r0[0] + r1[0]) * 0.5f, (r0[1] + r1[1]) * 0.5f};
-
-      top.points[x][0][0] = p0[0]; top.points[x][0][1] = p0[1];
-      top.points[x][1][0] = q0[0]; top.points[x][1][1] = q0[1];
-      top.points[x][2][0] = r0[0]; top.points[x][2][1] = r0[1];
-      top.points[x][3][0] = s[0];  top.points[x][3][1] = s[1];
-
-      bottom.points[x][0][0] = s[0];  bottom.points[x][0][1] = s[1];
-      bottom.points[x][1][0] = r1[0]; bottom.points[x][1][1] = r1[1];
-      bottom.points[x][2][0] = q2[0]; bottom.points[x][2][1] = q2[1];
-      bottom.points[x][3][0] = p3[0]; bottom.points[x][3][1] = p3[1];
-    }
-
-    // Interpolate colors
-    for (int i = 0; i < 3; ++i) {
-      top.colors[0][i] = colors[0][i];
-      top.colors[1][i] = (colors[0][i] + colors[1][i]) * 0.5f;
-      top.colors[2][i] = (colors[0][i] + colors[1][i]) * 0.5f;
-      top.colors[3][i] = colors[1][i];
-
-      bottom.colors[0][i] = (colors[0][i] + colors[1][i]) * 0.5f;
-      bottom.colors[1][i] = colors[1][i];
-      bottom.colors[2][i] = colors[2][i];
-      bottom.colors[3][i] = (colors[2][i] + colors[3][i]) * 0.5f;
-    }
-  }
-
-  // Subdivide patch horizontally (split into left and right)
-  void subdivide_horizontal(BezierPatch& left, BezierPatch& right) const {
-    for (int y = 0; y < 4; ++y) {
-      float p0[2] = {points[0][y][0], points[0][y][1]};
-      float p1[2] = {points[1][y][0], points[1][y][1]};
-      float p2[2] = {points[2][y][0], points[2][y][1]};
-      float p3[2] = {points[3][y][0], points[3][y][1]};
-
-      float q0[2] = {(p0[0] + p1[0]) * 0.5f, (p0[1] + p1[1]) * 0.5f};
-      float q1[2] = {(p1[0] + p2[0]) * 0.5f, (p1[1] + p2[1]) * 0.5f};
-      float q2[2] = {(p2[0] + p3[0]) * 0.5f, (p2[1] + p3[1]) * 0.5f};
-
-      float r0[2] = {(q0[0] + q1[0]) * 0.5f, (q0[1] + q1[1]) * 0.5f};
-      float r1[2] = {(q1[0] + q2[0]) * 0.5f, (q1[1] + q2[1]) * 0.5f};
-
-      float s[2] = {(r0[0] + r1[0]) * 0.5f, (r0[1] + r1[1]) * 0.5f};
-
-      left.points[0][y][0] = p0[0]; left.points[0][y][1] = p0[1];
-      left.points[1][y][0] = q0[0]; left.points[1][y][1] = q0[1];
-      left.points[2][y][0] = r0[0]; left.points[2][y][1] = r0[1];
-      left.points[3][y][0] = s[0];  left.points[3][y][1] = s[1];
-
-      right.points[0][y][0] = s[0];  right.points[0][y][1] = s[1];
-      right.points[1][y][0] = r1[0]; right.points[1][y][1] = r1[1];
-      right.points[2][y][0] = q2[0]; right.points[2][y][1] = q2[1];
-      right.points[3][y][0] = p3[0]; right.points[3][y][1] = p3[1];
-    }
-
-    // Interpolate colors
-    for (int i = 0; i < 3; ++i) {
-      left.colors[0][i] = colors[0][i];
-      left.colors[1][i] = (colors[0][i] + colors[3][i]) * 0.5f;
-      left.colors[2][i] = (colors[0][i] + colors[3][i]) * 0.5f;
-      left.colors[3][i] = colors[3][i];
-
-      right.colors[0][i] = (colors[0][i] + colors[3][i]) * 0.5f;
-      right.colors[1][i] = colors[3][i];
-      right.colors[2][i] = colors[2][i];
-      right.colors[3][i] = (colors[1][i] + colors[2][i]) * 0.5f;
-    }
-  }
-
-  // Draw patch as filled polygon (for small patches)
-  void draw_to_bitmap(uint32_t* bitmap, int width, int height) const {
-    // Get average color
-    float r = (colors[0][0] + colors[1][0] + colors[2][0] + colors[3][0]) * 0.25f;
-    float g = (colors[0][1] + colors[1][1] + colors[2][1] + colors[3][1]) * 0.25f;
-    float b = (colors[0][2] + colors[1][2] + colors[2][2] + colors[3][2]) * 0.25f;
-
-    // Create triangles from patch boundary (corners)
-    MeshVertex v0 = {points[0][0][0], points[0][0][1], colors[0][0], colors[0][1], colors[0][2]};
-    MeshVertex v1 = {points[3][0][0], points[3][0][1], colors[3][0], colors[3][1], colors[3][2]};
-    MeshVertex v2 = {points[3][3][0], points[3][3][1], colors[2][0], colors[2][1], colors[2][2]};
-    MeshVertex v3 = {points[0][3][0], points[0][3][1], colors[1][0], colors[1][1], colors[1][2]};
-
-    // Draw as two triangles
-    draw_gouraud_triangle(bitmap, width, height, v0, v1, v2);
-    draw_gouraud_triangle(bitmap, width, height, v0, v2, v3);
-  }
-};
-
-// Recursively subdivide and draw a Bezier patch
-static void draw_patch_recursive(uint32_t* bitmap, int width, int height,
-                                  const BezierPatch& patch, int depth = 0) {
-  const int max_depth = 8;  // Maximum subdivision depth
-
-  if (patch.is_small() || depth >= max_depth) {
-    // Small enough - draw it
-    patch.draw_to_bitmap(bitmap, width, height);
-    return;
-  }
-
-  // Subdivide into 4 patches
-  BezierPatch top, bottom;
-  patch.subdivide_vertical(top, bottom);
-
-  BezierPatch top_left, top_right;
-  top.subdivide_horizontal(top_left, top_right);
-
-  BezierPatch bottom_left, bottom_right;
-  bottom.subdivide_horizontal(bottom_left, bottom_right);
-
-  // Recursively draw sub-patches
-  draw_patch_recursive(bitmap, width, height, top_left, depth + 1);
-  draw_patch_recursive(bitmap, width, height, top_right, depth + 1);
-  draw_patch_recursive(bitmap, width, height, bottom_left, depth + 1);
-  draw_patch_recursive(bitmap, width, height, bottom_right, depth + 1);
-}
-
 // ICC Profile parsing helpers
 enum class ICCColorSpaceType {
   Unknown,
@@ -1300,6 +1003,140 @@ bool ThorVGBackend::render_type3_glyph(const Type3Font* type3_font, const std::s
   return true;
 }
 
+bool ThorVGBackend::draw_type1_glyph_by_name(FontCache* font,
+                                              const std::string& glyph_name,
+                                              float x, float y, float size,
+                                              uint8_t r, uint8_t g, uint8_t b,
+                                              uint8_t a) {
+  if (!scene_ || !font || !font->has_type1 || glyph_name.empty() ||
+      glyph_name == ".notdef") {
+    return false;
+  }
+
+  auto id_it = font->type1_glyph_ids.find(glyph_name);
+  if (id_it == font->type1_glyph_ids.end()) {
+    id_it = font->type1_glyph_ids
+                .emplace(glyph_name, font->next_type1_glyph_id++)
+                .first;
+  }
+
+  ttf_outline_t outline{};
+  GlyphOutlineKey cache_key{current_font_name_, id_it->second};
+  auto cache_it = glyph_outline_cache_.find(cache_key);
+  bool outline_from_cache = (cache_it != glyph_outline_cache_.end());
+
+  if (outline_from_cache) {
+    const auto& cached = cache_it->second;
+    outline.points = const_cast<ttf_point_t*>(cached.points.data());
+    outline.contour_ends = const_cast<int*>(cached.contour_ends.data());
+    outline.num_points = static_cast<int>(cached.points.size());
+    outline.num_contours = static_cast<int>(cached.contour_ends.size());
+    outline.x_min = cached.x_min;
+    outline.y_min = cached.y_min;
+    outline.x_max = cached.x_max;
+    outline.y_max = cached.y_max;
+  } else {
+    if (t1_glyph_outline(font->type1, glyph_name, &outline) != 0) {
+      return false;
+    }
+    GlyphOutlineEntry entry;
+    entry.points.assign(outline.points, outline.points + outline.num_points);
+    entry.contour_ends.assign(outline.contour_ends,
+                              outline.contour_ends + outline.num_contours);
+    entry.x_min = outline.x_min;
+    entry.y_min = outline.y_min;
+    entry.x_max = outline.x_max;
+    entry.y_max = outline.y_max;
+    if (glyph_outline_cache_.size() >= kMaxGlyphOutlineCacheEntries) {
+      glyph_outline_cache_.erase(glyph_outline_cache_.begin());
+    }
+    glyph_outline_cache_[cache_key] = std::move(entry);
+  }
+
+  double units_per_em_d = 1000.0;
+  if (font->type1.font_matrix[0] > 0.0) {
+    units_per_em_d = 1.0 / font->type1.font_matrix[0];
+  }
+  float scale = size / static_cast<float>(units_per_em_d);
+
+  float font_scale_tm = std::sqrt(state_.text_matrix.a * state_.text_matrix.a +
+                                  state_.text_matrix.b * state_.text_matrix.b);
+  float cos_theta = 1.0f, sin_theta = 0.0f;
+  if (font_scale_tm > 0.01f) {
+    cos_theta = state_.text_matrix.a / font_scale_tm;
+    sin_theta = state_.text_matrix.b / font_scale_tm;
+  }
+
+  auto shape = tvg::Shape::gen();
+  if (!shape) {
+    if (!outline_from_cache) ttf_outline_free(&outline);
+    return false;
+  }
+
+  int render_mode = state_.text_render_mode;
+  bool do_fill = (render_mode == 0 || render_mode == 2 ||
+                  render_mode == 4 || render_mode == 6);
+  bool do_stroke = (render_mode == 1 || render_mode == 2 ||
+                    render_mode == 5 || render_mode == 6);
+  bool invisible = (render_mode == 3);
+  bool add_to_clip = (render_mode >= 4 && render_mode <= 7);
+
+  auto emit_move = [&](float cx, float cy) {
+    shape->moveTo(cx, cy);
+    if (add_to_clip) {
+      state_.text_clip_commands.push_back(tvg::PathCommand::MoveTo);
+      state_.text_clip_points.push_back({cx, cy});
+    }
+  };
+  auto emit_line = [&](float cx, float cy) {
+    shape->lineTo(cx, cy);
+    if (add_to_clip) {
+      state_.text_clip_commands.push_back(tvg::PathCommand::LineTo);
+      state_.text_clip_points.push_back({cx, cy});
+    }
+  };
+  auto emit_cubic = [&](float c1x, float c1y, float c2x, float c2y,
+                        float ex, float ey) {
+    shape->cubicTo(c1x, c1y, c2x, c2y, ex, ey);
+    if (add_to_clip) {
+      state_.text_clip_commands.push_back(tvg::PathCommand::CubicTo);
+      state_.text_clip_points.push_back({c1x, c1y});
+      state_.text_clip_points.push_back({c2x, c2y});
+      state_.text_clip_points.push_back({ex, ey});
+    }
+  };
+  auto emit_close = [&]() {
+    shape->close();
+    if (add_to_clip) state_.text_clip_commands.push_back(tvg::PathCommand::Close);
+  };
+
+  if (add_to_clip) state_.text_clip_active = true;
+  decompose_ttf_outline_to_path(outline, scale, x, y, cos_theta, sin_theta,
+                                emit_move, emit_line, emit_cubic, emit_close);
+  if (!outline_from_cache) ttf_outline_free(&outline);
+
+  if (render_mode == 7 || invisible) return true;
+
+  if (do_fill) shape->fill(r, g, b, a);
+  if (do_stroke) {
+    float stroke_width = state_.stroke_width * state_.scale;
+    if (state_.stroke_width == 0.0f) stroke_width = 1.0f;
+    shape->strokeWidth(stroke_width);
+    uint8_t stroke_alpha = static_cast<uint8_t>(state_.stroke_a * state_.stroke_opacity);
+    shape->strokeFill(state_.stroke_r, state_.stroke_g, state_.stroke_b, stroke_alpha);
+    tvg::StrokeCap cap = tvg::StrokeCap::Butt;
+    if (state_.line_cap == 1) cap = tvg::StrokeCap::Round;
+    else if (state_.line_cap == 2) cap = tvg::StrokeCap::Square;
+    shape->strokeCap(cap);
+    tvg::StrokeJoin join = tvg::StrokeJoin::Miter;
+    if (state_.line_join == 1) join = tvg::StrokeJoin::Round;
+    else if (state_.line_join == 2) join = tvg::StrokeJoin::Bevel;
+    shape->strokeJoin(join);
+  }
+
+  return push_with_clip(shape);
+}
+
 bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float size,
                              uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
   if (!scene_) {
@@ -1365,7 +1202,9 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
   if (font) {
     // Render each character using glyph outlines
     float cursor_x = x;
-    float scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, size);
+    float scale = font->has_type1
+                      ? size * static_cast<float>(font->type1.font_matrix[0])
+                      : stbtt_ScaleForMappingEmToPixels(&font->font_info, size);
 
   // Use outer text direction variables for cursor advance
   float cos_tm = cos_tm_outer;
@@ -1584,6 +1423,114 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
           // Do not apply font kerning here: PDF content streams already encode
           // text positioning via Tj/TJ adjustments and text state tracking.
         }
+        i += bytes_consumed;
+        continue;
+      }
+
+      if (font->has_type1) {
+        std::string glyph_name;
+        uint32_t mapped_unicode = 0;
+        bool has_mapped_unicode = false;
+        // For a simple Type1 font the char-code -> glyph-name mapping comes from
+        // the PDF /Encoding /Differences and the font's built-in encoding; those
+        // are authoritative and must take precedence over ToUnicode. ToUnicode is
+        // lossy for rendering (e.g. it maps the "f_f" ligature code to plain "f"),
+        // so it is only consulted below as a fallback when the encoding yields no
+        // glyph present in the embedded program.
+        if (current_font_) {
+          auto diff_it = current_font_->encoding_differences.find(char_code);
+          if (diff_it != current_font_->encoding_differences.end()) {
+            glyph_name = diff_it->second;
+          }
+        }
+        if (glyph_name.empty() && char_code < font->type1.encoding.size()) {
+          glyph_name = font->type1.encoding[char_code];
+        }
+        if (current_font_) {
+          std::string base_lower = current_font_->base_font;
+          for (char& c : base_lower) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          }
+          // txex/txexs (tx-fonts math extension) delimiter fallback: the larger
+          // "Big" variants are only swapped for the smaller "big" variants when
+          // the font does NOT actually contain the requested glyph. The font
+          // usually does have parenleftBig etc.; downgrading unconditionally
+          // rendered the big equation delimiters (e.g. eq. 4/5 of dcsdd.pdf) too
+          // short.
+          if (base_lower.find("txex") != std::string::npos) {
+            if (glyph_name == "parenleftBig" &&
+                !font->type1.char_strings.count("parenleftBig"))
+              glyph_name = "parenleftbig";
+            else if (glyph_name == "parenrightBig" &&
+                     !font->type1.char_strings.count("parenrightBig"))
+              glyph_name = "parenrightbig";
+          }
+        }
+        if ((glyph_name.empty() || glyph_name == ".notdef" ||
+             font->type1.char_strings.find(glyph_name) == font->type1.char_strings.end()) &&
+            current_font_) {
+          if (try_map_tounicode(char_code, current_font_, &mapped_unicode)) {
+            has_mapped_unicode = true;
+            for (const std::string& mapped_name :
+                 type1_glyph_name_candidates_for_unicode(mapped_unicode)) {
+              if (!mapped_name.empty() &&
+                  font->type1.char_strings.find(mapped_name) != font->type1.char_strings.end()) {
+                glyph_name = mapped_name;
+                break;
+              }
+            }
+          }
+        }
+
+        if (!glyph_name.empty() && glyph_name != ".notdef") {
+          if (!draw_type1_glyph_by_name(font, glyph_name, cursor_x, cursor_y,
+                                        size, r, g, b, a)) {
+            uint32_t codepoint = glyph_name_to_unicode(glyph_name);
+            if (codepoint == 0 && has_mapped_unicode) {
+              codepoint = normalize_render_codepoint(mapped_unicode);
+            }
+            if (codepoint != 0 &&
+                !try_draw_glyph_fallback(static_cast<int>(codepoint),
+                                         cursor_x, cursor_y, size, r, g, b, a)) {
+              draw_missing_glyph_placeholder(cursor_x, cursor_y, size, r, g, b, a);
+            }
+          }
+        } else if (has_mapped_unicode) {
+          uint32_t codepoint = normalize_render_codepoint(mapped_unicode);
+          if (codepoint != 0 && codepoint <= 0x10FFFFu) {
+            try_draw_glyph_fallback(static_cast<int>(codepoint), cursor_x, cursor_y,
+                                    size, r, g, b, a);
+          }
+        }
+
+        float adv = -1.0f;
+        if (current_font_ && !current_font_->widths.empty()) {
+          int first_char = current_font_->first_char;
+          int last_char = current_font_->last_char;
+          if (static_cast<int>(char_code) >= first_char &&
+              static_cast<int>(char_code) <= last_char) {
+            size_t idx = static_cast<size_t>(char_code - first_char);
+            if (idx < current_font_->widths.size()) {
+              adv = current_font_->widths[idx] / 1000.0f * size;
+            }
+          }
+        }
+        if (adv < 0.0f && !glyph_name.empty()) {
+          adv = type1_program_advance(font->type1, current_font_, char_code) * size;
+        }
+        if (adv < 0.0f) adv = size * 0.6f;
+
+        float tc_canvas2 = 0.0f;
+        if (std::abs(state_.font_size) > 0.001f) {
+          tc_canvas2 = state_.char_spacing * size / state_.font_size;
+        }
+        float tw_canvas = 0.0f;
+        if (char_code == 32 && std::abs(state_.font_size) > 0.001f) {
+          tw_canvas = state_.word_spacing * size / state_.font_size;
+        }
+        adv += tc_canvas2 + tw_canvas;
+        cursor_x += adv * cos_tm;
+        cursor_y -= adv * sin_tm;
         i += bytes_consumed;
         continue;
       }
@@ -2299,6 +2246,14 @@ bool ThorVGBackend::load_font(const Pdf& pdf, const std::string& font_name, cons
       cache.is_embedded = shared.is_embedded;
       cache.cid_to_gid = std::move(shared.cid_to_gid);
 
+      cache.has_type1 = shared.has_type1;
+      cache.type1 = std::move(shared.type1);
+      if (cache.has_type1) {
+        cache.initialized = true;
+        font_cache_[font_name] = std::move(cache);
+        return true;
+      }
+
       int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
       bool stbtt_ok = font_offset >= 0 &&
                       stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset);
@@ -2359,6 +2314,46 @@ bool ThorVGBackend::load_font(const Pdf& pdf, const std::string& font_name, cons
   auto decoded = decode_stream(pdf, font_file_val, font_obj_num, font_gen_num);
   if (!decoded.success || decoded.data.empty()) {
     return load_fallback_font_with_hint(font_name, font);
+  }
+
+  // Render any embedded Type1 (/FontFile) program directly from its outlines.
+  // The reference renderers (browser/poppler) do the same; substituting a system
+  // font here yields wrong glyphs (the embedded program is the only authoritative
+  // source of the actual shapes) and mismatched metrics. The per-glyph fallback
+  // in draw_text() still covers missing glyphs, and the block below falls back to
+  // substitution if the Type1 program fails to parse or has no CharStrings.
+  if (!as_type0_font(font) && (desc->font_file_type == FontFileType::FontFile ||
+                               looks_like_type1_font_program(decoded.data))) {
+    Type1Parser parser;
+    FontCache cache;
+    if (!parser.Parse(decoded.data.data(), decoded.data.size(), cache.type1, true)) {
+      NANOPDF_LOG_WARN("ThorVG",
+                       "Embedded Type1 font '%s' parse failed: %s; using fallback",
+                       font_name.c_str(), parser.GetError().c_str());
+      return load_fallback_font_with_hint(font_name, font);
+    }
+    if (cache.type1.char_strings.empty()) {
+      NANOPDF_LOG_WARN("ThorVG",
+                       "Embedded Type1 font '%s' has no parsed CharStrings; using fallback",
+                       font_name.c_str());
+      return load_fallback_font_with_hint(font_name, font);
+    }
+    cache.font_data = std::move(decoded.data);
+    cache.initialized = true;
+    cache.is_embedded = true;
+    cache.has_type1 = true;
+    NANOPDF_LOG_INFO("ThorVG", "Loaded embedded Type1 font '%s' (%zu glyphs)",
+                     font_name.c_str(), cache.type1.char_strings.size());
+    SharedFontCache::instance().store(pdf.cache_id, font_name, {
+      cache.font_data,  // copy
+      true,             // is_embedded
+      false,            // has_ttf_parse
+      {},               // cid_to_gid
+      true,             // has_type1
+      cache.type1       // copy parsed Type1 program
+    });
+    font_cache_[font_name] = std::move(cache);
+    return true;
   }
 
   // Check for raw CFF data (stb_truetype can't parse raw CFF directly,
@@ -2550,6 +2545,16 @@ float ThorVGBackend::calculate_text_width(const std::string& text, float font_si
     return text.length() * font_size * 0.5f;
   }
 
+  if (font->has_type1) {
+    float total = 0.0f;
+    for (const char c : text) {
+      const uint32_t code = static_cast<unsigned char>(c);
+      total += type1_program_advance(font->type1, current_font_, code) * font_size +
+               state_.char_spacing + (code == 32 ? state_.word_spacing : 0.0f);
+    }
+    return total;
+  }
+
   float scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, font_size);
   float width = 0.0f;
 
@@ -2643,6 +2648,9 @@ float ThorVGBackend::calculate_text_advance_draw_model(const std::string& text,
           adv = current_font_->widths[idx] / 1000.0f * font_size;
         }
       }
+    }
+    if (adv < 0.0f && font->has_type1) {
+      adv = type1_program_advance(font->type1, current_font_, char_code) * font_size;
     }
     if (adv < 0.0f) {
       uint32_t codepoint = map_char_to_unicode(char_code, current_font_);
@@ -3159,6 +3167,7 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, uint8_t fill_r, uint8_
     }
     if (smask_val.type == Value::STREAM) {
       ImageXObject smask_img = parse_image_xobject(*current_pdf_, smask_val, sm_obj, sm_gen);
+      normalize_image(*current_pdf_, smask_img);
       if (!smask_img.data.empty() && smask_img.width > 0 && smask_img.height > 0) {
         int sw = smask_img.width;
         int sh = smask_img.height;
@@ -3211,7 +3220,8 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, uint8_t fill_r, uint8_
   }  // else (non-cached ARGB path)
 
   // Save ARGB for render cache if needed.
-  last_image_argb_ = argb_data;
+  // The colors of a stencil are not its own.
+  if (!image.image_mask) last_image_argb_ = argb_data;
 
   // The unit square of an image goes through the CTM, and its first row is at
   // the top of the square.
@@ -3565,107 +3575,6 @@ static bool evaluate_pdf_function(const Pdf& pdf, const Value& function,
   return pdfunc::evaluate(pdf, function, inputs, outputs);
 }
 
-// Rasterize function-based shading to a bitmap
-static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
-                                        int width, int height, float scale,
-                                        float page_height, const float window[4],
-                                        std::vector<uint32_t>& pixels) {
-  pixels.assign(static_cast<size_t>(width) * height, 0);
-
-  // Resolved and decoded once rather than for each pixel.
-  Value function = shading.function;
-  if (function.type == Value::REFERENCE) {
-    auto resolved =
-        resolve_reference(pdf, function.ref_object_number, function.ref_generation_number);
-    if (!resolved.success) return false;
-    function = resolved.value;
-  }
-  if (function.type == Value::STREAM) {
-    auto decoded = decode_stream(pdf, function);
-    if (!decoded.success) return false;
-    function.stream.data = std::move(decoded.data);
-    function.stream.dict.erase("Filter");
-    function.stream.dict.erase("DecodeParms");
-    function.stream.object_number = 0;  // Decrypted as well.
-  }
-
-  // Get domain bounds
-  double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
-  double x_max = shading.domain.size() >= 2 ? shading.domain[1] : 1.0;
-  double y_min = shading.domain.size() >= 3 ? shading.domain[2] : 0.0;
-  double y_max = shading.domain.size() >= 4 ? shading.domain[3] : 1.0;
-
-  // Get transformation matrix
-  double a = shading.matrix.size() >= 1 ? shading.matrix[0] : 1.0;
-  double b = shading.matrix.size() >= 2 ? shading.matrix[1] : 0.0;
-  double c = shading.matrix.size() >= 3 ? shading.matrix[2] : 0.0;
-  double d = shading.matrix.size() >= 4 ? shading.matrix[3] : 1.0;
-  double e = shading.matrix.size() >= 5 ? shading.matrix[4] : 0.0;
-  double f = shading.matrix.size() >= 6 ? shading.matrix[5] : 0.0;
-
-  // Compute inverse matrix for device-to-domain transform
-  double det = a * d - b * c;
-  if (std::abs(det) < 1e-10) {
-    return false;  // Nothing to see of it.
-  }
-
-  double inv_a = d / det;
-  double inv_b = -b / det;
-  double inv_c = -c / det;
-  double inv_d = a / det;
-  double inv_e = (c * f - d * e) / det;
-  double inv_f = (b * e - a * f) / det;
-
-  // Rasterize each pixel
-  for (int py = 0; py < height; ++py) {
-    for (int px = 0; px < width; ++px) {
-      if (px + 1 < window[0] || px > window[2] || py + 1 < window[1] || py > window[3]) continue;
-      // Convert pixel coords to user space (flip Y)
-      double ux = (px + 0.5) / scale;
-      double uy = (height - 0.5 - py) / scale;
-
-      // Apply inverse matrix to get domain coordinates
-      double dx = inv_a * ux + inv_c * uy + inv_e;
-      double dy = inv_b * ux + inv_d * uy + inv_f;
-
-      // Check if in domain
-      uint8_t r = 0, g = 0, b = 0, alpha = 255;
-
-      if (dx >= x_min && dx <= x_max && dy >= y_min && dy <= y_max) {
-        // Evaluate function at (dx, dy)
-        std::vector<double> outputs;
-        if (evaluate_pdf_function(pdf, function, {dx, dy}, outputs)) {
-          if (outputs.size() >= 3) {
-            r = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
-            g = static_cast<uint8_t>(clamp14(outputs[1], 0.0, 1.0) * 255);
-            b = static_cast<uint8_t>(clamp14(outputs[2], 0.0, 1.0) * 255);
-          } else if (outputs.size() == 1) {
-            // Grayscale
-            uint8_t gray = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
-            r = g = b = gray;
-          }
-        } else {
-          alpha = 0;
-        }
-      } else if (!shading.background.empty()) {
-        // Use background color outside domain
-        if (shading.background.size() >= 3) {
-          r = static_cast<uint8_t>(clamp14(shading.background[0], 0.0, 1.0) * 255);
-          g = static_cast<uint8_t>(clamp14(shading.background[1], 0.0, 1.0) * 255);
-          b = static_cast<uint8_t>(clamp14(shading.background[2], 0.0, 1.0) * 255);
-        }
-      } else {
-        // Transparent outside domain
-        alpha = 0;
-      }
-
-      pixels[py * width + px] = (alpha << 24) | (r << 16) | (g << 8) | b;
-    }
-  }
-
-  return true;
-}
-
 // Helper to lookup a resource, checking Form XObject resources first, then
 // page resources. Returns a pointer that is valid until the next render_page
 // (lookup_resolved_owned_ provides stable storage for resolved REFERENCEs;
@@ -3722,6 +3631,222 @@ const Value* ThorVGBackend::lookup_resource(const std::string& resource_type,
   return nullptr;
 }
 
+bool ThorVGBackend::paint_raster_shading(const Shading& shading,
+                                       const GraphicsState::Matrix& space,
+                                       const tvg::Shape* pattern_of, bool is_stroke) {
+  return paint_in_window(
+      space, pattern_of, is_stroke, 1024.0 * 1024.0,
+      [&](const double to_pixels[6], int width, int height, std::vector<uint32_t>& pixels) {
+        const float all[4] = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
+        return rasterize_shading(*current_pdf_, shading, to_pixels, width, height, all, pixels);
+      });
+}
+
+bool ThorVGBackend::paint_in_window(
+    const GraphicsState::Matrix& space, const tvg::Shape* pattern_of, bool is_stroke,
+    double limit,
+    const std::function<bool(const double[6], int, int, std::vector<uint32_t>&)>& paint) {
+  // Only what the page, the clip and the path leave is worth drawing.
+  double window[4] = {0.0, 0.0, std::ceil(state_.page_width * state_.scale),
+                      std::ceil(state_.page_height * state_.scale)};
+  auto narrow = [&](const std::vector<tvg::Point>& points, double margin) {
+    if (points.empty()) return;
+    double box[4] = {1e9, 1e9, -1e9, -1e9};
+    for (const auto& point : points) {
+      box[0] = std::min<double>(box[0], point.x), box[1] = std::min<double>(box[1], point.y);
+      box[2] = std::max<double>(box[2], point.x), box[3] = std::max<double>(box[3], point.y);
+    }
+    for (int i = 0; i < 2; ++i) window[i] = std::max(window[i], std::floor(box[i] - margin));
+    for (int i = 2; i < 4; ++i) window[i] = std::min(window[i], std::ceil(box[i] + margin));
+  };
+  if (state_.has_clip) narrow(state_.clip_points, 1.0);
+  if (pattern_of) {
+    double margin = 1.0;
+    if (is_stroke) {
+      const double sides = std::max(std::hypot(state_.transform.a, state_.transform.b),
+                                    std::hypot(state_.transform.c, state_.transform.d));
+      margin += state_.stroke_width * sides * state_.scale * std::max(1.0f, state_.miter_limit);
+    }
+    narrow(state_.path_points, margin);
+  }
+  const double w = window[2] - window[0], h = window[3] - window[1];
+  if (!(w >= 1.0) || !(h >= 1.0)) {
+    if (is_stroke) drop_stroke();
+    return true;
+  }
+  double ratio = 1.0;
+  if (limit > 0.0 && w * h > limit) ratio = std::sqrt(limit / (w * h));
+  const int raster_w = std::max(1, static_cast<int>(w * ratio));
+  const int raster_h = std::max(1, static_cast<int>(h * ratio));
+  const double kx = raster_w / w, ky = raster_h / h;
+  const double sx = state_.scale * kx, sy = state_.scale * ky;
+  const double to_pixels[6] = {space.a * sx,
+                               -space.b * sy,
+                               space.c * sx,
+                               -space.d * sy,
+                               space.e * sx - window[0] * kx,
+                               (state_.page_height - space.f) * sy - window[1] * ky};
+
+  std::vector<uint32_t> pixels;
+  if (!paint(to_pixels, raster_w, raster_h, pixels)) return false;
+  if (is_stroke) {
+    // What the stroke covers becomes the alpha.
+    const std::vector<uint32_t> cover = take_stroke_cover();
+    for (int y = 0; y < raster_h; ++y) {
+      const size_t from_y = static_cast<size_t>(std::max(0.0, window[1] + (y + 0.5) / ky));
+      for (int x = 0; x < raster_w; ++x) {
+        const size_t from_x = static_cast<size_t>(std::max(0.0, window[0] + (x + 0.5) / kx));
+        const uint32_t alpha = from_x < width_ && from_y * width_ + from_x < cover.size()
+                                   ? cover[from_y * width_ + from_x] >> 24
+                                   : 0;
+        uint32_t& pixel = pixels[static_cast<size_t>(y) * raster_w + x];
+        uint32_t faded = 0;
+        for (int shift = 0; shift < 32; shift += 8) {
+          faded |= ((pixel >> shift & 0xFF) * alpha + 127) / 255 << shift;
+        }
+        pixel = faded;
+      }
+    }
+  }
+
+  auto picture = tvg::Picture::gen();
+  if (!picture) return false;
+  if (picture->load(pixels.data(), raster_w, raster_h, tvg::ColorSpace::ARGB8888, true) !=
+      tvg::Result::Success) {
+    picture->unref();
+    return false;
+  }
+  tvg::Matrix place{static_cast<float>(1.0 / kx), 0.0f, static_cast<float>(window[0]), 0.0f,
+                    static_cast<float>(1.0 / ky), static_cast<float>(window[1]), 0.0f, 0.0f, 1.0f};
+  picture->transform(place);
+  const float opacity = (is_stroke ? state_.stroke_opacity : state_.fill_opacity);
+  if (opacity < 1.0f) {
+    picture->opacity(static_cast<uint8_t>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f + 0.5f));
+  }
+  add_in_path(picture, is_stroke ? nullptr : pattern_of);
+  return true;
+}
+
+std::vector<uint32_t> ThorVGBackend::take_stroke_cover() {
+  std::vector<uint32_t> cover(static_cast<size_t>(width_) * height_, 0);
+  tvg::Shape* stroke = stroke_;
+  stroke_ = nullptr;
+  if (!stroke) return cover;
+  stroke->strokeFill(255, 255, 255, 255);
+  std::unique_ptr<tvg::SwCanvas> canvas(tvg::SwCanvas::gen());
+  if (!canvas || canvas->target(cover.data(), width_, width_, height_,
+                                tvg::ColorSpace::ARGB8888) != tvg::Result::Success) {
+    stroke->unref();
+    return cover;
+  }
+  if (canvas->add(stroke) == tvg::Result::Success) {
+    canvas->draw(true);
+    canvas->sync();
+  }
+  return cover;
+}
+
+void ThorVGBackend::drop_stroke() {
+  if (stroke_) stroke_->unref();
+  stroke_ = nullptr;
+}
+
+void ThorVGBackend::finish_stroke(tvg::Shape* shape) {
+  if (state_.stroke_pattern.empty()) {
+    push_with_clip(shape);
+    return;
+  }
+  // A pattern may need the shape for itself; then it is gone.
+  stroke_ = shape;
+  apply_pattern_fill(shape, state_.stroke_pattern, true);
+  if (stroke_) push_with_clip(stroke_);
+  stroke_ = nullptr;
+}
+
+void ThorVGBackend::hide_marked_content(const Value* oc) {
+  const bool hidden = oc && current_pdf_ && !optional_content_visible(*current_pdf_, *oc);
+  marked_content_.push_back(hidden);
+  if (!hidden) return;
+  if (hidden_depth_++ > 0) return;
+  // Everything goes on as usual, but into a scene that is thrown away.
+  shown_scene_ = scene_;
+  scene_ = tvg::Scene::gen();
+}
+
+void ThorVGBackend::end_marked_content() {
+  if (marked_content_.empty()) return;
+  const bool hidden = marked_content_.back();
+  marked_content_.pop_back();
+  if (!hidden || --hidden_depth_ > 0) return;
+  if (scene_) scene_->unref();
+  scene_ = shown_scene_;
+  shown_scene_ = nullptr;
+}
+
+void ThorVGBackend::set_color(const std::vector<double>& values, bool is_stroke) {
+  if (!current_pdf_ || values.empty()) return;
+  const auto& space = is_stroke ? state_.stroke_space : state_.fill_space;
+  ColorSpace device;
+  if (!space) {
+    device.type = values.size() >= 4   ? ColorSpaceType::DeviceCMYK
+                  : values.size() == 3 ? ColorSpaceType::DeviceRGB
+                                       : ColorSpaceType::DeviceGray;
+  }
+  const color::RGB rgb = color_to_rgb(*current_pdf_, space ? space.get() : &device, values);
+  auto level = [](float v) {
+    return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+  };
+  uint8_t* const to[3] = {is_stroke ? &state_.stroke_r : &state_.fill_r,
+                          is_stroke ? &state_.stroke_g : &state_.fill_g,
+                          is_stroke ? &state_.stroke_b : &state_.fill_b};
+  *to[0] = level(rgb.r), *to[1] = level(rgb.g), *to[2] = level(rgb.b);
+}
+
+void ThorVGBackend::set_color_space(const std::string& name, bool is_stroke) {
+  auto& space = is_stroke ? state_.stroke_space : state_.fill_space;
+  space.reset();
+  if (!current_pdf_) return;
+  const bool device = name == "DeviceGray" || name == "DeviceRGB" || name == "DeviceCMYK";
+  space = load_color_space(*current_pdf_, name,
+                           device ? nullptr : lookup_resource("ColorSpace", name));
+  if (!space) return;
+  // The first color of a space: black, or all of the ink.
+  std::vector<double> first(static_cast<size_t>(color_component_count(space.get())), 0.0);
+  if (space->type == ColorSpaceType::Separation || space->type == ColorSpaceType::DeviceN) {
+    std::fill(first.begin(), first.end(), 1.0);
+  } else if (space->type == ColorSpaceType::DeviceCMYK ||
+             (space->type == ColorSpaceType::ICCBased && first.size() == 4)) {
+    first.back() = 1.0;
+  }
+  set_color(first, is_stroke);
+}
+
+void ThorVGBackend::add_in_path(tvg::Paint* paint, const tvg::Shape* shape) {
+  auto cut = [](tvg::Paint* what, const std::vector<tvg::PathCommand>& commands,
+                const std::vector<tvg::Point>& points, tvg::FillRule rule) {
+    auto clipper = tvg::Shape::gen();
+    append_shape_geometry(clipper, commands, points);
+    clipper->fillRule(rule);
+    if (what->clip(clipper) != tvg::Result::Success) clipper->unref();
+  };
+  const bool has_clip = state_.has_clip && !state_.clip_commands.empty();
+  if (shape && !state_.path_commands.empty()) {
+    cut(paint, state_.path_commands, state_.path_points, shape->fillRule());
+    if (has_clip) {  // A paint has one clip only.
+      auto scene = tvg::Scene::gen();
+      scene->add(paint);
+      paint = scene;
+    }
+  }
+  if (has_clip) {
+    cut(paint, state_.clip_commands, state_.clip_points,
+        state_.clip_even_odd ? tvg::FillRule::EvenOdd : tvg::FillRule::NonZero);
+  }
+  if (state_.blend_mode != 0) paint->blend(static_cast<tvg::BlendMethod>(state_.blend_mode));
+  apply_soft_mask(paint);
+  scene_->add(paint);
+}
+
 bool ThorVGBackend::draw_shading(const std::string& shading_name) {
   if (!scene_ || !current_pdf_ || !current_page_) {
     return false;
@@ -3729,28 +3854,10 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
 
   const Value* shading_value_ptr = lookup_resource("Shading", shading_name);
   if (!shading_value_ptr) return false;
-  const Value& shading_value = *shading_value_ptr;
 
-  // Resolve reference if needed
-  Value resolved_shading = shading_value;
-  if (shading_value.type == Value::REFERENCE) {
-    auto resolved = resolve_reference(*current_pdf_, shading_value.ref_object_number,
-                                      shading_value.ref_generation_number);
-    if (!resolved.success || resolved.value.type != Value::DICTIONARY) {
-      return false;
-    }
-    resolved_shading = resolved.value;
-  }
-
-  if (resolved_shading.type != Value::DICTIONARY) {
-    return false;
-  }
-
-  // Parse shading
-  auto shading = parse_shading(*current_pdf_, resolved_shading.dict);
-  if (!shading) {
-    return false;
-  }
+  auto shading = parse_shading(*current_pdf_, *shading_value_ptr);
+  if (!shading) return false;
+  if (is_raster_shading(*shading)) return paint_raster_shading(*shading, state_.transform, nullptr, false);
 
   // Create shape that covers the current clipping area (or entire page)
   auto shape = tvg::Shape::gen();
@@ -3854,468 +3961,6 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
 
     shape->fill(gradient);
   }
-  else if (shading->type == ShadingType::FunctionBased) {
-    // Type 1: Function-based shading
-    // Evaluate function at each point in domain and rasterize to bitmap
-
-#if NANOPDF_DEBUG_PRINT
-    printf("DEBUG: Type 1 (Function-based) shading requested\n");
-    printf("DEBUG: Domain=[%g,%g,%g,%g], Matrix=[%g,%g,%g,%g,%g,%g]\n",
-           shading->domain.size() >= 4 ? shading->domain[0] : 0,
-           shading->domain.size() >= 4 ? shading->domain[1] : 1,
-           shading->domain.size() >= 4 ? shading->domain[2] : 0,
-           shading->domain.size() >= 4 ? shading->domain[3] : 1,
-           shading->matrix.size() >= 6 ? shading->matrix[0] : 1,
-           shading->matrix.size() >= 6 ? shading->matrix[1] : 0,
-           shading->matrix.size() >= 6 ? shading->matrix[2] : 0,
-           shading->matrix.size() >= 6 ? shading->matrix[3] : 1,
-           shading->matrix.size() >= 6 ? shading->matrix[4] : 0,
-           shading->matrix.size() >= 6 ? shading->matrix[5] : 0);
-#endif
-
-    // Rasterize it over the page, a bounded number of pixels.
-    const float page_w = state_.page_width * state_.scale;
-    const float page_h = state_.page_height * state_.scale;
-    shape->unref();
-    if (page_w < 1.0f || page_h < 1.0f) return false;
-    float ratio = 1.0f;
-    const float limit = 1024.0f * 1024.0f;
-    if (limit > 0.0f && page_w * page_h > limit) ratio = std::sqrt(limit / (page_w * page_h));
-    const int raster_w = std::max(1, static_cast<int>(page_w * ratio));
-    const int raster_h = std::max(1, static_cast<int>(page_h * ratio));
-
-    // The shading's own matrix leads to user space, the CTM on to the page.
-    GraphicsState::Matrix m;
-    if (shading->matrix.size() >= 6) {
-      m.a = static_cast<float>(shading->matrix[0]), m.b = static_cast<float>(shading->matrix[1]);
-      m.c = static_cast<float>(shading->matrix[2]), m.d = static_cast<float>(shading->matrix[3]);
-      m.e = static_cast<float>(shading->matrix[4]), m.f = static_cast<float>(shading->matrix[5]);
-    }
-    m = m * state_.transform;
-    shading->matrix = {m.a, m.b, m.c, m.d, m.e, m.f};
-
-    // Only what the clip leaves is worth evaluating.
-    float window[4] = {0.0f, 0.0f, static_cast<float>(raster_w), static_cast<float>(raster_h)};
-    if (state_.has_clip && !state_.clip_points.empty()) {
-      float box[4] = {page_w, page_h, 0.0f, 0.0f};
-      for (const auto& point : state_.clip_points) {
-        box[0] = std::min(box[0], point.x), box[1] = std::min(box[1], point.y);
-        box[2] = std::max(box[2], point.x), box[3] = std::max(box[3], point.y);
-      }
-      for (int i = 0; i < 4; ++i) window[i] = box[i] * ratio;
-    }
-
-    std::vector<uint32_t> pixels;
-    if (!rasterize_function_shading(*current_pdf_, *shading, raster_w, raster_h,
-                                    state_.scale * ratio, state_.page_height, window, pixels)) {
-      return false;
-    }
-    auto picture = tvg::Picture::gen();
-    if (!picture) return false;
-    if (picture->load(pixels.data(), raster_w, raster_h, tvg::ColorSpace::ARGB8888, true) !=
-        tvg::Result::Success) {
-      picture->unref();
-      return false;
-    }
-    tvg::Matrix place{page_w / raster_w, 0.0f, 0.0f, 0.0f, page_h / raster_h, 0.0f,
-                      0.0f, 0.0f, 1.0f};
-    picture->transform(place);
-    if (state_.blend_mode != 0) {
-      picture->blend(static_cast<tvg::BlendMethod>(state_.blend_mode));
-    }
-    const float opacity = state_.fill_opacity;
-    if (opacity < 1.0f) {
-      picture->opacity(static_cast<uint8_t>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f + 0.5f));
-    }
-    if (state_.has_clip && !state_.clip_commands.empty()) {
-      auto clipper = tvg::Shape::gen();
-      append_shape_geometry(clipper, state_.clip_commands, state_.clip_points);
-      clipper->fillRule(state_.clip_even_odd ? tvg::FillRule::EvenOdd : tvg::FillRule::NonZero);
-      if (picture->clip(clipper) != tvg::Result::Success) clipper->unref();
-    }
-    apply_soft_mask(picture);
-    scene_->add(picture);
-    return true;
-  }
-  else if (shading->type == ShadingType::FreeFormTriangleMesh ||
-           shading->type == ShadingType::LatticeFormTriangleMesh) {
-    // Type 4: Free-form triangle mesh shading
-    // Type 5: Lattice-form triangle mesh shading
-
-#if NANOPDF_DEBUG_PRINT
-    const char* type_name = (shading->type == ShadingType::FreeFormTriangleMesh) ?
-                            "Type 4 (Free-form Triangle Mesh)" :
-                            "Type 5 (Lattice-form Triangle Mesh)";
-    printf("DEBUG: %s shading requested\n", type_name);
-    printf("DEBUG: BitsPerCoordinate=%d, BitsPerComponent=%d, BitsPerFlag=%d\n",
-           shading->bits_per_coordinate, shading->bits_per_component, shading->bits_per_flag);
-    printf("DEBUG: Data stream size=%zu bytes\n", shading->data_stream.size());
-#endif
-
-    // Validate parameters
-    if (shading->data_stream.empty() || shading->decode.size() < 4) {
-#if NANOPDF_DEBUG_PRINT
-      printf("DEBUG: Invalid mesh data - skipping\n");
-#endif
-      shape->unref();
-      return false;
-    }
-
-    // Create a bitmap to rasterize the mesh
-    int bmp_width = static_cast<int>(w);
-    int bmp_height = static_cast<int>(h);
-    if (bmp_width <= 0 || bmp_height <= 0 || bmp_width > 4096 || bmp_height > 4096) {
-#if NANOPDF_DEBUG_PRINT
-      printf("DEBUG: Invalid bitmap size - skipping\n");
-#endif
-      shape->unref();
-      return false;
-    }
-
-    // Check render cache first
-    uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = document_cache_key(current_pdf_) + "shading_mesh:" + std::to_string(shading_obj) + ":" +
-                            std::to_string(static_cast<int>(shading->type)) + ":" +
-                            std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
-    RenderCacheEntry cached;
-    if (RenderCache::instance().find(cache_key, cached)) {
-      auto picture = tvg::Picture::gen();
-      if (picture) {
-        if (picture->load(reinterpret_cast<const uint32_t*>(cached.data.data()),
-                          bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) == tvg::Result::Success) {
-          tvg::Matrix m;
-          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-          apply_soft_mask(picture);
-          scene_->add(picture);
-          shape->unref();
-          return true;
-        }
-      }
-    }
-
-    std::vector<uint32_t> bitmap(bmp_width * bmp_height, 0x00000000);  // Transparent
-
-    // Parse decode array
-    float x_min = static_cast<float>(shading->decode[0]);
-    float x_max = static_cast<float>(shading->decode[1]);
-    float y_min = static_cast<float>(shading->decode[2]);
-    float y_max = static_cast<float>(shading->decode[3]);
-
-    // Color components (RGB for most color spaces)
-    int num_components = 3;  // Assume RGB
-    std::vector<float> color_min, color_max;
-    for (size_t i = 4; i + 1 < shading->decode.size() && i < 4 + num_components * 2; i += 2) {
-      color_min.push_back(static_cast<float>(shading->decode[i]));
-      color_max.push_back(static_cast<float>(shading->decode[i + 1]));
-    }
-
-    // Setup bit stream
-    BitStream bit_stream(shading->data_stream.data(), shading->data_stream.size());
-
-    if (shading->type == ShadingType::FreeFormTriangleMesh) {
-      // Type 4: Free-form triangle mesh with flags
-      MeshVertex triangle[3];
-      int vertex_count = 0;
-
-      while (!bit_stream.is_eof()) {
-        // Read flag
-        uint32_t flag = 0;
-        if (shading->bits_per_flag > 0 && bit_stream.bits_remaining() >= shading->bits_per_flag) {
-          flag = bit_stream.get_bits(shading->bits_per_flag) & 0x03;
-        } else {
-          break;
-        }
-
-        // Read vertex
-        if (bit_stream.bits_remaining() < shading->bits_per_coordinate * 2) break;
-        uint32_t x_enc = bit_stream.get_bits(shading->bits_per_coordinate);
-        uint32_t y_enc = bit_stream.get_bits(shading->bits_per_coordinate);
-
-        MeshVertex vert;
-        vert.x = x + decode_coord(x_enc, shading->bits_per_coordinate, x_min, x_max) * state_.scale;
-        vert.y = y + (h - decode_coord(y_enc, shading->bits_per_coordinate, y_min, y_max)) * state_.scale;
-
-        // Read color
-        if (bit_stream.bits_remaining() < shading->bits_per_component * num_components) break;
-        vert.r = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                  shading->bits_per_component,
-                                  color_min.size() > 0 ? color_min[0] : 0.0f,
-                                  color_max.size() > 0 ? color_max[0] : 1.0f);
-        vert.g = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                  shading->bits_per_component,
-                                  color_min.size() > 1 ? color_min[1] : 0.0f,
-                                  color_max.size() > 1 ? color_max[1] : 1.0f);
-        vert.b = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                  shading->bits_per_component,
-                                  color_min.size() > 2 ? color_min[2] : 0.0f,
-                                  color_max.size() > 2 ? color_max[2] : 1.0f);
-
-        bit_stream.byte_align();
-
-        // Build triangles based on flag
-        if (flag == 0) {
-          // Start new triangle
-          triangle[0] = vert;
-          vertex_count = 1;
-        } else {
-          // Continue triangle strip
-          if (vertex_count < 3) {
-            triangle[vertex_count++] = vert;
-          }
-
-          if (vertex_count == 3) {
-            // Draw triangle
-            draw_gouraud_triangle(bitmap.data(), bmp_width, bmp_height,
-                                  triangle[0], triangle[1], triangle[2]);
-
-            // Shift vertices for triangle strip
-            if (flag == 1) {
-              triangle[0] = triangle[1];
-              triangle[1] = triangle[2];
-            } else if (flag == 2) {
-              triangle[1] = triangle[2];
-            }
-            triangle[2] = vert;
-          }
-        }
-      }
-    } else if (shading->type == ShadingType::LatticeFormTriangleMesh) {
-      // Type 5: Lattice triangle mesh - requires VerticesPerRow
-      // For now, skip as we'd need to parse the dictionary for this parameter
-#if NANOPDF_DEBUG_PRINT
-      printf("DEBUG: Lattice mesh - simplified rendering\n");
-#endif
-    }
-
-    // Convert bitmap to ThorVG Picture
-    auto picture = tvg::Picture::gen();
-    if (!picture) {
-      shape->unref();
-      return false;
-    }
-
-    // Convert BGRA to RGBA for ThorVG
-    std::vector<uint32_t> rgba_data(bitmap.size());
-    for (size_t i = 0; i < bitmap.size(); ++i) {
-      uint32_t bgra = bitmap[i];
-      uint32_t a = (bgra >> 24) & 0xFF;
-      uint32_t r = bgra & 0xFF;
-      uint32_t g = (bgra >> 8) & 0xFF;
-      uint32_t b = (bgra >> 16) & 0xFF;
-      rgba_data[i] = (a << 24) | (b << 16) | (g << 8) | r;
-    }
-
-    // Store in render cache
-    RenderCacheEntry entry;
-    entry.width = bmp_width;
-    entry.height = bmp_height;
-    entry.data.resize(rgba_data.size() * sizeof(uint32_t));
-    std::copy(rgba_data.begin(), rgba_data.end(),
-              reinterpret_cast<uint32_t*>(entry.data.data()));
-    RenderCache::instance().store(cache_key, std::move(entry));
-
-    // Load pixel data (ARGB8888S = un-premultiplied ARGB)
-    if (picture->load(reinterpret_cast<uint32_t*>(rgba_data.data()),
-                      bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) != tvg::Result::Success) {
-      shape->unref();
-      return false;
-    }
-
-    picture->translate(x, y);
-    apply_soft_mask(picture);
-    scene_->add(picture);
-    shape->unref();  // Don't need shape wrapper
-    return true;
-  }
-  else if (shading->type == ShadingType::CoonsPatchMesh ||
-           shading->type == ShadingType::TensorProductPatchMesh) {
-    // Type 6: Coons patch mesh shading (12 control points per patch)
-    // Type 7: Tensor-product patch mesh shading (16 control points per patch)
-
-    bool is_tensor = (shading->type == ShadingType::TensorProductPatchMesh);
-
-#if NANOPDF_DEBUG_PRINT
-    const char* type_name = is_tensor ? "Type 7 (Tensor-product Patch Mesh)" :
-                                       "Type 6 (Coons Patch Mesh)";
-    printf("DEBUG: %s shading requested\n", type_name);
-    printf("DEBUG: BitsPerCoordinate=%d, BitsPerComponent=%d, BitsPerFlag=%d\n",
-           shading->bits_per_coordinate, shading->bits_per_component, shading->bits_per_flag);
-    printf("DEBUG: Data stream size=%zu bytes\n", shading->data_stream.size());
-#endif
-
-    // Validate parameters
-    if (shading->data_stream.empty() || shading->decode.size() < 4) {
-#if NANOPDF_DEBUG_PRINT
-      printf("DEBUG: Invalid patch data - skipping\n");
-#endif
-      shape->unref();
-      return false;
-    }
-
-    // Create a bitmap to rasterize patches
-    int bmp_width = static_cast<int>(w);
-    int bmp_height = static_cast<int>(h);
-    if (bmp_width <= 0 || bmp_height <= 0 || bmp_width > 4096 || bmp_height > 4096) {
-#if NANOPDF_DEBUG_PRINT
-      printf("DEBUG: Invalid bitmap size - skipping\n");
-#endif
-      shape->unref();
-      return false;
-    }
-
-    // Check render cache first
-    uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = document_cache_key(current_pdf_) + "shading_patch:" + std::to_string(shading_obj) + ":" +
-                            std::to_string(static_cast<int>(shading->type)) + ":" +
-                            std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
-    RenderCacheEntry cached;
-    if (RenderCache::instance().find(cache_key, cached)) {
-      auto picture = tvg::Picture::gen();
-      if (picture) {
-        if (picture->load(reinterpret_cast<const uint32_t*>(cached.data.data()),
-                          bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) == tvg::Result::Success) {
-          tvg::Matrix m;
-          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-          apply_soft_mask(picture);
-          scene_->add(picture);
-          shape->unref();
-          return true;
-        }
-      }
-    }
-
-    std::vector<uint32_t> bitmap(bmp_width * bmp_height, 0x00000000);  // Transparent
-
-    // Parse decode array
-    float x_min = static_cast<float>(shading->decode[0]);
-    float x_max = static_cast<float>(shading->decode[1]);
-    float y_min = static_cast<float>(shading->decode[2]);
-    float y_max = static_cast<float>(shading->decode[3]);
-
-    // Color components
-    int num_components = 3;  // RGB
-    std::vector<float> color_min, color_max;
-    for (size_t i = 4; i + 1 < shading->decode.size() && i < 4 + num_components * 2; i += 2) {
-      color_min.push_back(static_cast<float>(shading->decode[i]));
-      color_max.push_back(static_cast<float>(shading->decode[i + 1]));
-    }
-
-    // Setup bit stream
-    BitStream bit_stream(shading->data_stream.data(), shading->data_stream.size());
-
-    // Track previous patch for edge sharing
-    BezierPatch prev_patch;
-    bool have_prev = false;
-
-    while (!bit_stream.is_eof()) {
-      // Read flag
-      uint32_t flag = 0;
-      if (shading->bits_per_flag > 0 && bit_stream.bits_remaining() >= shading->bits_per_flag) {
-        flag = bit_stream.get_bits(shading->bits_per_flag) & 0x03;
-      } else {
-        break;
-      }
-
-      BezierPatch patch;
-
-      // Number of control points to read depends on flag and type
-      // flag=0: new patch, read all points
-      // flag=1,2,3: shared edge, read fewer points
-      int num_points_to_read = is_tensor ? 16 : 12;
-      if (flag > 0 && have_prev) {
-        // Shared edge - fewer points to read (simplified, full implementation complex)
-        num_points_to_read = is_tensor ? 12 : 8;
-      }
-
-      // Read control points (simplified - Type 6/7 have complex point orderings)
-      // For a proper implementation, need to handle Coons vs Tensor point layouts
-      for (int i = 0; i < 4 && i < num_points_to_read / 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-          if (bit_stream.bits_remaining() < shading->bits_per_coordinate * 2) break;
-
-          uint32_t x_enc = bit_stream.get_bits(shading->bits_per_coordinate);
-          uint32_t y_enc = bit_stream.get_bits(shading->bits_per_coordinate);
-
-          patch.points[i][j][0] = x + decode_coord(x_enc, shading->bits_per_coordinate,
-                                                    x_min, x_max) * state_.scale;
-          patch.points[i][j][1] = y + (h - decode_coord(y_enc, shading->bits_per_coordinate,
-                                                         y_min, y_max)) * state_.scale;
-        }
-      }
-
-      // Read 4 corner colors
-      for (int corner = 0; corner < 4; ++corner) {
-        if (bit_stream.bits_remaining() < shading->bits_per_component * num_components) break;
-
-        patch.colors[corner][0] = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                                    shading->bits_per_component,
-                                                    color_min.size() > 0 ? color_min[0] : 0.0f,
-                                                    color_max.size() > 0 ? color_max[0] : 1.0f);
-        patch.colors[corner][1] = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                                    shading->bits_per_component,
-                                                    color_min.size() > 1 ? color_min[1] : 0.0f,
-                                                    color_max.size() > 1 ? color_max[1] : 1.0f);
-        patch.colors[corner][2] = decode_component(bit_stream.get_bits(shading->bits_per_component),
-                                                    shading->bits_per_component,
-                                                    color_min.size() > 2 ? color_min[2] : 0.0f,
-                                                    color_max.size() > 2 ? color_max[2] : 1.0f);
-      }
-
-      bit_stream.byte_align();
-
-      // Draw patch using recursive subdivision
-      draw_patch_recursive(bitmap.data(), bmp_width, bmp_height, patch);
-
-      prev_patch = patch;
-      have_prev = true;
-    }
-
-    // Convert bitmap to ThorVG Picture
-    auto picture = tvg::Picture::gen();
-    if (!picture) {
-      shape->unref();
-      return false;
-    }
-
-    // Convert BGRA to RGBA
-    std::vector<uint32_t> rgba_data(bitmap.size());
-    for (size_t i = 0; i < bitmap.size(); ++i) {
-      uint32_t bgra = bitmap[i];
-      uint32_t a = (bgra >> 24) & 0xFF;
-      uint32_t r = bgra & 0xFF;
-      uint32_t g = (bgra >> 8) & 0xFF;
-      uint32_t b = (bgra >> 16) & 0xFF;
-      rgba_data[i] = (a << 24) | (b << 16) | (g << 8) | r;
-    }
-
-    // Store in render cache
-    RenderCacheEntry entry;
-    entry.width = bmp_width;
-    entry.height = bmp_height;
-    entry.data.resize(rgba_data.size() * sizeof(uint32_t));
-    std::copy(rgba_data.begin(), rgba_data.end(),
-              reinterpret_cast<uint32_t*>(entry.data.data()));
-    RenderCache::instance().store(cache_key, std::move(entry));
-
-    // Load pixel data (ARGB8888S = un-premultiplied ARGB)
-    if (picture->load(reinterpret_cast<uint32_t*>(rgba_data.data()),
-                      bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) != tvg::Result::Success) {
-      shape->unref();
-      return false;
-    }
-
-    picture->translate(x, y);
-    apply_soft_mask(picture);
-    scene_->add(picture);
-    shape->unref();
-    return true;
-  }
   else {
     // Not supported. Better nothing than a wrong color.
     shape->unref();
@@ -4326,256 +3971,13 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
 }
 
 bool ThorVGBackend::parse_inline_image(const std::string& content, size_t& pos) {
-  // Parse inline image dictionary (BI ... ID data EI)
-  // pos should be right after "BI"
-
-  std::map<std::string, std::string> dict;
-
-  // Skip whitespace after BI
-  while (pos < content.length() && std::isspace(static_cast<unsigned char>(content[pos]))) {
-    pos++;
-  }
-
-  // Parse dictionary entries until we hit "ID"
-  while (pos < content.length()) {
-    // Skip whitespace
-    while (pos < content.length() && std::isspace(static_cast<unsigned char>(content[pos]))) {
-      pos++;
-    }
-    if (pos >= content.length()) break;
-
-    // Check for ID (marks start of image data)
-    if (content[pos] == 'I' && pos + 1 < content.length() && content[pos + 1] == 'D') {
-      pos += 2;  // Skip "ID"
-      // Skip single whitespace after ID
-      if (pos < content.length() && (content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\r')) {
-        pos++;
-      }
-      break;
-    }
-
-    // Parse key (should start with /)
-    std::string key;
-    if (content[pos] == '/') {
-      pos++;  // Skip /
-      while (pos < content.length() && !std::isspace(static_cast<unsigned char>(content[pos])) &&
-             content[pos] != '/') {
-        key += content[pos++];
-      }
-    } else {
-      // Skip unknown token
-      while (pos < content.length() && !std::isspace(static_cast<unsigned char>(content[pos]))) {
-        pos++;
-      }
-      continue;
-    }
-
-    // Skip whitespace
-    while (pos < content.length() && std::isspace(static_cast<unsigned char>(content[pos]))) {
-      pos++;
-    }
-
-    // Parse value
-    std::string value;
-    if (pos < content.length()) {
-      if (content[pos] == '/') {
-        pos++;  // Skip /
-        while (pos < content.length() && !std::isspace(static_cast<unsigned char>(content[pos])) &&
-               content[pos] != '/') {
-          value += content[pos++];
-        }
-      } else if (content[pos] == '[') {
-        // Array value
-        value += content[pos++];
-        while (pos < content.length() && content[pos] != ']') {
-          value += content[pos++];
-        }
-        if (pos < content.length()) value += content[pos++];
-      } else {
-        // Numeric or other value
-        while (pos < content.length() && !std::isspace(static_cast<unsigned char>(content[pos])) &&
-               content[pos] != '/') {
-          value += content[pos++];
-        }
-      }
-    }
-
-    if (!key.empty()) {
-      dict[key] = value;
-    }
-  }
-
-  // Get image properties using PDF abbreviations
-  int width = 0, height = 0, bpc = 8;
-  std::string cs = "G";  // Default grayscale
-  std::string filter;
-
-  // W or Width
-  auto it = dict.find("W");
-  if (it == dict.end()) it = dict.find("Width");
-  if (it != dict.end()) width = nanopdf::stoi_or(it->second);
-
-  // H or Height
-  it = dict.find("H");
-  if (it == dict.end()) it = dict.find("Height");
-  if (it != dict.end()) height = nanopdf::stoi_or(it->second);
-
-  // BPC or BitsPerComponent
-  it = dict.find("BPC");
-  if (it == dict.end()) it = dict.find("BitsPerComponent");
-  if (it != dict.end()) bpc = nanopdf::stoi_or(it->second);
-
-  // CS or ColorSpace
-  it = dict.find("CS");
-  if (it == dict.end()) it = dict.find("ColorSpace");
-  if (it != dict.end()) cs = it->second;
-
-  // F or Filter
-  it = dict.find("F");
-  if (it == dict.end()) it = dict.find("Filter");
-  if (it != dict.end()) filter = it->second;
-
-  if (width <= 0 || height <= 0) {
-    // Skip to EI and return
-    while (pos < content.length()) {
-      if (content[pos] == 'E' && pos + 1 < content.length() && content[pos + 1] == 'I') {
-        pos += 2;
-        return false;
-      }
-      pos++;
-    }
-    return false;
-  }
-
-  // Determine components based on color space
-  int components = 1;
-  if (cs == "RGB" || cs == "DeviceRGB") components = 3;
-  else if (cs == "CMYK" || cs == "DeviceCMYK") components = 4;
-  else if (cs == "G" || cs == "DeviceGray") components = 1;
-
-  // Calculate expected data size
-  int row_bytes = (width * components * bpc + 7) / 8;
-  int expected_size = row_bytes * height;
-
-  // Read raw image data until EI
-  std::vector<uint8_t> raw_data;
-  raw_data.reserve(expected_size);
-
-  size_t data_start = pos;
-  while (pos < content.length()) {
-    // Look for EI preceded by whitespace
-    if (pos > data_start &&
-        (content[pos - 1] == ' ' || content[pos - 1] == '\n' || content[pos - 1] == '\r') &&
-        content[pos] == 'E' && pos + 1 < content.length() && content[pos + 1] == 'I') {
-      break;
-    }
-    raw_data.push_back(static_cast<uint8_t>(content[pos]));
-    pos++;
-  }
-
-  // Skip EI
-  if (pos < content.length() && content[pos] == 'E') {
-    pos += 2;  // Skip "EI"
-  }
-
-  // Decode if filtered
-  std::vector<uint8_t> decoded_data;
-  if (filter == "AHx" || filter == "ASCIIHexDecode") {
-    // ASCII Hex decode
-    decoded_data.reserve(raw_data.size() / 2);
-    for (size_t i = 0; i + 1 < raw_data.size(); i += 2) {
-      char hex[3] = {static_cast<char>(raw_data[i]), static_cast<char>(raw_data[i + 1]), 0};
-      decoded_data.push_back(static_cast<uint8_t>(strtol(hex, nullptr, 16)));
-    }
-  } else if (filter == "A85" || filter == "ASCII85Decode") {
-    // ASCII85 decode
-    decoded_data.reserve(raw_data.size() * 4 / 5);
-    uint32_t value = 0;
-    int count = 0;
-    for (size_t i = 0; i < raw_data.size(); ++i) {
-      uint8_t c = raw_data[i];
-      // Skip whitespace
-      if (c <= ' ') continue;
-      // Handle 'z' (represents four zero bytes)
-      if (c == 'z' && count == 0) {
-        decoded_data.push_back(0);
-        decoded_data.push_back(0);
-        decoded_data.push_back(0);
-        decoded_data.push_back(0);
-        continue;
-      }
-      // Check for end marker ~>
-      if (c == '~') break;
-      // Validate character range
-      if (c < '!' || c > 'u') continue;
-      // Accumulate value
-      value = value * 85 + (c - '!');
-      count++;
-      if (count == 5) {
-        decoded_data.push_back((value >> 24) & 0xFF);
-        decoded_data.push_back((value >> 16) & 0xFF);
-        decoded_data.push_back((value >> 8) & 0xFF);
-        decoded_data.push_back(value & 0xFF);
-        value = 0;
-        count = 0;
-      }
-    }
-    // Handle remaining bytes (partial group)
-    if (count > 0) {
-      for (int j = count; j < 5; j++) {
-        value = value * 85 + 84;  // Pad with 'u'
-      }
-      if (count > 1) decoded_data.push_back((value >> 24) & 0xFF);
-      if (count > 2) decoded_data.push_back((value >> 16) & 0xFF);
-      if (count > 3) decoded_data.push_back((value >> 8) & 0xFF);
-    }
-  } else if (filter == "Fl" || filter == "FlateDecode" || filter == "LZW" || filter == "LZWDecode") {
-    // Need to decompress - use nanopdf's decode functions
-    if (current_pdf_) {
-      // Create a temporary stream value for decoding
-      Value stream_val;
-      stream_val.type = Value::STREAM;
-      stream_val.stream.data = raw_data;
-      if (filter == "Fl" || filter == "FlateDecode") {
-        stream_val.stream.dict["Filter"] = Value();
-        stream_val.stream.dict["Filter"].type = Value::NAME;
-        stream_val.stream.dict["Filter"].name = "FlateDecode";
-      } else {
-        stream_val.stream.dict["Filter"] = Value();
-        stream_val.stream.dict["Filter"].type = Value::NAME;
-        stream_val.stream.dict["Filter"].name = "LZWDecode";
-      }
-      auto result = decode_stream(*current_pdf_, stream_val);
-      if (result.success) {
-        decoded_data = result.data;
-      } else {
-        decoded_data = raw_data;
-      }
-    } else {
-      decoded_data = raw_data;
-    }
-  } else {
-    // No filter or unknown, use raw data
-    decoded_data = raw_data;
-  }
-
-  // Build ImageXObject
-  ImageXObject image;
-  image.width = width;
-  image.height = height;
-  image.bits_per_component = bpc;
-  image.data = decoded_data;
-
-  if (cs == "RGB" || cs == "DeviceRGB") {
-    image.color_space.type = ColorSpaceType::DeviceRGB;
-  } else if (cs == "CMYK" || cs == "DeviceCMYK") {
-    image.color_space.type = ColorSpaceType::DeviceCMYK;
-  } else {
-    image.color_space.type = ColorSpaceType::DeviceGray;
-  }
-
+  if (!current_pdf_) return false;
+  const ImageXObject image =
+      read_inline_image(*current_pdf_, content, pos, [this](const std::string& name) {
+        return lookup_resource("ColorSpace", name);
+      });
+  if (image.width <= 0 || image.height <= 0 || image.data.empty()) return false;
   draw_image(image, state_.fill_r, state_.fill_g, state_.fill_b);
-
   return true;
 }
 
@@ -4611,6 +4013,17 @@ bool ThorVGBackend::apply_pattern_fill(tvg::Shape* shape, const std::string& pat
   if (pattern->type == PatternType::Shading && pattern->shading) {
     // Shading pattern - apply as gradient fill
     auto shading = pattern->shading.get();
+
+    if (is_raster_shading(*shading)) {
+      GraphicsState::Matrix space;
+      if (pattern->matrix.size() >= 6) {
+        const auto& m = pattern->matrix;
+        space.a = static_cast<float>(m[0]), space.b = static_cast<float>(m[1]);
+        space.c = static_cast<float>(m[2]), space.d = static_cast<float>(m[3]);
+        space.e = static_cast<float>(m[4]), space.f = static_cast<float>(m[5]);
+      }
+      return paint_raster_shading(*shading, space, shape, is_stroke);
+    }
 
     if (shading->type == ShadingType::Axial && shading->coords.size() >= 4) {
       // Linear gradient
@@ -4726,544 +4139,137 @@ bool ThorVGBackend::apply_pattern_fill(tvg::Shape* shape, const std::string& pat
   }
   else if (pattern->type == PatternType::Tiling && pattern->tiling) {
     // Tiling pattern - render tile and repeat
-    return apply_tiling_pattern(shape, pattern->tiling.get(), pattern->matrix, is_stroke);
+    const std::string key = pattern_value->type == Value::REFERENCE
+                                ? std::to_string(pattern_value->ref_object_number)
+                                : std::string();
+    return apply_tiling_pattern(shape, pattern->tiling.get(), pattern->matrix, is_stroke, key);
   }
 
   return false;
 }
 
 bool ThorVGBackend::apply_tiling_pattern(tvg::Shape* shape, const TilingPattern* tiling,
-                                          const std::vector<double>& matrix, bool is_stroke) {
-  if (!shape || !tiling || !current_pdf_) {
+                                          const std::vector<double>& matrix, bool is_stroke,
+                                          const std::string& pattern_key) {
+  if (!shape || !tiling || !current_pdf_) return false;
+  // Nothing to draw, nothing painted.
+  if (tiling->bbox.size() < 4 || tiling->content_stream.empty() || tiling_depth_ >= 4) {
     return false;
   }
 
-#if NANOPDF_DEBUG_PRINT
-  printf("DEBUG: Tiling pattern requested: paint_type=%d, bbox=[%g,%g,%g,%g], x_step=%g, y_step=%g\n",
-         static_cast<int>(tiling->paint_type),
-         tiling->bbox.size() >= 4 ? tiling->bbox[0] : 0,
-         tiling->bbox.size() >= 4 ? tiling->bbox[1] : 0,
-         tiling->bbox.size() >= 4 ? tiling->bbox[2] : 0,
-         tiling->bbox.size() >= 4 ? tiling->bbox[3] : 0,
-         tiling->x_step, tiling->y_step);
-#endif
+  PatternCell cell;
+  cell.bbox[0] = std::min(tiling->bbox[0], tiling->bbox[2]);
+  cell.bbox[1] = std::min(tiling->bbox[1], tiling->bbox[3]);
+  cell.bbox[2] = std::max(tiling->bbox[0], tiling->bbox[2]);
+  cell.bbox[3] = std::max(tiling->bbox[1], tiling->bbox[3]);
+  cell.x_step = tiling->x_step;
+  cell.y_step = tiling->y_step;
+  const double cell_w = cell.bbox[2] - cell.bbox[0], cell_h = cell.bbox[3] - cell.bbox[1];
+  if (!(cell_w > 0.0) || !(cell_h > 0.0)) return false;
 
-  // Get tile dimensions from BBox
-  if (tiling->bbox.size() < 4 || tiling->content_stream.empty()) {
-    // No content to render - use fallback color
-    goto fallback;
+  GraphicsState::Matrix space;
+  if (matrix.size() >= 6) {
+    space.a = static_cast<float>(matrix[0]), space.b = static_cast<float>(matrix[1]);
+    space.c = static_cast<float>(matrix[2]), space.d = static_cast<float>(matrix[3]);
+    space.e = static_cast<float>(matrix[4]), space.f = static_cast<float>(matrix[5]);
   }
+  // Twice the pixels that it covers, as it seldom starts at a whole one.
+  const double sides = std::max(std::hypot(space.a, space.b), std::hypot(space.c, space.d));
+  if (!(sides > 0.0)) return false;
+  constexpr double kMostPixels = 2048.0;
+  cell.scale = std::min(sides * state_.scale * 2.0, kMostPixels / std::max(cell_w, cell_h));
+  cell.width = std::max(1, static_cast<int>(std::ceil(cell_w * cell.scale - 1e-3)));
+  cell.height = std::max(1, static_cast<int>(std::ceil(cell_h * cell.scale - 1e-3)));
 
-  {
-    float tile_width = static_cast<float>(tiling->bbox[2] - tiling->bbox[0]);
-    float tile_height = static_cast<float>(tiling->bbox[3] - tiling->bbox[1]);
+  // An uncolored one is drawn in the current color.
+  const bool uncolored = tiling->paint_type == TilingPaintType::UncoloredTiles;
+  const uint8_t red = is_stroke ? state_.stroke_r : state_.fill_r;
+  const uint8_t green = is_stroke ? state_.stroke_g : state_.fill_g;
+  const uint8_t blue = is_stroke ? state_.stroke_b : state_.fill_b;
 
-    if (tile_width <= 0 || tile_height <= 0) {
-      goto fallback;
-    }
-
-    // Pattern matrix maps pattern-cell coordinates to user space:
-    //   user_x = a*pcx + c*pcy + e
-    //   user_y = b*pcx + d*pcy + f
-    // Decompose into per-axis scale magnitudes for tile resolution, and
-    // separately carry (a,b,c,d) so rotated/sheared matrices place tiles
-    // along the pattern's natural axes rather than along screen axes.
-    float pm_a = 1.0f, pm_b = 0.0f, pm_c = 0.0f, pm_d = 1.0f;
-    if (matrix.size() >= 6) {
-      pm_a = static_cast<float>(matrix[0]);
-      pm_b = static_cast<float>(matrix[1]);
-      pm_c = static_cast<float>(matrix[2]);
-      pm_d = static_cast<float>(matrix[3]);
-    }
-    float mat_sx = std::sqrt(pm_a * pm_a + pm_b * pm_b);
-    float mat_sy = std::sqrt(pm_c * pm_c + pm_d * pm_d);
-    if (mat_sx <= 0.0f) mat_sx = 1.0f;
-    if (mat_sy <= 0.0f) mat_sy = 1.0f;
-    const bool matrix_rotated =
-        (std::abs(pm_b) > 1e-4f * mat_sx) ||
-        (std::abs(pm_c) > 1e-4f * mat_sy);
-
-    // Effective on-page tile size combines pattern matrix scale and page scale.
-    float pattern_scale_x = state_.scale * mat_sx;
-    float pattern_scale_y = state_.scale * mat_sy;
-
-    // Render at matrix/page-derived scale and clamp only by global safety caps.
-    float internal_scale_x = pattern_scale_x;
-    float internal_scale_y = pattern_scale_y;
-    int tile_px_w = static_cast<int>(std::ceil(tile_width * internal_scale_x));
-    int tile_px_h = static_cast<int>(std::ceil(tile_height * internal_scale_y));
-
-    // Cap tile buffer dimensions; when the natural size is too large we must
-    // also drop internal_scale so the tile content still spans the full bbox
-    // (otherwise rendering clips to the buffer and the on-canvas tile shows
-    // only a fraction of the pattern cell).
-    const int kMaxTileDim = 2048;
-    if (tile_px_w > kMaxTileDim) {
-      internal_scale_x = static_cast<float>(kMaxTileDim) / tile_width;
-      tile_px_w = kMaxTileDim;
-    }
-    if (tile_px_h > kMaxTileDim) {
-      internal_scale_y = static_cast<float>(kMaxTileDim) / tile_height;
-      tile_px_h = kMaxTileDim;
-    }
-    if (tile_px_w < 1) tile_px_w = 1;
-    if (tile_px_h < 1) tile_px_h = 1;
-
-    // Try render cache first — same (content, dimensions, paint_type) produces
-    // identical tile pixels regardless of which page or fill shape uses it.
-    uint64_t content_hash = fnv1a64(tiling->content_stream.data(),
-                                    tiling->content_stream.size());
-    int paint_type_int = static_cast<int>(tiling->paint_type);
-    uintptr_t ptr_key = reinterpret_cast<uintptr_t>(tiling);
-    std::string cache_key = document_cache_key(current_pdf_) + "tile:" + std::to_string(ptr_key) + ":" +
-                            std::to_string(content_hash) + ":" +
-                            std::to_string(tile_px_w) + "x" +
-                            std::to_string(tile_px_h) + ":" +
-                            std::to_string(paint_type_int);
-
-    std::vector<uint32_t> rendered_tile;
-    RenderCacheEntry cached;
-    if (RenderCache::instance().find(cache_key, cached) &&
-        cached.width == static_cast<uint32_t>(tile_px_w) &&
-        cached.height == static_cast<uint32_t>(tile_px_h)) {
-      // Cache hit — reconstruct pixel buffer from cached bytes.
-      size_t n = static_cast<size_t>(tile_px_w) * static_cast<size_t>(tile_px_h);
-      rendered_tile.resize(n);
-      memcpy(rendered_tile.data(), cached.data.data(), n * sizeof(uint32_t));
-    } else {
-      // Cache miss — render the tile sub-scene.
-      std::vector<uint32_t> tile_buffer(tile_px_w * tile_px_h, 0);
-
-      // Initialize with transparent (for colored) or white (for uncolored)
-      if (tiling->paint_type == TilingPaintType::ColoredTiles) {
-        std::fill(tile_buffer.begin(), tile_buffer.end(), 0);
-      } else {
-        std::fill(tile_buffer.begin(), tile_buffer.end(), 0xFFFFFFFF);
-      }
-
-      tvg::SwCanvas* tile_canvas = tvg::SwCanvas::gen();
-      if (!tile_canvas) {
-        goto fallback;
-      }
-
-      if (tile_canvas->target(tile_buffer.data(),
-                              tile_px_w, tile_px_w, tile_px_h,
-                              tvg::ColorSpace::ABGR8888) != tvg::Result::Success) {
-        delete tile_canvas;
-        goto fallback;
-      }
-
-      tvg::Scene* tile_scene = tvg::Scene::gen();
-      if (!tile_scene) {
-        delete tile_canvas;
-        goto fallback;
-      }
-
-      // Save current state
-      tvg::SwCanvas* saved_canvas = canvas_;
-      tvg::Scene* saved_scene = scene_;
-      std::vector<uint32_t> saved_buffer = std::move(buffer_);
-      uint32_t saved_width = width_;
-      uint32_t saved_height = height_;
-      GraphicsState saved_state = state_;
-
-      // Switch to tile canvas
-      canvas_ = tile_canvas;
-      scene_ = tile_scene;
-      buffer_ = std::move(tile_buffer);
-      width_ = tile_px_w;
-      height_ = tile_px_h;
-
-      // Reset graphics state for tile rendering. Use the geometric mean of
-      // per-axis scales so the pattern cell maps to the tile buffer without
-      // having to handle per-axis scaling in the inner content renderer.
-      state_ = GraphicsState();
-      state_.page_width = tile_width;
-      state_.page_height = tile_height;
-      // Tile canvas scale matches the internal (oversampled) resolution so that
-      // pattern content drawn inside has proper detail. When placed on the main
-      // canvas the tile is downsampled via Picture transform.
-      state_.scale = std::sqrt(internal_scale_x * internal_scale_y);
-
-      // Push pattern resources if available
-      if (!tiling->resources.empty()) {
-        form_resources_stack_.push_back(tiling->resources);
-      }
-
-      // Parse and render the tile content
-      bool progress_enabled = progress_.enabled;
-      progress_.enabled = false;
-      parse_pdf_content(tiling->content_stream);
-      progress_.enabled = progress_enabled;
-
-      // Pop pattern resources
-      if (!tiling->resources.empty() && !form_resources_stack_.empty()) {
-        form_resources_stack_.pop_back();
-      }
-
-      // Finalize tile rendering
-      if (tile_canvas->add(tile_scene) == tvg::Result::Success) {
-        tile_canvas->draw(true);
-        tile_canvas->sync();
-      }
-
-      // Get the rendered tile pixels
-      rendered_tile = std::move(buffer_);
-
-      // Clean up tile canvas
-      delete tile_canvas;
-
-      // Restore original state
-      canvas_ = saved_canvas;
-      scene_ = saved_scene;
-      buffer_ = std::move(saved_buffer);
-      width_ = saved_width;
-      height_ = saved_height;
-      state_ = saved_state;
-
-      // Store rendered tile in render cache for reuse across pages/shapes.
-      if (!rendered_tile.empty()) {
-        size_t px = static_cast<size_t>(tile_px_w) * static_cast<size_t>(tile_px_h);
-        RenderCacheEntry entry;
-        entry.width = static_cast<uint32_t>(tile_px_w);
-        entry.height = static_cast<uint32_t>(tile_px_h);
-        entry.data.resize(px * sizeof(uint32_t));
-        memcpy(entry.data.data(), rendered_tile.data(), px * sizeof(uint32_t));
-        RenderCache::instance().store(cache_key, std::move(entry));
-      }
-    }
-
-    // Now create a tiled bitmap covering the target area
-    // Get shape bounds
-    float shape_x, shape_y, shape_w, shape_h;
-    shape->bounds(&shape_x, &shape_y, &shape_w, &shape_h);
-
-    // Step in canvas (final) space and in tile-internal space. The internal
-    // step spans the tile's oversampled pixel dimensions; we compose the
-    // tiled bitmap at that resolution and let ThorVG downsample during
-    // Picture placement so sub-pixel features stay visible.
-    float step_x = static_cast<float>(tiling->x_step) * pattern_scale_x;
-    float step_y = static_cast<float>(tiling->y_step) * pattern_scale_y;
-    if (step_x <= 0) step_x = tile_width * pattern_scale_x;
-    if (step_y <= 0) step_y = tile_height * pattern_scale_y;
-    float step_ix = static_cast<float>(tiling->x_step) * internal_scale_x;
-    float step_iy = static_cast<float>(tiling->y_step) * internal_scale_y;
-    if (step_ix <= 0) step_ix = tile_px_w;
-    if (step_iy <= 0) step_iy = tile_px_h;
-
-    int tiles_x = static_cast<int>(std::ceil(shape_w / step_x)) + 2;
-    int tiles_y = static_cast<int>(std::ceil(shape_h / step_y)) + 2;
-
-    // Limit total tiles. Patterns with small matrix scaling can legitimately
-    // need many tiles across a large shape (e.g. 12px tile on a 400px region).
-    tiles_x = clamp14(tiles_x, 1, 500);
-    tiles_y = clamp14(tiles_y, 1, 500);
-
-    // Compose at internal resolution; final Picture transform rescales.
-    // Use ceil so fractional steps don't clip the last tile.
-    int tiled_w = static_cast<int>(std::ceil(tiles_x * step_ix));
-    int tiled_h = static_cast<int>(std::ceil(tiles_y * step_iy));
-    if (tiled_w < 1) tiled_w = 1;
-    if (tiled_h < 1) tiled_h = 1;
-
-    // Create the tiled bitmap
-    std::vector<uint32_t> tiled_pixels(tiled_w * tiled_h);
-
-    // Get color for uncolored patterns
-    uint8_t pattern_r = state_.fill_r;
-    uint8_t pattern_g = state_.fill_g;
-    uint8_t pattern_b = state_.fill_b;
-    uint8_t pattern_a = static_cast<uint8_t>(state_.fill_opacity * 255);
-    if (is_stroke) {
-      pattern_r = state_.stroke_r;
-      pattern_g = state_.stroke_g;
-      pattern_b = state_.stroke_b;
-      pattern_a = static_cast<uint8_t>(state_.stroke_opacity * 255);
-    }
-
-    // Rotated / sheared pattern matrix: tiles are placed along the (a,b)
-    // and (c,d) pattern axes rather than along screen axes. We emit one
-    // ThorVG Picture per tile instance, each with its own rotation transform,
-    // and let the caller-applied clip trim off tiles that spill outside the
-    // fill shape. This branch preserves proper tile alignment for patterns
-    // with non-zero skew (b or c); the flat-bitmap path below cannot.
-    if (matrix_rotated) {
-      // Convert pattern tile bitmap to a reusable RGBA buffer for Picture.
-      std::vector<uint32_t> tile_rgba(tile_px_w * tile_px_h);
-      for (int py = 0; py < tile_px_h; ++py) {
-        for (int px = 0; px < tile_px_w; ++px) {
-          // Flip rows for the same reason the flat path does (ThorVG tile
-          // render is vertically inverted relative to page space).
-          size_t src_idx = static_cast<size_t>(tile_px_h - 1 - py) * tile_px_w + px;
-          uint32_t pixel = rendered_tile[src_idx];
-          uint8_t b_val = static_cast<uint8_t>(pixel & 0xFF);
-          uint8_t g_val = static_cast<uint8_t>((pixel >> 8) & 0xFF);
-          uint8_t r_val = static_cast<uint8_t>((pixel >> 16) & 0xFF);
-          uint8_t a_val = static_cast<uint8_t>((pixel >> 24) & 0xFF);
-          if (tiling->paint_type == TilingPaintType::UncoloredTiles) {
-            uint8_t intensity =
-                static_cast<uint8_t>(255 - ((r_val + g_val + b_val) / 3));
-            a_val = static_cast<uint8_t>((intensity * pattern_a) / 255);
-            r_val = pattern_r;
-            g_val = pattern_g;
-            b_val = pattern_b;
-          }
-          tile_rgba[py * tile_px_w + px] =
-              (static_cast<uint32_t>(a_val) << 24) |
-              (static_cast<uint32_t>(r_val) << 16) |
-              (static_cast<uint32_t>(g_val) << 8) | b_val;
-        }
-      }
-
-      // Step vectors in canvas space. Canvas y is (page_height - user_y) *
-      // scale, so the y component of a user-space delta flips sign.
-      const float cs = state_.scale;
-      const float step_u_cx = pm_a * static_cast<float>(tiling->x_step) * cs;
-      const float step_u_cy = -pm_b * static_cast<float>(tiling->x_step) * cs;
-      const float step_v_cx = pm_c * static_cast<float>(tiling->y_step) * cs;
-      const float step_v_cy = -pm_d * static_cast<float>(tiling->y_step) * cs;
-
-      // Rotation of the pattern x-axis in canvas. The scale part is already
-      // baked into the tile bitmap dimensions (tile_px_w/h use mat_sx/mat_sy),
-      // so we only need pure rotation from (pm_a, -pm_b).
-      const float mag_u = std::sqrt(pm_a * pm_a + pm_b * pm_b);
-      const float cos_a = mag_u > 0 ? pm_a / mag_u : 1.0f;
-      const float sin_a = mag_u > 0 ? -pm_b / mag_u : 0.0f;
-
-      // Determine an (i, j) range that safely covers the shape bbox. Invert
-      // the step vectors (treating them as a 2x2 basis) to map each shape
-      // corner into pattern-index space, then take the inclusive range.
-      const float det = step_u_cx * step_v_cy - step_u_cy * step_v_cx;
-      int i_min = -1, i_max = 1, j_min = -1, j_max = 1;
-      if (std::abs(det) > 1e-6f) {
-        auto inv_map = [&](float dx, float dy, float& oi, float& oj) {
-          oi = (dx * step_v_cy - dy * step_v_cx) / det;
-          oj = (-dx * step_u_cy + dy * step_u_cx) / det;
-        };
-        float corners_i[4], corners_j[4];
-        const float cx0 = shape_x, cy0 = shape_y;
-        const float cx1 = shape_x + shape_w, cy1 = shape_y + shape_h;
-        inv_map(cx0 - shape_x, cy0 - shape_y, corners_i[0], corners_j[0]);
-        inv_map(cx1 - shape_x, cy0 - shape_y, corners_i[1], corners_j[1]);
-        inv_map(cx0 - shape_x, cy1 - shape_y, corners_i[2], corners_j[2]);
-        inv_map(cx1 - shape_x, cy1 - shape_y, corners_i[3], corners_j[3]);
-        float lo_i = corners_i[0], hi_i = corners_i[0];
-        float lo_j = corners_j[0], hi_j = corners_j[0];
-        for (int k = 1; k < 4; ++k) {
-          lo_i = std::min(lo_i, corners_i[k]);
-          hi_i = std::max(hi_i, corners_i[k]);
-          lo_j = std::min(lo_j, corners_j[k]);
-          hi_j = std::max(hi_j, corners_j[k]);
-        }
-        i_min = static_cast<int>(std::floor(lo_i)) - 1;
-        i_max = static_cast<int>(std::ceil(hi_i)) + 1;
-        j_min = static_cast<int>(std::floor(lo_j)) - 1;
-        j_max = static_cast<int>(std::ceil(hi_j)) + 1;
-      }
-
-      // Cap total tiles to keep pathological patterns bounded.
-      const int kMaxTiles = 4000;
-      long long total =
-          static_cast<long long>(i_max - i_min + 1) * (j_max - j_min + 1);
-      if (total > kMaxTiles) {
-        // Fall through to flat path rather than spending unbounded time here.
-        goto flat_tile_path;
-      }
-
-      // Shape-space clip rectangle for the Picture group.
-      tvg::Shape* clip_shape = tvg::Shape::gen();
-      if (clip_shape) {
-        clip_shape->appendRect(shape_x, shape_y, shape_w, shape_h, 0, 0);
-      }
-
-      tvg::Scene* tiles_scene = tvg::Scene::gen();
-      if (!tiles_scene) {
-        goto fallback;
-      }
-
-      for (int j = j_min; j <= j_max; ++j) {
-        for (int i = i_min; i <= i_max; ++i) {
-          float cx = shape_x + i * step_u_cx + j * step_v_cx;
-          float cy = shape_y + i * step_u_cy + j * step_v_cy;
-          // Conservative cull against shape bbox (allow one tile margin).
-          if (cx + tile_px_w < shape_x - tile_px_w ||
-              cy + tile_px_h < shape_y - tile_px_h ||
-              cx > shape_x + shape_w + tile_px_w ||
-              cy > shape_y + shape_h + tile_px_h) {
-            continue;
-          }
-          auto picture = tvg::Picture::gen();
-          if (!picture) continue;
-          if (picture->load(tile_rgba.data(), tile_px_w, tile_px_h,
-                            tvg::ColorSpace::ARGB8888, true) !=
-              tvg::Result::Success) {
-            continue;
-          }
-          // Transform local tile pixels by a pure rotation about the origin,
-          // then translate to the target canvas position.
-          tvg::Matrix m;
-          m.e11 = cos_a;  m.e12 = -sin_a; m.e13 = cx;
-          m.e21 = sin_a;  m.e22 = cos_a;  m.e23 = cy;
-          m.e31 = 0.0f;   m.e32 = 0.0f;   m.e33 = 1.0f;
-          picture->transform(m);
-          tiles_scene->add(picture);
-        }
-      }
-
-      if (clip_shape) {
-        tiles_scene->clip(clip_shape);
-      }
-      apply_soft_mask(tiles_scene);
-      scene_->add(tiles_scene);
-      return true;
-    }
-
-  flat_tile_path:
-    // Tile the pattern (axis-aligned fast path). Offsets use the internal
-    // (oversampled) step so tile content preserves sub-pixel detail; a final
-    // scale transform downsamples during Picture placement.
-    //
-    // Accumulate tile positions as floats and fill any sub-pixel gaps between
-    // adjacent tiles by replicating the edge pixel, eliminating visible seams.
-    {
-      float oy_f = 0.0f;
-      auto process_tile_pixel = [&](uint32_t raw_pixel, uint8_t& r, uint8_t& g,
-                                      uint8_t& b, uint8_t& a) {
-        r = static_cast<uint8_t>((raw_pixel >> 16) & 0xFF);
-        g = static_cast<uint8_t>((raw_pixel >> 8) & 0xFF);
-        b = static_cast<uint8_t>(raw_pixel & 0xFF);
-        a = static_cast<uint8_t>((raw_pixel >> 24) & 0xFF);
-        if (tiling->paint_type == TilingPaintType::UncoloredTiles) {
-          uint8_t intensity = static_cast<uint8_t>((255 - ((r + g + b) / 3)));
-          a = static_cast<uint8_t>((intensity * pattern_a) / 255);
-          r = pattern_r; g = pattern_g; b = pattern_b;
-        }
-      };
-
-      for (int ty = 0; ty < tiles_y; ++ty) {
-        int oy = static_cast<int>(oy_f);
-        float ox_f = 0.0f;
-        for (int tx = 0; tx < tiles_x; ++tx) {
-          int ox = static_cast<int>(ox_f);
-
-          // Copy tile pixels into the tiled bitmap.
-          for (int py = 0; py < tile_px_h && oy + py < tiled_h; ++py) {
-            for (int px = 0; px < tile_px_w && ox + px < tiled_w; ++px) {
-              // Tile render is vertically inverted relative to page space;
-              // flip rows to preserve the source PDF pattern orientation.
-              size_t src_idx =
-                  static_cast<size_t>(tile_px_h - 1 - py) * tile_px_w + px;
-              size_t dst_idx =
-                  static_cast<size_t>(oy + py) * tiled_w + (ox + px);
-
-              uint32_t pixel = rendered_tile[src_idx];
-              uint8_t rv, gv, bv, av;
-              process_tile_pixel(pixel, rv, gv, bv, av);
-              tiled_pixels[dst_idx] =
-                  (static_cast<uint32_t>(av) << 24) |
-                  (static_cast<uint32_t>(rv) << 16) |
-                  (static_cast<uint32_t>(gv) << 8) | bv;
-            }
-          }
-
-          // Fill sub-pixel gap to next tile by replicating the edge column.
-          float next_ox_f = ox_f + step_ix;
-          int next_ox = static_cast<int>(next_ox_f);
-          int gap_start = ox + tile_px_w;
-          if (next_ox > gap_start) {
-            int fill_end = (next_ox < tiled_w) ? next_ox : tiled_w;
-            for (int gx = gap_start; gx < fill_end; ++gx) {
-              for (int gy = 0; gy < tile_px_h && oy + gy < tiled_h; ++gy) {
-                size_t src_idx =
-                    static_cast<size_t>(tile_px_h - 1 - gy) * tile_px_w +
-                    (tile_px_w - 1);
-                size_t dst_idx = static_cast<size_t>(oy + gy) * tiled_w + gx;
-                uint8_t rv, gv, bv, av;
-                process_tile_pixel(rendered_tile[src_idx], rv, gv, bv, av);
-                tiled_pixels[dst_idx] =
-                    (static_cast<uint32_t>(av) << 24) |
-                    (static_cast<uint32_t>(rv) << 16) |
-                    (static_cast<uint32_t>(gv) << 8) | bv;
-              }
-            }
-          }
-
-          ox_f = next_ox_f;
-        }
-        oy_f += step_iy;
-      }
-    }
-
-    // Create ThorVG Picture from tiled bitmap
-    auto picture = tvg::Picture::gen();
-    if (picture) {
-      auto result = picture->load(tiled_pixels.data(), tiled_w, tiled_h,
-                                   tvg::ColorSpace::ARGB8888, true);
-      if (result == tvg::Result::Success) {
-        // Position at shape origin and downsample from internal to final scale.
-        // The tiled bitmap is composed at internal_scale_x/y per pattern unit;
-        // the final on-canvas footprint wants pattern_scale_x/y per unit, so
-        // we apply the ratio as a scale transform. ThorVG handles filtering.
-        float dsx = (internal_scale_x > 0) ? pattern_scale_x / internal_scale_x : 1.0f;
-        float dsy = (internal_scale_y > 0) ? pattern_scale_y / internal_scale_y : 1.0f;
-        tvg::Matrix m;
-        m.e11 = dsx;  m.e12 = 0.0f; m.e13 = shape_x;
-        m.e21 = 0.0f; m.e22 = dsy;  m.e23 = shape_y;
-        m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-        picture->transform(m);
-
-        // Clip to shape using the clip() method
-        // Note: In newer ThorVG, clip() takes ownership of the shape
-        tvg::Shape* clip_shape = tvg::Shape::gen();
-        if (clip_shape) {
-          // Copy path from original shape
-          float sx, sy, sw, sh;
-          shape->bounds(&sx, &sy, &sw, &sh);
-          clip_shape->appendRect(sx, sy, sw, sh, 0, 0);
-          picture->clip(clip_shape);
-        }
-
-        apply_soft_mask(picture);
-        scene_->add(picture);
-        return true;
-      }
-    }
+  std::string cache_key;
+  if (!pattern_key.empty()) {
+    cache_key = document_cache_key(current_pdf_) + "tile:" + pattern_key + ":" +
+                std::to_string(cell.width) + "x" + std::to_string(cell.height);
+    if (uncolored) cache_key += ":" + std::to_string(red << 16 | green << 8 | blue);
   }
-
-fallback:
-  // Fallback: use solid color based on paint_type
-  uint8_t r, g, b, a;
-
-  if (tiling->paint_type == TilingPaintType::UncoloredTiles) {
-    if (is_stroke) {
-      r = state_.stroke_r;
-      g = state_.stroke_g;
-      b = state_.stroke_b;
-      a = static_cast<uint8_t>(state_.stroke_opacity * 255);
-    } else {
-      r = state_.fill_r;
-      g = state_.fill_g;
-      b = state_.fill_b;
-      a = static_cast<uint8_t>(state_.fill_opacity * 255);
-    }
+  const size_t count = static_cast<size_t>(cell.width) * static_cast<size_t>(cell.height);
+  RenderCacheEntry cached;
+  if (!cache_key.empty() && RenderCache::instance().find(cache_key, cached) &&
+      cached.data.size() == count * sizeof(uint32_t)) {
+    cell.pixels.resize(count);
+    memcpy(cell.pixels.data(), cached.data.data(), cached.data.size());
   } else {
-    // Colored pattern placeholder
-    r = 200;
-    g = 150;
-    b = 220;
-    a = 255;
+    std::unique_ptr<tvg::SwCanvas> canvas(tvg::SwCanvas::gen());
+    std::vector<uint32_t> pixels(count, 0);
+    if (!canvas || canvas->target(pixels.data(), cell.width, cell.width, cell.height,
+                                  tvg::ColorSpace::ARGB8888) != tvg::Result::Success) {
+      return false;
+    }
+    tvg::SwCanvas* const saved_canvas = canvas_;
+    tvg::Scene* const saved_scene = scene_;
+    tvg::Shape* const saved_stroke = stroke_;
+    std::vector<uint32_t> saved_buffer = std::move(buffer_);
+    const uint32_t saved_width = width_, saved_height = height_;
+    const GraphicsState saved_state = state_;
+    const bool progress_enabled = progress_.enabled;
+
+    canvas_ = canvas.get();
+    scene_ = tvg::Scene::gen();
+    stroke_ = nullptr;
+    buffer_.clear();
+    width_ = static_cast<uint32_t>(cell.width);
+    height_ = static_cast<uint32_t>(cell.height);
+    state_ = GraphicsState();
+    state_.page_width = static_cast<float>(cell_w);
+    state_.page_height = static_cast<float>(cell_h);
+    state_.scale = static_cast<float>(cell.scale);
+    state_.origin_x = static_cast<float>(cell.bbox[0]);
+    state_.origin_y = static_cast<float>(cell.bbox[1]);
+    state_.transform.e = -state_.origin_x;
+    state_.transform.f = -state_.origin_y;
+    if (uncolored) {
+      state_.fill_r = state_.stroke_r = red;
+      state_.fill_g = state_.stroke_g = green;
+      state_.fill_b = state_.stroke_b = blue;
+    }
+    progress_.enabled = false;
+    ++tiling_depth_;
+    form_resources_stack_.push_back(tiling->resources);
+    parse_pdf_content(tiling->content_stream);
+    form_resources_stack_.pop_back();
+    --tiling_depth_;
+    if (canvas->add(scene_) == tvg::Result::Success) {
+      canvas->draw(true);
+      canvas->sync();
+    }
+    canvas.reset();
+    cell.pixels = std::move(pixels);
+
+    canvas_ = saved_canvas;
+    scene_ = saved_scene;
+    stroke_ = saved_stroke;
+    buffer_ = std::move(saved_buffer);
+    width_ = saved_width;
+    height_ = saved_height;
+    state_ = saved_state;
+    progress_.enabled = progress_enabled;
+
+    if (!cache_key.empty()) {
+      RenderCacheEntry entry;
+      entry.width = static_cast<uint32_t>(cell.width);
+      entry.height = static_cast<uint32_t>(cell.height);
+      entry.data.resize(count * sizeof(uint32_t));
+      memcpy(entry.data.data(), cell.pixels.data(), entry.data.size());
+      RenderCache::instance().store(cache_key, std::move(entry));
+    }
   }
 
-  if (is_stroke) {
-    shape->strokeFill(r, g, b, a);
-    float stroke_width = state_.stroke_width * state_.scale;
-    if (state_.stroke_width == 0.0f) stroke_width = 1.0f;
-    shape->strokeWidth(stroke_width);
-  } else {
-    shape->fill(r, g, b, a);
-  }
-
-  return true;
+  return paint_in_window(
+      space, shape, is_stroke, 0.0,
+      [&](const double to_pixels[6], int width, int height, std::vector<uint32_t>& pixels) {
+        return tile_pattern(cell, to_pixels, width, height, pixels);
+      });
 }
 
 bool ThorVGBackend::draw_missing_glyph_placeholder(float x, float y, float size,
@@ -6579,8 +5585,9 @@ void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
   const bool has_box = page.media_box.size() >= 4;
   const float origin_x = has_box ? static_cast<float>(page.media_box[0]) : 0.0f;
   const float origin_y = has_box ? static_cast<float>(page.media_box[1]) : 0.0f;
+  AnnotationAppearances appearances(pdf);
   for (const auto& annot : page.annotations) {
-    if (!annot) continue;
+    if (!annot || !appearances.is_shown(*annot)) continue;
 
     // Get annotation rect
     if (annot->rect.size() < 4) continue;
@@ -6595,9 +5602,10 @@ void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
 
     // Check for appearance stream
     auto n_it = annot->appearance_streams.find("N");
-    if (n_it != annot->appearance_streams.end()) {
-      // Has normal appearance - render it as a Form XObject
-      Value ap_stream = n_it->second;
+    // Without one, the annotation's properties say what it looks like.
+    Value ap_stream = n_it != annot->appearance_streams.end() ? n_it->second
+                                                              : appearances.make(*annot);
+    {
       if (ap_stream.type == Value::REFERENCE) {
         auto resolved = resolve_reference(pdf, ap_stream.ref_object_number,
                                            ap_stream.ref_generation_number);
@@ -6697,70 +5705,19 @@ void ThorVGBackend::render_annotations(const Pdf& pdf, const Page& page,
           advance_progress();
         }
       }
-      continue;
     }
-
-    // No appearance stream - render default appearance based on type
-    if (annot->type == AnnotationType::Widget) {
-      bool rendered_annotation = false;
-      auto* widget = static_cast<WidgetAnnotation*>(annot.get());
-
-      // Draw widget border
-      auto shape = tvg::Shape::gen();
-      if (shape) {
-        shape->appendRect(ax1, ay1, aw, ah, 0, 0);
-
-        // Light gray background for form fields
-        shape->fill(245, 245, 245, 255);
-        shape->strokeWidth(1.0f);
-        shape->strokeFill(128, 128, 128, 255);
-
-        scene_->add(shape);
-        rendered_annotation = true;
-      }
-
-      // Render field value for text fields
-      if (widget->field_type == FieldType::Text && !widget->field_value.empty()) {
-        // Draw text value (simple implementation)
-        float text_size = std::min(ah * 0.7f, 12.0f * scale);
-        float text_x = ax1 + 2 * scale;
-        float text_y = ay1 + ah * 0.7f;
-        draw_text(text_x, text_y, widget->field_value, text_size, 0, 0, 0, 255);
-      }
-      // Render checkmark for button fields (checkboxes)
-      else if (widget->field_type == FieldType::Button) {
-        // Check if the field is checked (value is not "Off")
-        if (widget->field_value != "Off" && !widget->field_value.empty()) {
-          // Draw checkmark
-          auto check = tvg::Shape::gen();
-          if (check) {
-            float cx = ax1 + aw * 0.5f;
-            float cy = ay1 + ah * 0.5f;
-            float s = std::min(aw, ah) * 0.35f;
-
-            // Simple checkmark path
-            check->moveTo(cx - s, cy);
-            check->lineTo(cx - s * 0.3f, cy + s * 0.6f);
-            check->lineTo(cx + s, cy - s * 0.5f);
-
-            check->strokeWidth(2.0f * scale);
-            check->strokeFill(0, 0, 0, 255);
-            check->strokeCap(tvg::StrokeCap::Round);
-            check->strokeJoin(tvg::StrokeJoin::Round);
-
-            scene_->add(check);
-          }
-        }
-      }
-      if (rendered_annotation) {
-        advance_progress();
-      }
-    }
-    // Other annotation types could be rendered here (links, highlights, etc.)
   }
 }
 
 bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) {
+  // What is left open ends with the content.
+  struct MarkedContentGuard {
+    ThorVGBackend& self;
+    const size_t open;
+    ~MarkedContentGuard() {
+      while (self.marked_content_.size() > open) self.end_marked_content();
+    }
+  } marked_content_guard{*this, marked_content_.size()};
   // Enhanced PDF content parser with more operators support
 
   std::string content(content_data.begin(), content_data.end());
@@ -7136,10 +6093,8 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
             // Apply stroke style from graphics state
             shape->strokeWidth(effective_stroke_width_px());
 
-            // Check for stroke pattern
-            if (!state_.stroke_pattern.empty()) {
-              apply_pattern_fill(shape, state_.stroke_pattern, true);
-            } else {
+            // A pattern comes last, in finish_stroke().
+            if (state_.stroke_pattern.empty()) {
               uint8_t stroke_alpha = static_cast<uint8_t>(state_.stroke_a * state_.stroke_opacity);
               shape->strokeFill(state_.stroke_r, state_.stroke_g, state_.stroke_b, stroke_alpha);
             }
@@ -7163,7 +6118,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
               shape->strokeDash(scaled_dash.data(), scaled_dash.size(),
                                state_.dash_phase * state_.scale);
             }
-            push_with_clip(shape);
+            finish_stroke(shape);
           }
           state_.path_commands.clear();
           state_.path_points.clear();
@@ -7203,10 +6158,8 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           if (shape) {
             append_shape_geometry(shape, state_.path_commands, state_.path_points);
             shape->strokeWidth(effective_stroke_width_px());
-            // Check for stroke pattern
-            if (!state_.stroke_pattern.empty()) {
-              apply_pattern_fill(shape, state_.stroke_pattern, true);
-            } else {
+            // A pattern comes last, in finish_stroke().
+            if (state_.stroke_pattern.empty()) {
               uint8_t stroke_alpha = static_cast<uint8_t>(state_.stroke_a * state_.stroke_opacity);
               shape->strokeFill(state_.stroke_r, state_.stroke_g, state_.stroke_b, stroke_alpha);
             }
@@ -7228,7 +6181,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
               shape->strokeDash(scaled_dash.data(), scaled_dash.size(),
                                state_.dash_phase * state_.scale);
             }
-            push_with_clip(shape);
+            finish_stroke(shape);
           }
           state_.path_commands.clear();
           state_.path_points.clear();
@@ -7265,10 +6218,8 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           if (shape) {
             append_shape_geometry(shape, state_.path_commands, state_.path_points);
             shape->strokeWidth(effective_stroke_width_px());
-            // Check for stroke pattern
-            if (!state_.stroke_pattern.empty()) {
-              apply_pattern_fill(shape, state_.stroke_pattern, true);
-            } else {
+            // A pattern comes last, in finish_stroke().
+            if (state_.stroke_pattern.empty()) {
               uint8_t stroke_alpha = static_cast<uint8_t>(state_.stroke_a * state_.stroke_opacity);
               shape->strokeFill(state_.stroke_r, state_.stroke_g, state_.stroke_b, stroke_alpha);
             }
@@ -7290,7 +6241,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
               shape->strokeDash(scaled_dash.data(), scaled_dash.size(),
                                state_.dash_phase * state_.scale);
             }
-            push_with_clip(shape);
+            finish_stroke(shape);
           }
           state_.path_commands.clear();
           state_.path_points.clear();
@@ -7360,6 +6311,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
             cs_name = cs_name.substr(1);
           }
           state_.fill_color_space = cs_name;
+          set_color_space(cs_name, false);
           state_.fill_pattern.clear();  // Clear any previous pattern
           NANOPDF_LOG_TRACE("ThorVG", "cs: set fill color space to '%s'", cs_name.c_str());
         }
@@ -7370,6 +6322,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
             cs_name = cs_name.substr(1);
           }
           state_.stroke_color_space = cs_name;
+          set_color_space(cs_name, true);
           state_.stroke_pattern.clear();  // Clear any previous pattern
           NANOPDF_LOG_TRACE("ThorVG", "CS: set stroke color space to '%s'", cs_name.c_str());
         }
@@ -7387,19 +6340,12 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           }
         }
 
-        if (!is_pattern) {
-          state_.fill_pattern.clear();  // Not using a pattern
-          // Color values depend on the current color space
-          if (operands.size() >= 3) {
-            state_.fill_r = static_cast<uint8_t>(nanopdf::stof_or(operands[0]) * 255);
-            state_.fill_g = static_cast<uint8_t>(nanopdf::stof_or(operands[1]) * 255);
-            state_.fill_b = static_cast<uint8_t>(nanopdf::stof_or(operands[2]) * 255);
-          } else if (operands.size() >= 1) {
-            // Grayscale
-            uint8_t gray = static_cast<uint8_t>(nanopdf::stof_or(operands[0]) * 255);
-            state_.fill_r = state_.fill_g = state_.fill_b = gray;
-          }
+        if (!is_pattern) state_.fill_pattern.clear();
+        std::vector<double> values;
+        for (const auto& operand : operands) {
+          if (!operand.empty() && operand[0] != '/') values.push_back(nanopdf::stof_or(operand));
         }
+        set_color(values, false);
       } else if (token == "SC" || token == "SCN") {  // Set stroking color
         // Check if last operand is a pattern name (starts with /)
         bool is_pattern = false;
@@ -7414,19 +6360,12 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           }
         }
 
-        if (!is_pattern) {
-          state_.stroke_pattern.clear();  // Not using a pattern
-          // Color values depend on the current color space
-          if (operands.size() >= 3) {
-            state_.stroke_r = static_cast<uint8_t>(nanopdf::stof_or(operands[0]) * 255);
-            state_.stroke_g = static_cast<uint8_t>(nanopdf::stof_or(operands[1]) * 255);
-            state_.stroke_b = static_cast<uint8_t>(nanopdf::stof_or(operands[2]) * 255);
-          } else if (operands.size() >= 1) {
-            // Grayscale
-            uint8_t gray = static_cast<uint8_t>(nanopdf::stof_or(operands[0]) * 255);
-            state_.stroke_r = state_.stroke_g = state_.stroke_b = gray;
-          }
+        if (!is_pattern) state_.stroke_pattern.clear();
+        std::vector<double> values;
+        for (const auto& operand : operands) {
+          if (!operand.empty() && operand[0] != '/') values.push_back(nanopdf::stof_or(operand));
         }
+        set_color(values, true);
       }
       // Line style operators
       else if (token == "w") {  // Set line width
@@ -7807,8 +6746,10 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           }
 
           // Get text position from text matrix and apply CTM
-          float text_x = state_.text_matrix.e;
-          float text_y = state_.text_matrix.f;
+          float text_x =
+              state_.text_matrix.e + state_.text_rise * state_.text_matrix.c;
+          float text_y =
+              state_.text_matrix.f + state_.text_rise * state_.text_matrix.d;
           state_.transform.transform(text_x, text_y);
 
           // Transform from PDF coordinates to canvas coordinates
@@ -7875,8 +6816,10 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                 }
               }
               if (!text.empty()) {
-                float text_x = state_.text_matrix.e;
-                float text_y = state_.text_matrix.f;
+                float text_x =
+                    state_.text_matrix.e + state_.text_rise * state_.text_matrix.c;
+                float text_y =
+                    state_.text_matrix.f + state_.text_rise * state_.text_matrix.d;
                 state_.transform.transform(text_x, text_y);
                 float canvas_x = text_x * state_.scale;
                 float canvas_y = (state_.page_height - text_y) * state_.scale;
@@ -7956,8 +6899,10 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           }
 
           // Get text position from text matrix and apply CTM
-          float text_x = state_.text_matrix.e;
-          float text_y = state_.text_matrix.f;
+          float text_x =
+              state_.text_matrix.e + state_.text_rise * state_.text_matrix.c;
+          float text_y =
+              state_.text_matrix.f + state_.text_rise * state_.text_matrix.d;
           state_.transform.transform(text_x, text_y);
           float canvas_x = text_x * state_.scale;
           float canvas_y = (state_.page_height - text_y) * state_.scale;
@@ -8106,7 +7051,10 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
               xobj_value = *entry_v;
             }
 
-            if (xobj_value.type == Value::STREAM) {
+            if (xobj_value.type == Value::STREAM && xobj_value.stream.dict.count("OC") &&
+                !optional_content_visible(*current_pdf_, xobj_value.stream.dict["OC"])) {
+              rendered_xobject = true;  // On a layer that is switched off.
+            } else if (xobj_value.type == Value::STREAM) {
               auto subtype_it = xobj_value.stream.dict.find("Subtype");
               if (subtype_it != xobj_value.stream.dict.end() &&
                   subtype_it->second.type == Value::NAME) {
@@ -8135,6 +7083,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                                state_.fill_r, state_.fill_g, state_.fill_b);
                   } else {
                     ImageXObject image = parse_image_xobject(*current_pdf_, xobj_value, xobj_num, xobj_gen);
+                    normalize_image(*current_pdf_, image);
                     draw_image(image,
                                state_.fill_r, state_.fill_g, state_.fill_b);
                     // Cache the result ARGB for future use.
@@ -8211,13 +7160,17 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
       }
       // Marked content operators (structure only, no-op for rendering)
       else if (token == "BMC") {
-        // Begin Marked Content - consume tag operand, no-op
-        // operands[0] = tag name
+        hide_marked_content(nullptr);
       } else if (token == "BDC") {
-        // Begin Marked Content with properties - consume operands, no-op
-        // operands[0] = tag name, operands[1] = properties dict/name
+        // /OC /name BDC: shown if the layer is.
+        const Value* oc = nullptr;
+        if (operands.size() >= 2 && operands[0] == "/OC" && operands[1].size() > 1 &&
+            operands[1][0] == '/') {
+          oc = lookup_resource("Properties", std::string(operands[1].substr(1)));
+        }
+        hide_marked_content(oc);
       } else if (token == "EMC") {
-        // End Marked Content - no operands, no-op
+        end_marked_content();
       } else if (token == "MP") {
         // Marked Content Point - consume tag operand, no-op
       } else if (token == "DP") {

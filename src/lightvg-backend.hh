@@ -8,6 +8,7 @@
 #include "lvg-compat.hh"
 #include <array>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <string>
@@ -179,6 +180,7 @@ private:
     // Pattern support
     std::string fill_color_space;    // Current non-stroking color space name
     std::string stroke_color_space;  // Current stroking color space name
+    std::shared_ptr<const ColorSpace> fill_space, stroke_space;  // Null: by the operands
     std::string fill_pattern;        // Current fill pattern name (if cs = Pattern)
     std::string stroke_pattern;      // Current stroke pattern name (if CS = Pattern)
 
@@ -458,12 +460,41 @@ private:
   // Draw a shading (gradient)
   bool draw_shading(const std::string& shading_name);
 
+  // Paint a shading that is not a gradient, over the page or, for a pattern, in
+  // the current path. @space leads from its space to that of the page.
+  bool paint_raster_shading(const Shading& shading, const GraphicsState::Matrix& space,
+                            const lvg::Shape* pattern_of, bool is_stroke);
+
+  // Add what @paint makes, given what leads from @space to its pixels, their width
+  // and height: 0xAARRGGBB, premultiplied, at most @limit of them (0: any).
+  bool paint_in_window(
+      const GraphicsState::Matrix& space, const lvg::Shape* pattern_of, bool is_stroke,
+      double limit,
+      const std::function<bool(const double[6], int, int, std::vector<uint32_t>&)>& paint);
+
+  // Add a shape that has all but the color of its stroke if that is a pattern.
+  void finish_stroke(lvg::Shape* shape);
+  std::vector<uint32_t> take_stroke_cover();  // Of stroke_, which it uses up
+  void drop_stroke();
+
+  // Marked content, which @oc (may be null) may hide.
+  void hide_marked_content(const Value* oc);
+  void end_marked_content();
+
+  // For cs/CS and sc/scn/SC/SCN.
+  void set_color_space(const std::string& name, bool is_stroke);
+  void set_color(const std::vector<double>& values, bool is_stroke);
+
+  // Add @paint, cut to the current path (of @shape) and to the clip.
+  void add_in_path(lvg::Paint* paint, const lvg::Shape* shape);
+
   // Apply pattern fill to a shape
   bool apply_pattern_fill(lvg::Shape* shape, const std::string& pattern_name, bool is_stroke);
 
   // Apply tiling pattern fill
   bool apply_tiling_pattern(lvg::Shape* shape, const TilingPattern* tiling,
-                            const std::vector<double>& matrix, bool is_stroke);
+                            const std::vector<double>& matrix, bool is_stroke,
+                            const std::string& pattern_key);
 
   // Apply clipping path and push shape to scene
   bool push_with_clip(lvg::Shape* shape);
@@ -641,6 +672,12 @@ private:
 
   // Color stop cache for gradient shadings.
   std::unordered_map<uint32_t, LightVGColorStopCacheEntry> color_stop_cache_;
+
+  lvg::Shape* stroke_{nullptr};         // The stroke that waits for its pattern
+  int tiling_depth_{0};
+  std::vector<bool> marked_content_;    // Whether it hides, from the outermost
+  int hidden_depth_{0};
+  lvg::Scene* shown_scene_{nullptr};    // The scene_ to go back to
 };
 
 }  // namespace nanopdf

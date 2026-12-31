@@ -1881,6 +1881,15 @@ void ensure_rev_render(Viewer& v, const pdfview::RenderedPage* after) {
 void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
                         int* sw, int* sh);
 void pdf_to_screen(Viewer& v, double gx, double gy, int* sx, int* sy);
+// Whether this widget of a form field is on the page: the fields do not say.
+bool is_on_page(const nanopdf::Pdf& pdf, int page, const nanopdf::WidgetAnnotation& widget) {
+  if (page < 0 || page >= (int)pdf.catalog.pages.size() || widget.rect.size() < 4) return false;
+  for (const auto& a : pdf.catalog.pages[page].annotations) {
+    if (a && a->type == nanopdf::AnnotationType::Widget && a->rect == widget.rect) return true;
+  }
+  return false;
+}
+
 void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen);
 void draw_redactions(Viewer& v, lvg_canvas_t* c, bool outlined);
 
@@ -2152,7 +2161,7 @@ void draw(Viewer& v, lvg_surface_t* surf) {
             for (const auto& f : pdf->catalog.form_fields) {
               if (!f || f->widgets.empty()) continue;
               const auto& w = f->widgets[0];
-              if (w->rect.size() < 4) continue;
+              if (!is_on_page(*pdf, v.page, *w)) continue;
               int sx1, sy1, sx2, sy2;
               pdf_to_screen(v, w->rect[0], w->rect[1], &sx1, &sy1);
               pdf_to_screen(v, w->rect[2], w->rect[3], &sx2, &sy2);
@@ -2165,13 +2174,6 @@ void draw(Viewer& v, lvg_surface_t* surf) {
               lvg_canvas_fill_rect(&c, fx, fy + fh - 1, fw, 1, kAccent);
               lvg_canvas_fill_rect(&c, fx, fy, 1, fh, kAccent);
               lvg_canvas_fill_rect(&c, fx + fw - 1, fy, 1, fh, kAccent);
-              // Draw field value text if present.
-              std::string val = value_to_string(f->field_value);
-              if (!val.empty() && v.font) {
-                std::string label = fit_text(v.font, val, fw - 6);
-                draw_text_top(&c, fx + 3, fy + 2, label.c_str(),
-                                     (int)label.size(), v.font, kTextColor);
-              }
             }
           }
         }
@@ -6296,7 +6298,7 @@ int main(int argc, char** argv) {
                 const auto& f = pdf->catalog.form_fields[i];
                 if (!f || f->widgets.empty()) continue;
                 const auto& w = f->widgets[0];
-                if (w->rect.size() >= 4 &&
+                if (is_on_page(*pdf, viewer.page, *w) &&
                     gx >= w->rect[0] && gx <= w->rect[2] &&
                     gy >= w->rect[1] && gy <= w->rect[3]) {
                   found = (int)i;

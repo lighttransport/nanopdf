@@ -3,12 +3,15 @@
 
 #pragma once
 
+#include <algorithm>
+#include <vector>
 #include <cctype>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
 #include "nanopdf.hh"
+#include "type1-parser.hh"
 
 namespace nanopdf {
 
@@ -707,6 +710,121 @@ inline uint32_t map_char_to_unicode(const BaseFont* font, uint32_t char_code) {
   return map_char_to_unicode_generic(char_code, font, kWinAnsiToUnicode,
                                      kMacRomanToUnicode, glyph_name_to_unicode,
                                      adobe_japan1_cid_to_unicode_regular);
+}
+
+inline uint32_t normalize_render_codepoint(uint32_t cp) {
+  if (cp <= 0x10FFFFu) return cp;
+  uint32_t hi = (cp >> 16) & 0xFFFFu;
+  uint32_t lo = cp & 0xFFFFu;
+  if (hi >= 0xD800u && hi <= 0xDBFFu &&
+      lo >= 0xDC00u && lo <= 0xDFFFu) {
+    return 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
+  }
+  if (hi == 'f' && lo == 'f') return 0xFB00u;
+  if (hi == 'f' && lo == 'i') return 0xFB01u;
+  if (hi == 'f' && lo == 'l') return 0xFB02u;
+  if (hi >= 0x20u && hi <= 0x7Eu) return hi;
+  return cp;
+}
+
+inline std::vector<std::string> type1_glyph_name_candidates_for_unicode(uint32_t cp) {
+  cp = normalize_render_codepoint(cp);
+  std::vector<std::string> names;
+  switch (cp) {
+    case 0x0028:
+      names = {"parenleft", "parenleftbig", "parenleftBig",
+               "parenlefttp", "parenleftbt", "parenleftex"};
+      break;
+    case 0x0029:
+      names = {"parenright", "parenrightbig", "parenrightBig",
+               "parenrighttp", "parenrightbt", "parenrightex"};
+      break;
+    case 0x002B: names = {"plus"}; break;
+    case 0x002C: names = {"comma"}; break;
+    case 0x002E: names = {"period"}; break;
+    case 0x002F: names = {"slash"}; break;
+    case 0x003D: names = {"equal"}; break;
+    case 0x005B:
+      names = {"bracketleft", "bracketlefttp", "bracketleftbt",
+               "bracketleftex", "bracketleftbig"};
+      break;
+    case 0x005D:
+      names = {"bracketright", "bracketrighttp", "bracketrightbt",
+               "bracketrightex", "bracketrightbig"};
+      break;
+    case 0x007B:
+      names = {"braceleft", "bracelefttp", "braceleftmid", "braceleftbt",
+               "braceleftex", "braceleftbig", "braceleftbigg"};
+      break;
+    case 0x007D:
+      names = {"braceright", "bracerighttp", "bracerightmid", "bracerightbt",
+               "bracerightex", "bracerightbig", "bracerightbigg"};
+      break;
+    case 0x007C: names = {"bar", "vert", "uni007C", "bar1", "barex"}; break;
+    case 0x00B7: names = {"periodcentered"}; break;
+    case 0x03A9: names = {"Omega", "uni03A9"}; break;
+    case 0xFB00: names = {"ff"}; break;
+    case 0xFB01: names = {"fi"}; break;
+    case 0xFB02: names = {"fl"}; break;
+    case 0xFB03: names = {"ffi"}; break;
+    case 0xFB04: names = {"ffl"}; break;
+    case 0x2190: names = {"arrowleft"}; break;
+    case 0x2192: names = {"arrowright"}; break;
+    case 0x2207: names = {"nabla"}; break;
+    case 0x2211: names = {"summationdisplay.1", "summationtext.1", "summation"}; break;
+    case 0x2212: names = {"minus"}; break;
+    case 0x221A: names = {"radical"}; break;
+    case 0x2223: names = {"bar"}; break;
+    case 0x2225: names = {"bardbl", "bardblex"}; break;
+    case 0x222B: names = {"integraldisplay", "integraltext", "integral"}; break;
+    case 0x2264: names = {"lessequal"}; break;
+    case 0x2286: names = {"subsetorequal"}; break;
+    case 0x2295: names = {"circleplus"}; break;
+    case 0x230A: names = {"floorleft"}; break;
+    case 0x230B: names = {"floorright"}; break;
+    case 0x2308: names = {"ceilingleft"}; break;
+    case 0x2309: names = {"ceilingright"}; break;
+    case 0x27E8: names = {"angleleft"}; break;
+    case 0x27E9: names = {"angleright"}; break;
+    default: break;
+  }
+  if (cp >= 'A' && cp <= 'Z') names.push_back(std::string(1, static_cast<char>(cp)));
+  if (cp >= 'a' && cp <= 'z') names.push_back(std::string(1, static_cast<char>(cp)));
+  if (cp > 0xFFFFu && cp <= 0x10FFFFu) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "u%04X", cp);
+    names.push_back(buf);
+  }
+  if (cp > 0 && cp <= 0xFFFFu) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "uni%04X", cp);
+    names.push_back(buf);
+  }
+  return names;
+}
+
+inline bool looks_like_type1_font_program(const std::vector<uint8_t>& data) {
+  if (data.size() >= 2 && data[0] == 0x80 && data[1] == 0x01) {
+    return true;  // PFB ASCII segment marker.
+  }
+  const size_t n = std::min<size_t>(data.size(), 256);
+  std::string_view head(reinterpret_cast<const char*>(data.data()), n);
+  return head.find("%!PS-AdobeFont-") != std::string_view::npos ||
+         head.find("%!FontType1-") != std::string_view::npos ||
+         head.find("/FontType 1") != std::string_view::npos;
+}
+
+// The advance of @code in the embedded Type 1 program of @font, in ems.
+inline float type1_program_advance(const Type1FontData& type1, const BaseFont* font,
+                                   uint32_t code) {
+  std::string name;
+  if (font) {
+    const auto it = font->encoding_differences.find(code);
+    if (it != font->encoding_differences.end()) name = it->second;
+  }
+  if (name.empty() && code < type1.encoding.size()) name = type1.encoding[code];
+  const auto it = type1.char_widths.find(name);
+  return it != type1.char_widths.end() ? it->second / 1000.0f : 0.6f;
 }
 
 }  // namespace nanopdf

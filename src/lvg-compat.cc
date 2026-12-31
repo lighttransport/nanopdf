@@ -2074,6 +2074,7 @@ void RadialGradient::sample(float t, uint8_t& r, uint8_t& g, uint8_t& b,
 Scene* Scene::gen() { return new Scene(); }
 
 Scene::~Scene() {
+  delete clipper_;
   for (Paint* p : paints_) delete p;
 }
 
@@ -2165,6 +2166,29 @@ void Scene::draw_on(lvg_canvas_t* canvas) {
     cr.height = std::max(0, y1 - y0);
     lvg_canvas_set_clip(canvas, &cr);
     clip_changed = true;
+
+    float rx, ry, rw, rh;
+    const lvg_surface_view_t view = lvg_canvas_view(canvas);
+    if (cr.width > 0 && cr.height > 0 && view.width > 0 && view.height > 0 &&
+        !detect_axis_aligned_rect(clipper_->cmds_, clipper_->pts_, rx, ry, rw, rh)) {
+      const std::vector<uint8_t> inside =
+          rasterize_path_to_mask(clipper_->cmds_, clipper_->pts_, cr.x, cr.y, cr.width,
+                                 cr.height, clipper_->fill_rule_);
+      SoftMaskData mask;
+      mask.w = static_cast<uint32_t>(view.width);
+      mask.h = static_cast<uint32_t>(view.height);
+      mask.data.assign(static_cast<size_t>(mask.w) * mask.h, 0);
+      for (int y = 0; y < cr.height; ++y) {
+        std::copy_n(inside.begin() + static_cast<ptrdiff_t>(y) * cr.width, cr.width,
+                    mask.data.begin() + static_cast<ptrdiff_t>(cr.y + y) * mask.w + cr.x);
+      }
+      draw_with_soft_mask(canvas, mask, cr.x, cr.y, cr.x + cr.width, cr.y + cr.height,
+                          [this](lvg_canvas_t* c) {
+                            for (Paint* p : paints_) p->draw_on(c);
+                          });
+      lvg_canvas_set_clip(canvas, &saved_clip);
+      return;
+    }
   }
   for (Paint* p : paints_) p->draw_on(canvas);
   if (clip_changed) {

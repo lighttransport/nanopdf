@@ -271,6 +271,9 @@ struct ImageXObject {
   // Soft mask
   Value soft_mask;
 
+  // /Mask: a stencil, or the range of colors that are not painted
+  Value mask;
+
   // Filter information
   std::string filter;
 
@@ -491,6 +494,9 @@ struct Annotation {
 
   // Page reference
   uint32_t page_ref = 0;
+
+  uint32_t object_number = 0;  // Its own, 0 if it is not an indirect object
+  Value oc;                    // OC - the layer that it is on
 
   virtual ~Annotation() = default;
 
@@ -1554,6 +1560,10 @@ DecodedStream decode_stream(const Pdf& pdf, const Value& stream_obj,
 // Add parse_string function declaration
 bool parse_string(StreamReader& sr, Parser& parser, std::string* out_str);
 
+// Whether content that carries the /OC entry @oc (a layer or a membership
+// dictionary, usually by reference) is shown.
+bool optional_content_visible(const Pdf& pdf, const Value& oc);
+
 // Color space and image parsing functions
 ColorSpace parse_color_space(const Pdf& pdf, const Value& cs_value);
 ImageXObject parse_image_xobject(const Pdf& pdf, const Value& stream_value,
@@ -1790,6 +1800,8 @@ struct Shading {
   int bits_per_flag{0};
   std::vector<double> decode;
   std::vector<uint8_t> data_stream;
+  // The stream that this is the dictionary of.
+  Value stream;
 };
 
 // Pattern structure
@@ -1812,6 +1824,8 @@ std::unique_ptr<Pattern> parse_pattern(const Pdf& pdf, const Dictionary& pattern
 // and cache lookup); pass 0/0 for inline dictionaries with no object id.
 std::unique_ptr<Pattern> parse_pattern(const Pdf& pdf, const Value& value,
                                        uint32_t obj_num, uint16_t gen_num);
+// @shading is a dictionary, a stream (of a mesh), or a reference to one.
+std::unique_ptr<Shading> parse_shading(const Pdf& pdf, const Value& shading);
 std::unique_ptr<Shading> parse_shading(const Pdf& pdf, const Dictionary& shading_dict);
 TransparencyGroup parse_transparency_group(const Pdf& pdf, const Dictionary& group_dict);
 

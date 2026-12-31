@@ -33,9 +33,6 @@
 #include "common-macros.inc"
 #include "ccitt-decoder.hh"
 #include "crypto.hh"
-#include "jbig2/JBig2_Context.hh"
-#include "jbig2/JBig2_Image.hh"
-#include "jpx-decoder.hh"
 #include "nanopdf-log.hh"
 #include "nanopdf.hh"
 #include "composite-text.hh"
@@ -46,6 +43,8 @@
 #include "type1-parser.hh"
 #include "string-parse.hh"
 #include "npdf-fallback-font.h"
+#include "npdf-jbig2-api.h"
+#include "npdf-jpx-api.h"
 #include "npdf-std-widths.h"
 
 namespace nanopdf {
@@ -1882,39 +1881,18 @@ DecodedStream decode_jbig2(const uint8_t *data, size_t size,
     globalsSize = params.jbig2_globals.size();
   }
 
-  // Create JBIG2 decoding context
-  jbig2::CJBig2_Context context(globalsData, globalsSize, data, size, false);
-
-  // Decode the JBIG2 stream
-  auto decodeResult = context.Decode();
-
-  if (!decodeResult.success) {
-    result.success = false;
-    result.error = "JBIG2Decode: " + decodeResult.error;
+  size_t decoded_size = 0;
+  uint32_t width = 0, height = 0;
+  uint8_t* decoded = npdf_jbig2_decode_pdf(data, size, globalsData, globalsSize, &decoded_size,
+                                           &width, &height);
+  if (!decoded) {
+    result.error = "JBIG2Decode: Failed to decode JBIG2 data";
     result.kind = ErrorKind::Malformed;
     return result;
   }
-
-  if (!decodeResult.image || !decodeResult.image->has_data()) {
-    result.success = false;
-    result.error = "JBIG2Decode: No image data decoded";
-    result.kind = ErrorKind::Malformed;
-    return result;
-  }
-
-  // Convert 1-bit packed bitmap to byte array
-  // JBIG2 images are 1-bit per pixel, packed into bytes
-  uint32_t width = decodeResult.width;
-  uint32_t height = decodeResult.height;
-  int32_t stride = decodeResult.image->stride();
-  const uint8_t* imgData = decodeResult.image->data();
-
-  // Output as raw 1-bit packed data (same format as the image)
-  size_t dataSize = static_cast<size_t>(stride) * height;
-  result.data.resize(dataSize);
-  std::memcpy(result.data.data(), imgData, dataSize);
-
-  // Store image dimensions in result for later use
+  // 1 bit per pixel, rows of whole bytes, 0 = black.
+  result.data.assign(decoded, decoded + decoded_size);
+  std::free(decoded);
   result.width = static_cast<int>(width);
   result.height = static_cast<int>(height);
   result.bits_per_component = 1;
@@ -1999,16 +1977,19 @@ DecodedStream decode_jpx(const uint8_t *data, size_t size,
                          const DecodeParams & /*params*/) {
   DecodedStream result;
 
-  jpx::JPXDecoder decoder;
-  auto decode_result = decoder.decode(data, size);
-
-  if (!decode_result.success) {
-    result.error = "JPXDecode: " + decode_result.error;
+  size_t decoded_size = 0;
+  int channels = 0;
+  uint8_t* decoded = npdf_jpx_decode_pdf(data, size, &decoded_size, &result.width,
+                                         &result.height, &channels);
+  if (!decoded) {
+    result.width = result.height = 0;
+    result.error = "JPXDecode: Failed to decode JPEG 2000 data";
     result.kind = ErrorKind::Malformed;
     return result;
   }
-
-  result.data = std::move(decode_result.pixels);
+  result.data.assign(decoded, decoded + decoded_size);
+  std::free(decoded);
+  result.bits_per_component = 8;
   result.success = true;
   return result;
 }
@@ -3773,6 +3754,9 @@ DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj,
       return result;
     }
 
+    result.width = step_result.width;
+    result.height = step_result.height;
+    result.bits_per_component = step_result.bits_per_component;
     current_data = std::move(step_result.data);
     current_ptr = current_data.data();
     current_size = current_data.size();
@@ -4008,6 +3992,9 @@ DecodedStream decode_stream(const Pdf &pdf, const Value &stream_obj,
       return result;
     }
 
+    result.width = step_result.width;
+    result.height = step_result.height;
+    result.bits_per_component = step_result.bits_per_component;
     current_data = std::move(step_result.data);
     current_ptr = current_data.data();
     current_size = current_data.size();
@@ -6833,11 +6820,21 @@ bool Pdf::load_document_structure() {
 
     auto contents_it = dict.find("Contents");
     if (contents_it != dict.end()) {
-      if (contents_it->second.type == Value::ARRAY) {
-        page.contents = contents_it->second.array;
+      const Value& contents = contents_it->second;
+      page.contents.clear();
+      if (contents.type == Value::ARRAY) {
+        page.contents = contents.array;
+      } else if (contents.type == Value::REFERENCE) {
+        // Of a stream, or of the array.
+        auto resolved = resolve_reference(*this, contents.ref_object_number,
+                                          contents.ref_generation_number);
+        if (resolved.success && resolved.value.type == Value::ARRAY) {
+          page.contents = resolved.value.array;
+        } else {
+          page.contents.push_back(contents);
+        }
       } else {
-        page.contents.clear();
-        page.contents.push_back(contents_it->second);
+        page.contents.push_back(contents);
       }
     }
 
@@ -7372,6 +7369,81 @@ ImageXObject parse_image_xobject(const Pdf& pdf, const Value& stream_value,
   return parse_image_xobject(pdf, stream_value, obj_num, gen_num, options);
 }
 
+// The size, depth and number of components of a JPEG 2000 image are its own,
+// whatever the dictionary says, and it may bring its alpha.
+static void finish_jpx_image(const Dictionary& dict, const DecodedStream& decoded,
+                             ImageXObject& image) {
+  if (decoded.width <= 0 || decoded.height <= 0) return;
+  const size_t pixels = static_cast<size_t>(decoded.width) * static_cast<size_t>(decoded.height);
+  const size_t channels = image.data.size() / pixels;
+  if (channels == 0) return;
+  image.width = decoded.width;
+  image.height = decoded.height;
+  image.bits_per_component = 8;
+
+  size_t colors = 0;
+  if (dict.find("ColorSpace") == dict.end()) {
+    colors = channels >= 3 ? 3 : 1;
+    image.color_space.type = colors == 3 ? ColorSpaceType::DeviceRGB : ColorSpaceType::DeviceGray;
+  } else {
+    switch (image.color_space.type) {
+      case ColorSpaceType::DeviceGray:
+      case ColorSpaceType::CalGray:
+      case ColorSpaceType::Separation:
+      case ColorSpaceType::Indexed:
+        colors = 1;
+        break;
+      case ColorSpaceType::DeviceCMYK:
+        colors = 4;
+        break;
+      case ColorSpaceType::DeviceN:
+        colors = image.color_space.colorant_names.size();
+        break;
+      case ColorSpaceType::ICCBased:
+        colors = image.color_space.num_components > 0
+                     ? static_cast<size_t>(image.color_space.num_components)
+                     : 3;
+        break;
+      default:
+        colors = 3;
+        break;
+    }
+  }
+  if (colors == 0 || colors >= channels) return;
+
+  const auto in_data = dict.find("SMaskInData");
+  const int kind = in_data != dict.end() && in_data->second.type == Value::NUMBER
+                       ? static_cast<int>(in_data->second.number)
+                       : 0;
+  std::vector<uint8_t> samples(pixels * colors), alpha(kind ? pixels : 0);
+  for (size_t i = 0; i < pixels; ++i) {
+    const uint8_t* from = image.data.data() + i * channels;
+    const uint8_t a = from[colors];
+    for (size_t c = 0; c < colors; ++c) {
+      // 2: the colors are multiplied by the alpha already.
+      samples[i * colors + c] =
+          kind == 2 && a ? static_cast<uint8_t>(std::min(255, (from[c] * 255 + a / 2) / a))
+                         : from[c];
+    }
+    if (kind) alpha[i] = a;
+  }
+  image.data = std::move(samples);
+  if (!kind) return;
+  Value mask;
+  mask.type = Value::STREAM;
+  auto number = [](int v) {
+    Value value;
+    value.type = Value::NUMBER;
+    value.number = v;
+    return value;
+  };
+  mask.stream.dict["Width"] = number(decoded.width);
+  mask.stream.dict["Height"] = number(decoded.height);
+  mask.stream.dict["BitsPerComponent"] = number(8);
+  mask.stream.data = std::move(alpha);
+  image.soft_mask = std::move(mask);
+}
+
 ImageXObject parse_image_xobject(const Pdf& pdf, const Value& stream_value,
                                  uint32_t obj_num, uint16_t gen_num,
                                  const ImageParseOptions& options) {
@@ -7438,6 +7510,10 @@ ImageXObject parse_image_xobject(const Pdf& pdf, const Value& stream_value,
   if (smask_entry != dict.end()) {
     image.soft_mask = smask_entry->second;
   }
+  auto mask_entry = dict.find("Mask");
+  if (mask_entry != dict.end()) {
+    image.mask = mask_entry->second;
+  }
 
   // Track applied filter (single filter support for now)
   auto filter_it = dict.find("Filter");
@@ -7461,6 +7537,7 @@ ImageXObject parse_image_xobject(const Pdf& pdf, const Value& stream_value,
                                         options.cache_decoded_stream);
   if (decoded.success) {
     image.data = std::move(decoded.data);
+    if (image.filter == "JPXDecode") finish_jpx_image(dict, decoded, image);
   }
 
   NANOPDF_LOG_DEBUG("parse_image", "Image %ux%u, bpc=%d, cs_type=%d, filter=%s, data=%zu bytes",
@@ -10343,7 +10420,12 @@ std::unique_ptr<Annotation> parse_annotation(const Pdf& pdf, const Value& annot_
     if (ap->type == Value::DICTIONARY) {
       auto n_it = ap->dict.find("N");
       if (n_it != ap->dict.end()) {
-        const Value& n = n_it->second;
+        Value n = n_it->second;
+        if (n.type == Value::REFERENCE) {
+          ResolvedObject r =
+              resolve_reference(pdf, n.ref_object_number, n.ref_generation_number);
+          if (r.success && r.value.type == Value::DICTIONARY) n = std::move(r.value);
+        }
         // If /N is a stream/reference, use it directly. If it's a sub-dict of
         // states, select by /AS.
         if (n.type == Value::REFERENCE || n.type == Value::STREAM) {
@@ -10385,11 +10467,17 @@ std::unique_ptr<Annotation> parse_annotation(const Pdf& pdf, const Value& annot_
 // Parse annotations for a page
 void parse_page_annotations(const Pdf& pdf, Page& page, const Dictionary& page_dict) {
   auto annots_it = page_dict.find("Annots");
-  if (annots_it == page_dict.end() || annots_it->second.type != Value::ARRAY) {
-    return;
+  if (annots_it == page_dict.end()) return;
+  Value annots = annots_it->second;
+  if (annots.type == Value::REFERENCE) {
+    ResolvedObject resolved =
+        resolve_reference(pdf, annots.ref_object_number, annots.ref_generation_number);
+    if (!resolved.success) return;
+    annots = std::move(resolved.value);
   }
+  if (annots.type != Value::ARRAY) return;
 
-  for (const auto& annot_ref : annots_it->second.array) {
+  for (const auto& annot_ref : annots.array) {
     Value annot_val;
     if (annot_ref.type == Value::REFERENCE) {
       ResolvedObject resolved = resolve_reference(pdf,
@@ -10476,6 +10564,11 @@ void parse_page_annotations(const Pdf& pdf, Page& page, const Dictionary& page_d
         auto annotation = parse_annotation(pdf, annot_val);
         if (annotation) {
           annotation->page_ref = page.object_number;
+          if (annot_ref.type == Value::REFERENCE) {
+            annotation->object_number = annot_ref.ref_object_number;
+          }
+          auto oc_it = annot_dict->find("OC");
+          if (oc_it != annot_dict->end()) annotation->oc = oc_it->second;
           page.annotations.push_back(std::move(annotation));
         }
       }
@@ -11711,6 +11804,80 @@ void parse_output_intents(const Pdf& pdf, DocumentCatalog& catalog) {
 }
 
 // Optional Content Properties helper methods
+namespace {
+
+bool layer_on(const Pdf& pdf, uint32_t object) {
+  const OptionalContentGroup* group = pdf.catalog.ocg_properties.find_ocg(object);
+  return !group || group->visible;
+}
+
+// /VE [/And ...], [/Or ...], [/Not one]
+bool layers_expression(const Pdf& pdf, const Value& given, int depth) {
+  if (given.type == Value::REFERENCE) {
+    auto resolved =
+        resolve_reference(pdf, given.ref_object_number, given.ref_generation_number);
+    if (!resolved.success) return true;
+    if (resolved.value.type == Value::DICTIONARY) return layer_on(pdf, given.ref_object_number);
+    return depth < 16 ? layers_expression(pdf, resolved.value, depth + 1) : true;
+  }
+  if (given.type != Value::ARRAY || given.array.empty() || depth >= 16) return true;
+  const std::string& op = given.array[0].name;
+  if (op == "Not") {
+    return given.array.size() < 2 || !layers_expression(pdf, given.array[1], depth + 1);
+  }
+  const bool any = op == "Or";
+  for (size_t i = 1; i < given.array.size(); ++i) {
+    if (layers_expression(pdf, given.array[i], depth + 1) == any) return any;
+  }
+  return !any;
+}
+
+}  // namespace
+
+bool optional_content_visible(const Pdf& pdf, const Value& oc) {
+  pdf.ensure_optional_content_loaded();
+  if (pdf.catalog.ocg_properties.ocgs.empty()) return true;
+  Value value = oc;
+  if (oc.type == Value::REFERENCE) {
+    auto resolved = resolve_reference(pdf, oc.ref_object_number, oc.ref_generation_number);
+    if (!resolved.success) return true;
+    value = resolved.value;
+  }
+  if (value.type != Value::DICTIONARY) return true;
+  const auto type = value.dict.find("Type");
+  if (type == value.dict.end() || type->second.name != "OCMD") {
+    return oc.type != Value::REFERENCE || layer_on(pdf, oc.ref_object_number);
+  }
+
+  const auto expression = value.dict.find("VE");
+  if (expression != value.dict.end()) return layers_expression(pdf, expression->second, 0);
+  const auto groups = value.dict.find("OCGs");
+  if (groups == value.dict.end()) return true;
+  std::vector<Value> list;
+  if (groups->second.type == Value::ARRAY) {
+    list = groups->second.array;
+  } else if (groups->second.type == Value::REFERENCE) {
+    auto resolved = resolve_reference(pdf, groups->second.ref_object_number,
+                                      groups->second.ref_generation_number);
+    if (resolved.success && resolved.value.type == Value::ARRAY) {
+      list = resolved.value.array;
+    } else {
+      list.push_back(groups->second);
+    }
+  }
+  size_t on = 0, off = 0;
+  for (const Value& one : list) {
+    if (one.type == Value::REFERENCE) ++(layer_on(pdf, one.ref_object_number) ? on : off);
+  }
+  if (on + off == 0) return true;
+  const auto policy = value.dict.find("P");
+  const std::string how = policy != value.dict.end() ? policy->second.name : "AnyOn";
+  if (how == "AllOn") return off == 0;
+  if (how == "AnyOff") return off > 0;
+  if (how == "AllOff") return on == 0;
+  return on > 0;
+}
+
 bool OptionalContentProperties::is_ocg_visible(uint32_t obj_num) const {
   // Check if explicitly in off_list
   for (uint32_t off_ref : off_list) {
@@ -12174,17 +12341,7 @@ std::unique_ptr<Pattern> parse_pattern(const Pdf& pdf, const Dictionary& pattern
     // Parse shading pattern
     auto shading_it = pattern_dict.find("Shading");
     if (shading_it != pattern_dict.end()) {
-      if (shading_it->second.type == Value::DICTIONARY) {
-        pattern->shading = parse_shading(pdf, shading_it->second.dict);
-      } else if (shading_it->second.type == Value::REFERENCE) {
-        // Resolve shading reference
-        ResolvedObject resolved = resolve_reference(pdf,
-          shading_it->second.ref_object_number,
-          shading_it->second.ref_generation_number);
-        if (resolved.success && resolved.value.type == Value::DICTIONARY) {
-          pattern->shading = parse_shading(pdf, resolved.value.dict);
-        }
-      }
+      pattern->shading = parse_shading(pdf, shading_it->second);
     }
   }
 
@@ -12229,6 +12386,20 @@ std::unique_ptr<Pattern> parse_pattern(const Pdf& pdf, const Value& value,
     }
   }
   return pattern;
+}
+
+std::unique_ptr<Shading> parse_shading(const Pdf& pdf, const Value& shading) {
+  if (shading.type == Value::REFERENCE) {
+    ResolvedObject resolved =
+        resolve_reference(pdf, shading.ref_object_number, shading.ref_generation_number);
+    if (!resolved.success || resolved.value.type == Value::REFERENCE) return nullptr;
+    return parse_shading(pdf, resolved.value);
+  }
+  if (shading.type == Value::DICTIONARY) return parse_shading(pdf, shading.dict);
+  if (shading.type != Value::STREAM) return nullptr;
+  auto parsed = parse_shading(pdf, shading.stream.dict);
+  if (parsed) parsed->stream = shading;
+  return parsed;
 }
 
 // Parse shading dictionary
@@ -12336,7 +12507,7 @@ std::unique_ptr<Shading> parse_shading(const Pdf& pdf, const Dictionary& shading
       break;
 
     default:
-      // Mesh-based shadings would require more complex parsing
+      // Meshes: rasterize_shading() reads the rest from the stream.
       break;
   }
 
