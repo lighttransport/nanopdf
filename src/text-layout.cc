@@ -7,6 +7,7 @@
 #include "font-unicode-map.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <map>
 #include <cstring>
@@ -313,6 +314,8 @@ struct Fragment {
   int group;               // The line it is from
   std::vector<int> chars;  // In order
   int block = -1;          // Pieces of a line in the same block are one line
+  size_t first = 0, last = 0;  // When the page draws it, see TextChar::char_index
+  size_t letters = 0;
 };
 
 // Puts fragments in the order they are read in: columns of running text one
@@ -382,9 +385,72 @@ class ReadingOrder {
     return is_prose(band.left, least) && is_prose(band.right, least);
   }
 
+  // Whether @side, which goes down, looks like one box of text: lines close to
+  // each other, in one piece, on a common edge or center, and mostly of letters.
+  bool is_box(const std::vector<int>& side) const {
+    if (side.size() < 2) return false;
+    size_t letters = 0, others = 0;
+    const Fragment& top = fragments_[side[0]];
+    bool left = true, center = true;
+    for (size_t n = 0; n < side.size(); ++n) {
+      const Fragment& f = fragments_[side[n]];
+      letters += f.letters;
+      others += f.chars.size() - f.letters;
+      left = left && std::fabs(f.x - top.x) <= 0.3 * top.height;
+      center = center && std::fabs(f.x + f.width / 2 - top.x - top.width / 2) <= 0.3 * top.height;
+      if (n == 0) continue;
+      const double down = fragments_[side[n - 1]].y - f.y;
+      if (down <= options_.baseline_tolerance || down > 2 * std::max(f.height, top.height)) {
+        return false;
+      }
+    }
+    return (left || center) && letters > 2 * others;
+  }
+
+  // Whether there are short boxes of text side by side, such as two addresses,
+  // the first of them on the left. The page draws one after the other, and not
+  // row by row. Lines that are level may still be names and values, unless they
+  // are long.
+  bool has_boxes(const Band& band) const {
+    if (band.right.size() < 2 || band.right.size() > 60 || !is_box(band.left)) return false;
+    auto drawn = [&](const std::vector<int>& side) {
+      std::pair<size_t, size_t> range(fragments_[side[0]].first, fragments_[side[0]].last);
+      for (int i : side) {
+        range.first = std::min(range.first, fragments_[i].first);
+        range.second = std::max(range.second, fragments_[i].last);
+      }
+      return range;
+    };
+    const auto left = drawn(band.left), right = drawn(band.right);
+    if (left.second > right.first && right.second > left.first) return false;
+    if (!is_prose(band.left, 2) || !is_prose(band.right, 2)) {
+      size_t level = 0;
+      for (int i : band.left) {
+        level += std::any_of(band.right.begin(), band.right.end(), [&](int k) {
+          return std::fabs(fragments_[i].y - fragments_[k].y) <= options_.baseline_tolerance;
+        });
+      }
+      if (level * 2 > std::min(band.left.size(), band.right.size())) return false;
+    }
+    if (is_box(band.right)) return true;
+
+    // There may be more than one on the right.
+    for (int start : band.right) {
+      Band rest;
+      const double x = fragments_[start].x;
+      for (int i : band.right) {
+        const Fragment& f = fragments_[i];
+        if (f.x + f.width <= x) rest.left.push_back(i);
+        else if (f.x >= x - 0.3 * f.height) rest.right.push_back(i);
+      }
+      if (rest.left.size() + rest.right.size() == band.right.size() && has_boxes(rest)) return true;
+    }
+    return false;
+  }
+
   // Returns the number of columns.
   int read(const std::vector<int>& region, int depth) {
-    if (options_.detect_columns && depth < 8 && region.size() >= 6) {
+    if (options_.detect_columns && depth < 8 && region.size() >= 4) {
       std::vector<double> heights;
       for (int i : region) heights.push_back(fragments_[i].height);
       std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
@@ -411,7 +477,7 @@ class ReadingOrder {
       for (const auto& candidate : candidates) {
         size_t score = 0;
         for (const Band& band : bands(region, candidate.second, width)) {
-          if (has_columns(band)) score += band.left.size() + band.right.size();
+          if (has_columns(band) || has_boxes(band)) score += band.left.size() + band.right.size();
         }
         if (score > best) {
           best = score;
@@ -423,7 +489,7 @@ class ReadingOrder {
         std::vector<int> rows;  // Not in columns, from one or more bands
         for (const Band& band : bands(region, gutter, width)) {
           rows.insert(rows.end(), band.crossing.begin(), band.crossing.end());
-          if (has_columns(band, 1)) {
+          if (has_columns(band, 1) || has_boxes(band)) {
             if (!rows.empty()) columns = std::max(columns, read(rows, depth + 1));
             rows.clear();
             const int left = read(band.left, depth + 1);
@@ -1119,6 +1185,10 @@ std::unique_ptr<TextPage> extract_text_layout_with_collector(
         }
         open = true;
         Fragment& fragment = fragments.back();
+        fragment.first = fragment.chars.empty() ? ch.char_index
+                                                : std::min<size_t>(fragment.first, ch.char_index);
+        fragment.letters += ch.unicode >= 0x80 || std::isalpha(static_cast<int>(ch.unicode));
+        fragment.last = std::max<size_t>(fragment.last, ch.char_index);
         fragment.chars.push_back(idx);
         end = std::max(end, x + width);
         fragment.width = end - fragment.x;

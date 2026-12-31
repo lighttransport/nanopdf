@@ -162,6 +162,47 @@ TEST_CASE("Columns of text are read one after the other, tables by rows") {
   CHECK_EQ(page->lines[0].get_text(), std::string("name 12.5 99"));
 }
 
+TEST_CASE("Short boxes side by side are read one after the other") {
+  struct Line { const char* text; double x, y; };
+  auto read = [](const std::vector<Line>& lines) {
+    std::vector<TextChar> chars;
+    for (const Line& line : lines) {
+      const auto more = make_text_at(line.text, line.x, line.y);
+      chars.insert(chars.end(), more.begin(), more.end());
+    }
+    return extract_text_layout_with_collector(chars, 612.0, 792.0)->get_text();
+  };
+  // Not level, below a title and above more text.
+  CHECK_EQ(read({{"Invoice for the work done in the month of May", 100, 740},
+                 {"From", 100, 700}, {"Ann Lee", 100, 686}, {"Kyoto", 100, 672},
+                 {"To", 300, 695}, {"Bo Chan", 300, 681}, {"Osaka", 300, 667},
+                 {"Please pay this within the next thirty days.", 100, 620}}),
+           std::string("Invoice for the work done in the month of May\n"
+                       "From\nAnn Lee\nKyoto\nTo\nBo Chan\nOsaka\n"
+                       "Please pay this within the next thirty days.\n"));
+  // Level, but two long lines each.
+  CHECK_EQ(read({{"Department of Physics", 100, 700}, {"University of Kyoto", 100, 688},
+                 {"Institute of Geology", 300, 700}, {"University of Osaka", 300, 688}}),
+           std::string("Department of Physics\nUniversity of Kyoto\n"
+                       "Institute of Geology\nUniversity of Osaka\n"));
+  // Three of them.
+  CHECK_EQ(read({{"Department of Physics", 60, 700}, {"University of Kyoto", 60, 688},
+                 {"Institute of Geology", 230, 700}, {"University of Osaka", 230, 688},
+                 {"School of Medicine", 400, 700}, {"University of Tokyo", 400, 688}}),
+           std::string("Department of Physics\nUniversity of Kyoto\n"
+                       "Institute of Geology\nUniversity of Osaka\n"
+                       "School of Medicine\nUniversity of Tokyo\n"));
+  // Names and values, even if drawn by columns.
+  CHECK_EQ(read({{"Name", 100, 700}, {"City", 100, 688}, {"Phone", 100, 676},
+                 {"Ann Lee", 200, 700}, {"Kyoto", 200, 688}, {"none", 200, 676}}),
+           std::string("Name Ann Lee\nCity Kyoto\nPhone none\n"));
+  // The same as the two long ones, but a table, as it is drawn by rows.
+  CHECK_EQ(read({{"Department of Physics", 100, 700}, {"Institute of Geology", 300, 700},
+                 {"University of Kyoto", 100, 688}, {"University of Osaka", 300, 688}}),
+           std::string("Department of Physics Institute of Geology\n"
+                       "University of Kyoto University of Osaka\n"));
+}
+
 TEST_CASE("Search goes on over line breaks") {
   std::vector<TextChar> chars;
   auto add = [&](const std::vector<uint32_t>& text, double y) {

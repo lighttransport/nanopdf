@@ -675,6 +675,40 @@ void rotate_argb(const uint32_t* src, int sw, int sh, int rot,
   }
 }
 
+// Let @draw draw in the box of @w by @h pixels at @x, @y, turned by @rot degrees
+// clockwise. It gets a canvas and an upright box in it. Only text and images
+// that fit in the box need this; lines can be turned by their points.
+template <typename Draw>
+void draw_turned(lvg_canvas_t* c, int x, int y, int w, int h, int rot, const Draw& draw) {
+  if (rot == 0) {
+    draw(c, x, y, w, h);
+    return;
+  }
+  const lvg_surface_view_t under = lvg_canvas_view(c);
+  const lvg_rect_t clip = lvg_canvas_get_clip(c);
+  if (w <= 0 || h <= 0 || x >= clip.x + clip.width || y >= clip.y + clip.height || x + w <= clip.x ||
+      y + h <= clip.y) {
+    return;
+  }
+  // Turn back what is under the box, draw over that, and turn it again.
+  std::vector<uint32_t> shown((size_t)w * h), upright;
+  for (int row = std::max(0, -y); row < std::min(h, under.height - y); ++row) {
+    const int from = std::max(0, -x), to = std::min(w, under.width - x);
+    if (from >= to) break;
+    const uint32_t* pixels = under.pixels + (size_t)(y + row) * under.stride + x;
+    std::copy(pixels + from, pixels + to, shown.begin() + (size_t)row * w + from);
+  }
+  int uw = 0, uh = 0;
+  rotate_argb(shown.data(), w, h, 360 - rot, upright, &uw, &uh);
+  lvg_surface_view_t surface = lvg_surface_wrap(upright.data(), upright.size(), uw, uh, uw);
+  lvg_canvas_t canvas = lvg_canvas_begin_view(&surface);
+  draw(&canvas, 0, 0, uw, uh);
+  rotate_argb(upright.data(), uw, uh, rot, shown, &w, &h);
+  for (uint32_t& pixel : shown) pixel |= 0xFF000000u;
+  surface = lvg_surface_wrap(shown.data(), shown.size(), w, h, w);
+  lvg_canvas_draw_image(c, x, y, w, h, &surface, nullptr, LVG_IMAGE_FILTER_NEAREST);
+}
+
 // Ensure v.rot_surface holds @rp rotated by v.rotation; returns the surface to
 // display (the original when rotation == 0). Cached by (page, rotation, scale).
 const lvg_surface_view_t* rotated_surface(Viewer& v, const pdfview::RenderedPage* rp) {
@@ -2689,7 +2723,10 @@ void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen) {
       lvg_canvas_fill_rect(c, x, y, w, h, LVG_COLOR_ARGB(0x22, 0xFF, 0xFF, 0xFF));
       if (v.freetext_typing && i == v.freetexts.size() - 1) cursor = "_";
     }
-    draw_note_text(c, ft, x, y, w, h, cursor, color(1, ft.r, ft.g, ft.b));
+    const lvg_color_t ink = color(1, ft.r, ft.g, ft.b);
+    draw_turned(c, x, y, w, h, v.rotation, [&](lvg_canvas_t* to, int tx, int ty, int tw, int th) {
+      draw_note_text(to, ft, tx, ty, tw, th, cursor, ink);
+    });
   }
   for (const auto& is : v.image_stamps) {
     if (is.page != v.page) continue;
@@ -2697,7 +2734,9 @@ void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen) {
     box(is.x, is.y, is.w, is.h, &x, &y, &w, &h);
     if (w <= 2 || h <= 2) continue;
     const lvg_surface_view_t image = is.surface();
-    lvg_canvas_draw_image(c, x, y, w, h, &image, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+    draw_turned(c, x, y, w, h, v.rotation, [&](lvg_canvas_t* to, int tx, int ty, int tw, int th) {
+      lvg_canvas_draw_image(to, tx, ty, tw, th, &image, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+    });
   }
 }
 
