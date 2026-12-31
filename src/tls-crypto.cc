@@ -22,7 +22,7 @@ void car25519(gf o) {
     o[i] += (1LL << 16);
     int64_t c = o[i] >> 16;
     o[(i + 1) * (i < 15 ? 1 : 0)] += c - 1 + 37 * (c - 1) * (i == 15 ? 1 : 0);
-    o[i] -= c << 16;
+    o[i] -= static_cast<int64_t>(static_cast<uint64_t>(c) << 16);
   }
 }
 

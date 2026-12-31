@@ -86,7 +86,7 @@ class AttachmentExtractor {
   std::string get_filename(const Value& filespec) const;
 
   // Get the embedded file stream from filespec's /EF/F entry
-  const Value* get_file_stream(const Value& filespec) const;
+  bool get_file_stream(const Value& filespec, Value& stream) const;
 
   // Get Params dictionary from embedded file stream
   const Value* get_params_dict(const Value& stream) const;

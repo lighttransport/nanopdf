@@ -8722,6 +8722,9 @@ static void test_nanopdf_c_writer_table_configs(void) {
   if (pdf_data) {
     nanopdf_free(context, pdf_data);
   }
+  if (font_name) {
+    nanopdf_free(context, font_name);
+  }
   if (alt_font_name) {
     nanopdf_free(context, alt_font_name);
   }

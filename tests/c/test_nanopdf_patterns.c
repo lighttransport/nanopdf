@@ -209,7 +209,8 @@ typedef struct {
 } bytes;
 
 static void add(bytes *b, uint32_t v, int count) {
-  while (count-- > 0 && b->size < sizeof(b->data)) b->data[b->size++] = (uint8_t)(v >> 8 * count);
+  while (count-- > 0 && b->size < sizeof(b->data))
+    b->data[b->size++] = count < 4 ? (uint8_t)(v >> 8 * count) : 0;
 }
 
 /* A version 4 profile for CMYK. Lightness is 50 for all cyan, 20 for all black

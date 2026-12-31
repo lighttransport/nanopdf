@@ -7,7 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "npdf-document-impl.h"
+#include "npdf-color-profile.h"
+#include "npdf-document.h"
 #include "npdf-function.h"
 
 #define D65_X 0.95047f
@@ -189,25 +190,6 @@ static int get_doubles(const npdf_value *v, double *__counted_by(maxn) out, int 
     if (e) out[k++] = npdf_value_as_real(e);
   }
   return k;
-}
-
-__unsafe const npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
-    npdf_document *doc, const npdf_value *stream, int components) {
-  const uint32_t number = stream->object_number;
-  for (const npdf_known_profile *_Nullable known = doc->color_profiles; known; known = known->next)
-    if (number && known->number == number && known->components == components) return known->profile;
-  npdf_known_profile *_Owned _Nullable known = calloc(1, sizeof(npdf_known_profile));
-  if (!known) return NULL;
-  npdf_decoded_stream d;
-  if (npdf_document_decode_stream(doc, stream, number, stream->generation, &d) && d.data)
-    known->profile = npdf_color_profile_load(npdf_bytes_view(d.data, d.size), d.size, components);
-  npdf_decoded_stream_destroy(&d);
-  known->number = number;
-  known->components = components;
-  known->next = _Take(doc->color_profiles);
-  const npdf_color_profile *_Nullable _Unchecked found = known->profile;
-  doc->color_profiles = known;
-  return found;
 }
 
 static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,

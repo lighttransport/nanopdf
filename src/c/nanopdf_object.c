@@ -1674,10 +1674,11 @@ static nanopdf_status apply_predictor(
   row_count = *io_size / row_stride;
   for (row = 0; row < row_count; ++row) {
     const uint8_t* row_data = *io_data + row * row_stride + 1u;
-    const uint8_t* prev_row = row == 0 ? NULL : output + (row - 1u) * bytes_per_row;
     uint8_t filter = (*io_data)[row * row_stride];
     size_t col = 0;
     for (col = 0; col < bytes_per_row; ++col) {
+      /* append_byte() may move the output, so this is looked up each time. */
+      const uint8_t* prev_row = row == 0 ? NULL : output + (row - 1u) * bytes_per_row;
       uint8_t left = col >= bytes_per_pixel ? output[row * bytes_per_row + col - bytes_per_pixel] : 0u;
       uint8_t up = prev_row ? prev_row[col] : 0u;
       uint8_t up_left = (prev_row && col >= bytes_per_pixel) ? prev_row[col - bytes_per_pixel] : 0u;

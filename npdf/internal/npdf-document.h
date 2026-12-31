@@ -314,6 +314,11 @@ int npdf_document_decode_stream_reduced_dct(
     int *decoded_channels, npdf_decoded_stream *out);
 void npdf_decoded_stream_destroy(npdf_decoded_stream *_Empties stream);
 
+/* The profile in `stream` for colors with `components`, or NULL if it is of no
+ * use or changes nothing. It belongs to the document. */
+const struct npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
+    npdf_document *doc, const npdf_value *stream, int components);
+
 #ifdef __cplusplus
 }
 #endif

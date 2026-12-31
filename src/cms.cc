@@ -103,11 +103,12 @@ std::vector<Bytes> pem_to_certs(const std::string& pem) {
     size_t bend = pem.find(kEnd, bstart);
     if (bend == std::string::npos) break;
     Bytes der;
-    int val = 0, bits = 0;
+    uint32_t val = 0;
+    int bits = 0;
     for (size_t i = bstart; i < bend; ++i) {
       int dv = dtab[(unsigned char)pem[i]];
       if (dv < 0) continue;
-      val = (val << 6) | dv;
+      val = (val << 6) | static_cast<uint32_t>(dv);
       bits += 6;
       if (bits >= 8) { bits -= 8; der.push_back((uint8_t)((val >> bits) & 0xFF)); }
     }

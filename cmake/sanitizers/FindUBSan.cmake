@@ -26,6 +26,8 @@ option(SANITIZE_UNDEFINED
     "Enable UndefinedBehaviorSanitizer for sanitized targets." Off)
 
 set(FLAG_CANDIDATES
+    # The vptr check needs RTTI, which nanopdf is built without.
+    "-g -fsanitize=undefined -fno-sanitize=vptr"
     "-g -fsanitize=undefined"
 )
 

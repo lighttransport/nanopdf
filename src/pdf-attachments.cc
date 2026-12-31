@@ -302,8 +302,8 @@ FileAttachment AttachmentExtractor::parse_filespec(
   }
 
   // Get the embedded file stream
-  const Value* stream = get_file_stream(filespec_obj.value);
-  if (!stream) {
+  Value stream;
+  if (!get_file_stream(filespec_obj.value, stream)) {
     result.error = "No embedded file stream found (EF/F missing)";
     return result;
   }
@@ -311,14 +311,14 @@ FileAttachment AttachmentExtractor::parse_filespec(
   ResolvedObject stream_obj;
   uint32_t stream_obj_num = 0;
   uint16_t stream_gen_num = 0;
-  if (stream->type == Value::REFERENCE) {
-    stream_obj_num = stream->ref_object_number;
-    stream_gen_num = stream->ref_generation_number;
-    stream_obj = resolve_reference(pdf_, stream->ref_object_number,
-                                   stream->ref_generation_number);
-  } else if (stream->type == Value::STREAM) {
+  if (stream.type == Value::REFERENCE) {
+    stream_obj_num = stream.ref_object_number;
+    stream_gen_num = stream.ref_generation_number;
+    stream_obj = resolve_reference(pdf_, stream.ref_object_number,
+                                   stream.ref_generation_number);
+  } else if (stream.type == Value::STREAM) {
     stream_obj.success = true;
-    stream_obj.value = *stream;
+    stream_obj.value = stream;
   } else {
     result.error = "Embedded file is not a stream or reference";
     return result;
@@ -516,9 +516,10 @@ std::string AttachmentExtractor::get_filename(const Value& filespec) const {
   return "";
 }
 
-const Value* AttachmentExtractor::get_file_stream(const Value& filespec) const {
+bool AttachmentExtractor::get_file_stream(const Value& filespec,
+                                          Value& stream) const {
   if (filespec.type != Value::DICTIONARY) {
-    return nullptr;
+    return false;
   }
 
   const Dictionary& dict = filespec.dict;
@@ -526,7 +527,7 @@ const Value* AttachmentExtractor::get_file_stream(const Value& filespec) const {
   // Get EF (Embedded File) dictionary
   auto ef_it = dict.find("EF");
   if (ef_it == dict.end()) {
-    return nullptr;
+    return false;
   }
 
   const Value& ef_ref = ef_it->second;
@@ -539,11 +540,11 @@ const Value* AttachmentExtractor::get_file_stream(const Value& filespec) const {
     ef_obj.success = true;
     ef_obj.value = ef_ref;
   } else {
-    return nullptr;
+    return false;
   }
 
   if (!ef_obj.success || ef_obj.value.type != Value::DICTIONARY) {
-    return nullptr;
+    return false;
   }
 
   const Dictionary& ef_dict = ef_obj.value.dict;
@@ -551,11 +552,12 @@ const Value* AttachmentExtractor::get_file_stream(const Value& filespec) const {
   // Get F (file stream) entry
   auto f_it = ef_dict.find("F");
   if (f_it == ef_dict.end()) {
-    return nullptr;
+    return false;
   }
 
-  // Return pointer to the stream reference
-  return &f_it->second;
+  // A copy: the dictionary may go away with ef_obj.
+  stream = f_it->second;
+  return true;
 }
 
 const Value* AttachmentExtractor::get_params_dict(const Value& stream) const {

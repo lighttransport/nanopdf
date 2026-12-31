@@ -228,11 +228,12 @@ std::vector<uint8_t> pem_to_der(const std::string& pem, const char* label) {
   for (int i = 0; i < 256; ++i) dtab[i] = -1;
   for (int i = 0; i < 64; ++i) dtab[(unsigned char)B64[i]] = i;
   std::vector<uint8_t> out;
-  int val = 0, bits = 0;
+  uint32_t val = 0;
+  int bits = 0;
   for (char ch : body) {
     int dv = dtab[(unsigned char)ch];
     if (dv < 0) continue;  // skip whitespace/newlines/padding
-    val = (val << 6) | dv;
+    val = (val << 6) | static_cast<uint32_t>(dv);
     bits += 6;
     if (bits >= 8) {
       bits -= 8;

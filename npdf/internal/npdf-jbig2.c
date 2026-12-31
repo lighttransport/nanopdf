@@ -165,7 +165,7 @@ __unsafe static void jbig2_segment_table_destroy(
     }
   }
   old = _Take(table->segments);
-  jbig2_free_segment(NULL, old);
+  jbig2_free_segment(context ? &context->allocator : NULL, old);
   table->count = 0;
   table->capacity = 0;
   table->segments = NULL;
@@ -194,7 +194,7 @@ static int jbig2_segment_table_add(
                                             new_capacity, &got);
     }
     if (!resized || got != new_capacity) {
-      jbig2_free_segment(NULL, resized);
+      jbig2_free_segment(context ? &context->allocator : NULL, resized);
       return 0;
     }
     for (i = table->capacity; i < got; ++i)
@@ -1583,19 +1583,19 @@ __unsafe void npdf_jbig2_segment_destroy(
   jbig2_segment_init_fields(segment);
   if (symbol_dict) {
     npdf_jbig2_symbol_dict_destroy(context, symbol_dict);
-    jbig2_free_symbol_dict(NULL, symbol_dict);
+    jbig2_free_symbol_dict(context ? &context->allocator : NULL, symbol_dict);
   }
   if (pattern_dict) {
     npdf_jbig2_pattern_dict_destroy(context, pattern_dict);
-    jbig2_free_pattern_dict(NULL, pattern_dict);
+    jbig2_free_pattern_dict(context ? &context->allocator : NULL, pattern_dict);
   }
   if (image) {
     npdf_jbig2_image_destroy(context, image);
-    jbig2_free_image(NULL, image);
+    jbig2_free_image(context ? &context->allocator : NULL, image);
   }
   if (huffman) {
     npdf_jbig2_huffman_table_destroy(context, huffman);
-    jbig2_free_huffman_table(NULL, huffman);
+    jbig2_free_huffman_table(context ? &context->allocator : NULL, huffman);
   }
   if (context) npdf_codec_free(&context->allocator, refs);
   else free(refs);
