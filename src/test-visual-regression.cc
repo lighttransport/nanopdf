@@ -6,8 +6,8 @@
 // pdftoppm.
 //
 // Build with -DNANOPDF_USE_LIGHTVG=ON, -DNANOPDF_USE_THORVG=ON, or
-// -DNANOPDF_USE_BLEND2D=ON. Reference images must be pre-generated via
-// scripts/generate-visual-refs.sh.
+// -DNANOPDF_USE_BLEND2D=ON. The reference images are in tests/fixtures/visual_refs;
+// scripts/generate-visual-refs.sh makes them.
 
 #include <cmath>
 #include <cstdint>
@@ -67,7 +67,7 @@ std::string source_dir() { return ".."; }
 
 std::string data_dir() { return source_dir() + "/data"; }
 std::string visual_fixture_dir() { return source_dir() + "/tests/fixtures/visual"; }
-std::string ref_dir() { return data_dir() + "/visual_refs"; }
+std::string ref_dir() { return source_dir() + "/tests/fixtures/visual_refs"; }
 
 // Test case definition
 struct TestCase {
@@ -96,11 +96,11 @@ std::string resolve_pdf_path(const std::string& pdf_name) {
   if (pdf_name.find('/') != std::string::npos && file_exists(pdf_name)) {
     return pdf_name;
   }
-  std::string data_path = data_dir() + "/" + pdf_name;
-  if (file_exists(data_path)) return data_path;
   std::string fixture_path = visual_fixture_dir() + "/" + pdf_name;
   if (file_exists(fixture_path)) return fixture_path;
-  return data_path;
+  std::string data_path = data_dir() + "/" + pdf_name;
+  if (file_exists(data_path)) return data_path;
+  return fixture_path;
 }
 
 bool ensure_directory(const std::string& path) {
@@ -391,6 +391,7 @@ int main(int argc, char** argv) {
   // default CI runs do not pass with silent coverage skips.
   std::vector<TestCase> tests = {
     {"blank.pdf",          2,  1.0},
+    {"test_cmyk.pdf",       5,  5.0},
     {"test_linestyles.pdf", 5,  8.0},
     {"test_curves.pdf",     5,  5.0},
     {"test_winding.pdf",    5,  5.0},

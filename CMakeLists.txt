@@ -1115,7 +1115,6 @@ if(NOT NANOPDF_BUILD_WASM)
     set_tests_properties(nanopdf_c11_vertical_text PROPERTIES LABELS "unit")
 
     # Differential test: pure-C11 core vs. C++ core (nanopdf-capi wrapper).
-    # Both static libs embed miniz.c with identical definitions; merge them.
     add_executable(nanopdf_differential tests/c/test_nanopdf_differential.c)
     target_link_libraries(nanopdf_differential PRIVATE nanopdf-c nanopdf-capi)
     target_include_directories(nanopdf_differential PRIVATE
@@ -1125,10 +1124,6 @@ if(NOT NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/tests)
     set_property(TARGET nanopdf_differential PROPERTY C_STANDARD 11)
     set_property(TARGET nanopdf_differential PROPERTY LINKER_LANGUAGE CXX)
-    if(NOT MSVC)
-      target_link_options(nanopdf_differential PRIVATE
-        "-Wl,--allow-multiple-definition")
-    endif()
     add_sanitizers(nanopdf_differential)
     add_test(NAME nanopdf_differential
       COMMAND nanopdf_differential
@@ -1145,10 +1140,6 @@ if(NOT NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/tests)
     set_property(TARGET nanopdf_text_differential PROPERTY C_STANDARD 11)
     set_property(TARGET nanopdf_text_differential PROPERTY LINKER_LANGUAGE CXX)
-    if(NOT MSVC)
-      target_link_options(nanopdf_text_differential PRIVATE
-        "-Wl,--allow-multiple-definition")
-    endif()
     add_sanitizers(nanopdf_text_differential)
     add_test(NAME nanopdf_text_differential
       COMMAND nanopdf_text_differential
@@ -1165,10 +1156,6 @@ if(NOT NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/src/c
       ${PROJECT_SOURCE_DIR}/tests)
     set_property(TARGET nanopdf_ccitt_differential PROPERTY CXX_STANDARD 17)
-    if(NOT MSVC)
-      target_link_options(nanopdf_ccitt_differential PRIVATE
-        "-Wl,--allow-multiple-definition")
-    endif()
     add_sanitizers(nanopdf_ccitt_differential)
     add_test(NAME nanopdf_ccitt_differential COMMAND nanopdf_ccitt_differential)
     set_tests_properties(nanopdf_ccitt_differential PROPERTIES LABELS "unit")
@@ -1183,10 +1170,6 @@ if(NOT NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/tests)
     set_property(TARGET nanopdf_dct_differential PROPERTY C_STANDARD 11)
     set_property(TARGET nanopdf_dct_differential PROPERTY LINKER_LANGUAGE CXX)
-    if(NOT MSVC)
-      target_link_options(nanopdf_dct_differential PRIVATE
-        "-Wl,--allow-multiple-definition")
-    endif()
     add_sanitizers(nanopdf_dct_differential)
     add_test(NAME nanopdf_dct_differential
       COMMAND nanopdf_dct_differential
@@ -1304,10 +1287,6 @@ if(NOT NANOPDF_BUILD_WASM)
       ${PROJECT_SOURCE_DIR}/tests)
     set_property(TARGET nanopdf_bench_parse PROPERTY C_STANDARD 11)
     set_property(TARGET nanopdf_bench_parse PROPERTY LINKER_LANGUAGE CXX)
-    if(NOT MSVC)
-      target_link_options(nanopdf_bench_parse PRIVATE
-        "-Wl,--allow-multiple-definition")
-    endif()
     add_sanitizers(nanopdf_bench_parse)
   endif()
 endif()

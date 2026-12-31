@@ -43,6 +43,8 @@ Thumbs.db
 !data/*.png
 !data/*.jpg
 !data/*.jpeg
+!tests/c/data/*.jpg
+!tests/fixtures/visual_refs/*.png
 
 # Test/temp data
 *.pdf
@@ -50,6 +52,7 @@ Thumbs.db
 !data/iso-12233-resolution-chart-a4.pdf
 !tests/fixtures/signature_docmdp.pdf
 !tests/fixtures/visual/*.pdf
+!tests/fixtures/report/*.pdf
 !tests/fixtures/attachments/*.pdf
 !tests/fixtures/structure/*.pdf
 !tests/fixtures/forms/*.pdf

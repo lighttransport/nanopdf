@@ -56,7 +56,9 @@ jobs:
     env:
       CMAKE_GENERATOR: Ninja
       NANOPDF_CI_CONFIGS: Debug
-      NANOPDF_CI_CMAKE_ARGS: -DSANITIZE_ADDRESS=ON
+      # -O1: without it the tests take over 10 minutes under ASan.
+      NANOPDF_CI_CMAKE_ARGS: >-
+        -DSANITIZE_ADDRESS=ON "-DCMAKE_C_FLAGS_DEBUG=-O1 -g" "-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g"
       ASAN_OPTIONS: detect_leaks=1
     steps:
       - name: Checkout repository
@@ -97,7 +99,9 @@ jobs:
       CC: clang
       CXX: clang++
       NANOPDF_CI_CONFIGS: Debug
-      NANOPDF_CI_CMAKE_ARGS: -DSANITIZE_UNDEFINED=ON
+      # -O1: without it the tests take over 10 minutes under UBSan.
+      NANOPDF_CI_CMAKE_ARGS: >-
+        -DSANITIZE_UNDEFINED=ON "-DCMAKE_C_FLAGS_DEBUG=-O1 -g" "-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -153,7 +157,7 @@ jobs:
 
       - name: Run benchmark
         run: |
-          ./build/benchmark data/blank.pdf -i 50 2>&1 | tee build/benchmark-results.txt
+          ./build/benchmark tests/fixtures/visual/blank.pdf -i 50 2>&1 | tee build/benchmark-results.txt
           echo "--- Benchmark completed ---"
 
       - name: Upload benchmark results
@@ -171,7 +175,9 @@ jobs:
       CC: clang
       CXX: clang++
       NANOPDF_CI_CONFIGS: Debug
-      NANOPDF_CI_CMAKE_ARGS: -DSANITIZE_THREAD=ON
+      # -O1: without it the unit tests take over 15 minutes under TSan.
+      NANOPDF_CI_CMAKE_ARGS: >-
+        -DSANITIZE_THREAD=ON "-DCMAKE_C_FLAGS_DEBUG=-O1 -g" "-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

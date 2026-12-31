@@ -1,0 +1,89 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 595 842]
+   /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica
+   /Encoding /WinAnsiEncoding >> >> >> >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>
+endobj
+6 0 obj
+<< /Length 372 >>
+stream
+BT /F1 9 Tf 72 800 Td (Harbour report) Tj ET
+BT /F1 18 Tf 72 700 Td (Tides in the harbour) Tj ET
+BT /F1 11 Tf 72 670 Td (The water in the harbour rises and falls twice a day. This page is made up) Tj ET
+BT /F1 11 Tf 72 656 Td (for tests: it has a heading, and a paragraph of a few lines that a reader) Tj ET
+BT /F1 11 Tf 72 642 Td (would take as one block of text.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Length 757 >>
+stream
+BT /F1 9 Tf 72 800 Td (Harbour report) Tj ET
+BT /F1 18 Tf 72 700 Td (Water levels) Tj ET
+72 640 120 24 re S
+BT /F1 11 Tf 80 648 Td (Month) Tj ET
+192 640 120 24 re S
+BT /F1 11 Tf 200 648 Td (High) Tj ET
+312 640 120 24 re S
+BT /F1 11 Tf 320 648 Td (Low) Tj ET
+72 616 120 24 re S
+BT /F1 11 Tf 80 624 Td (April) Tj ET
+192 616 120 24 re S
+BT /F1 11 Tf 200 624 Td (412) Tj ET
+312 616 120 24 re S
+BT /F1 11 Tf 320 624 Td (96) Tj ET
+72 592 120 24 re S
+BT /F1 11 Tf 80 600 Td (May) Tj ET
+192 592 120 24 re S
+BT /F1 11 Tf 200 600 Td (398) Tj ET
+312 592 120 24 re S
+BT /F1 11 Tf 320 600 Td (101) Tj ET
+72 568 120 24 re S
+BT /F1 11 Tf 80 576 Td (June) Tj ET
+192 568 120 24 re S
+BT /F1 11 Tf 200 576 Td (405) Tj ET
+312 568 120 24 re S
+BT /F1 11 Tf 320 576 Td (88) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Length 254 >>
+stream
+BT /F1 9 Tf 72 800 Td (Harbour report) Tj ET
+BT /F1 18 Tf 72 700 Td (Lights) Tj ET
+BT /F1 11 Tf 72 670 Td (The old lighthouse at the end of the pier was painted last summer and shows) Tj ET
+BT /F1 11 Tf 72 656 Td (a white light every ten seconds.) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Title (Harbour report) >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000278 00000 n 
+0000000341 00000 n 
+0000000404 00000 n 
+0000000467 00000 n 
+0000000889 00000 n 
+0000001696 00000 n 
+0000002000 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R /Info 9 0 R >>
+startxref
+2045
+%%EOF

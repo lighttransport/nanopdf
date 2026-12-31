@@ -9,9 +9,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DATA_DIR="${PROJECT_DIR}/data"
 VISUAL_FIXTURE_DIR="${PROJECT_DIR}/tests/fixtures/visual"
-OUTPUT_DIR="${1:-${DATA_DIR}/visual_refs}"
+OUTPUT_DIR="${1:-${PROJECT_DIR}/tests/fixtures/visual_refs}"
 DPI=150
 
 # Check for pdftoppm
@@ -24,28 +23,23 @@ fi
 
 mkdir -p "${OUTPUT_DIR}"
 
-# List of test PDFs (all single-page). Focused renderer regression fixtures
-# live in tests/fixtures/visual; data/ remains a fallback for legacy/local runs.
+# List of test PDFs in tests/fixtures/visual (all single-page). Keep it in sync
+# with src/test-visual-regression.cc.
 PDF_FILES=(
   blank.pdf
   test_blendmodes.pdf
+  test_cmyk.pdf
   test_curves.pdf
   test_image_transform.pdf
   test_linestyles.pdf
   test_softmask.pdf
   test_transforms.pdf
   test_winding.pdf
-  # test_cmyk.pdf is omitted pending a color-management baseline. The older
-  # graphics/clip/dash/pattern/gradient/textmode fixtures remain omitted until
-  # their PDFs and reference policy are restored together.
 )
 
 count=0
 for pdf in "${PDF_FILES[@]}"; do
-  pdf_path="${DATA_DIR}/${pdf}"
-  if [ ! -f "${pdf_path}" ]; then
-    pdf_path="${VISUAL_FIXTURE_DIR}/${pdf}"
-  fi
+  pdf_path="${VISUAL_FIXTURE_DIR}/${pdf}"
   if [ ! -f "${pdf_path}" ]; then
     echo "SKIP: ${pdf} (not found)"
     continue
