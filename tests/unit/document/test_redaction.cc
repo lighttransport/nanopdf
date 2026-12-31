@@ -102,6 +102,46 @@ TEST_SUITE("Redaction") {
     CHECK(!FontData::FromMemory(data, 3).is_valid());
   }
 
+  // Runs from the top of the source tree.
+  TEST_CASE("Paragraphs in a font with 2048 units") {
+    const FontData arimo = FontData::FromFile("fonts/arimo/Arimo-Regular.ttf");
+    if (arimo.is_valid()) {
+      PdfWriter writer;
+      PageBuilder page(&writer);
+      TextLayout layout;
+      TextStyle style;
+      style.font_name = writer.add_truetype_font(arimo);
+      layout.set_style(style);
+      layout.set_width(60);  // two words have 57
+      layout.add_text("aaaa aaaa aaaa aaaa");
+      writer.draw_text_layout(page, layout, 0, 0);
+      CHECK_EQ(layout.get_line_count(), 2);
+    }
+  }
+
+  TEST_CASE("Added text in several lines") {
+    const std::string file = make_pdf("", "");
+    for (bool broken : {false, true}) {
+      PdfWriter writer;
+      std::string error;
+      REQUIRE(writer.load_existing(std::vector<uint8_t>(file.begin(), file.end()), &error, ""));
+      FreeTextConfig note;
+      note.font_size = 10;
+      note.text = broken ? "one two" : "one\ntwo";
+      if (broken) note.lines = {"one ", "two"};
+      CHECK(writer.add_free_text_to_existing_page(0, note));
+      std::vector<uint8_t> out;
+      REQUIRE(writer.write_incremental(out).success);
+      const std::string bytes(out.begin(), out.end());
+      CHECK(has(bytes, "12 TL"));
+      CHECK(has(bytes, broken ? "<6F6E6520> Tj\nT*\n" : "<6F6E65> Tj\nT*\n"));
+      CHECK(has(bytes, "<74776F> Tj\nT*\n"));
+      Pdf pdf;
+      REQUIRE(parse(bytes, &pdf));
+      CHECK_EQ(pdf.catalog.pages[0].annotations[0]->contents, note.text);
+    }
+  }
+
   // Runs from the top of the source tree, or without the fonts.
   TEST_CASE("Added text beyond ASCII") {
     const std::vector<std::string> fonts = {

@@ -234,6 +234,7 @@ struct Viewer {
     double x, y;            // bottom-left corner
     double w = 200, h = 30; // size in page points
     std::string text;
+    std::vector<std::string> lines;  // the text as it is shown, see lay_out_text
     float r = 0.0f, g = 0.0f, b = 0.0f;
   };
   std::vector<FreeTextAnno> freetexts;
@@ -458,11 +459,13 @@ const std::vector<std::string> kTextFontPaths = {
 };
 constexpr float kHighlightAlpha = 0.4f;
 constexpr double kNoteFontSize = 14;  // of added text, in points
+constexpr double kNoteLeading = 1.2 * kNoteFontSize;  // as PdfWriter has it
 int g_ui_font_px = 16;  // size of Viewer::font
 
 struct TextFont {
   bool loaded = false;
   std::map<uint32_t, uint16_t> glyphs;
+  nanopdf::FontMetrics metrics;  // without the glyphs
   // For the UI, except for the first, which is Viewer::font, and for notes,
   // which have the size they will have on the page.
   lui_font_t* font[2] = {};
@@ -474,7 +477,8 @@ TextFont& text_font(size_t i) {
   TextFont& f = fonts[i];
   if (!f.loaded) {
     f.loaded = true;
-    f.glyphs = nanopdf::FontData::FromFile(kTextFontPaths[i]).metrics.char_to_glyph;
+    f.metrics = nanopdf::FontData::FromFile(kTextFontPaths[i]).metrics;
+    f.glyphs.swap(f.metrics.char_to_glyph);
   }
   return f;
 }
@@ -782,18 +786,121 @@ void draw_text_top(lvg_canvas_t* c, int x, int y, const char* text, int len,
 
 // The text of a note in its box (in pixels), as it will be on the saved page.
 void draw_note_text(lvg_canvas_t* c, const Viewer::FreeTextAnno& note, int x, int y,
-                    int w, int h, const std::string& text, lvg_color_t color) {
+                    int w, int h, const char* cursor, lvg_color_t color) {
   const double scale = (w + h) / (note.w + note.h);
   const int px = std::max(1, (int)(kNoteFontSize * scale + 0.5));
   lui_font_t* font = sized_text_font(0, true, px);
   if (!font) return;
-  int at = x + (int)(2 * scale + 0.5);
-  const int baseline = y + (int)((kNoteFontSize + 2) * scale + 0.5);
-  for_font_runs(font, text.c_str(), (int)text.size(),
-                [&](lui_font_t* f, const char* part, int n) {
-    lui_canvas_draw_text(c, at, baseline, part, n, f, color);
-    at += lui_font_measure_text(f, part, n);
-  }, px);
+  for (size_t i = 0; i < std::max<size_t>(1, note.lines.size()); ++i) {
+    std::string line = i < note.lines.size() ? note.lines[i] : "";
+    if (i + 1 >= note.lines.size()) line += cursor;
+    int at = x + (int)(2 * scale + 0.5);
+    const int baseline = y + (int)((kNoteFontSize + 2 + i * kNoteLeading) * scale + 0.5);
+    for_font_runs(font, line.c_str(), (int)line.size(),
+                  [&](lui_font_t* f, const char* part, int n) {
+      lui_canvas_draw_text(c, at, baseline, part, n, f, color);
+      at += lui_font_measure_text(f, part, n);
+    }, px);
+  }
+}
+
+// The width in points of added text, as it will be in the saved file. The fonts
+// on the screen have widths in whole pixels.
+double note_text_width(const char* text, size_t size) {
+  double width = 0;
+  for (size_t i = 0; i < size;) {
+    const unsigned char lead = (unsigned char)text[i++];
+    uint32_t c = lead < 0x80 ? lead : lead < 0xE0 ? lead & 0x1F : lead < 0xF0 ? lead & 0x0F : lead & 0x07;
+    while (i < size && ((unsigned char)text[i] & 0xC0) == 0x80) c = c << 6 | ((unsigned char)text[i++] & 0x3F);
+    double advance = 0.5;
+    for (size_t f = 0; f < kTextFontPaths.size(); ++f) {
+      const TextFont& font = text_font(f);
+      const auto glyph = font.glyphs.find(c);
+      if (glyph == font.glyphs.end()) continue;
+      const std::vector<int>& widths = font.metrics.glyph_widths;
+      if (glyph->second < widths.size()) advance = widths[glyph->second] / 1000.0;
+      break;
+    }
+    width += advance * kNoteFontSize;
+  }
+  return width;
+}
+
+// Break @text into lines of at most @width points.
+std::vector<std::string> break_lines(const std::string& text, double width) {
+  auto fits = [&](size_t from, size_t to) {
+    while (to > from && text[to - 1] == ' ') --to;
+    return note_text_width(text.c_str() + from, to - from) <= width;
+  };
+  // Chinese and Japanese can break anywhere, but not before these.
+  static const std::string kNotFirst =
+      "\u3001\u3002\uFF0C\uFF0E\uFF01\uFF1F\u30FB\uFF1A\uFF1B\u300D\u300F\uFF09\u3011\u3015\u3009\u300B\u30FC\u3005"
+      "\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u30A1\u30A3\u30A5\u30A7\u30A9\u30C3\u30E3\u30E5\u30E7";
+  std::vector<std::string> lines;
+  size_t start = 0, may_break = 0;
+  bool wide_before = false;
+  for (size_t at = 0; at < text.size();) {
+    size_t next = at + 1;
+    while (next < text.size() && ((unsigned char)text[next] & 0xC0) == 0x80) ++next;
+    if (text[at] == '\n') {
+      lines.push_back(text.substr(start, at - start));
+      start = may_break = at = next;
+      wide_before = false;
+      continue;
+    }
+    // From U+2E80 on, except for Korean, which has spaces.
+    const unsigned char lead = (unsigned char)text[at];
+    const std::string character = text.substr(at, next - at);
+    const bool wide = lead >= 0xE3 && !(lead >= 0xEA && lead <= 0xED);
+    if (at > start && ((wide || wide_before) && kNotFirst.find(character) == std::string::npos &&
+                       text[at] != ' ')) {
+      may_break = at;
+    } else if (at > start && text[at - 1] == ' ' && text[at] != ' ') {
+      may_break = at;
+    }
+    if (at > start && !fits(start, next)) {
+      const size_t end = may_break > start ? may_break : at;
+      lines.push_back(text.substr(start, end - start));
+      start = may_break = end;
+    }
+    wide_before = wide;
+    at = next;
+  }
+  lines.push_back(text.substr(start));
+  return lines;
+}
+
+// Break added text where the page ends, and make its box as large as it needs.
+// Its top left corner, on the page as it is upright, stays where it is.
+void lay_out_text(Viewer& v, Viewer::FreeTextAnno& note) {
+  constexpr double kMargin = 4;
+  double left, bottom, right, top;
+  v.doc.page_box(note.page, &left, &bottom, &right, &top);
+  const int turn = v.doc.page_rotation(note.page);
+  double across = note.x - left, down = top - (note.y + note.h);
+  if (turn == 90) across = note.y - bottom, down = note.x - left;
+  if (turn == 180) across = right - (note.x + note.w), down = note.y - bottom;
+  if (turn == 270) across = top - (note.y + note.h), down = right - (note.x + note.w);
+  double page_w = right - left, page_h = top - bottom;
+  if (turn % 180) std::swap(page_w, page_h);
+
+  across = std::max(0.0, std::min(across, page_w - kMargin - 60));
+  const double most = page_w - kMargin - across;
+  note.lines = break_lines(note.text, most - 6);
+  double w = std::min(200.0, most);
+  for (const std::string& line : note.lines) {
+    w = std::max(w, note_text_width(line.c_str(), line.size()) + 6);
+  }
+  w = std::min(w, most);
+  const double h = std::max(30.0, kNoteFontSize + 8 + (note.lines.size() - 1) * kNoteLeading);
+  down = std::max(0.0, std::min(down, page_h - kMargin - h));
+
+  note.w = turn % 180 ? h : w;
+  note.h = turn % 180 ? w : h;
+  note.x = turn == 90 ? left + down : turn == 180 ? right - across - w
+           : turn == 270 ? right - down - h : left + across;
+  note.y = turn == 90 ? bottom + across : turn == 180 ? bottom + down
+           : turn == 270 ? top - across - w : top - down - h;
 }
 
 void draw_outline_panel(Viewer& v, lvg_canvas_t* c, int panel_y, int H) {
@@ -2577,12 +2684,12 @@ void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen) {
     if (ft.page != v.page) continue;
     int x, y, w, h;
     box(ft.x, ft.y, ft.w, ft.h, &x, &y, &w, &h);
-    std::string text = ft.text;
+    const char* cursor = "";
     if (on_screen) {
       lvg_canvas_fill_rect(c, x, y, w, h, LVG_COLOR_ARGB(0x22, 0xFF, 0xFF, 0xFF));
-      if (v.freetext_typing && i == v.freetexts.size() - 1) text += "_";
+      if (v.freetext_typing && i == v.freetexts.size() - 1) cursor = "_";
     }
-    if (v.font && !text.empty()) draw_note_text(c, ft, x, y, w, h, text, color(1, ft.r, ft.g, ft.b));
+    draw_note_text(c, ft, x, y, w, h, cursor, color(1, ft.r, ft.g, ft.b));
   }
   for (const auto& is : v.image_stamps) {
     if (is.page != v.page) continue;
@@ -3123,18 +3230,6 @@ bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
   return wr.success;
 }
 
-// Make the box long enough for its text, to the right as the page is shown.
-void fit_to_text(nanopdf::FreeTextConfig& cfg, lui_font_t* font) {
-  if (!font) return;
-  const double need =
-      ui_text_width(font, cfg.text.c_str(), (int)cfg.text.size()) * cfg.font_size / g_ui_font_px + 8;
-  double& length = cfg.page_rotation % 180 ? cfg.height : cfg.width;
-  if (need <= length) return;
-  if (cfg.page_rotation == 180) cfg.x -= need - length;
-  if (cfg.page_rotation == 270) cfg.y -= need - length;
-  length = need;
-}
-
 size_t session_annotation_count(const Viewer& v) {
   return v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() +
          v.freetexts.size() + v.image_stamps.size();
@@ -3207,12 +3302,11 @@ void add_session_annotations(const Viewer& v, nanopdf::PdfWriter& w) {
     cfg.x = ft.x; cfg.y = ft.y;
     cfg.width = ft.w; cfg.height = ft.h;
     cfg.text = ft.text;
-    cfg.font_size = 14.0;
     cfg.r = ft.r; cfg.g = ft.g; cfg.b = ft.b;
     cfg.page_rotation = v.doc.page_rotation(ft.page);
     cfg.font_size = kNoteFontSize;
     cfg.font_files = kTextFontPaths;
-    fit_to_text(cfg, v.font);
+    cfg.lines = ft.lines;
     w.add_free_text_to_existing_page(ft.page, cfg);
   }
   for (const auto& is : v.image_stamps) {
@@ -3307,15 +3401,16 @@ std::vector<int> parse_page_range(const std::string& spec, int max_page) {
 }
 
 constexpr size_t kMaxNoteBytes = 240;
+constexpr size_t kMaxAddedTextBytes = 4000;  // on the page, where it wraps
 
 // Add the clipboard to a note, as one line and as far as it fits.
-void paste_text(lui_window_t* win, std::string& to) {
+void paste_text(lui_window_t* win, std::string& to, size_t limit = kMaxNoteBytes) {
   char* text = lui_window_clipboard_get_text(win);
   if (!text) return;
   for (const char* p = text; *p;) {
     int n = 1;
     while (((unsigned char)p[n] & 0xC0) == 0x80) ++n;
-    if (to.size() + (size_t)n > kMaxNoteBytes) break;
+    if (to.size() + (size_t)n > limit) break;
     if ((unsigned char)*p < 0x20 || *p == 0x7F) {
       if (!to.empty() && to.back() != ' ') to += ' ';
     } else {
@@ -4788,11 +4883,13 @@ int main(int argc, char** argv) {
           }
           if (viewer.freetext_typing) {
             if ((event.data.key.mods & LUI_MOD_CTRL) && (k == 'v' || k == 'V')) {
-              if (!viewer.freetexts.empty()) paste_text(win, viewer.freetexts.back().text);
+              if (!viewer.freetexts.empty()) paste_text(win, viewer.freetexts.back().text, kMaxAddedTextBytes);
             } else if (k == LUI_KEY_ESCAPE) {
               if (!viewer.freetexts.empty() && viewer.freetexts.back().text.empty())
                 viewer.freetexts.pop_back();
               viewer.freetext_typing = false;
+            } else if (k == LUI_KEY_RETURN && (event.data.key.mods & LUI_MOD_SHIFT)) {
+              if (!viewer.freetexts.empty()) viewer.freetexts.back().text += "\n";
             } else if (k == LUI_KEY_RETURN) {
               if (!viewer.freetexts.empty() && viewer.freetexts.back().text.empty())
                 viewer.freetexts.pop_back();
@@ -4807,6 +4904,9 @@ int main(int argc, char** argv) {
               size_t i = t.size();
               do { --i; } while (i > 0 && ((unsigned char)t[i] & 0xC0) == 0x80);
               t.erase(i);
+            }
+            if (viewer.freetext_typing && !viewer.freetexts.empty()) {
+              lay_out_text(viewer, viewer.freetexts.back());
             }
             dirty = true;
             break;
@@ -5407,8 +5507,9 @@ int main(int argc, char** argv) {
           }
           if (viewer.freetext_typing) {
             if ((unsigned char)ch >= 0x20 && !viewer.freetexts.empty() &&
-                viewer.freetexts.back().text.size() < 240) {
+                viewer.freetexts.back().text.size() < kMaxAddedTextBytes) {
               viewer.freetexts.back().text += event.data.text.text;
+              lay_out_text(viewer, viewer.freetexts.back());
               dirty = true;
             }
             break;
@@ -5950,7 +6051,7 @@ int main(int argc, char** argv) {
                 viewer.freetext_typing = true;
                 viewer.freetexts.push_back(ft);
                 viewer.freetexts.erase(viewer.freetexts.begin() + (long)fi);
-                viewer.toast = "Edit text  ·  Enter confirm  ·  Esc cancel";
+                viewer.toast = "Edit text  ·  Enter confirm  ·  Shift+Enter new line  ·  Esc cancel";
                 dirty = true; break;
               }
             }
@@ -6219,6 +6320,7 @@ int main(int argc, char** argv) {
             ft.r = viewer.anno_color_r;
             ft.g = viewer.anno_color_g;
             ft.b = viewer.anno_color_b;
+            lay_out_text(viewer, ft);
             viewer.freetexts.push_back(ft);
             viewer.freetext_placing = false;
             viewer.freetext_typing = true;

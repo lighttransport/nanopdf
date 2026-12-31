@@ -774,6 +774,9 @@ struct FreeTextConfig {
   // Helvetica does not have, the first that has a character first. What is used
   // of them is embedded. Characters in none of them are shown as "?".
   std::vector<std::string> font_files;
+  // `text` as it is broken into lines, which go down by 1.2 times the font
+  // size. If this is empty, lines end only where `text` has line breaks.
+  std::vector<std::string> lines;
 };
 
 /// An image on top of an existing page, as a stamp annotation

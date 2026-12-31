@@ -4438,11 +4438,20 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
       }
 
       AnnotationFonts annotation_fonts;
-      std::map<const Impl::AnnotationUpdate*, std::vector<AnnotationFonts::Run>> text_runs;
+      // Of each line.
+      std::map<const Impl::AnnotationUpdate*, std::vector<std::vector<AnnotationFonts::Run>>>
+          text_runs;
       for (const auto& update : impl_->annotation_updates) {
         if (update.update_type == Impl::AnnotationUpdateType::AddFreeText) {
-          text_runs[&update] = annotation_fonts.split(update.freetext_config.text,
-                                                      update.freetext_config.font_files);
+          const FreeTextConfig& note = update.freetext_config;
+          std::vector<std::string> lines = note.lines;
+          if (lines.empty()) {
+            std::istringstream text(note.text);
+            for (std::string line; std::getline(text, line);) lines.push_back(line);
+          }
+          for (const std::string& line : lines) {
+            text_runs[&update].push_back(annotation_fonts.split(line, note.font_files));
+          }
         }
       }
       const bool fonts_written = annotation_fonts.write(
@@ -5090,9 +5099,13 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               if (ftc.quadding == 1) tx = bbox_w / 2.0;
               else if (ftc.quadding == 2) tx = bbox_w - 2;
               ap << format_number(tx) << " " << format_number(ty) << " Td\n";
-              for (const auto& run : text_runs[upd]) {
-                ap << "/" << run.font << " " << format_number(fs) << " Tf " << run.shown
-                   << " Tj\n";
+              ap << format_number(1.2 * fs) << " TL\n";
+              for (const auto& line : text_runs[upd]) {
+                for (const auto& run : line) {
+                  ap << "/" << run.font << " " << format_number(fs) << " Tf " << run.shown
+                     << " Tj\n";
+                }
+                ap << "T*\n";
               }
               ap << "ET\n";
               ap_content = ap.str();
@@ -6301,9 +6314,9 @@ void PdfWriter::draw_text_layout(PageBuilder& builder, const TextLayout& layout,
     double width = 0.0;
     for (size_t i = 0; i < text.size(); ++i) {
       unsigned char ch = static_cast<unsigned char>(text[i]);
-      if (metrics && metrics->units_per_em > 0) {
+      if (metrics) {
         width += metrics->get_width(static_cast<uint32_t>(ch)) *
-                 impl->style.font_size / metrics->units_per_em;
+                 impl->style.font_size / 1000.0;
       } else {
         width += impl->style.font_size * (ch == ' ' ? 0.28 : 0.5);
       }

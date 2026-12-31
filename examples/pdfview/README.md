@@ -104,6 +104,7 @@ be searched, and the document loses its tags for screen readers. The message nam
 | drag on page | Select text (`Ctrl+C` to copy) | `i` | Info / signatures / forms panel |
 | `h` / `u` / `x` | Highlight / underline / strikethrough the selection | `w` | Save annotated copy (`*.annotated.pdf`) |
 | `m` then click, type, `Enter` | Add a sticky note | `z` | Undo last annotation |
+| `Ctrl+M` then click, type, `Enter` | Add text to the page; it wraps at the edge | `Shift+Enter` | New line in added text |
 | `?` | Toggle keyboard-shortcut help | | |
 | click outline / thumbnail | Jump to page | `r` | Revisions panel; `d` cycles After/Before/Diff |
 | `g` | Toggle **debug** mode | drag (debug) | Inspect region → PDF objects |
