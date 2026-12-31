@@ -1043,6 +1043,7 @@ if(EMSCRIPTEN)
   # miniz fallback for image-heavy PDFs. Native/pure-C builds remain dependency
   # free and continue using the bundled implementation.
   target_compile_definitions(nanopdf-c PRIVATE NPDF_USE_SYSTEM_ZLIB=1)
+  target_compile_options(nanopdf-c PRIVATE -sUSE_ZLIB=1) # fetches it if needed
 endif()
 if(MSVC)
   set_property(TARGET nanopdf-c PROPERTY C_STANDARD 17)

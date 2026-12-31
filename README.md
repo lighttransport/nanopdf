@@ -168,6 +168,9 @@ emcmake cmake -S . -B build_wasm_c -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Releas
 cmake --build build_wasm_c
 ```
 
+`scripts/build-wasm-viewer.sh <folder>` builds both for the viewer. The GitHub Pages workflow
+runs it, so the published viewer always has modules built from the current source.
+
 The viewer runs the copies in `examples/wasm/src/`; with `-DNANOPDF_SYNC_WASM_DEMO=ON`, a build
 replaces them. Fonts are not part of the modules: see `examples/wasm/FONTS_API.md`.
 

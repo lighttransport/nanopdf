@@ -1,8 +1,8 @@
 name: Deploy WASM viewer to GitHub Pages
 
-# Builds the Vite-based WASM PDF viewer in examples/wasm/ and publishes it to
-# GitHub Pages. The Emscripten module (examples/wasm/src/nanopdf.{js,wasm}) is
-# committed, so no Emscripten toolchain is needed here — we only run the JS build.
+# Builds the WebAssembly modules from source, tests the viewer in examples/wasm/
+# with them, and publishes it to GitHub Pages. The modules that are committed in
+# examples/wasm/src/ are for work without Emscripten; the site does not use them.
 #
 # One-time setup in the repo: Settings -> Pages -> Build and deployment ->
 # Source: "GitHub Actions".
@@ -13,14 +13,18 @@ on:
       - main
     paths:
       - 'examples/wasm/**'
+      - 'npdf/**'
+      - 'ncrypto/**'
+      - 'third_party/npdf/**'
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'scripts/build-wasm-viewer.sh'
       - '.github/workflows/deploy-wasm-pages.yml'
   workflow_dispatch:
 
-# Allow this workflow to publish to Pages.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # One concurrent deployment; cancel superseded in-progress runs.
 concurrency:
@@ -28,15 +32,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  wasm:
+    name: Build WebAssembly modules
+    runs-on: ubuntu-latest
+    env:
+      EMSDK_VERSION: 7.0.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Cache Emscripten
+        id: emsdk
+        uses: actions/cache@v6
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ runner.os }}-${{ env.EMSDK_VERSION }}
+
+      - name: Install Emscripten
+        if: steps.emsdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk ~/emsdk
+          ~/emsdk/emsdk install "$EMSDK_VERSION"
+          ~/emsdk/emsdk activate "$EMSDK_VERSION"
+
+      - name: Build modules
+        run: |
+          source ~/emsdk/emsdk_env.sh
+          scripts/build-wasm-viewer.sh "$RUNNER_TEMP/modules" "$RUNNER_TEMP/build"
+
+      - name: Keep modules
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-modules
+          path: ${{ runner.temp }}/modules
+          if-no-files-found: error
+
   build:
     name: Build viewer
+    needs: wasm
     runs-on: ubuntu-latest
+    # Setting up Pages reads the settings of the site.
+    permissions:
+      contents: read
+      pages: read
     defaults:
       run:
         working-directory: examples/wasm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Take the modules just built
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-modules
+          path: examples/wasm/src
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -47,6 +97,13 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Test the viewer with these modules
+        env:
+          NANOPDF_NEED_CHROME: '1'
+        run: |
+          npm test
+          npm run test:browser
 
       - name: Build site
         # base must match the project-pages path: https://<owner>.github.io/nanopdf/
@@ -66,6 +123,9 @@ jobs:
     name: Deploy to Pages
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
