@@ -2892,7 +2892,7 @@ __unsafe void npdf_document_close(npdf_document *_Owned doc) {
   free(doc);
 }
 
-__unsafe const npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
+const npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
     npdf_document *doc, const npdf_value *stream, int components) {
   const uint32_t number = stream->object_number;
   for (const npdf_known_profile *_Nullable known = doc->color_profiles; known; known = known->next)

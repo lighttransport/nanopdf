@@ -179,7 +179,7 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
                 if (nc == 1) { cs = CS_DEVICE_GRAY; components = 1; }
                 else if (nc == 4) { cs = CS_DEVICE_CMYK; components = 4; }
                 else { cs = CS_DEVICE_RGB; components = 3; }
-                __unsafe { profile = npdf_document_color_profile(doc, &io.value, components); }
+                profile = npdf_document_color_profile(doc, &io.value, components);
               }
             }
             npdf_resolved_object_destroy(&io);

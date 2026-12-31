@@ -373,7 +373,7 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
         else if (c->n_comps == 1) c->icc_alt = npdf_color_resolve_name(doc, "DeviceGray");
         else c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
       }
-      if (doc) __unsafe { c->profile = npdf_document_color_profile(doc, stream, c->n_comps); }
+      if (doc) c->profile = npdf_document_color_profile(doc, stream, c->n_comps);
     } else {
       c->n_comps = 3;
       c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
