@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -92,6 +93,50 @@ TEST_SUITE("Redaction") {
     Pdf copy;
     REQUIRE(parse_from_memory(out.data(), out.size(), &copy));
     CHECK_EQ(copy.catalog.pages.size(), size_t{2});
+  }
+
+  TEST_CASE("Data that is no font is refused") {
+    const std::string page = "\n\n<!DOCTYPE html><html lang=\"en\"></html>";
+    const auto* data = reinterpret_cast<const uint8_t*>(page.data());
+    CHECK(!FontData::FromMemory(data, page.size()).is_valid());
+    CHECK(!FontData::FromMemory(data, 3).is_valid());
+  }
+
+  // Runs from the top of the source tree, or without the fonts.
+  TEST_CASE("Added text beyond ASCII") {
+    const std::vector<std::string> fonts = {
+        "fonts/arimo/Arimo-Regular.ttf", "fonts/noto-sans-jp/NotoSansJP-Regular.otf"};
+    const bool have = std::ifstream(fonts[0]).good() && std::ifstream(fonts[1]).good();
+    const std::string file = make_pdf("", "");
+    PdfWriter writer;
+    std::string error;
+    REQUIRE(writer.load_existing(std::vector<uint8_t>(file.begin(), file.end()), &error, ""));
+    FreeTextConfig note;
+    note.x = 10;
+    note.y = 50;
+    note.width = 280;
+    // Helvetica, TrueType, CFF, and one that no font has.
+    note.text = "caf\u00e9 \u0416 \u65e5\u672c\u8a9e \U0010FFFD";
+    if (have) note.font_files = fonts;
+    CHECK(writer.add_free_text_to_existing_page(0, note));
+    CHECK(writer.add_free_text_to_existing_page(1, note));
+    std::vector<uint8_t> out;
+    REQUIRE(writer.write_incremental(out).success);
+    CHECK(out.size() < file.size() + 60000);  // only what is used of the fonts
+
+    Pdf pdf;
+    REQUIRE(parse_from_memory(out.data(), out.size(), &pdf));
+    pdf.load_document_structure();
+    for (auto& page : pdf.catalog.pages) {
+      REQUIRE(page.annotations.size() == 1);
+      CHECK_EQ(page.annotations[0]->contents, note.text);
+    }
+    const std::string bytes(out.begin(), out.end());
+    CHECK(bytes.find(have ? "<636166E920> Tj" : "<636166E9203F203F3F3F203F> Tj") !=
+          std::string::npos);
+    size_t files = 0;
+    for (size_t at = 0; (at = bytes.find("/FontFile", at)) != std::string::npos; ++at) ++files;
+    CHECK_EQ(files, have ? size_t{2} : size_t{0});
   }
 
   TEST_CASE("Standard fonts without /Widths have their own widths") {

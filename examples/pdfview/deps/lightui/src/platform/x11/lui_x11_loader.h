@@ -87,6 +87,21 @@ typedef struct lui_x11_loader_s {
                            unsigned int *, unsigned int *);
 
     int    (*XFlush)(Display *);
+
+    /* Optional input methods: has_im is 0 if any of these is missing. */
+    int     has_im;
+    char   *(*XSetLocaleModifiers)(const char *);
+    XIM     (*XOpenIM)(Display *, void *, char *, char *);
+    Status  (*XCloseIM)(XIM);
+    char   *(*XSetIMValues)(XIM, ...);
+    XIC     (*XCreateIC)(XIM, ...);
+    void    (*XDestroyIC)(XIC);
+    void    (*XSetICFocus)(XIC);
+    void    (*XUnsetICFocus)(XIC);
+    Bool    (*XFilterEvent)(XEvent *, Window);
+    int     (*Xutf8LookupString)(XIC, XKeyEvent *, char *, int, KeySym *,
+                                 Status *);
+    int     (*XRefreshKeyboardMapping)(XEvent *);
 } lui_x11_loader_t;
 
 static lui_x11_loader_t g_lui_x11;
@@ -114,6 +129,12 @@ extern "C" {
     do {                                                                  \
         *((void **)&(x11)->name) = dlsym((x11)->handle, #name);           \
         if (!(x11)->name) goto fail;                                      \
+    } while (0)
+
+#define LUI_X11_LOAD_IM(x11, name)                                       \
+    do {                                                                  \
+        *((void **)&(x11)->name) = dlsym((x11)->handle, #name);           \
+        if (!(x11)->name) (x11)->has_im = 0;                              \
     } while (0)
 
 static int lui_x11_load(lui_x11_loader_t *x11)
@@ -168,6 +189,19 @@ static int lui_x11_load(lui_x11_loader_t *x11)
     LUI_X11_LOAD_SYM(x11, XSync);
     LUI_X11_LOAD_SYM(x11, XSetErrorHandler);
 
+    x11->has_im = 1;
+    LUI_X11_LOAD_IM(x11, XSetLocaleModifiers);
+    LUI_X11_LOAD_IM(x11, XOpenIM);
+    LUI_X11_LOAD_IM(x11, XCloseIM);
+    LUI_X11_LOAD_IM(x11, XSetIMValues);
+    LUI_X11_LOAD_IM(x11, XCreateIC);
+    LUI_X11_LOAD_IM(x11, XDestroyIC);
+    LUI_X11_LOAD_IM(x11, XSetICFocus);
+    LUI_X11_LOAD_IM(x11, XUnsetICFocus);
+    LUI_X11_LOAD_IM(x11, XFilterEvent);
+    LUI_X11_LOAD_IM(x11, Xutf8LookupString);
+    LUI_X11_LOAD_IM(x11, XRefreshKeyboardMapping);
+
     /* Optional MIT-SHM support.  Any missing symbol leaves SHM disabled; the
      * backend falls back to XPutImage. */
     x11->xext_handle = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
@@ -204,6 +238,7 @@ fail:
 }
 
 #undef LUI_X11_LOAD_SYM
+#undef LUI_X11_LOAD_IM
 
 static void lui_x11_unload(lui_x11_loader_t *x11)
 {
@@ -257,6 +292,17 @@ static void lui_x11_unload(lui_x11_loader_t *x11)
 #define XIfEvent g_lui_x11.XIfEvent
 #define XCheckTypedWindowEvent g_lui_x11.XCheckTypedWindowEvent
 #define XLookupKeysym     g_lui_x11.XLookupKeysym
+#define XSetLocaleModifiers g_lui_x11.XSetLocaleModifiers
+#define XOpenIM g_lui_x11.XOpenIM
+#define XCloseIM g_lui_x11.XCloseIM
+#define XSetIMValues g_lui_x11.XSetIMValues
+#define XCreateIC g_lui_x11.XCreateIC
+#define XDestroyIC g_lui_x11.XDestroyIC
+#define XSetICFocus g_lui_x11.XSetICFocus
+#define XUnsetICFocus g_lui_x11.XUnsetICFocus
+#define XFilterEvent g_lui_x11.XFilterEvent
+#define Xutf8LookupString g_lui_x11.Xutf8LookupString
+#define XRefreshKeyboardMapping g_lui_x11.XRefreshKeyboardMapping
 #define XGetGeometry      g_lui_x11.XGetGeometry
 #define XFlush            g_lui_x11.XFlush
 #define XSync             g_lui_x11.XSync

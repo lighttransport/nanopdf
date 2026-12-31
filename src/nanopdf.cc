@@ -10047,6 +10047,35 @@ std::string extract_text_from_page(const Pdf& pdf, const Page& page) {
 }
 
 // Annotation parsing implementation
+// A text string that is marked as UTF-16 as UTF-8, any other as it is.
+static std::string utf16_text_to_utf8(const std::string& s) {
+  if (s.compare(0, 2, "\xFE\xFF") != 0) return s;
+  std::string out;
+  auto unit = [&s](size_t i) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(s[i]) << 8 | static_cast<uint8_t>(s[i + 1]));
+  };
+  for (size_t i = 2; i + 1 < s.size(); i += 2) {
+    uint32_t c = unit(i);
+    if (c >= 0xD800 && c < 0xE000) {
+      const uint32_t low = c < 0xDC00 && i + 3 < s.size() ? unit(i + 2) : 0;
+      if (low >= 0xDC00 && low < 0xE000) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+        i += 2;
+      } else {
+        c = 0xFFFD;
+      }
+    }
+    if (c < 0x80) {
+      out += static_cast<char>(c);
+      continue;
+    }
+    const int more = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+    out += static_cast<char>((0xFF00 >> (more + 1) & 0xFF) | c >> (6 * more));
+    for (int k = more - 1; k >= 0; --k) out += static_cast<char>(0x80 | (c >> (6 * k) & 0x3F));
+  }
+  return out;
+}
+
 std::unique_ptr<Annotation> parse_annotation(const Pdf& pdf, const Value& annot_val) {
   if (annot_val.type != Value::DICTIONARY) {
     return nullptr;
@@ -10214,7 +10243,7 @@ std::unique_ptr<Annotation> parse_annotation(const Pdf& pdf, const Value& annot_
 
   auto contents_it = dict.find("Contents");
   if (contents_it != dict.end() && contents_it->second.type == Value::STRING) {
-    annot->contents = contents_it->second.str;
+    annot->contents = utf16_text_to_utf8(contents_it->second.str);
   }
 
   auto nm_it = dict.find("NM");

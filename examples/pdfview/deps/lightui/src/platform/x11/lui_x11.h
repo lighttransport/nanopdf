@@ -52,6 +52,24 @@ typedef struct {
 
 typedef int (*XErrorHandler)(Display *, XErrorEvent *);
 
+/* Input methods */
+typedef struct _XIM *XIM;
+typedef struct _XIC *XIC;
+typedef char *XPointer;
+typedef struct {
+    XPointer client_data;
+    void   (*callback)(XIM, XPointer, XPointer);
+} XIMCallback;
+#define XIMPreeditNothing   0x0008L
+#define XIMStatusNothing    0x0400L
+#define XNInputStyle        "inputStyle"
+#define XNClientWindow      "clientWindow"
+#define XNFocusWindow       "focusWindow"
+#define XNDestroyCallback   "destroyCallback"
+#define XBufferOverflow     (-1)
+#define XLookupChars        2
+#define XLookupBoth         4
+
 typedef struct {
     Pixmap        background_pixmap;
     unsigned long background_pixel;
@@ -298,6 +316,7 @@ typedef struct {
 #define MapNotify           19
 #define ConfigureNotify     22
 #define SelectionClear      29
+#define MappingNotify       34
 #define SelectionRequest    30
 #define SelectionNotify     31
 #define ClientMessage       33

@@ -19,6 +19,7 @@
 #define LUI_X11_IMPLEMENTATION
 #include "lui_x11_loader.h"
 
+#include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -33,7 +34,7 @@
  * ------------------------------------------------------------------------- */
 #define X11_MAX_DROPS 32
 
-typedef struct {
+typedef struct lui_window_x11 {
     lui_window_t  base;          /* MUST be first — enables safe casting */
 
     Display      *display;
@@ -86,9 +87,16 @@ typedef struct {
     unsigned int  last_click_button;
     int           click_count;
 
-    bool          has_pending_text;
-    lui_event_t   pending_text;
+    /* Typed text (UTF-8) not delivered yet, from text_at on */
+    char         *text;
+    size_t        text_at, text_len;
+
+    XIC           xic;           /* only valid while g_im is set           */
+    struct lui_window_x11 *next; /* in g_windows                           */
 } lui_window_x11_t;
+
+static lui_window_x11_t *g_windows;
+static XIM               g_im;    /* NULL without an input method */
 
 /* -------------------------------------------------------------------------
  * Forward declarations
@@ -558,6 +566,125 @@ static bool x11_next_drop_event(lui_window_x11_t *xw, lui_event_t *out)
     return true;
 }
 
+/* -------------------------------------------------------------------------
+ * Text input, through the user's input method if there is one
+ * ------------------------------------------------------------------------- */
+static void x11_im_destroyed(XIM im, XPointer client, XPointer call)
+{
+    /* The input method went away, and its contexts with it. */
+    (void)im; (void)client; (void)call;
+    g_im = NULL;
+}
+
+static void x11_open_im(void)
+{
+    if (!g_lui_x11.has_im) return;
+    /* Xlib takes the character set from the locale, which is "C" unless the
+     * application has set it. */
+    const char *now = setlocale(LC_CTYPE, NULL);
+    char *saved = now ? strdup(now) : NULL;
+    setlocale(LC_CTYPE, "");
+    XSetLocaleModifiers("");
+    g_im = XOpenIM(g_display, NULL, NULL, NULL);
+    if (!g_im) {                 /* e.g. the server in XMODIFIERS is not up */
+        XSetLocaleModifiers("@im=none");
+        g_im = XOpenIM(g_display, NULL, NULL, NULL);
+    }
+    if (g_im) {
+        XIMCallback gone = { NULL, x11_im_destroyed };
+        XSetIMValues(g_im, XNDestroyCallback, &gone, (void *)NULL);
+    }
+    if (saved) setlocale(LC_CTYPE, saved);
+    free(saved);
+}
+
+static void x11_append_text(lui_window_x11_t *xw, const char *s, size_t n)
+{
+    const size_t left = xw->text_len - xw->text_at;
+    char *joined = (char *)malloc(left + n);
+    if (!joined) return;
+    if (left) memcpy(joined, xw->text + xw->text_at, left);
+    memcpy(joined + left, s, n);
+    free(xw->text);
+    xw->text = joined;
+    xw->text_at = 0;
+    xw->text_len = left + n;
+}
+
+/* Take as many whole characters as fit in one event. */
+static bool x11_next_text_event(lui_window_x11_t *xw, lui_event_t *out)
+{
+    const size_t left = xw->text_len - xw->text_at;
+    if (left == 0) return false;
+    const char *s = xw->text + xw->text_at;
+    memset(out, 0, sizeof(*out));
+    size_t n = sizeof(out->data.text.text) - 1;
+    if (left <= n) {
+        n = left;
+    } else {
+        while (n > 1 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    }
+    out->type = LUI_EVENT_TEXT_INPUT;
+    memcpy(out->data.text.text, s, n);
+    xw->text_at += n;
+    return true;
+}
+
+/* Queue the text of a key press. */
+static void x11_key_text(lui_window_x11_t *xw, const XEvent *xe, KeySym ks)
+{
+    /* Keycode 0 is text from the input method, not a key. */
+    if (xe->xkey.keycode != 0 &&
+        (x11_state_to_mods(xe->xkey.state) &
+         (LUI_MOD_CTRL | LUI_MOD_ALT | LUI_MOD_SUPER)))
+        return;
+    if (!g_im || !xw->xic) {
+        char text[8];
+        if (x11_keysym_to_text(ks, xe->xkey.state, text))
+            x11_append_text(xw, text, strlen(text));
+        return;
+    }
+    XEvent copy = *xe;
+    char small[64], *buf = small, *large = NULL;
+    Status status = 0;
+    KeySym sym = NoSymbol;
+    int n = Xutf8LookupString(xw->xic, &copy.xkey, small, (int)sizeof small,
+                              &sym, &status);
+    if (status == XBufferOverflow && n > 0) {
+        buf = large = (char *)malloc((size_t)n);
+        if (!large) return;
+        n = Xutf8LookupString(xw->xic, &copy.xkey, large, n, &sym, &status);
+    }
+    if ((status == XLookupChars || status == XLookupBoth) && n > 0 &&
+        (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f)
+        x11_append_text(xw, buf, (size_t)n);
+    free(large);
+}
+
+/* Events of windows that are not ours: those the input method talks through. */
+static bool x11_is_foreign(const XEvent *xe)
+{
+    for (const lui_window_x11_t *w = g_windows; w; w = w->next)
+        if (xe->xany.window == w->xwindow) return false;
+    return true;
+}
+
+static Bool x11_foreign_event(Display *display, XEvent *event, char *user)
+{
+    (void)display; (void)user;
+    return x11_is_foreign(event);
+}
+
+/* Returns true if the event is not for the window to see. */
+static bool x11_filter_event(XEvent *xe)
+{
+    if (g_lui_x11.has_im) {
+        if (xe->type == MappingNotify) XRefreshKeyboardMapping(xe);
+        if (XFilterEvent(xe, None)) return true;
+    }
+    return x11_is_foreign(xe);
+}
+
 /* Translate a raw XEvent into a lui_event_t.
  * Returns false if the event should be discarded. */
 static bool x11_translate_event(lui_window_x11_t *xw,
@@ -617,15 +744,21 @@ static bool x11_translate_event(lui_window_x11_t *xw,
         return true;
 
     case FocusIn:
+        if (g_im && xw->xic) XSetICFocus(xw->xic);
         out->type = LUI_EVENT_WINDOW_FOCUS_IN;
         return true;
 
     case FocusOut:
+        if (g_im && xw->xic) XUnsetICFocus(xw->xic);
         out->type = LUI_EVENT_WINDOW_FOCUS_OUT;
         return true;
 
     case KeyPress:
     case KeyRelease: {
+        if (xe->type == KeyPress && xe->xkey.keycode == 0) {
+            x11_key_text(xw, xe, NoSymbol);
+            return x11_next_text_event(xw, out);
+        }
         KeySym ks = XLookupKeysym((XKeyEvent *)&xe->xkey, 0);
         if (ks == NoSymbol)
             ks = (KeySym)xe->xkey.keycode;
@@ -638,12 +771,7 @@ static bool x11_translate_event(lui_window_x11_t *xw,
             out->data.key.scancode = xe->xkey.keycode;
             out->data.key.mods     = mods;
             out->data.key.repeat   = false; /* TODO: detect repeat */
-            if (!(mods & (LUI_MOD_CTRL | LUI_MOD_ALT | LUI_MOD_SUPER)) &&
-                x11_keysym_to_text(ks, xe->xkey.state,
-                                   xw->pending_text.data.text.text)) {
-                xw->pending_text.type = LUI_EVENT_TEXT_INPUT;
-                xw->has_pending_text = true;
-            }
+            x11_key_text(xw, xe, ks);
         } else {
             out->type           = LUI_EVENT_KEY_UP;
             out->data.key.key      = x11_map_keysym(ks);
@@ -793,12 +921,15 @@ static bool x11_init(void)
         return false;
     }
     g_screen = DefaultScreen(g_display);
+    x11_open_im();
     return true;
 }
 
 static void x11_shutdown(void)
 {
     if (g_display) {
+        if (g_im) XCloseIM(g_im);
+        g_im = NULL;
         XCloseDisplay(g_display);
         g_display = NULL;
     }
@@ -909,6 +1040,14 @@ static lui_window_t *x11_window_create(const char *title,
         return NULL;
     }
 
+    if (g_im)
+        xw->xic = XCreateIC(g_im, XNInputStyle,
+                            XIMPreeditNothing | XIMStatusNothing,
+                            XNClientWindow, xw->xwindow,
+                            XNFocusWindow, xw->xwindow, (void *)NULL);
+    xw->next = g_windows;
+    g_windows = xw;
+
     /* Show unless HIDDEN flag is set */
     if (!(flags & LUI_WINDOW_HIDDEN))
         XMapWindow(g_display, xw->xwindow);
@@ -930,6 +1069,14 @@ static void x11_window_destroy(lui_window_t *win)
 
     /* Detach the SHM segment (if any) and free the heap buffer otherwise. */
     x11_release_backing(xw);
+
+    for (lui_window_x11_t **p = &g_windows; *p; p = &(*p)->next)
+        if (*p == xw) {
+            *p = xw->next;
+            break;
+        }
+    if (g_im && xw->xic) XDestroyIC(xw->xic);
+    free(xw->text);
 
     if (xw->gc)      XFreeGC(xw->display, xw->gc);
     if (xw->xwindow) XDestroyWindow(xw->display, xw->xwindow);
@@ -1260,11 +1407,7 @@ static char *x11_window_take_dropped_file(lui_window_t *win)
 static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
 {
     lui_window_x11_t *xw = (lui_window_x11_t *)win;
-    if (xw->has_pending_text) {
-        *ev = xw->pending_text;
-        xw->has_pending_text = false;
-        return true;
-    }
+    if (x11_next_text_event(xw, ev)) return true;
     if (x11_next_drop_event(xw, ev)) return true;
     for (;;) {
         XEvent xe;
@@ -1275,8 +1418,12 @@ static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
                 memmove(xw->queued, xw->queued + 1,
                         sizeof(XEvent) * (size_t)xw->n_queued);
         } else {
+            while (XCheckIfEvent(xw->display, &xe, x11_foreign_event, NULL))
+                x11_filter_event(&xe);
             if (!XCheckIfEvent(xw->display,&xe,x11_own_event,(char *)xw))break;
         }
+        if (x11_filter_event(&xe))
+            continue;
         if (x11_handle_selection(xw, &xe))
             continue;
         if (xe.type == MotionNotify) {
@@ -1291,9 +1438,15 @@ static bool x11_window_poll_event(lui_window_t *win, lui_event_t *ev)
     return false;
 }
 
+static Bool x11_wanted_event(Display *display, XEvent *event, char *user)
+{
+    return x11_own_event(display, event, user) || x11_is_foreign(event);
+}
+
 static bool x11_window_wait_event(lui_window_t *win, lui_event_t *ev)
 {
     lui_window_x11_t *xw = (lui_window_x11_t *)win;
+    if (x11_next_text_event(xw, ev)) return true;
     if (x11_next_drop_event(xw, ev)) return true;
     for (;;) {
         XEvent xe;
@@ -1304,8 +1457,10 @@ static bool x11_window_wait_event(lui_window_t *win, lui_event_t *ev)
                 memmove(xw->queued, xw->queued + 1,
                         sizeof(XEvent) * (size_t)xw->n_queued);
         } else {
-            XIfEvent(xw->display,&xe,x11_own_event,(char *)xw);
+            XIfEvent(xw->display,&xe,x11_wanted_event,(char *)xw);
         }
+        if (x11_filter_event(&xe))
+            continue;
         if (x11_handle_selection(xw, &xe))
             continue;
         if (x11_translate_event(xw, &xe, ev))

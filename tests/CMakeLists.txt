@@ -109,7 +109,9 @@ target_compile_definitions(nanopdf_unit_suite PRIVATE
 if(COMMAND add_sanitizers)
     add_sanitizers(nanopdf_unit_suite)
 endif()
-add_test(NAME nanopdf_unit_suite COMMAND nanopdf_unit_suite)
+# From the top of the source tree, for fonts/.
+add_test(NAME nanopdf_unit_suite COMMAND nanopdf_unit_suite
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(nanopdf_unit_suite PROPERTIES LABELS "unit")
 
 # Integration tests

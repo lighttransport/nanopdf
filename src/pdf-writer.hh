@@ -763,6 +763,10 @@ struct FreeTextConfig {
   // The page's /Rotate (0, 90, 180 or 270), for text that is upright on the
   // page as it is shown. The rectangle is in the page's own coordinates.
   int page_rotation = 0;
+  // TrueType or OpenType font files for the characters of `text` (UTF-8) that
+  // Helvetica does not have, the first that has a character first. What is used
+  // of them is embedded. Characters in none of them are shown as "?".
+  std::vector<std::string> font_files;
 };
 
 /// An image on top of an existing page, as a stamp annotation

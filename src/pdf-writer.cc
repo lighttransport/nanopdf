@@ -51,6 +51,11 @@
 #include "npdf-redact.h"
 #include "npdf-render.h"
 #include "npdf-writer.h"
+extern "C" {
+#include "npdf-font-subset.h"
+#include "npdf-sfnt.h"
+}
+#include "font-unicode-map.hh"
 
 // Cryptographic functions for encryption
 #include "crypto.hh"
@@ -174,7 +179,9 @@ namespace {
 // Helper to extract font metrics using stb_truetype
 bool extract_font_metrics(const uint8_t* data, size_t size, FontMetrics& metrics) {
   stbtt_fontinfo font;
-  if (!stbtt_InitFont(&font, data, stbtt_GetFontOffsetForIndex(data, 0))) {
+  // stb_truetype takes an offset of -1, for data that is no font, as it is.
+  const int offset = size < 12 ? -1 : stbtt_GetFontOffsetForIndex(data, 0);
+  if (offset < 0 || !stbtt_InitFont(&font, data, offset)) {
     return false;
   }
 
@@ -3789,6 +3796,215 @@ WriteResult PdfWriter::write_incremental_to_file(const std::string& path) {
   return result;
 }
 
+namespace {
+
+std::vector<uint32_t> utf8_characters(const std::string& text) {
+  std::vector<uint32_t> out;
+  for (size_t i = 0; i < text.size();) {
+    const uint8_t lead = static_cast<uint8_t>(text[i++]);
+    const int more = lead < 0x80 ? 0 : lead < 0xC2 ? -1 : lead < 0xE0 ? 1
+                     : lead < 0xF0 ? 2 : lead < 0xF5 ? 3 : -1;
+    uint32_t c = more <= 0 ? lead : lead & (0x3Fu >> more);
+    int got = 0;
+    while (got < more && i < text.size() &&
+           (static_cast<uint8_t>(text[i]) & 0xC0) == 0x80) {
+      c = c << 6 | (static_cast<uint8_t>(text[i++]) & 0x3F);
+      ++got;
+    }
+    const bool bad = got != more || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) ||
+                     (more == 2 && c < 0x800) || (more == 3 && c < 0x10000);
+    out.push_back(bad ? 0xFFFD : c);
+  }
+  return out;
+}
+
+void append_utf16(uint32_t c, std::string* out) {
+  auto unit = [out](uint32_t u) {
+    out->push_back(static_cast<char>(u >> 8));
+    out->push_back(static_cast<char>(u));
+  };
+  if (c >= 0x10000) {
+    unit(0xD800 + ((c - 0x10000) >> 10));
+    unit(0xDC00 + ((c - 0x10000) & 0x3FF));
+  } else {
+    unit(c);
+  }
+}
+
+// UTF-8 as a PDF text string: as it is if it is ASCII, or else UTF-16.
+std::string pdf_text_string(const std::string& text) {
+  if (std::all_of(text.begin(), text.end(),
+                  [](char c) { return static_cast<uint8_t>(c) < 0x80; })) {
+    return text;
+  }
+  std::string out = "\xFE\xFF";
+  for (uint32_t c : utf8_characters(text)) append_utf16(c, &out);
+  return out;
+}
+
+// The fonts of the text in added annotations.
+class AnnotationFonts {
+ public:
+  struct Run {
+    std::string font;   // resource name
+    std::string shown;  // the operand of Tj
+  };
+
+  // Split the text by the fonts that have its characters.
+  std::vector<Run> split(const std::string& text,
+                         const std::vector<std::string>& files) {
+    std::vector<Run> runs;
+    std::string font, codes;
+    auto finish = [&]() {
+      if (!codes.empty()) runs.push_back({font, "<" + bytes_to_hex(std::vector<uint8_t>(
+                                                          codes.begin(), codes.end())) + ">"});
+      codes.clear();
+    };
+    for (uint32_t c : utf8_characters(text)) {
+      if (c < 0x20) c = ' ';
+      std::string name = "F1", code;
+      for (int k = 32; k < 256 && code.empty(); ++k) {
+        if (k != 127 && kWinAnsiToUnicode[k] == c) code = static_cast<char>(k);
+      }
+      for (size_t f = 0; f < files.size() && code.empty(); ++f) {
+        code = add(files[f], c, &name);
+      }
+      if (code.empty()) code = "?";
+      if (name != font) finish();
+      font = name;
+      codes += code;
+    }
+    finish();
+    return runs;
+  }
+
+  // The entries of the font resources, given the objects of the fonts.
+  std::string resources() const {
+    std::string out;
+    for (const auto& f : fonts_) {
+      if (f.object) out += " /" + f.name + " " + std::to_string(f.object) + " 0 R";
+    }
+    return out;
+  }
+
+  // Write the used parts of the fonts. `begin` starts an object and returns its
+  // number, `stream` makes a stream of a dictionary's entries and data.
+  template <typename Begin, typename Stream>
+  bool write(std::ostream& out, Begin begin, Stream stream) {
+    for (auto& f : fonts_) {
+      if (f.glyphs.size() < 2) continue;
+      npdf_sfnt_blob program = {};
+      npdf_font_metrics m = {};
+      if (!npdf_font_read_metrics(f.data.data(), f.data.size(), &m) ||
+          m.units_per_em <= 0 ||
+          !npdf_font_subset(f.data.data(), f.data.size(), f.glyphs.data(), nullptr,
+                            f.glyphs.size(), &program)) {
+        return false;
+      }
+      const std::vector<uint8_t> packed = compress_data(program.data, program.size);
+      const size_t size = program.size;
+      std::free(program.data);
+      const int file = begin();
+      stream(file, m.is_cff ? "/Subtype /CIDFontType0C /Filter /FlateDecode"
+                            : "/Length1 " + std::to_string(size) + " /Filter /FlateDecode",
+             packed);
+
+      // A tag of its own for each subset.
+      std::string base = "AAAAAA+";
+      for (int k = 5, n = file; k >= 0; --k, n /= 26) base[k] = static_cast<char>('A' + n % 26);
+      base = "/" + base + escape_pdf_name(f.base_name);
+      const int descriptor = begin();
+      out << "<< /Type /FontDescriptor /FontName " << base << " /Flags 4 /FontBBox ["
+          << m.bbox[0] << " " << m.bbox[1] << " " << m.bbox[2] << " " << m.bbox[3]
+          << "] /ItalicAngle " << format_number(m.italic_angle) << " /Ascent " << m.ascent
+          << " /Descent " << m.descent << " /CapHeight " << m.cap_height
+          << " /StemV 80 /FontFile" << (m.is_cff ? 3 : 2) << " " << file
+          << " 0 R >>\nendobj\n";
+
+      std::ostringstream map;
+      map << "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+             "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+             "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+      for (size_t k = 1; k < f.chars.size(); ++k) {
+        if (k % 100 == 1) {
+          map << std::min<size_t>(100, f.chars.size() - k) << " beginbfchar\n";
+        }
+        std::string to;
+        append_utf16(f.chars[k], &to);
+        map << "<" << bytes_to_hex({static_cast<uint8_t>(k >> 8), static_cast<uint8_t>(k)})
+            << "> <" << bytes_to_hex(std::vector<uint8_t>(to.begin(), to.end())) << ">\n";
+        if (k % 100 == 0 || k + 1 == f.chars.size()) map << "endbfchar\n";
+      }
+      map << "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+      const std::string text = map.str();
+      const int unicode = begin();
+      stream(unicode, "", std::vector<uint8_t>(text.begin(), text.end()));
+
+      f.object = begin();
+      out << "<< /Type /Font /Subtype /Type0 /BaseFont " << base
+          << " /Encoding /Identity-H /ToUnicode " << unicode
+          << " 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType"
+          << (m.is_cff ? "0" : "2 /CIDToGIDMap /Identity") << " /BaseFont " << base
+          << " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+          << " /FontDescriptor " << descriptor << " 0 R /DW 1000 /W [0 [";
+      for (uint16_t glyph : f.glyphs) {
+        out << format_number(npdf_font_advance(f.data.data(), f.data.size(), glyph) *
+                             1000.0 / m.units_per_em)
+            << " ";
+      }
+      out << "]] >>] >>\nendobj\n";
+    }
+    return true;
+  }
+
+ private:
+  struct Font {
+    std::string path, name, base_name;
+    std::vector<uint8_t> data;  // empty if it cannot be used
+    std::vector<uint16_t> glyphs{0};  // of each code
+    std::vector<uint32_t> chars{0};
+    int object = 0;
+  };
+
+  // The code of the character, or nothing if the font does not have it.
+  std::string add(const std::string& path, uint32_t c, std::string* name) {
+    auto it = std::find_if(fonts_.begin(), fonts_.end(),
+                           [&](const Font& f) { return f.path == path; });
+    if (it == fonts_.end()) {
+      Font font;
+      font.path = path;
+      font.name = "F" + std::to_string(fonts_.size() + 2);
+      const size_t slash = path.find_last_of("/\\");
+      font.base_name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+      font.base_name.resize(std::min(font.base_name.size(), font.base_name.rfind('.')));
+      std::ifstream in(path, std::ios::binary);
+      font.data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      if (!font.data.empty() && !npdf_sfnt_prepare(font.data.data(), font.data.size())) {
+        font.data.clear();
+      }
+      fonts_.push_back(std::move(font));
+      it = fonts_.end() - 1;
+    }
+    if (it->data.empty()) return "";
+    size_t code = std::find(it->chars.begin() + 1, it->chars.end(), c) - it->chars.begin();
+    if (code == it->chars.size()) {
+      const int glyph = npdf_sfnt_glyph_index(it->data.data(), it->data.size(), c);
+      if (glyph <= 0 || glyph > 0xFFFF || code > 0xFFFF ||
+          !npdf_font_can_subset(it->data.data(), it->data.size(), static_cast<uint32_t>(glyph))) {
+        return "";
+      }
+      it->chars.push_back(c);
+      it->glyphs.push_back(static_cast<uint16_t>(glyph));
+    }
+    *name = it->name;
+    return {static_cast<char>(code >> 8), static_cast<char>(code)};
+  }
+
+  std::vector<Font> fonts_;
+};
+
+}  // namespace
+
 WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& output,
                                                      size_t content_length) {
   WriteResult result;
@@ -4220,6 +4436,36 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
       for (const auto& update : impl_->annotation_updates) {
         page_updates[update.page_index].push_back(&update);
       }
+
+      AnnotationFonts annotation_fonts;
+      std::map<const Impl::AnnotationUpdate*, std::vector<AnnotationFonts::Run>> text_runs;
+      for (const auto& update : impl_->annotation_updates) {
+        if (update.update_type == Impl::AnnotationUpdateType::AddFreeText) {
+          text_runs[&update] = annotation_fonts.split(update.freetext_config.text,
+                                                      update.freetext_config.font_files);
+        }
+      }
+      const bool fonts_written = annotation_fonts.write(
+          impl_->output,
+          [&]() {
+            const int id = impl_->next_obj_id++;
+            new_obj_offsets.push_back({id, base_offset + impl_->output.tellp()});
+            impl_->output << id << " 0 obj\n";
+            return id;
+          },
+          [&](int id, const std::string& entries, const std::vector<uint8_t>& plain) {
+            const std::vector<uint8_t> data = impl_->prepare_stream_data(id, plain);
+            impl_->output << "<< " << entries << " /Length " << data.size()
+                          << " >>\nstream\n";
+            impl_->output.write(reinterpret_cast<const char*>(data.data()),
+                                static_cast<std::streamsize>(data.size()));
+            impl_->output << "\nendstream\nendobj\n";
+          });
+      if (!fonts_written) {
+        result.success = false;
+        result.error = "Cannot embed a font for the added text";
+        return result;
+      }
       std::map<int, std::vector<int>> signature_widgets_by_page;
       for (const auto& sig_field : impl_->signature_fields) {
         signature_widgets_by_page[sig_field.config.page].push_back(
@@ -4392,13 +4638,13 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                 if (!markup.contents.empty()) {
                   impl_->output << "/Contents "
                                 << impl_->format_pdf_string_for_object(
-                                       annot_obj_id, markup.contents)
+                                       annot_obj_id, pdf_text_string(markup.contents))
                                 << "\n";
                 }
                 if (!markup.author.empty()) {
                   impl_->output << "/T "
                                 << impl_->format_pdf_string_for_object(
-                                       annot_obj_id, markup.author)
+                                       annot_obj_id, pdf_text_string(markup.author))
                                 << "\n";
                 }
                 impl_->output << "/F " << (markup.print ? 4 : 0) << "\n";
@@ -4416,7 +4662,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                           << format_number(upd->y + upd->h) << "]\n";
             impl_->output << "/Contents "
                           << impl_->format_pdf_string_for_object(
-                                 annot_obj_id, upd->contents)
+                                 annot_obj_id, pdf_text_string(upd->contents))
                           << "\n";
             impl_->output << "/F 4\n";  // Print flag
             impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
@@ -4474,7 +4720,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             if (!sc.contents.empty()) {
               impl_->output << "/Contents "
                             << impl_->format_pdf_string_for_object(
-                                   annot_obj_id, sc.contents)
+                                   annot_obj_id, pdf_text_string(sc.contents))
                             << "\n";
             }
             impl_->output << "/F " << (sc.print ? 4 : 0) << "\n";
@@ -4506,7 +4752,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             if (!cc.contents.empty()) {
               impl_->output << "/Contents "
                             << impl_->format_pdf_string_for_object(
-                                   annot_obj_id, cc.contents)
+                                   annot_obj_id, pdf_text_string(cc.contents))
                             << "\n";
             }
             impl_->output << "/F " << (cc.print ? 4 : 0) << "\n";
@@ -4540,7 +4786,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             if (!lc.contents.empty()) {
               impl_->output << "/Contents "
                             << impl_->format_pdf_string_for_object(
-                                   annot_obj_id, lc.contents)
+                                   annot_obj_id, pdf_text_string(lc.contents))
                             << "\n";
             }
             impl_->output << "/F " << (lc.print ? 4 : 0) << "\n";
@@ -4600,7 +4846,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                           << format_number(ftc.y + ftc.height) << "]\n";
             impl_->output << "/Contents "
                           << impl_->format_pdf_string_for_object(
-                                 annot_obj_id, ftc.text)
+                                 annot_obj_id, pdf_text_string(ftc.text))
                           << "\n";
             {
               std::string da_str = "/Helv " + format_number(ftc.font_size) + " Tf " +
@@ -4804,21 +5050,17 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               std::ostringstream ap;
               double fs = std::max(4.0, ftc.font_size);
               ap << "BT\n"
-                 << "/F1 " << format_number(fs) << " Tf\n"
                  << format_number(ftc.r) << " " << format_number(ftc.g) << " "
                  << format_number(ftc.b) << " rg\n";
               double tx = 2, ty = bbox_h - fs - 2;
               if (ftc.quadding == 1) tx = bbox_w / 2.0;
               else if (ftc.quadding == 2) tx = bbox_w - 2;
               ap << format_number(tx) << " " << format_number(ty) << " Td\n";
-              // Escape special PDF string chars.
-              std::string escaped;
-              for (char ch : ftc.text) {
-                if (ch == '(' || ch == ')' || ch == '\\') escaped += '\\';
-                escaped += ch;
+              for (const auto& run : text_runs[upd]) {
+                ap << "/" << run.font << " " << format_number(fs) << " Tf " << run.shown
+                   << " Tj\n";
               }
-              ap << "(" << escaped << ") Tj\n"
-                 << "ET\n";
+              ap << "ET\n";
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddImageStamp) {
               const auto& stc = upd->stamp_config;
@@ -4875,8 +5117,10 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                             << (need_multiply ? "/ExtGState << /GS << /Type /ExtGState /BM /Multiply >> >>"
                                               : "")
                             << (upd->update_type == Impl::AnnotationUpdateType::AddFreeText
-                                   ? "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
-                                   : "")
+                                   ? "/Font << /F1 << /Type /Font /Subtype /Type1 "
+                                     "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >>" +
+                                         annotation_fonts.resources() + " >>"
+                                   : std::string())
                             << " >>\n"
                             << "/Length " << ap_data.size() << " >>\nstream\n";
               impl_->output.write(reinterpret_cast<const char*>(ap_data.data()),
