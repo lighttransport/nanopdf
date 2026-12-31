@@ -125,7 +125,12 @@ public:
   };
   CacheStats get_cache_stats() const;
 
+protected:
+  explicit LightVGBackend(lvg::Engine engine);
+
 private:
+  const lvg::Engine engine_;
+
   // Parse PDF content stream and emit lvg paints into the active scene.
   bool parse_pdf_content(const std::vector<uint8_t>& content_data);
 

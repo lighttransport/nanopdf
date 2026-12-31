@@ -151,6 +151,10 @@ if opt_thorvg
   nanopdf_compile_args += '-DNANOPDF_USE_THORVG'
 endif
 
+if opt_blend2d
+  error('Blend2D is only wired up in the CMake build (-DNANOPDF_USE_BLEND2D=ON)')
+endif
+
 # ── Optional: libtiff ────────────────────────────────────────────────
 
 if opt_libtiff

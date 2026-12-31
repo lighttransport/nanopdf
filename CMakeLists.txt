@@ -25,6 +25,8 @@ option(NANOPDF_SYNC_WASM_DEMO "Copy built WASM artifacts into the demo" OFF)
 option(NANOPDF_BUILD_MCP "Build the MCP server target for native builds" ON)
 option(NANOPDF_USE_LIGHTVG "Use lightui VG software rasterizer (default backend)" ON)
 option(NANOPDF_USE_THORVG "Use ThorVG for rendering backend" OFF)
+option(NANOPDF_USE_BLEND2D "Use Blend2D for rendering backend (needs NANOPDF_USE_LIGHTVG)" OFF)
+set(NANOPDF_BLEND2D_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/blend2d" CACHE PATH "Blend2D sources")
 option(NANOPDF_USE_LIBTIFF "Use libtiff for CCITT/Fax decoding" OFF)
 option(NANOPDF_USE_FPNGE "Use fpnge for fast PNG encoding when available (AVX2/SSE4.1/SSE2; SSE2->WASM SIMD)" ON)
 option(NANOPDF_WASM_SIMD "Enable WASM SIMD128 (lets the SSE2 fpnge path map onto wasm-simd)" OFF)
@@ -256,6 +258,21 @@ endif()
 
 if(NANOPDF_USE_THORVG)
   list(APPEND NANOPDF_SOURCES src/thorvg-backend.cc)
+endif()
+
+if(NANOPDF_USE_BLEND2D)
+  if(NANOPDF_BUILD_WASM)
+    message(WARNING "The web module always draws with nanopdf-c; NANOPDF_USE_BLEND2D has no effect")
+    set(NANOPDF_USE_BLEND2D OFF)
+  elseif(NOT NANOPDF_USE_LIGHTVG)
+    message(FATAL_ERROR "NANOPDF_USE_BLEND2D needs NANOPDF_USE_LIGHTVG, which reads the pages for it")
+  elseif(NOT EXISTS "${NANOPDF_BLEND2D_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "No Blend2D in ${NANOPDF_BLEND2D_DIR}. Run: "
+      "git submodule update --init third_party/blend2d")
+  endif()
+endif()
+if(NANOPDF_USE_BLEND2D)
+  list(APPEND NANOPDF_SOURCES src/blend2d-backend.cc src/blend2d-painter.cc)
 endif()
 
 # The web module stands on nanopdf-c alone: src/wasm-api.cc is a thin layer over it, and none
@@ -686,6 +703,16 @@ if (NANOPDF_USE_THORVG)
   endif()
 endif ()
 
+# Blend2D support, without its JIT compiler (that would need AsmJit)
+if(NANOPDF_USE_BLEND2D)
+  set(BLEND2D_NO_JIT ON CACHE BOOL "Disable the JIT compiler of Blend2D" FORCE)
+  set(BLEND2D_STATIC ON CACHE BOOL "Build Blend2D as static library" FORCE)
+  set(BLEND2D_NO_INSTALL ON CACHE BOOL "Do not install Blend2D" FORCE)
+  add_subdirectory(${NANOPDF_BLEND2D_DIR} ${CMAKE_BINARY_DIR}/blend2d EXCLUDE_FROM_ALL)
+  target_link_libraries(${BUILD_TARGET} PUBLIC blend2d::blend2d)
+  target_compile_definitions(${BUILD_TARGET} PUBLIC NANOPDF_USE_BLEND2D)
+endif()
+
 # libtiff support for CCITT/Fax decoding
 if (NANOPDF_USE_LIBTIFF)
   # First try to find libtiff in ref/tiff-4.7.1
@@ -963,6 +990,14 @@ if(NANOPDF_BUILD_TESTS AND NOT NANOPDF_BUILD_WASM)
     if(OpenMP_CXX_FOUND)
       target_link_libraries(test_visual_thorvg PRIVATE OpenMP::OpenMP_CXX)
     endif()
+  endif()
+
+  # Visual regression test (Blend2D backend)
+  if(NANOPDF_USE_BLEND2D)
+    add_nanopdf_test(test_visual_blend2d src/test-visual-regression.cc)
+    target_compile_definitions(test_visual_blend2d PRIVATE
+      NANOPDF_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+      TEST_VISUAL_BACKEND_BLEND2D)
   endif()
 
   add_executable(nanopdf_c_api_smoke tests/c/test_nanopdf_c.c)

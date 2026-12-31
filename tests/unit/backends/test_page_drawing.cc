@@ -16,6 +16,9 @@
 #ifdef NANOPDF_USE_THORVG
 #include "thorvg-backend.hh"
 #endif
+#ifdef NANOPDF_USE_BLEND2D
+#include "blend2d-backend.hh"
+#endif
 
 namespace {
 
@@ -96,6 +99,9 @@ std::vector<Drawn> draw(const std::string& pdf) {
 #ifdef NANOPDF_USE_THORVG
   draw_with<nanopdf::ThorVGBackend, nanopdf::ThorVGRenderOptions>("ThorVG", pdf, out);
 #endif
+#ifdef NANOPDF_USE_BLEND2D
+  draw_with<nanopdf::Blend2DBackend, nanopdf::Blend2DRenderOptions>("Blend2D", pdf, out);
+#endif
   return out;
 }
 
@@ -125,6 +131,41 @@ TEST_CASE("images turn with the page") {
     CHECK(d.is(50, 25, 255, 0, 0));
     CHECK(d.is(50, 75, 0, 255, 0));
     CHECK(d.is(50, 5, 255, 255, 255));
+  }
+}
+
+TEST_CASE("dashes without length are dots") {
+  const std::string pdf = make_pdf("", "1 J 20 w [0 40] 0 d 1 0 0 RG 10 50 m 95 50 l S", {});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(10, 50, 255, 0, 0));
+    CHECK(d.is(50, 50, 255, 0, 0));
+    CHECK(d.is(50, 57, 255, 0, 0));
+    CHECK(d.is(30, 50, 255, 255, 255));
+  }
+}
+
+TEST_CASE("lines and dashes begin where the pattern says") {
+  // The phase of 45 is in the second round of [30], which starts with a gap; and
+  // without length, only round caps show.
+  const std::string pdf = make_pdf(
+      "", "10 w [30] 45 d 0 0 1 RG 0 80 m 100 80 l S [] 0 d 2 J 50 30 m 50 30 l S", {});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(7, 80, 255, 255, 255));
+    CHECK(d.is(30, 80, 0, 0, 255));
+    CHECK(d.is(60, 80, 255, 255, 255));
+    CHECK(d.is(50, 30, 255, 255, 255));
+  }
+}
+
+TEST_CASE("blend modes and clips by a path") {
+  const std::string pdf =
+      make_pdf("/ExtGState<</M<</BM/Multiply>>/L<</BM/Luminosity>>>>",
+               "1 1 0 rg 0 0 100 100 re f q 0 0 m 100 0 l 0 100 l h W n "
+               "/M gs 0 1 1 rg 0 0 100 100 re f Q q /L gs 0 g 60 60 30 30 re f Q", {});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(20, 20, 0, 255, 0));
+    CHECK(d.is(70, 50, 255, 255, 0));
+    CHECK(d.is(75, 75, 0, 0, 0));
   }
 }
 

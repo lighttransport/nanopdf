@@ -3540,6 +3540,15 @@ void ThorVGBackend::drop_stroke() {
 }
 
 void ThorVGBackend::finish_stroke(tvg::Shape* shape) {
+  // Without length only round caps show; others have no direction.
+  const auto& points = state_.path_points;
+  if (state_.line_cap != 1 && state_.dash_pattern.empty() && !points.empty() &&
+      std::all_of(points.begin(), points.end(), [&](const tvg::Point& p) {
+        return p.x == points[0].x && p.y == points[0].y;
+      })) {
+    shape->unref();
+    return;
+  }
   if (state_.stroke_pattern.empty()) {
     push_with_clip(shape);
     return;

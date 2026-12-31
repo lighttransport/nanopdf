@@ -917,7 +917,9 @@ static uint32_t map_char_to_unicode(uint32_t char_code, const BaseFont* font) {
       adobe_japan1_cid_to_unicode_regular);
 }
 
-LightVGBackend::LightVGBackend() {
+LightVGBackend::LightVGBackend() : LightVGBackend(lvg::Engine::LightVG) {}
+
+LightVGBackend::LightVGBackend(lvg::Engine engine) : engine_(engine) {
   if (lvg::Initializer::init(0) != lvg::Result::Success) {
     NANOPDF_LOG_ERROR("LightVG", "Failed to initialize lvg engine");
   }
@@ -944,7 +946,7 @@ bool LightVGBackend::initialize(uint32_t width, uint32_t height) {
 
   // Create software canvas (v1.0+ API returns raw pointer)
   if (!canvas_) {
-    canvas_ = lvg::SwCanvas::gen();
+    canvas_ = lvg::SwCanvas::gen(engine_);
   }
   if (!canvas_) {
     return false;
@@ -5002,7 +5004,7 @@ std::vector<uint32_t> LightVGBackend::take_stroke_cover() {
   stroke_ = nullptr;
   if (!stroke) return cover;
   stroke->strokeFill(255, 255, 255, 255);
-  std::unique_ptr<lvg::SwCanvas> canvas(lvg::SwCanvas::gen());
+  std::unique_ptr<lvg::SwCanvas> canvas(lvg::SwCanvas::gen(engine_));
   if (!canvas || canvas->target(cover.data(), width_, width_, height_,
                                 lvg::ColorSpace::ARGB8888) != lvg::Result::Success) {
     stroke->unref();
@@ -5462,7 +5464,8 @@ bool LightVGBackend::apply_tiling_pattern(lvg::Shape* shape, const TilingPattern
 
   std::string cache_key;
   if (!pattern_key.empty()) {
-    cache_key = document_cache_key(current_pdf_) + "tile:" + pattern_key + ":" +
+    cache_key = document_cache_key(current_pdf_) +
+                (engine_ == lvg::Engine::Blend2D ? "blend2d:tile:" : "tile:") + pattern_key + ":" +
                 std::to_string(cell.width) + "x" + std::to_string(cell.height);
     if (uncolored) cache_key += ":" + std::to_string(red << 16 | green << 8 | blue);
   }
@@ -5473,7 +5476,7 @@ bool LightVGBackend::apply_tiling_pattern(lvg::Shape* shape, const TilingPattern
     cell.pixels.resize(count);
     memcpy(cell.pixels.data(), cached.data.data(), cached.data.size());
   } else {
-    std::unique_ptr<lvg::SwCanvas> canvas(lvg::SwCanvas::gen());
+    std::unique_ptr<lvg::SwCanvas> canvas(lvg::SwCanvas::gen(engine_));
     std::vector<uint32_t> pixels(count, 0);
     if (!canvas || canvas->target(pixels.data(), cell.width, cell.width, cell.height,
                                   lvg::ColorSpace::ARGB8888) != lvg::Result::Success) {
@@ -8929,7 +8932,7 @@ bool LightVGBackend::render_soft_mask_group(const Value& group_xobject, int mask
               soft_mask_group_argb_buffer_.end(), 0u);
   }
 
-  lvg::SwCanvas* mask_canvas = lvg::SwCanvas::gen();
+  lvg::SwCanvas* mask_canvas = lvg::SwCanvas::gen(engine_);
   if (!mask_canvas) {
     // Fallback to opaque mask
     state_.soft_mask_width = mask_width;

@@ -3,6 +3,7 @@
 
 #ifdef NANOPDF_USE_LIGHTVG
 
+#include "blend2d-painter.hh"
 #include "lvg-compat.hh"
 
 #include <algorithm>
@@ -550,23 +551,23 @@ std::vector<Contour> apply_dash(const Contour& contour,
     return out;
   }
 
-  // Normalise phase into [0, cycle).
-  float pos = std::fmod(phase, cycle);
-  if (pos < 0.0f) pos += cycle;
+  // Normalise the phase. With an odd number of entries, dashes and gaps swap
+  // from one cycle to the next.
+  const float period = pattern.size() % 2 ? 2.0f * cycle : cycle;
+  float pos = std::fmod(phase, period);
+  if (pos < 0.0f) pos += period;
 
-  // Locate the pattern entry the phase lands in and how much of it is left.
+  // Locate the pattern entry the phase lands in and how much of it is left. An
+  // entry of zero at the very start counts: it is a dot.
   size_t pat_idx = 0;
   bool is_on = true;  // PDF dash array always starts with an "on" entry
   float acc = 0.0f;
-  while (pat_idx < pattern.size() && acc + pattern[pat_idx] <= pos) {
-    acc += pattern[pat_idx];
-    ++pat_idx;
+  for (size_t n = 0; n < 2 * pattern.size(); ++n) {
+    const float end = acc + pattern[pat_idx];
+    if (end > pos || (end == pos && pattern[pat_idx] <= 0.0f)) break;
+    acc = end;
+    pat_idx = (pat_idx + 1) % pattern.size();
     is_on = !is_on;
-  }
-  if (pat_idx >= pattern.size()) {
-    // Shouldn't happen after normalisation; bail to solid.
-    out.push_back(contour);
-    return out;
   }
   float remaining_in_dash = pattern[pat_idx] - (pos - acc);
 
@@ -1434,6 +1435,13 @@ void Shape::draw_on(lvg_canvas_t* canvas) {
             }
             continue;
           }
+          // Without length only round caps show; others have no direction.
+          if (stroke_cap_ != StrokeCap::Round &&
+              std::all_of(c.pts.begin(), c.pts.end(), [&](const lvg_pointf_t& p) {
+                return p.x == c.pts[0].x && p.y == c.pts[0].y;
+              })) {
+            continue;
+          }
           bool closed = false;
           if (c.pts.size() >= 3) {
             const lvg_pointf_t& f = c.pts.front();
@@ -2199,7 +2207,11 @@ void Scene::draw_on(lvg_canvas_t* canvas) {
 // =========================================================================
 // SwCanvas
 // =========================================================================
-SwCanvas* SwCanvas::gen() { return new SwCanvas(); }
+SwCanvas* SwCanvas::gen(Engine engine) {
+  auto* canvas = new SwCanvas();
+  canvas->engine_ = engine;
+  return canvas;
+}
 
 SwCanvas::~SwCanvas() {
   for (Paint* p : paints_) delete p;
@@ -2258,6 +2270,12 @@ Result SwCanvas::draw(bool clear_first) {
   }
 
   bool drawn_tiled = false;
+#ifdef NANOPDF_USE_BLEND2D
+  if (engine_ == Engine::Blend2D) {
+    if (!draw_with_blend2d(paints_, surface_)) return Result::Unknown;
+    drawn_tiled = true;
+  }
+#endif
 #if NANOPDF_LVG_HAS_THREADS
   // Tile the scene rasterization across horizontal bands when it is safe and
   // worthwhile. Each band gets its own lvg_canvas_t (cheap, no allocation)
@@ -2274,7 +2292,7 @@ Result SwCanvas::draw(bool clear_first) {
       if (p->has_soft_mask_recursive()) { any_soft_mask = true; break; }
   }
   // Require enough rows and work (≥4 bands of ≥64 rows) to amortise threads.
-  if (allow_tiling_ && !any_soft_mask && hw > 1 && H >= 256 &&
+  if (!drawn_tiled && allow_tiling_ && !any_soft_mask && hw > 1 && H >= 256 &&
       !paints_.empty()) {
     lvg_rect_t base_clip = lvg_canvas_get_clip(&canvas_);
     int by0 = std::max(0, base_clip.y);
@@ -2327,6 +2345,32 @@ Result SwCanvas::draw(bool clear_first) {
 }
 
 Result SwCanvas::sync() { return Result::Success; }
+
+uint32_t blend_pixel(uint32_t backdrop, uint32_t source, BlendMethod mode) {
+  return composite_pixel(backdrop, source, mode);
+}
+
+bool path_is_rect(const std::vector<PathCommand>& cmds, const std::vector<Point>& pts,
+                  float* x, float* y, float* w, float* h) {
+  return detect_axis_aligned_rect(cmds, pts, *x, *y, *w, *h);
+}
+
+std::vector<std::vector<Point>> dashed_lines(const std::vector<PathCommand>& cmds,
+                                             const std::vector<Point>& pts,
+                                             const std::vector<float>& dash, float phase) {
+  std::vector<Contour> contours;
+  flatten_path(cmds, pts, contours);
+  std::vector<std::vector<Point>> lines;
+  for (const Contour& contour : contours) {
+    if (contour.pts.size() < 2) continue;
+    for (const Contour& part : apply_dash(contour, dash, phase)) {
+      if (part.pts.size() < 2) continue;
+      lines.emplace_back();
+      for (const lvg_pointf_t& p : part.pts) lines.back().push_back({p.x, p.y});
+    }
+  }
+  return lines;
+}
 
 }  // namespace lvg
 

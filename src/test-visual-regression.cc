@@ -313,7 +313,7 @@ RenderResult render_pdf(const std::string& pdf_path) {
 
 #elif defined(TEST_VISUAL_BACKEND_BLEND2D)
   nanopdf::Blend2DBackend backend;
-  nanopdf::RenderOptions opts;
+  nanopdf::Blend2DRenderOptions opts;
   opts.dpi = kDPI;
 
   double page_width = 612.0, page_height = 792.0;

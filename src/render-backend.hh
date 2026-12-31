@@ -78,6 +78,7 @@ struct RenderOptions {
 enum class BackendKind {
   LightVG,  // lightui vg software rasterizer (default)
   ThorVG,   // ThorVG (requires NANOPDF_USE_THORVG)
+  Blend2D,  // Blend2D (requires NANOPDF_USE_BLEND2D)
 };
 
 // Abstract base. All public callers should program against this interface

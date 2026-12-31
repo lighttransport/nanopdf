@@ -117,6 +117,7 @@ struct ColorStop {
 // ---------------------------------------------------------------------------
 // Forward decls
 // ---------------------------------------------------------------------------
+class Blend2DPainter;
 class Paint;
 class Shape;
 class Picture;
@@ -188,6 +189,8 @@ class Paint {
   }
 
  protected:
+  friend class Blend2DPainter;
+
   BlendMethod blend_mode_{BlendMethod::Normal};
   uint8_t     opacity_{255};
 
@@ -287,6 +290,7 @@ class Shape : public Paint {
   friend class Scene;
   friend class SwCanvas;
   friend class Picture;
+  friend class Blend2DPainter;
 };
 
 // ---------------------------------------------------------------------------
@@ -317,6 +321,8 @@ class Picture : public Paint {
   void compute_bbox(float* x, float* y, float* w, float* h) const;
 
  private:
+  friend class Blend2DPainter;
+
   Picture() = default;
 
   void draw_pixels(lvg_canvas_t* canvas);
@@ -450,6 +456,8 @@ class Scene : public Paint {
   void compute_bbox(float* x, float* y, float* w, float* h) const;
 
  private:
+  friend class Blend2DPainter;
+
   Scene() = default;
 
   std::vector<Paint*> paints_;
@@ -458,9 +466,11 @@ class Scene : public Paint {
 // ---------------------------------------------------------------------------
 // SwCanvas: wraps a caller-owned ABGR/ARGB pixel buffer.
 // ---------------------------------------------------------------------------
+enum class Engine : uint8_t { LightVG = 0, Blend2D };
+
 class SwCanvas {
  public:
-  static SwCanvas* gen();
+  static SwCanvas* gen(Engine engine = Engine::LightVG);
   ~SwCanvas();
 
   // Caller owns the buffer. `stride` is in pixels.
@@ -490,6 +500,7 @@ class SwCanvas {
   lvg_surface_view_t surface_{};
   lvg_canvas_t  canvas_{};
   bool          have_canvas_{false};
+  Engine        engine_{Engine::LightVG};
   ColorSpace    cs_{ColorSpace::ABGR8888};
   bool          output_swizzle_enabled_{true};
   bool          allow_tiling_{false};
@@ -510,6 +521,14 @@ class Initializer {
 // and the gradient-stroke compositor.
 uint32_t sample_gradient_at(const Paint* grad, float x, float y,
                             uint8_t opacity_mul = 255);
+
+// For other painters of these paints.
+uint32_t blend_pixel(uint32_t backdrop, uint32_t source, BlendMethod mode);  // 0xAARRGGBB
+bool path_is_rect(const std::vector<PathCommand>& cmds, const std::vector<Point>& pts,
+                  float* x, float* y, float* w, float* h);
+std::vector<std::vector<Point>> dashed_lines(const std::vector<PathCommand>& cmds,
+                                             const std::vector<Point>& pts,
+                                             const std::vector<float>& dash, float phase);
 
 }  // namespace lvg
 

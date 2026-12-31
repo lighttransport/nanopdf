@@ -41,6 +41,7 @@ make nanopdf_unit_suite  # Unit test suite
 | `NANOPDF_BUILD_VALIDATION_TESTS` | ON | Build PDF spec validation tests |
 | `NANOPDF_BUILD_WASM` | OFF | Build for WebAssembly with Emscripten |
 | `NANOPDF_USE_THORVG` | OFF | ThorVG rendering backend |
+| `NANOPDF_USE_BLEND2D` | OFF | Blend2D rendering backend (needs LightVG and the `third_party/blend2d` submodule) |
 | `NANOPDF_USE_LIBTIFF` | OFF | Use libtiff for CCITT/Fax decoding |
 | `NANOPDF_EMBED_FONTS` | OFF | Embed Standard 14 font replacements |
 | `NANOPDF_EMBED_CJK_FONTS` | OFF | Embed CJK fonts (~61 MB) |
@@ -75,6 +76,8 @@ src/                    Core library source (flat layout)
   table-extraction.hh/cc Table detection and export (CSV/HTML/JSON)
   canvas-exporter.hh/cc HTML5 Canvas and SVG export
   thorvg-backend.hh/cc  ThorVG rendering backend (optional)
+  blend2d-backend.hh/cc Blend2D rendering backend (optional): LightVG's page code,
+  blend2d-painter.hh/cc drawn with Blend2D
   color-transform.hh/cc Color space conversions
   font-provider.hh/cc   Font discovery and substitution
   cff-parser.hh/cc      Compact Font Format parser
@@ -169,7 +172,7 @@ The `filters` namespace provides decoders for:
 ### Dependencies
 
 - **Embedded** (in `src/third_party/`): miniz (zlib replacement), stb_image, stb_image_write, stb_truetype, tiny_dng_loader
-- **Optional**: nanostl, ThorVG, libtiff
+- **Optional**: nanostl, ThorVG, Blend2D, libtiff
 
 ## Development Patterns
 
@@ -208,7 +211,7 @@ global registry; CTest selects them by label (`unit` / `integration` / `validati
 - `nanopdf_integration_suite`: All integration tests (parse real PDFs + text extraction) merged into one binary
 - `nanopdf_validation_suite`: All validation tests (Arlington parse/validate, SafeDocs, corpus parsing, PDF differences) merged into one binary
 - `nanopdf_c_api_smoke`: C API smoke test (separate, C language)
-- `test_visual_thorvg`, `test_visual_lightvg`: Visual regression (per backend)
+- `test_visual_thorvg`, `test_visual_blend2d`, `test_visual_lightvg`: Visual regression (per backend)
 - `ncrypto/tests/test_*`: 13 standalone pure-C11 crypto tests (separate project)
 
 ### Compilation Defines
