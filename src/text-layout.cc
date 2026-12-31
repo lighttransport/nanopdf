@@ -309,112 +309,166 @@ TextChar space_after(TextChar ch, int turn, double gap) {
   return ch;
 }
 
-// Detect reading order for lines (handles multi-column layouts)
-// Returns the detected number of columns.
-int assign_reading_order(
-    std::vector<TextLine>& lines,
-    const TextLayoutOptions& options) {
+// A piece of a line without a gap as wide as one between columns. The box is
+// turned so that text goes to the right and the next line is below.
+struct Fragment {
+  double x, y, width, height;
+  int group;               // The line it is from
+  std::vector<int> chars;  // In order
+  int block = -1;          // Pieces of a line in the same block are one line
+};
 
-  if (lines.empty()) return 1;
+// Puts fragments in the order they are read in: columns of running text one
+// after the other, anything else, such as tables, by rows.
+class ReadingOrder {
+ public:
+  ReadingOrder(std::vector<Fragment>& fragments, const TextLayoutOptions& options)
+      : fragments_(fragments), options_(options) {}
 
-  // Detect columns if enabled
-  int num_columns = 1;
-  std::vector<double> column_boundaries;
-
-  bool vertical_layout = false;
-  for (const auto& line : lines) {
-    if (line.writing_mode == TextWritingMode::Vertical) {
-      vertical_layout = true;
-      break;
-    }
-  }
-
-  if (vertical_layout) {
-    std::vector<size_t> indices(lines.size());
-    for (size_t i = 0; i < indices.size(); ++i) {
-      indices[i] = i;
-    }
-
-    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-      if (lines[a].writing_mode != lines[b].writing_mode) {
-        return lines[a].writing_mode == TextWritingMode::Vertical;
-      }
-      if (lines[a].writing_mode == TextWritingMode::Vertical) {
-        if (!approx_equal(lines[a].x, lines[b].x, options.column_gap_threshold)) {
-          return lines[a].x > lines[b].x;
-        }
-        return lines[a].y > lines[b].y;
-      }
-      if (!approx_equal(lines[a].y, lines[b].y, options.baseline_tolerance)) {
-        return lines[a].y > lines[b].y;
-      }
-      return lines[a].x < lines[b].x;
+  std::vector<int> run() {
+    std::vector<int> all(fragments_.size());
+    for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int>(i);
+    std::sort(all.begin(), all.end(), [&](int a, int b) {
+      const Fragment &p = fragments_[a], &q = fragments_[b];
+      return p.y != q.y ? p.y > q.y : p.x < q.x;
     });
-
-    for (size_t i = 0; i < indices.size(); ++i) {
-      lines[indices[i]].reading_order = static_cast<int>(i);
-    }
-    return static_cast<int>(indices.size());
+    num_columns_ = read(all, 0);
+    return std::move(order_);
   }
 
-  if (options.detect_columns && lines.size() > 1) {
-    // Analyze horizontal gaps between lines
-    std::map<double, int> x_positions;
-    for (const auto& line : lines) {
-      int bucket = static_cast<int>(line.x / 10.0);  // Group by 10-point buckets
-      x_positions[bucket * 10.0]++;
-    }
+  int num_columns() const { return num_columns_; }
 
-    // Find large gaps that might indicate column boundaries
-    std::vector<double> x_coords;
-    for (const auto& p : x_positions) {
-      x_coords.push_back(p.first);
-    }
-    std::sort(x_coords.begin(), x_coords.end());
+ private:
+  struct Band {
+    std::vector<int> crossing, left, right;  // The crossing ones are above
+  };
 
-    for (size_t i = 1; i < x_coords.size(); ++i) {
-      double gap = x_coords[i] - x_coords[i-1];
-      if (gap > options.column_gap_threshold) {
-        column_boundaries.push_back((x_coords[i-1] + x_coords[i]) / 2.0);
-        num_columns++;
+  // The parts of @region, which goes down, between what crosses @gutter and
+  // between blanks over the whole width, as for a figure.
+  std::vector<Band> bands(const std::vector<int>& region, double gutter, double width) const {
+    // A page number under the gutter ends the columns, but not a mark in it.
+    auto crosses = [&](int i) {
+      const Fragment& f = fragments_[i];
+      return f.x < gutter && f.x + f.width > gutter - width;
+    };
+    auto is_short = [&](int i) { return fragments_[i].width < 2 * fragments_[i].height; };
+    size_t first = 0, last = region.size();
+    while (first < last && crosses(region[first])) ++first;
+    while (last > first && crosses(region[last - 1])) --last;
+    std::vector<Band> out(1);
+    double bottom = fragments_[region[0]].y;
+    for (size_t n = 0; n < region.size(); ++n) {
+      const int i = region[n];
+      const Fragment& f = fragments_[i];
+      const bool blank = bottom - (f.y + f.height) > 3 * f.height;
+      bottom = f.y;
+      if (blank && (!out.back().left.empty() || !out.back().right.empty())) out.emplace_back();
+      if (crosses(i) && (n < first || n >= last || !is_short(i))) {
+        if (!out.back().left.empty() || !out.back().right.empty()) out.emplace_back();
+        out.back().crossing.push_back(i);
+      } else {
+        (f.x + f.width / 2 < gutter - width / 2 ? out.back().left : out.back().right).push_back(i);
       }
     }
+    return out;
   }
 
-  // Assign columns to lines
-  std::vector<int> line_columns(lines.size(), 0);
-  for (size_t i = 0; i < lines.size(); ++i) {
-    int column = 0;
-    for (double boundary : column_boundaries) {
-      if (lines[i].x >= boundary) {
-        column++;
+  // Whether @side has lines of running text, and not the cells of a table.
+  bool is_prose(const std::vector<int>& side, size_t least) const {
+    size_t wide = 0;
+    for (int i : side) wide += fragments_[i].width >= 7 * fragments_[i].height;
+    return wide >= least && wide * 5 >= side.size() * 2;
+  }
+
+  // With less than three lines, only if there are more columns at the gutter.
+  bool has_columns(const Band& band, size_t least = 3) const {
+    return is_prose(band.left, least) && is_prose(band.right, least);
+  }
+
+  // Returns the number of columns.
+  int read(const std::vector<int>& region, int depth) {
+    if (options_.detect_columns && depth < 8 && region.size() >= 6) {
+      std::vector<double> heights;
+      for (int i : region) heights.push_back(fragments_[i].height);
+      std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+      const double width =
+          std::max(options_.column_gap_threshold, 0.7 * heights[heights.size() / 2]);
+
+      // Columns start where several lines do.
+      std::map<long, std::pair<int, double>> starts;
+      for (int i : region) {
+        const double x = fragments_[i].x;
+        auto& start = starts.emplace(std::lround(x), std::make_pair(0, x)).first->second;
+        ++start.first;
+        start.second = std::min(start.second, x);
+      }
+      std::vector<std::pair<int, double>> candidates;
+      for (const auto& start : starts) {
+        if (start.second.first >= 2) candidates.push_back(start.second);
+      }
+      std::sort(candidates.rbegin(), candidates.rend());
+      if (candidates.size() > 40) candidates.resize(40);
+
+      size_t best = 0;
+      double gutter = 0;
+      for (const auto& candidate : candidates) {
+        size_t score = 0;
+        for (const Band& band : bands(region, candidate.second, width)) {
+          if (has_columns(band)) score += band.left.size() + band.right.size();
+        }
+        if (score > best) {
+          best = score;
+          gutter = candidate.second;
+        }
+      }
+      if (best) {
+        int columns = 1;
+        std::vector<int> rows;  // Not in columns, from one or more bands
+        for (const Band& band : bands(region, gutter, width)) {
+          rows.insert(rows.end(), band.crossing.begin(), band.crossing.end());
+          if (has_columns(band, 1)) {
+            if (!rows.empty()) columns = std::max(columns, read(rows, depth + 1));
+            rows.clear();
+            const int left = read(band.left, depth + 1);
+            columns = std::max(columns, left + read(band.right, depth + 1));
+          } else {
+            std::vector<int> rest(band.left);
+            rest.insert(rest.end(), band.right.begin(), band.right.end());
+            std::sort(rest.begin(), rest.end(), [&](int a, int b) {
+              const Fragment &p = fragments_[a], &q = fragments_[b];
+              return p.y != q.y ? p.y > q.y : p.x < q.x;
+            });
+            rows.insert(rows.end(), rest.begin(), rest.end());
+          }
+        }
+        if (!rows.empty()) columns = std::max(columns, read(rows, depth + 1));
+        return columns;
       }
     }
-    line_columns[i] = column;
-  }
-
-  // Sort lines by column, then by Y position (top to bottom)
-  std::vector<size_t> indices(lines.size());
-  for (size_t i = 0; i < indices.size(); ++i) {
-    indices[i] = i;
-  }
-
-  std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-    // First by column
-    if (line_columns[a] != line_columns[b]) {
-      return line_columns[a] < line_columns[b];
+    // By rows, which may be uneven.
+    const int block = blocks_++;
+    for (size_t from = 0; from < region.size();) {
+      size_t to = from + 1;
+      while (to < region.size() && fragments_[region[from]].y - fragments_[region[to]].y <=
+                                       options_.baseline_tolerance) {
+        ++to;
+      }
+      const size_t row = order_.size();
+      order_.insert(order_.end(), region.begin() + from, region.begin() + to);
+      std::stable_sort(order_.begin() + row, order_.end(),
+                       [&](int a, int b) { return fragments_[a].x < fragments_[b].x; });
+      from = to;
     }
-    // Then by Y position (higher Y = top of page comes first)
-    return lines[a].y > lines[b].y;
-  });
-
-  // Assign reading order
-  for (size_t i = 0; i < indices.size(); ++i) {
-    lines[indices[i]].reading_order = static_cast<int>(i);
+    for (int i : region) fragments_[i].block = block;
+    return 1;
   }
 
-  return num_columns;
-}
+  std::vector<Fragment>& fragments_;
+  const TextLayoutOptions& options_;
+  std::vector<int> order_;
+  int blocks_ = 0;
+  int num_columns_ = 1;
+};
 
 // Segment lines into words based on spacing
 std::vector<TextWord> segment_into_words(
@@ -731,9 +785,38 @@ uint32_t look_up(const uint32_t (*first)[2], const uint32_t (*last)[2], uint32_t
   return found != last && (*found)[0] == c ? (*found)[1] : c;
 }
 
+// Stands for a hyphen at the end of a line, and the line break.
+constexpr char kLineEndHyphen = '\x01';
+
+// Whether spaces next to @c say nothing: these scripts don't put them between
+// words, but titles may be spaced out, and lines end anywhere.
+bool is_unspaced(uint32_t c) {
+  return (c >= 0x2E80 && c < 0xA000) || (c >= 0xF900 && c < 0xFB00) ||
+         (c >= 0x20000 && c < 0x40000);
+}
+
 FoldedText fold_text(const std::string& text, bool match_case) {
   static const char* const kLigatures[] = {"ff", "fi", "fl", "ffi", "ffl", "st", "st"};
   FoldedText out;
+  auto add = [&out](const std::string& folded, size_t start, size_t end) {
+    out.text += folded;
+    out.start.resize(out.text.size(), start);
+    out.end.resize(out.text.size(), end);
+  };
+  uint32_t before = 0;                // The last character that is not a space
+  size_t space = 0, space_end = 0;    // Not yet added; none if they are the same
+  bool line_break = false;            // One of these is a line break
+  auto add_space = [&](uint32_t next) {
+    if (space == space_end) return;
+    if (before == '-' && line_break && next && out.text.size() > 1 &&
+        out.text[out.text.size() - 2] != ' ') {
+      out.text.back() = kLineEndHyphen;
+    } else if (!is_unspaced(before) && !is_unspaced(next)) {
+      add(" ", space, space_end);
+    }
+    space = space_end = 0;
+    line_break = false;
+  };
   for (size_t at = 0; at < text.size();) {
     const unsigned char lead = static_cast<unsigned char>(text[at]);
     size_t size = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
@@ -742,19 +825,29 @@ FoldedText fold_text(const std::string& text, bool match_case) {
     for (size_t i = 1; i < size; ++i) {
       c = c << 6 | (static_cast<unsigned char>(text[at + i]) & 0x3F);
     }
-    std::string folded;
-    if (c >= 0xFB00 && c <= 0xFB06) {
-      folded = kLigatures[c - 0xFB00];
-    } else if (c != 0xAD) {  // a soft hyphen
-      c = look_up(std::begin(kSearchSame), std::end(kSearchSame), c);
-      if (!match_case) c = look_up(std::begin(kSearchLower), std::end(kSearchLower), c);
-      folded = char_to_utf8(c);
-    }
-    out.text += folded;
-    out.start.resize(out.text.size(), at);
-    out.end.resize(out.text.size(), at + size);
+    const size_t start = at;
     at += size;
+    if (c == 0xAD) {  // a soft hyphen: only matters at the end of a line
+      if (at < text.size() && text[at] == '\n') ++at;
+      continue;
+    }
+    c = look_up(std::begin(kSearchSame), std::end(kSearchSame), c);
+    if (c <= ' ') {
+      if (space == space_end) space = start;
+      space_end = at;
+      line_break |= c == '\n';
+      continue;
+    }
+    add_space(c);
+    before = c;
+    if (c >= 0xFB00 && c <= 0xFB06) {
+      add(kLigatures[c - 0xFB00], start, at);
+    } else {
+      if (!match_case) c = look_up(std::begin(kSearchLower), std::end(kSearchLower), c);
+      add(char_to_utf8(c), start, at);
+    }
   }
+  add_space(0);
   return out;
 }
 
@@ -766,9 +859,27 @@ std::vector<TextMatch> TextPage::find_matches(const std::string& search_term,
   const std::string term = fold_text(search_term, match_case).text;
   if (term.empty()) return matches;
   const FoldedText page = fold_text(get_text(), match_case);
-  for (size_t at = 0; (at = page.text.find(term, at)) != std::string::npos; at += term.size()) {
-    const size_t start = page.start[at];
-    matches.push_back({start, page.end[at + term.size() - 1] - start});
+  const std::string& text = page.text;
+  for (size_t from = 0; (from = text.find(term[0], from)) != std::string::npos;) {
+    size_t at = from, matched = 0;
+    while (matched < term.size() && at < text.size()) {
+      if (text[at] == term[matched]) {
+        ++matched;
+        ++at;
+      } else if (text[at] == kLineEndHyphen) {
+        // It may be part of the word, or only there for the line break.
+        matched += term[matched] == '-';
+        ++at;
+      } else {
+        break;
+      }
+    }
+    if (matched < term.size()) {
+      ++from;
+      continue;
+    }
+    matches.push_back({page.start[from], page.end[at - 1] - page.start[from]});
+    from = at;
   }
   return matches;
 }
@@ -956,41 +1067,88 @@ std::unique_ptr<TextPage> extract_text_layout_with_collector(
     return page;
   }
 
-  // Step 1: Sort characters geometrically, those of each direction as if it
-  // went to the right.
-  std::vector<TextChar> sorted_chars, upright;
-  std::vector<std::vector<int>> line_groups;
-  for (int turn = 0; turn < 4; ++turn) {
-    std::vector<TextChar> chars;
-    for (size_t i = 0; i < page->chars.size(); ++i) {
-      if (quarter_turns(page->chars[i]) != turn) continue;
-      chars.push_back(turned_upright(page->chars[i], turn));
-      chars.back().char_index = i;
-    }
-    if (chars.empty()) continue;
-    sort_chars_geometric(chars);
-
-    // Step 2: Group into lines
-    const int first = static_cast<int>(upright.size());
-    for (auto& group : group_into_lines(chars, options)) {
-      for (int& idx : group) idx += first;
-      line_groups.push_back(std::move(group));
-    }
-    for (auto& ch : chars) {
-      sorted_chars.push_back(page->chars[ch.char_index]);
-      upright.push_back(std::move(ch));
-    }
+  // Step 1: Take the text of each direction on its own, turned so that it goes
+  // to the right. That with the most characters is read first.
+  struct Direction {
+    int turn;
+    bool vertical;
+    std::vector<size_t> chars;
+  };
+  std::vector<Direction> directions;
+  for (int turn = 0; turn < 4; ++turn) directions.push_back({turn, false, {}});
+  directions.push_back({0, true, {}});
+  for (size_t i = 0; i < page->chars.size(); ++i) {
+    const TextChar& ch = page->chars[i];
+    const bool vertical = ch.writing_mode == TextWritingMode::Vertical;
+    directions[vertical ? 4 : quarter_turns(ch)].chars.push_back(i);
   }
+  std::stable_sort(directions.begin(), directions.end(),
+                   [](const Direction& a, const Direction& b) {
+                     return a.chars.size() > b.chars.size();
+                   });
 
-  // Step 3: Create TextLine objects
-  std::vector<TextLine> upright_lines;  // only what the reading order needs
-  for (const auto& group : line_groups) {
-    if (group.empty()) continue;
+  page->num_columns = 1;
+  for (const Direction& direction : directions) {
+    if (direction.chars.empty()) continue;
+    std::vector<TextChar> upright, sorted_chars;
+    for (size_t i : direction.chars) {
+      upright.push_back(turned_upright(page->chars[i], direction.turn));
+      upright.back().char_index = i;
+    }
+    sort_chars_geometric(upright);
+    for (const TextChar& ch : upright) sorted_chars.push_back(page->chars[ch.char_index]);
+
+    // Step 2: Group into lines, and split those where there may be columns.
+    std::vector<Fragment> fragments;
+    int group_number = 0;
+    for (const auto& group : group_into_lines(upright, options)) {
+      const TextChar& seed = upright[group.front()];
+      double end = 0;
+      bool open = false;
+      for (int idx : group) {
+        const TextChar& ch = upright[idx];
+        // A vertical line starts at its top, and the next is to its left.
+        const double x = direction.vertical ? -(ch.y + ch.height) : ch.x;
+        const double width = direction.vertical ? ch.height : ch.width;
+        const double height = direction.vertical ? ch.width : ch.height;
+        const bool blank = ch.unicode == ' ' || ch.unicode == 0x3000;
+        if (blank && open) {
+          fragments.back().chars.push_back(idx);
+          continue;
+        }
+        if (!open || x - end >= options.column_gap_threshold) {
+          fragments.push_back({x, direction.vertical ? seed.x : seed.y, 0, 0, group_number, {}});
+          end = x;
+        }
+        open = true;
+        Fragment& fragment = fragments.back();
+        fragment.chars.push_back(idx);
+        end = std::max(end, x + width);
+        fragment.width = end - fragment.x;
+        fragment.height = std::max(fragment.height, height);
+      }
+      ++group_number;
+    }
+
+    // Step 3: Find the reading order.
+    ReadingOrder reading_order(fragments, options);
+    const std::vector<int> order = reading_order.run();
+    page->num_columns = std::max(page->num_columns, reading_order.num_columns());
+
+    // Step 4: Create TextLine objects
+    for (size_t at = 0; at < order.size();) {
+      const Fragment& start = fragments[order[at]];
+      std::vector<int> members;
+      while (at < order.size() && fragments[order[at]].group == start.group &&
+             fragments[order[at]].block == start.block) {
+        const std::vector<int>& more = fragments[order[at++]].chars;
+        members.insert(members.end(), more.begin(), more.end());
+      }
 
     TextLine line;
 
     int last = -1;
-    for (int idx : group) {
+    for (int idx : members) {
       const TextChar& ch = upright[idx];
       if (last >= 0 && ch.writing_mode == TextWritingMode::Horizontal) {
         const TextChar& before = upright[last];
@@ -1027,22 +1185,10 @@ std::unique_ptr<TextPage> extract_text_layout_with_collector(
       line.width = bounds.width;
       line.height = bounds.height;
 
-      TextLine order;
-      order.writing_mode = line.writing_mode;
-      const TextChar& first = upright[group.front()];
-      order.x = first.x;
-      order.y = line.writing_mode == TextWritingMode::Vertical ? line.y : first.y;
-      order.width = order.height = 0;
-      if (line.writing_mode == TextWritingMode::Vertical) order.x = line.x;
-      upright_lines.push_back(order);
+      line.reading_order = static_cast<int>(page->lines.size());
       page->lines.push_back(line);
+      }
     }
-  }
-
-  // Step 4: Assign reading order (handles multi-column)
-  page->num_columns = assign_reading_order(upright_lines, options);
-  for (size_t i = 0; i < upright_lines.size(); ++i) {
-    page->lines[i].reading_order = upright_lines[i].reading_order;
   }
 
   // Step 5: Segment into words

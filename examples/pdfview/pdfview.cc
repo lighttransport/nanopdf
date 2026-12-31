@@ -191,7 +191,8 @@ struct Viewer {
   bool search_active = false;   // typing in the search box
   std::string query;
   int match_page = -1;          // page the current matches belong to
-  std::vector<nanopdf::TextQuad> match_quads;  // one bbox per match (page coords)
+  // The boxes of each match, one for each line it is on (page coords).
+  std::vector<std::vector<nanopdf::TextQuad>> match_quads;
   int match_index = -1;         // currently focused match
   bool search_case_sensitive = false;
   std::vector<int> all_match_pages;    // page numbers for all matches across doc (populated lazily)
@@ -960,7 +961,7 @@ void draw_text_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
 void scroll_to_selected_annotation(Viewer& v, int content_h);
 void draw_settings_panel(Viewer& v, lvg_canvas_t* c, int x0, int H);
-std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
+std::vector<std::vector<nanopdf::TextQuad>> collect_matches(Viewer& v, int page,
                                                 const std::string& q);
 bool load_document(Viewer& v, lui_window_t* win, const char* path,
                    const std::string& password = "");
@@ -1487,7 +1488,7 @@ void draw_search_panel(Viewer& v, lvg_canvas_t* c, int x0, int H) {
     v.all_match_texts.clear();
     int n = v.doc.page_count();
     for (int p = 0; p < n; ++p) {
-      std::vector<nanopdf::TextQuad> m = collect_matches(v, p, v.query);
+      std::vector<std::vector<nanopdf::TextQuad>> m = collect_matches(v, p, v.query);
       if (!m.empty()) {
         const nanopdf::TextPage* tp = v.doc.text_page(p);
         if (tp) {
@@ -2099,10 +2100,12 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         // Search-match highlights.
         if (v.match_page == v.page) {
           for (size_t i = 0; i < v.match_quads.size(); ++i) {
-            int sx, sy, sw, sh;
-            map_quad_to_screen(v, v.match_quads[i], &sx, &sy, &sw, &sh);
-            lvg_canvas_fill_rect(&c, sx, sy, sw, sh,
-                                 (int)i == v.match_index ? kMatchCur : kMatchHi);
+            for (const nanopdf::TextQuad& quad : v.match_quads[i]) {
+              int sx, sy, sw, sh;
+              map_quad_to_screen(v, quad, &sx, &sy, &sw, &sh);
+              lvg_canvas_fill_rect(&c, sx, sy, sw, sh,
+                                   (int)i == v.match_index ? kMatchCur : kMatchHi);
+            }
           }
         }
         // Finalized text selection.
@@ -2750,15 +2753,19 @@ bool apply_color_to_annotation(Viewer& v, float r, float g, float b) {
   return false;
 }
 
-// Collect one bounding box per match of @q on @page (PDF coords).
-std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
+// The boxes of each match of @q on @page (PDF coords).
+std::vector<std::vector<nanopdf::TextQuad>> collect_matches(Viewer& v, int page,
                                                 const std::string& q) {
-  std::vector<nanopdf::TextQuad> out;
+  std::vector<std::vector<nanopdf::TextQuad>> out;
   if (q.empty()) return out;
   const nanopdf::TextPage* tp = v.doc.text_page(page);
   if (!tp) return out;
   for (const nanopdf::TextMatch& match : tp->find_matches(q, v.search_case_sensitive)) {
-    out.push_back(tp->select_text_range(match.start, match.length).bounds);
+    std::vector<nanopdf::TextQuad> boxes;
+    for (const auto& segment : tp->select_text_range(match.start, match.length).segments) {
+      boxes.push_back(segment.quad);
+    }
+    if (!boxes.empty()) out.push_back(std::move(boxes));
   }
   return out;
 }
@@ -2768,7 +2775,7 @@ void scroll_to_current_match(Viewer& v, int content_h) {
   if (v.match_page != v.page || v.match_index < 0 ||
       v.match_index >= (int)v.match_quads.size())
     return;
-  const nanopdf::TextQuad& qd = v.match_quads[v.match_index];
+  const nanopdf::TextQuad& qd = v.match_quads[v.match_index][0];
   double x0, y0, x1, y1;
   pdf_to_shown(v, qd.x, qd.y, &x0, &y0);
   pdf_to_shown(v, qd.x + qd.width, qd.y + qd.height, &x1, &y1);
@@ -2785,7 +2792,7 @@ void run_search(Viewer& v, int start_page, int dir, int content_h) {
   if (n <= 0 || v.query.empty()) return;
   for (int k = 0; k < n; ++k) {
     int p = (((start_page + dir * k) % n) + n) % n;
-    std::vector<nanopdf::TextQuad> m = collect_matches(v, p, v.query);
+    std::vector<std::vector<nanopdf::TextQuad>> m = collect_matches(v, p, v.query);
     if (!m.empty()) {
       go_to_page(v, p);
       v.match_page = p;

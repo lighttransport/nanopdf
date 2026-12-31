@@ -52,16 +52,24 @@ GridStructure detect_grid_structure(
 
   // Step 1: Detect row boundaries from lines
   // Each line represents a table row, so use line Y positions as row boundaries
-  grid.row_positions.push_back(text_page.lines.front().y);
-  for (size_t i = 0; i < text_page.lines.size(); ++i) {
-    const auto& line = text_page.lines[i];
+  std::vector<TextLine> lines(text_page.lines);  // from the top, one for each row
+  std::stable_sort(lines.begin(), lines.end(),
+                   [](const TextLine& a, const TextLine& b) { return a.y > b.y; });
+  lines.erase(std::unique(lines.begin(), lines.end(),
+                          [&](const TextLine& a, const TextLine& b) {
+                            return approx_equal(a.y, b.y, config.alignment_tolerance);
+                          }),
+              lines.end());
+  grid.row_positions.push_back(lines.front().y);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto& line = lines[i];
     // Add bottom boundary of this line
     double y_bottom = line.y + line.height;
     grid.row_positions.push_back(y_bottom);
 
     // If there's a next line, add its top boundary (may create gap for empty space)
-    if (i + 1 < text_page.lines.size()) {
-      const auto& next_line = text_page.lines[i + 1];
+    if (i + 1 < lines.size()) {
+      const auto& next_line = lines[i + 1];
       if (!approx_equal(y_bottom, next_line.y, config.alignment_tolerance)) {
         // There's a gap - use it as boundary
         grid.row_positions.push_back(next_line.y);

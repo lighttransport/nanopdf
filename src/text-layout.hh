@@ -98,7 +98,7 @@ struct TextMatch {
 };
 
 struct TextPage {
-  std::vector<TextChar> chars;   // All characters (unsorted)
+  std::vector<TextChar> chars;   // All characters in reading order
   std::vector<TextLine> lines;   // Lines in reading order
   std::vector<TextWord> words;   // Words
   double page_width;
@@ -122,7 +122,8 @@ struct TextPage {
   std::vector<int> find_text(const std::string& search_term) const;
 
   // Find text as a reader would: look-alike characters, full-width letters,
-  // ligatures and, unless @match_case, upper and lower case count as the same.
+  // ligatures and, unless @match_case, upper and lower case count as the same,
+  // and text may go on in the next line, also after a hyphen.
   // The result is for select_text_range().
   std::vector<TextMatch> find_matches(const std::string& search_term,
                                       bool match_case = false) const;
@@ -150,7 +151,7 @@ struct TextLayoutOptions {
   double word_spacing_threshold; // Multiple of avg char spacing (default: 2.0)
 
   // Column detection
-  double column_gap_threshold;   // Min gap to detect columns (default: 20.0)
+  double column_gap_threshold;   // Min gap between columns of text (default: 8.0)
   bool detect_columns;           // Enable multi-column detection (default: true)
 
   // Reading order
@@ -160,7 +161,7 @@ struct TextLayoutOptions {
       : baseline_tolerance(2.0),
         line_spacing_threshold(1.5),
         word_spacing_threshold(2.0),
-        column_gap_threshold(20.0),
+        column_gap_threshold(8.0),
         detect_columns(true),
         detect_rtl(true) {}
 };

@@ -116,6 +116,85 @@ TEST_CASE("Two-column layout") {
   CHECK_EQ(page->lines.size(), size_t(4));
 }
 
+TEST_CASE("Columns of text are read one after the other, tables by rows") {
+  auto add = [](std::vector<TextChar>* chars, const char* text, double x, double y) {
+    auto more = make_text_at(text, x, y);
+    chars->insert(chars->end(), more.begin(), more.end());
+  };
+  // Lines are 26 letters of 7.2 wide, with 15 between the columns.
+  std::vector<TextChar> chars;
+  add(&chars, "a title above both of the two columns", 150.0, 730.0);
+  add(&chars, "first line of the left col", 100.0, 700.0);
+  add(&chars, "second one ends in a repre", 100.0, 688.0);
+  add(&chars, "sentation and it goes over", 100.0, 676.0);
+  add(&chars, "to the right column's text", 302.0, 700.0);
+  add(&chars, "which is read after all of", 302.0, 688.0);
+  add(&chars, "the left one, not between.", 302.0, 676.0);
+  add(&chars, "below a figure, first left", 100.0, 580.0);
+  add(&chars, "and then what is on right.", 302.0, 580.0);
+  add(&chars, "7", 293.0, 540.0);
+  auto page = extract_text_layout_with_collector(chars, 612.0, 792.0);
+  REQUIRE(page != nullptr);
+  CHECK_EQ(page->num_columns, 2);
+  CHECK_EQ(page->get_text(), std::string("a title above both of the two columns\n"
+                                         "first line of the left col\n"
+                                         "second one ends in a repre\n"
+                                         "sentation and it goes over\n"
+                                         "to the right column's text\n"
+                                         "which is read after all of\n"
+                                         "the left one, not between.\n"
+                                         "below a figure, first left\n"
+                                         "and then what is on right.\n7\n"));
+  // Over the end of a column, in two boxes.
+  const auto found = page->find_matches("goes over to the right");
+  REQUIRE(found.size() == 1);
+  CHECK_EQ(page->select_text_range(found[0].start, found[0].length).segments.size(), size_t(2));
+
+  chars.clear();
+  for (int row = 0; row < 5; ++row) {
+    add(&chars, "name", 100.0, 700.0 - 12 * row);
+    add(&chars, "12.5", 200.0, 700.0 - 12 * row);
+    add(&chars, "99", 260.0, 700.0 - 12 * row);
+  }
+  page = extract_text_layout_with_collector(chars, 612.0, 792.0);
+  CHECK_EQ(page->num_columns, 1);
+  CHECK_EQ(page->lines.size(), size_t(5));
+  CHECK_EQ(page->lines[0].get_text(), std::string("name 12.5 99"));
+}
+
+TEST_CASE("Search goes on over line breaks") {
+  std::vector<TextChar> chars;
+  auto add = [&](const std::vector<uint32_t>& text, double y) {
+    double x = 100.0;
+    for (uint32_t c : text) {
+      TextChar ch = make_char('x', x, y);
+      ch.unicode = c;
+      chars.push_back(ch);
+      x += 7.2;
+    }
+  };
+  auto ascii = [](const char* text) {
+    return std::vector<uint32_t>(text, text + std::char_traits<char>::length(text));
+  };
+  add(ascii("a repre-"), 700.0);
+  add(ascii("sentation of non-"), 688.0);
+  add(ascii("linear  parts - or"), 676.0);
+  add({0x6C7A, ' ', 0x7B97, ' ', 0x5831}, 664.0);
+  add({0x544A, 0x66F8}, 652.0);
+  auto page = extract_text_layout_with_collector(chars, 612.0, 792.0);
+  REQUIRE(page != nullptr);
+  auto count = [&](const char* what) { return page->find_matches(what).size(); };
+  CHECK_EQ(count("representation of"), size_t(1));
+  CHECK_EQ(count("non-linear parts"), size_t(1));
+  CHECK_EQ(count("nonlinear"), size_t(1));
+  CHECK_EQ(count("sentation"), size_t(1));
+  CHECK_EQ(count("parts - or"), size_t(1));
+  CHECK_EQ(count("partsor"), size_t(0));
+  CHECK_EQ(count("ofnon"), size_t(0));
+  CHECK_EQ(count("\xe6\xb1\xba\xe7\xae\x97\xe5\xa0\xb1\xe5\x91\x8a\xe6\x9b\xb8"), size_t(1));
+  CHECK_EQ(count("\xe6\xb1\xba \xe7\xae\x97"), size_t(1));
+}
+
 TEST_CASE("Baseline alignment tolerance") {
   std::vector<TextChar> chars;
   const char* text = "Baseline";
