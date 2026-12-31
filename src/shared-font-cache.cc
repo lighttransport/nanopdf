@@ -11,7 +11,7 @@ SharedFontCache& SharedFontCache::instance() {
   return cache;
 }
 
-bool SharedFontCache::find(const void* pdf, const std::string& font_name,
+bool SharedFontCache::find(uint64_t pdf, const std::string& font_name,
                            SharedFontEntry& out) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = cache_.find(Key{pdf, font_name});
@@ -20,9 +20,12 @@ bool SharedFontCache::find(const void* pdf, const std::string& font_name,
   return true;
 }
 
-void SharedFontCache::store(const void* pdf, const std::string& font_name,
+void SharedFontCache::store(uint64_t pdf, const std::string& font_name,
                             SharedFontEntry&& entry) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // Documents that are gone do not tell. Entries are copied, so none is in use.
+  constexpr size_t kMaxFonts = 256;
+  if (cache_.size() >= kMaxFonts) cache_.clear();
   cache_[Key{pdf, font_name}] = std::move(entry);
 }
 

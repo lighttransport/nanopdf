@@ -1721,7 +1721,7 @@ bool Blend2DBackend::load_font(const Pdf& pdf, const std::string& font_name, con
   // same Pdf font is loaded by a different backend or a second page pass.
   {
     SharedFontEntry shared;
-    if (SharedFontCache::instance().find(&pdf, font_name, shared)) {
+    if (SharedFontCache::instance().find(pdf.cache_id, font_name, shared)) {
       FontCache& cache = font_cache_[font_name];
       cache.font_data = std::move(shared.font_data);
       int font_offset = 0;
@@ -1797,7 +1797,7 @@ bool Blend2DBackend::load_font(const Pdf& pdf, const std::string& font_name, con
           cache.initialized = true;
 
           // Share with other backends / page passes.
-          SharedFontCache::instance().store(&pdf, font_name, {
+          SharedFontCache::instance().store(pdf.cache_id, font_name, {
             cache.font_data,  // copy
             true,             // is_embedded (Blend2D doesn't track this, but LightVG/ThorVG do)
             false,            // has_ttf_parse
@@ -3613,7 +3613,7 @@ bool Blend2DBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_func:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_func:" + std::to_string(shading_obj) + ":" +
                             std::to_string(raster_w) + "x" + std::to_string(raster_h);
     RenderCacheEntry cached;
     if (RenderCache::instance().find(cache_key, cached)) {
@@ -3675,7 +3675,7 @@ bool Blend2DBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_mesh:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_mesh:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
@@ -3810,7 +3810,7 @@ bool Blend2DBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_patch:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_patch:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
@@ -5038,7 +5038,7 @@ bool Blend2DBackend::parse_pdf_content(const std::vector<uint8_t>& content_data)
                   if (subtype_it->second.name == "Image") {
                     // Cache key: same (obj_num, obj_gen) always produces
                     // the same decoded + color-converted pixels.
-                    std::string img_cache_key = "img:" + std::to_string(xobj_obj_num) + ":" +
+                    std::string img_cache_key = document_cache_key(current_pdf_) + "img:" + std::to_string(xobj_obj_num) + ":" +
                                                 std::to_string(xobj_gen_num);
                     RenderCacheEntry img_cached;
                     if (xobj_obj_num != 0 &&
@@ -5714,7 +5714,7 @@ bool Blend2DBackend::apply_pattern_fill(BLPath& path, const std::string& pattern
                                     tiling.content_stream.size());
     int paint_type_int = static_cast<int>(tiling.paint_type);
     uintptr_t ptr_key = reinterpret_cast<uintptr_t>(pattern->tiling.get());
-    std::string tile_cache_key = "tile:" + std::to_string(ptr_key) + ":" +
+    std::string tile_cache_key = document_cache_key(current_pdf_) + "tile:" + std::to_string(ptr_key) + ":" +
                                  std::to_string(content_hash) + ":" +
                                  std::to_string(img_width) + "x" +
                                  std::to_string(img_height) + ":" +

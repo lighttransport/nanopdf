@@ -49,6 +49,8 @@ struct ThorVGColorStopCacheEntry {
 using ThorVGRenderResult  = RenderResult;
 using ThorVGRenderOptions = RenderOptions;
 
+struct CompositeCode;
+
 class ThorVGBackend : public RenderBackend {
 public:
   ThorVGBackend();
@@ -151,11 +153,10 @@ private:
     std::string rendering_intent{"RelativeColorimetric"};  // ri - rendering intent
 
     // Soft mask support
-    bool has_soft_mask{false};
-    int soft_mask_type{0};          // 0=None, 1=Alpha, 2=Luminosity
-    std::vector<uint8_t> soft_mask_data;  // Soft mask pixel data (if any)
-    uint32_t soft_mask_width{0};
-    uint32_t soft_mask_height{0};
+    // As opaque as the mask is, in pixels of the canvas. Null if there is none.
+    std::shared_ptr<const std::vector<uint32_t>> soft_mask;
+    // Of the transparency groups around, drawn with a constant alpha.
+    float group_opacity{1.0f};
 
     // Pattern support
     std::string fill_color_space;    // Current non-stroking color space name
@@ -337,6 +338,9 @@ private:
   bool try_draw_glyph_fallback(int codepoint, float x, float y, float size,
                                uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
+  // How far @code goes on in horizontal text, without spacing.
+  float type0_advance(FontCache* font, const Type0Font& type0, const CompositeCode& code,
+                      float size);
   // Calculate text width using font metrics (returns width in text space units)
   float calculate_text_width(const std::string& text, float font_size);
   // Calculate text advance using the same glyph-advance model as draw_text.
@@ -348,8 +352,8 @@ private:
 
   // Draw an image XObject
   // fill_r/g/b: current non-stroking color, used to paint image mask pixels
-  bool draw_image(const ImageXObject& image, float x, float y, float width, float height,
-                  uint8_t fill_r = 0, uint8_t fill_g = 0, uint8_t fill_b = 0);
+  bool draw_image(const ImageXObject& image, uint8_t fill_r = 0, uint8_t fill_g = 0,
+                  uint8_t fill_b = 0);
 
   // Draw a shading (gradient)
   bool draw_shading(const std::string& shading_name);
@@ -364,21 +368,15 @@ private:
   // Apply clipping path and push shape to scene
   bool push_with_clip(tvg::Shape* shape);
 
-  // Apply soft mask opacity to a paint object (shape or picture)
-  void apply_soft_mask_opacity(tvg::Paint* paint);
+  // Mask @paint with the soft mask of the graphics state, if any, and fade it as
+  // the groups around it are.
+  void apply_soft_mask(tvg::Paint* paint);
 
   // Parse and render inline image (BI/ID/EI operators)
   bool parse_inline_image(const std::string& content, size_t& pos);
 
-  // Render a transparency group XObject to create a soft mask
-  bool render_soft_mask_group(const Value& group_xobject, int mask_type);
-
-  // Apply soft mask to current rendering (if active)
-  void apply_soft_mask_to_context();
-
-  // Per-pixel soft mask compositing on a rendered buffer
-  void apply_soft_mask_to_pixels(uint8_t* pixels, uint32_t width,
-                                  uint32_t height);
+  // Draw the group of the soft mask dictionary @smask and set the mask it makes.
+  bool render_soft_mask(const Dictionary& smask);
 
   void begin_progress(const RenderProgressCallback& callback,
                       size_t total_objects,
@@ -441,6 +439,8 @@ private:
   RenderProgressConfig progress_config_;
   RenderProgressState progress_;
   bool rendering_soft_mask_group_{false};
+  // Those of the page. Pictures in the scene refer to their pixels.
+  std::map<std::string, std::shared_ptr<const std::vector<uint32_t>>> soft_masks_;
 
   // Form XObject resource stack for nested Form XObjects
   // Each entry contains resources from a Form XObject

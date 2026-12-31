@@ -1399,7 +1399,13 @@ struct LinearizationParams {
 };
 
 // Now we can define Pdf after its dependencies
+// Another one each time.
+uint64_t next_cache_id();
+
 struct Pdf {
+  // Tells the documents apart in caches that they share.
+  uint64_t cache_id{next_cache_id()};
+
   int version_major{1};
   int version_minor{5};
 

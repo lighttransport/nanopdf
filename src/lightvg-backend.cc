@@ -3122,7 +3122,7 @@ bool LightVGBackend::load_font(const Pdf& pdf, const std::string& font_name, con
   // same Pdf font is loaded by a different backend or a second page pass.
   {
     SharedFontEntry shared;
-    if (SharedFontCache::instance().find(&pdf, font_name, shared)) {
+    if (SharedFontCache::instance().find(pdf.cache_id, font_name, shared)) {
       FontCache cache;
       cache.font_data = std::move(shared.font_data);
       cache.is_embedded = shared.is_embedded;
@@ -3226,7 +3226,7 @@ bool LightVGBackend::load_font(const Pdf& pdf, const std::string& font_name, con
     cache.has_type1 = true;
     NANOPDF_LOG_INFO("LightVG", "Loaded embedded Type1 font '%s' (%zu glyphs)",
                      font_name.c_str(), cache.type1.char_strings.size());
-    SharedFontCache::instance().store(&pdf, font_name, {
+    SharedFontCache::instance().store(pdf.cache_id, font_name, {
       cache.font_data,  // copy
       true,             // is_embedded
       false,            // has_ttf_parse
@@ -3337,7 +3337,7 @@ bool LightVGBackend::load_font(const Pdf& pdf, const std::string& font_name, con
   NANOPDF_LOG_INFO("LightVG", "Loaded embedded font '%s' (%zu bytes)", font_name.c_str(), cache.font_data.size());
 
   // Share with other backends / page passes.
-  SharedFontCache::instance().store(&pdf, font_name, {
+  SharedFontCache::instance().store(pdf.cache_id, font_name, {
     cache.font_data,  // copy
     true,             // is_embedded
     cache.has_ttf_parse,
@@ -5273,9 +5273,26 @@ static bool evaluate_pdf_function(const Pdf& pdf, const Value& function,
 // Rasterize function-based shading to a bitmap
 static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
                                         int width, int height, float scale,
-                                        float page_height,
+                                        float page_height, const float window[4],
                                         std::vector<uint32_t>& pixels) {
-  pixels.resize(static_cast<size_t>(width) * height);
+  pixels.assign(static_cast<size_t>(width) * height, 0);
+
+  // Resolved and decoded once rather than for each pixel.
+  Value function = shading.function;
+  if (function.type == Value::REFERENCE) {
+    auto resolved =
+        resolve_reference(pdf, function.ref_object_number, function.ref_generation_number);
+    if (!resolved.success) return false;
+    function = resolved.value;
+  }
+  if (function.type == Value::STREAM) {
+    auto decoded = decode_stream(pdf, function);
+    if (!decoded.success) return false;
+    function.stream.data = std::move(decoded.data);
+    function.stream.dict.erase("Filter");
+    function.stream.dict.erase("DecodeParms");
+    function.stream.object_number = 0;  // Decrypted as well.
+  }
 
   // Get domain bounds
   double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
@@ -5294,9 +5311,7 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
   // Compute inverse matrix for device-to-domain transform
   double det = a * d - b * c;
   if (std::abs(det) < 1e-10) {
-    // Degenerate matrix, fill with background or gray
-    std::fill(pixels.begin(), pixels.end(), 0xFF808080);
-    return true;
+    return false;  // Nothing to see of it.
   }
 
   double inv_a = d / det;
@@ -5313,22 +5328,23 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
   // Rasterize each pixel. Advance the inverse transform incrementally within
   // each row to avoid repeated divides and matrix multiplies in dense shadings.
   for (int py = 0; py < height; ++py) {
-    double uy = (height - 1 - py) / scale;
-    double dx = inv_c * uy + inv_e;
-    double dy = inv_d * uy + inv_f;
+    double uy = (height - 0.5 - py) / scale;
+    double dx = inv_a * 0.5 / scale + inv_c * uy + inv_e;
+    double dy = inv_b * 0.5 / scale + inv_d * uy + inv_f;
     double dx_step = inv_a / scale;
     double dy_step = inv_b / scale;
 
-    for (int px = 0; px < width; ++px) {
+    for (int px = 0; px < width; ++px, dx += dx_step, dy += dy_step) {
+      if (px + 1 < window[0] || px > window[2] || py + 1 < window[1] || py > window[3]) continue;
       // Check if in domain
-      uint8_t r = 128, g = 128, b = 128, alpha = 255;
+      uint8_t r = 0, g = 0, b = 0, alpha = 255;
 
       if (dx >= x_min && dx <= x_max && dy >= y_min && dy <= y_max) {
         // Evaluate function at (dx, dy)
         inputs[0] = dx;
         inputs[1] = dy;
         outputs.clear();
-        if (evaluate_pdf_function(pdf, shading.function, inputs, outputs)) {
+        if (evaluate_pdf_function(pdf, function, inputs, outputs)) {
           if (outputs.size() >= 3) {
             r = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
             g = static_cast<uint8_t>(clamp14(outputs[1], 0.0, 1.0) * 255);
@@ -5338,6 +5354,8 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
             uint8_t gray = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
             r = g = b = gray;
           }
+        } else {
+          alpha = 0;
         }
       } else if (!shading.background.empty()) {
         // Use background color outside domain
@@ -5352,8 +5370,6 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
       }
 
       pixels[py * width + px] = (alpha << 24) | (r << 16) | (g << 8) | b;
-      dx += dx_step;
-      dy += dy_step;
     }
   }
 
@@ -5737,105 +5753,69 @@ bool LightVGBackend::draw_shading(const std::string& shading_name) {
            shading->matrix.size() >= 6 ? shading->matrix[5] : 0);
 #endif
 
-    // Rasterize the function-based shading to a bitmap
-    int raster_w = static_cast<int>(w);
-    int raster_h = static_cast<int>(h);
-    if (raster_w <= 0) raster_w = 256;
-    if (raster_h <= 0) raster_h = 256;
-    if (max_function_shading_pixels_ > 0) {
-      size_t pixels = static_cast<size_t>(raster_w) * static_cast<size_t>(raster_h);
-      if (pixels > max_function_shading_pixels_) {
-        double ratio = std::sqrt(static_cast<double>(max_function_shading_pixels_) /
-                                 static_cast<double>(pixels));
-        raster_w = std::max(1, static_cast<int>(std::floor(raster_w * ratio)));
-        raster_h = std::max(1, static_cast<int>(std::floor(raster_h * ratio)));
-      }
-    }
+    // Rasterize it over the page, a bounded number of pixels.
+    const float page_w = state_.page_width * state_.scale;
+    const float page_h = state_.page_height * state_.scale;
+    shape->unref();
+    if (page_w < 1.0f || page_h < 1.0f) return false;
+    float ratio = 1.0f;
+    const float limit = static_cast<float>(max_function_shading_pixels_);
+    if (limit > 0.0f && page_w * page_h > limit) ratio = std::sqrt(limit / (page_w * page_h));
+    const int raster_w = std::max(1, static_cast<int>(page_w * ratio));
+    const int raster_h = std::max(1, static_cast<int>(page_h * ratio));
 
-    // Check render cache first
-    uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_func:" + std::to_string(shading_obj) + ":" +
-                            std::to_string(raster_w) + "x" + std::to_string(raster_h);
-    RenderCacheEntry cached;
-    if (RenderCache::instance().find(cache_key, cached)) {
-      auto picture = lvg::Picture::gen();
-      if (picture) {
-        auto result = picture->load(reinterpret_cast<const uint32_t*>(cached.data.data()),
-                                     raster_w, raster_h, lvg::ColorSpace::ARGB8888, false);
-        if (result == lvg::Result::Success) {
-          lvg::Matrix m;
-          m.e11 = w / static_cast<float>(raster_w); m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = h / static_cast<float>(raster_h); m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-          apply_soft_mask_opacity(picture);
-          scene_->add(picture);
-          shape->unref();
-          return true;
-        }
+    // The shading's own matrix leads to user space, the CTM on to the page.
+    GraphicsState::Matrix m;
+    if (shading->matrix.size() >= 6) {
+      m.a = static_cast<float>(shading->matrix[0]), m.b = static_cast<float>(shading->matrix[1]);
+      m.c = static_cast<float>(shading->matrix[2]), m.d = static_cast<float>(shading->matrix[3]);
+      m.e = static_cast<float>(shading->matrix[4]), m.f = static_cast<float>(shading->matrix[5]);
+    }
+    m = m * state_.transform;
+    shading->matrix = {m.a, m.b, m.c, m.d, m.e, m.f};
+
+    // Only what the clip leaves is worth evaluating.
+    float window[4] = {0.0f, 0.0f, static_cast<float>(raster_w), static_cast<float>(raster_h)};
+    if (state_.has_clip && !state_.clip_points.empty()) {
+      float box[4] = {page_w, page_h, 0.0f, 0.0f};
+      for (const auto& point : state_.clip_points) {
+        box[0] = std::min(box[0], point.x), box[1] = std::min(box[1], point.y);
+        box[2] = std::max(box[2], point.x), box[3] = std::max(box[3], point.y);
       }
+      for (int i = 0; i < 4; ++i) window[i] = box[i] * ratio;
     }
 
     std::vector<uint32_t> pixels;
-    if (rasterize_function_shading(*current_pdf_, *shading, raster_w, raster_h,
-                                    state_.scale, state_.page_height, pixels)) {
-      // Store in render cache
-      RenderCacheEntry entry;
-      entry.width = raster_w;
-      entry.height = raster_h;
-      entry.data.resize(pixels.size() * sizeof(uint32_t));
-      std::copy(pixels.begin(), pixels.end(),
-                reinterpret_cast<uint32_t*>(entry.data.data()));
-      RenderCache::instance().store(cache_key, std::move(entry));
-
-      // Create LightVG Picture from rasterized bitmap. The cache already has
-      // its own copy, so transfer the live raster buffer into the picture.
-      auto picture = lvg::Picture::gen();
-      if (picture) {
-        auto result = picture->load_argb_owned(std::move(pixels), raster_w,
-                                               raster_h, false);
-        if (result == lvg::Result::Success) {
-          // Position the picture at the shape location
-          lvg::Matrix m;
-          m.e11 = w / static_cast<float>(raster_w); m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = h / static_cast<float>(raster_h); m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-
-          apply_soft_mask_opacity(picture);
-          scene_->add(picture);
-          shape->unref();  // Don't need the shape anymore
-          return true;
-        } else {
-          picture->unref();
-        }
-      }
-    }
-
-    // Fallback: use gradient approximation
-#if NANOPDF_DEBUG_PRINT
-    printf("DEBUG: Function rasterization failed, using gradient fallback\n");
-#endif
-    auto gradient = lvg::LinearGradient::gen();
-    if (!gradient) {
-      shape->unref();
+    if (!rasterize_function_shading(*current_pdf_, *shading, raster_w, raster_h,
+                                    state_.scale * ratio, state_.page_height, window, pixels)) {
       return false;
     }
-
-    float x0 = 0, y0 = 0, x1 = w, y1 = 0;
-    if (shading->domain.size() >= 4 && shading->matrix.size() >= 6) {
-      float xmin = static_cast<float>(shading->domain[0]);
-      float xmax = static_cast<float>(shading->domain[1]);
-      float a = static_cast<float>(shading->matrix[0]);
-      float e = static_cast<float>(shading->matrix[4]);
-      x0 = (a * xmin + e) * state_.scale;
-      x1 = (a * xmax + e) * state_.scale;
+    auto picture = lvg::Picture::gen();
+    if (!picture) return false;
+    if (picture->load(pixels.data(), raster_w, raster_h, lvg::ColorSpace::ARGB8888, true) !=
+        lvg::Result::Success) {
+      picture->unref();
+      return false;
     }
-
-    gradient->linear(x0, y0, x1, y1);
-    auto colorStops = extract_color_stops_from_function(*current_pdf_, shading->function, &color_stop_cache_);
-    gradient->colorStops(colorStops.data(), colorStops.size());
-    shape->fill(gradient);
+    lvg::Matrix place{page_w / raster_w, 0.0f, 0.0f, 0.0f, page_h / raster_h, 0.0f,
+                      0.0f, 0.0f, 1.0f};
+    picture->transform(place);
+    if (state_.blend_mode != 0) {
+      picture->blend(static_cast<lvg::BlendMethod>(state_.blend_mode));
+    }
+    const float opacity = state_.fill_opacity * state_.group_opacity;
+    if (opacity < 1.0f) {
+      picture->opacity(static_cast<uint8_t>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f + 0.5f));
+    }
+    if (state_.has_clip && !state_.clip_commands.empty()) {
+      auto clipper = lvg::Shape::gen();
+      append_shape_geometry(clipper, state_.clip_commands, state_.clip_points);
+      clipper->fillRule(state_.clip_even_odd ? lvg::FillRule::EvenOdd : lvg::FillRule::NonZero);
+      if (picture->clip(clipper) != lvg::Result::Success) clipper->unref();
+    }
+    apply_soft_mask_opacity(picture);
+    scene_->add(picture);
+    return true;
   }
   else if (shading->type == ShadingType::FreeFormTriangleMesh ||
            shading->type == ShadingType::LatticeFormTriangleMesh) {
@@ -5874,7 +5854,7 @@ bool LightVGBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_mesh:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_mesh:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
@@ -6068,7 +6048,7 @@ bool LightVGBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_patch:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_patch:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
@@ -6217,8 +6197,9 @@ bool LightVGBackend::draw_shading(const std::string& shading_name) {
     return true;
   }
   else {
-    // Unsupported shading type - fill with gray
-    shape->fill(128, 128, 128, 255);
+    // Not supported. Better nothing than a wrong color.
+    shape->unref();
+    return false;
   }
 
   return push_with_clip(shape);
@@ -6588,7 +6569,7 @@ bool LightVGBackend::apply_tiling_pattern(lvg::Shape* shape, const TilingPattern
     // Include pattern pointer so different TilingPattern objects with identical
     // content but different resources get separate cache entries.
     uintptr_t ptr_key = reinterpret_cast<uintptr_t>(tiling);
-    std::string cache_key = "tile:" + std::to_string(ptr_key) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "tile:" + std::to_string(ptr_key) + ":" +
                             std::to_string(content_hash) + ":" +
                             std::to_string(tile_px_w) + "x" +
                             std::to_string(tile_px_h) + ":" +
@@ -10186,7 +10167,7 @@ bool LightVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data)
                 if (subtype_it->second.name == "Image") {
                   // Cache key: same (obj_num, obj_gen) always produces
                   // the same decoded + color-converted pixels.
-                  std::string img_cache_key = "img:" + std::to_string(xobj_num) + ":" +
+                  std::string img_cache_key = document_cache_key(current_pdf_) + "img:" + std::to_string(xobj_num) + ":" +
                                               std::to_string(xobj_gen);
                   RenderCacheEntry img_cached;
                   int img_w = 0, img_h = 0;

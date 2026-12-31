@@ -75,6 +75,43 @@ TEST_CASE("type 2 function suppresses invalid pow results") {
   CHECK_EQ(outputs[0], 2.0);
 }
 
+TEST_CASE("postscript results keep their order") {
+  auto run = [](const char* code, const std::vector<double>& inputs, size_t count) {
+    std::vector<double> range, outputs;
+    for (size_t i = 0; i < count; ++i) range.insert(range.end(), {0.0, 9.0});
+    CHECK(nanopdf::pdfunc::evaluate_postscript_function(code, inputs, {}, range, outputs));
+    return outputs;
+  };
+  using Numbers = std::vector<double>;
+  CHECK(run("{ 3 4 }", {1, 2}, 4) == Numbers({1, 2, 3, 4}));
+  CHECK(run("{ 3 1 roll }", {1, 2, 3}, 3) == Numbers({3, 1, 2}));
+  CHECK(run("{ 3 -1 roll }", {1, 2, 3}, 3) == Numbers({2, 3, 1}));
+  CHECK(run("{ 4 2 roll }", {1, 2, 3, 4}, 4) == Numbers({3, 4, 1, 2}));
+}
+
+TEST_CASE("an array of functions gives one component each") {
+  nanopdf::Pdf pdf;
+  auto constant = [](double value) {
+    nanopdf::Value number, list, type, function;
+    number.type = type.type = nanopdf::Value::NUMBER;
+    number.number = value;
+    type.number = 2;
+    list.type = nanopdf::Value::ARRAY;
+    list.array = {number};
+    function.type = nanopdf::Value::DICTIONARY;
+    function.dict["FunctionType"] = type;
+    function.dict["C0"] = function.dict["C1"] = list;
+    function.dict["N"] = type;
+    return function;
+  };
+  nanopdf::Value both;
+  both.type = nanopdf::Value::ARRAY;
+  both.array = {constant(0.25), constant(0.75)};
+  std::vector<double> outputs;
+  REQUIRE(nanopdf::pdfunc::evaluate(pdf, both, {0.5}, outputs));
+  CHECK(outputs == std::vector<double>({0.25, 0.75}));
+}
+
 TEST_CASE("postscript bitshift clamps oversized shifts") {
   std::vector<double> outputs;
   REQUIRE(nanopdf::pdfunc::evaluate_postscript_function(

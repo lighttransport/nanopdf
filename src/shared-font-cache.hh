@@ -34,17 +34,18 @@ class SharedFontCache {
  public:
   static SharedFontCache& instance();
 
-  // Returns true and fills |out| if (pdf, font_name) is in the cache.
-  bool find(const void* pdf, const std::string& font_name,
+  // Returns true and fills |out| if (pdf, font_name) is in the cache. @pdf is
+  // Pdf::cache_id.
+  bool find(uint64_t pdf, const std::string& font_name,
             SharedFontEntry& out);
 
   // Inserts (pdf, font_name) -> entry into the cache.
-  void store(const void* pdf, const std::string& font_name,
+  void store(uint64_t pdf, const std::string& font_name,
              SharedFontEntry&& entry);
 
  private:
   struct Key {
-    const void* pdf;
+    uint64_t pdf;
     std::string name;
 
     bool operator==(const Key& o) const {
@@ -54,7 +55,7 @@ class SharedFontCache {
 
   struct KeyHash {
     size_t operator()(const Key& k) const {
-      size_t h = std::hash<const void*>{}(k.pdf);
+      size_t h = std::hash<uint64_t>{}(k.pdf);
       h ^= std::hash<std::string>{}(k.name) + 0x9e3779b9 + (h << 6) + (h >> 2);
       return h;
     }

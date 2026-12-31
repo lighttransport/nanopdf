@@ -66,9 +66,8 @@ public:
     if (n <= 0 || static_cast<size_t>(n) > stack_.size()) return;
     j = ((j % n) + n) % n;
     if (j == 0) return;
-    std::vector<double> temp;
-    for (int i = 0; i < n; ++i) temp.push_back(pop());
-    for (int i = 0; i < n; ++i) push(temp[(i + j) % n]);
+    // The top j of the n go below the others.
+    std::rotate(stack_.end() - n, stack_.end() - j, stack_.end());
   }
   void index(int i) {
     if (i >= 0 && static_cast<size_t>(i) < stack_.size())
@@ -271,7 +270,6 @@ inline bool evaluate_postscript_function(const std::string& code,
       outputs.push_back(v);
     }
   }
-  std::reverse(outputs.begin(), outputs.end());
   return !outputs.empty();
 }
 
@@ -279,6 +277,22 @@ inline bool evaluate_postscript_function(const std::string& code,
 inline bool evaluate(const Pdf& pdf, const Value& function,
                       const std::vector<double>& inputs,
                       std::vector<double>& outputs) {
+  if (function.type == Value::REFERENCE) {
+    auto resolved =
+        resolve_reference(pdf, function.ref_object_number, function.ref_generation_number);
+    return resolved.success && resolved.value.type != Value::REFERENCE &&
+           evaluate(pdf, resolved.value, inputs, outputs);
+  }
+  if (function.type == Value::ARRAY) {  // One for each component.
+    std::vector<double> all;
+    for (const Value& one : function.array) {
+      std::vector<double> out;
+      if (one.type == Value::ARRAY || !evaluate(pdf, one, inputs, out) || out.empty()) return false;
+      all.push_back(out[0]);
+    }
+    outputs = std::move(all);
+    return !outputs.empty();
+  }
   const Dictionary* fd = nullptr;
   if (function.type == Value::DICTIONARY) fd = &function.dict;
   else if (function.type == Value::STREAM) fd = &function.stream.dict;

@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nanopdf.hh"
+
 namespace nanopdf {
 
 struct RenderCacheEntry {
@@ -23,6 +25,12 @@ struct RenderCacheEntry {
   uint32_t height{0};          // pixel height (0 = metadata-only)
   uint32_t stride{0};          // bytes per row (0 = packed)
 };
+
+// Starts the keys of what belongs to a document: object numbers and font names
+// mean something else in the next one.
+inline std::string document_cache_key(const Pdf* pdf) {
+  return (pdf ? std::to_string(pdf->cache_id) : std::string("-")) + ":";
+}
 
 class RenderCache {
  public:

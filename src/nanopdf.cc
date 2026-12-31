@@ -3,6 +3,7 @@
 #include "nanostring.h"
 #else
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cctype>
 #include <cstring>
@@ -823,10 +824,16 @@ static bool parse_linearization_dict(const uint8_t* data, size_t data_size,
   return true;
 }
 
+uint64_t next_cache_id() {
+  static std::atomic<uint64_t> last{0};
+  return ++last;
+}
+
 ParseResult parse_pdf(const uint8_t *addr, const size_t size, Pdf *out_pdf) {
   if (!addr || !out_pdf) {
     return ParseResult::Fail(ErrorKind::IOError, "null input");
   }
+  out_pdf->cache_id = next_cache_id();
 
   if (size < 8) {
     return ParseResult::Fail(ErrorKind::Malformed, "data too small");

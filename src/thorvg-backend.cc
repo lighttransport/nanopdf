@@ -4,6 +4,7 @@
 #ifdef NANOPDF_USE_THORVG
 
 #include "thorvg-backend.hh"
+#include "composite-text.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -515,216 +516,6 @@ static const uint16_t kMacRomanEncoding[256] = {
     0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
     0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7
 };
-
-// Adobe-Japan1 CID to Unicode mapping. Best-effort fallback when the PDF
-// omits a ToUnicode CMap; authoritative coverage requires the Adobe-Japan1
-// CMap resources. Regular closed-form ranges live in
-// adobe_japan1_cid_to_unicode_regular; this function adds a hand-maintained
-// table of common punctuation and kanji that show up in sample corpora.
-static uint32_t adobe_japan1_cid_to_unicode(uint32_t cid) {
-  if (uint32_t u = adobe_japan1_cid_to_unicode_regular(cid)) return u;
-
-  // Common punctuation and symbols
-  static const std::map<uint32_t, uint32_t> punct_map = {
-    {631, 0x3001},  // 、 IDEOGRAPHIC COMMA
-    {632, 0x3002},  // 。 IDEOGRAPHIC FULL STOP
-    {633, 0xFF0C},  // ， FULLWIDTH COMMA
-    {634, 0xFF0E},  // ． FULLWIDTH FULL STOP
-    {635, 0x30FB},  // ・ KATAKANA MIDDLE DOT
-    {636, 0xFF1A},  // ： FULLWIDTH COLON
-    {637, 0xFF1B},  // ； FULLWIDTH SEMICOLON
-    {638, 0x3059},  // す
-    {639, 0xFF1F},  // ？ FULLWIDTH QUESTION MARK
-    {640, 0xFF01},  // ！ FULLWIDTH EXCLAMATION MARK
-    {674, 0x306E},  // の
-    {675, 0x306F},  // は
-    {676, 0x3070},  // ば
-    {677, 0x3071},  // ぱ
-    {678, 0x3072},  // ひ
-    {720, 0x300C},  // 「 LEFT CORNER BRACKET
-    {721, 0x300D},  // 」 RIGHT CORNER BRACKET
-    {722, 0x300E},  // 『 LEFT WHITE CORNER BRACKET
-    {723, 0x300F},  // 』 RIGHT WHITE CORNER BRACKET
-    {724, 0xFF08},  // （ FULLWIDTH LEFT PARENTHESIS
-    {725, 0xFF09},  // ） FULLWIDTH RIGHT PARENTHESIS
-    {783, 0x30C8},  // ト
-    {803, 0x30E9},  // ラ
-  };
-
-  auto punct_it = punct_map.find(cid);
-  if (punct_it != punct_map.end()) {
-    return punct_it->second;
-  }
-
-  // Common Kanji mappings (subset of most frequent characters)
-  static const std::map<uint32_t, uint32_t> kanji_map = {
-    // Numbers/counting
-    {1866, 0x4E00}, // 一
-    {1867, 0x4E8C}, // 二
-    {1868, 0x4E09}, // 三
-    {1869, 0x56DB}, // 四
-    {1870, 0x4E94}, // 五
-    {1871, 0x516D}, // 六
-    {1872, 0x4E03}, // 七
-    {1873, 0x516B}, // 八
-    {1874, 0x4E5D}, // 九
-    {1875, 0x5341}, // 十
-    {1876, 0x767E}, // 百
-    {1877, 0x5343}, // 千
-    {1878, 0x4E07}, // 万
-    {1879, 0x5104}, // 億
-    // Common characters
-    {1908, 0x5927}, // 大
-    {1909, 0x5C0F}, // 小
-    {1910, 0x4E2D}, // 中
-    {1911, 0x9AD8}, // 高
-    {1912, 0x4F4E}, // 低
-    {1913, 0x65B0}, // 新
-    {1914, 0x53E4}, // 古
-    {1915, 0x826F}, // 良
-    {1916, 0x60AA}, // 悪
-    {1917, 0x591A}, // 多
-    {1918, 0x5C11}, // 少
-    {1919, 0x5168}, // 全
-    {1920, 0x534A}, // 半
-    {1921, 0x6700}, // 最
-    {1922, 0x521D}, // 初
-    {1923, 0x5F8C}, // 後
-    {1924, 0x524D}, // 前
-    {1925, 0x6B21}, // 次
-    {1926, 0x4ECA}, // 今
-    {1927, 0x6628}, // 昨
-    {1928, 0x660E}, // 明
-    {1929, 0x65E5}, // 日
-    {1930, 0x6708}, // 月
-    {1931, 0x5E74}, // 年
-    {1932, 0x6642}, // 時
-    {1933, 0x5206}, // 分
-    {1934, 0x79D2}, // 秒
-    {1935, 0x9031}, // 週
-    {1936, 0x66DC}, // 曜
-    {1937, 0x706B}, // 火
-    {1938, 0x6C34}, // 水
-    {1939, 0x6728}, // 木
-    {1940, 0x91D1}, // 金
-    {1941, 0x571F}, // 土
-    {1942, 0x65E5}, // 日
-    {1943, 0x6625}, // 春
-    {1944, 0x590F}, // 夏
-    {1945, 0x79CB}, // 秋
-    {1946, 0x51AC}, // 冬
-    {1947, 0x6771}, // 東
-    {1948, 0x897F}, // 西
-    {1949, 0x5357}, // 南
-    {1950, 0x5317}, // 北
-    {1951, 0x4E0A}, // 上
-    {1952, 0x8A00}, // 言
-    {1953, 0x4E0B}, // 下
-    {1954, 0x5DE6}, // 左
-    {1955, 0x53F3}, // 右
-    {1956, 0x5185}, // 内
-    {1957, 0x5916}, // 外
-    // More common kanji
-    {2028, 0x4EBA}, // 人
-    {2029, 0x5B50}, // 子
-    {2030, 0x5973}, // 女
-    {2031, 0x7537}, // 男
-    {2032, 0x7236}, // 父
-    {2033, 0x6BCD}, // 母
-    {2034, 0x5144}, // 兄
-    {2035, 0x59C9}, // 姉
-    {2036, 0x5F1F}, // 弟
-    {2037, 0x59B9}, // 妹
-    {2038, 0x592B}, // 夫
-    {2039, 0x59BB}, // 妻
-    {2040, 0x53CB}, // 友
-    {2041, 0x5148}, // 先
-    {2042, 0x751F}, // 生
-    {2043, 0x5B66}, // 学
-    {2044, 0x6821}, // 校
-    {2045, 0x793E}, // 社
-    {2046, 0x4F1A}, // 会
-    {2047, 0x56FD}, // 国
-    {2048, 0x5E02}, // 市
-    {2049, 0x753A}, // 町
-    {2050, 0x6751}, // 村
-    {2051, 0x5C71}, // 山
-    {2052, 0x5DDD}, // 川
-    {2053, 0x6D77}, // 海
-    {2054, 0x7A7A}, // 空
-    {2055, 0x5730}, // 地
-    {2056, 0x5929}, // 天
-    {2057, 0x98A8}, // 風
-    {2058, 0x96E8}, // 雨
-    {2059, 0x96EA}, // 雪
-    {2060, 0x82B1}, // 花
-    {2061, 0x8349}, // 草
-    {2062, 0x6728}, // 木
-    {2063, 0x68EE}, // 森
-    {2064, 0x6797}, // 林
-    // Language/expression kanji
-    {2248, 0x80FD}, // 能
-    {2269, 0x660E}, // 明
-    // More kanji
-    {2890, 0x8A9E}, // 語
-    {2956, 0x529B}, // 力
-    {3592, 0x8A66}, // 試
-    {3824, 0x65E5}, // 日
-    {4011, 0x672C}, // 本
-    {4782, 0x8A9E}, // 語
-    // Additional common kanji
-    {2100, 0x898B}, // 見
-    {2101, 0x805E}, // 聞
-    {2102, 0x8AAD}, // 読
-    {2103, 0x66F8}, // 書
-    {2104, 0x8A71}, // 話
-    {2105, 0x601D}, // 思
-    {2106, 0x8003}, // 考
-    {2107, 0x77E5}, // 知
-    {2108, 0x4F7F}, // 使
-    {2109, 0x4F5C}, // 作
-    {2110, 0x52D5}, // 動
-    {2111, 0x6B62}, // 止
-    {2112, 0x884C}, // 行
-    {2113, 0x6765}, // 来
-    {2114, 0x5E30}, // 帰
-    {2115, 0x5165}, // 入
-    {2116, 0x51FA}, // 出
-    {2117, 0x7ACB}, // 立
-    {2118, 0x5EA7}, // 座
-    {2119, 0x98DF}, // 食
-    {2120, 0x98F2}, // 飲
-    {2121, 0x7720}, // 睡
-    {2122, 0x8D77}, // 起
-    {2123, 0x5BC4}, // 寄
-    {2124, 0x4E57}, // 乗
-    {2125, 0x964D}, // 降
-    {2126, 0x8D70}, // 走
-    {2127, 0x6B69}, // 歩
-    {2128, 0x6CF3}, // 泳
-    {2129, 0x98DB}, // 飛
-    {2130, 0x843D}, // 落
-    // Common verbs and adjectives
-    {2150, 0x3042}, // あ (hiragana a - sometimes mapped here)
-    {2151, 0x3044}, // い
-    {2152, 0x3046}, // う
-    {2153, 0x3048}, // え
-    {2154, 0x304A}, // お
-    // Additional important kanji
-    {2197, 0x793A}, // 示
-    {2198, 0x4F1D}, // 伝
-    {2199, 0x5831}, // 報
-    {2200, 0x77E5}, // 知
-  };
-
-  auto it = kanji_map.find(cid);
-  if (it != kanji_map.end()) {
-    return it->second;
-  }
-
-  // Not found - return 0 to indicate no mapping
-  return 0;
-}
 
 // Common Adobe glyph name to Unicode mapping
 // glyph_name_to_unicode is now in font-unicode-map.hh (shared, sorted-array+bsearch)
@@ -1262,7 +1053,7 @@ static uint32_t map_char_to_unicode(uint32_t char_code, const BaseFont* font) {
   return map_char_to_unicode_generic(
       char_code, font, kWinAnsiEncoding, kMacRomanEncoding,
       glyph_name_to_unicode,
-      [](uint32_t cid) { return adobe_japan1_cid_to_unicode(cid); });
+      adobe_japan1_cid_to_unicode_regular);
 }
 
 ThorVGBackend::ThorVGBackend() {
@@ -1285,6 +1076,8 @@ ThorVGBackend::~ThorVGBackend() {
 bool ThorVGBackend::initialize(uint32_t width, uint32_t height) {
   width_ = width;
   height_ = height;
+
+  soft_masks_.clear();
 
   // Create buffer for rendering
   buffer_.resize(static_cast<size_t>(width) * height);
@@ -1578,9 +1371,7 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
   float cos_tm = cos_tm_outer;
   float sin_tm = sin_tm_outer;
 
-  // Check if this is a Type0/CID font that uses two-byte encoding
   auto* type0_font = as_type0_font(current_font_);
-  bool is_two_byte_cid = type0_font ? type0_font->is_two_byte_cid : false;
   bool is_vertical = type0_font ? type0_font->is_vertical : false;
 
   auto draw_unicode_sequence = [&](const std::vector<uint32_t>& sequence,
@@ -1644,18 +1435,13 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
   float cursor_y = y;
 
     for (size_t i = 0; i < text.length(); ) {
-      uint32_t char_code;
+      uint32_t char_code = static_cast<unsigned char>(text[i]);
       size_t bytes_consumed = 1;
-
-      if (type0_font && is_two_byte_cid && i + 1 < text.length()) {
-        // Two-byte CID encoding: high byte first, then low byte
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        // Single-byte encoding
-        char_code = static_cast<unsigned char>(text[i]);
+      CompositeCode composite;
+      if (type0_font) {
+        composite = CompositeCode::at(*type0_font, text, i);
+        char_code = composite.cid;
+        bytes_consumed = composite.length;
       }
 
       // Type0/CID font dispatch: embedded fonts use glyph indices directly,
@@ -1664,15 +1450,18 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
         bool using_embedded = font->is_embedded;
         uint32_t mapped_unicode = 0;
         bool has_mapped_unicode =
-            try_map_tounicode(char_code, current_font_, &mapped_unicode);
-        const std::vector<uint32_t>* unicode_sequence = nullptr;
-        bool has_unicode_sequence =
-            try_map_tounicode_sequence(char_code, current_font_, &unicode_sequence);
-        const bool has_rich_sequence =
-            has_unicode_sequence && unicode_sequence && unicode_sequence->size() > 1;
-        const uint32_t fallback_unicode =
-            has_mapped_unicode ? mapped_unicode
-                               : map_char_to_unicode(char_code, current_font_);
+            try_map_tounicode(composite.code, current_font_, &mapped_unicode);
+        std::vector<uint32_t> characters;
+        if (!using_embedded || type0_font->to_unicode_cmap.code_to_unicode_sequence.size()) {
+          characters = composite.characters(*type0_font);
+        }
+        const bool has_rich_sequence = characters.size() > 1;
+        auto fallback_unicode = [&]() -> uint32_t {
+          if (has_mapped_unicode) return mapped_unicode;
+          if (characters.empty()) characters = composite.characters(*type0_font);
+          return characters.empty() ? map_char_to_unicode(composite.code, current_font_)
+                                    : characters[0];
+        };
 
         // Character spacing (Tc) is common to both single glyph and sequence
         // drawing and must be added to advance calculations for text positions.
@@ -1685,24 +1474,10 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
         if (is_vertical) {
           sequence_advance = type0_font->default_width / 1000.0f * size + tc_canvas;
         } else {
-          auto width_it = type0_font->cid_widths.find(char_code);
-          if (width_it != type0_font->cid_widths.end()) {
-            sequence_advance = width_it->second / 1000.0f * size + tc_canvas;
-          } else if (!using_embedded && font->has_ttf_parse) {
-            uint32_t lookup = char_code;
-            if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-              lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-            }
-            uint16_t fgid = ttf_cmap_lookup(&font->ttf, lookup);
-            if (fgid == 0 && lookup != char_code) {
-              fgid = ttf_cmap_lookup(&font->ttf, char_code);
-            }
-            uint16_t fadv_units = ttf_hmtx_advance(&font->ttf, fgid);
-            uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
-            sequence_advance = (static_cast<float>(fadv_units) / upem) * size + tc_canvas;
-          } else {
-            sequence_advance = type0_font->default_width / 1000.0f * size + tc_canvas;
-          }
+          sequence_advance = type0_advance(font, *type0_font, composite, size) + tc_canvas;
+        }
+        if (bytes_consumed == 1 && composite.code == ' ' && std::abs(state_.font_size) > 0.001f) {
+          sequence_advance += state_.word_spacing * size / state_.font_size;
         }
 
         // Compute glyph draw position
@@ -1762,7 +1537,7 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
             drawn = try_draw_gid(char_code);
           }
           if (!drawn && has_rich_sequence) {
-            drawn = draw_unicode_sequence(*unicode_sequence, draw_x, draw_y,
+            drawn = draw_unicode_sequence(characters, draw_x, draw_y,
                                          sequence_advance);
           }
           if (!drawn && has_mapped_unicode) {
@@ -1771,19 +1546,19 @@ bool ThorVGBackend::draw_text(float x, float y, const std::string& text, float s
             drawn = true;
           }
           if (!drawn) {
-            draw_glyph(static_cast<int>(fallback_unicode), draw_x, draw_y, size,
+            draw_glyph(static_cast<int>(fallback_unicode()), draw_x, draw_y, size,
                        r, g, b, a);
           }
         } else {
           // Fallback font: always draw by Unicode semantics.
           if (has_rich_sequence) {
-            if (!draw_unicode_sequence(*unicode_sequence, draw_x, draw_y,
+            if (!draw_unicode_sequence(characters, draw_x, draw_y,
                                       sequence_advance)) {
-              draw_glyph(static_cast<int>(fallback_unicode), draw_x, draw_y, size,
+              draw_glyph(static_cast<int>(fallback_unicode()), draw_x, draw_y, size,
                          r, g, b, a);
             }
           } else {
-            draw_glyph(static_cast<int>(fallback_unicode), draw_x, draw_y, size,
+            draw_glyph(static_cast<int>(fallback_unicode()), draw_x, draw_y, size,
                        r, g, b, a);
           }
         }
@@ -2195,7 +1970,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
     FontCache cache;
     if (load_font_file(cached_path, cache.font_data)) {
       int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-      if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
+      if (font_offset >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
         cache.initialized = true;
         font_cache_[font_name] = std::move(cache);
         return true;
@@ -2357,7 +2133,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
     }
     // Use weight/style-aware matching instead of first-match
     auto ws = parse_font_weight_style(hint_name);
-    const ProvidedFont* pf = provider.find_for(hint_name, pcat, ws.first, ws.second);
+    const ProvidedFont* pf = font ? nullptr : provider.find_by_name(font_name);
+    if (!pf) pf = provider.find_for(hint_name, pcat, ws.first, ws.second);
     // For CJK, fall back to CJK sans if specific variant not found
     if (!pf && category == 4) pf = provider.find_best_match(
         FontCategory::kCJKSans, ws.first, ws.second);
@@ -2365,7 +2142,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
       FontCache cache;
       cache.font_data = pf->data;
       int off = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-      if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
+      if (off >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
         cache.initialized = true;
         font_cache_[font_name] = std::move(cache);
         NANOPDF_LOG_DEBUG("ThorVG", "Using FontProvider font: %s for '%s'", pf->name.c_str(), font_name.c_str());
@@ -2408,7 +2186,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
       FontCache cache;
       if (embedded_fonts::decompress_font(entry, cache.font_data)) {
         int off = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-        if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
+        if (off >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
           if (ttf_font_init(&cache.ttf, cache.font_data.data(), cache.font_data.size()) == 0) {
             cache.has_ttf_parse = true;
           }
@@ -2433,7 +2212,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
       FontCache cache;
       if (embedded_cjk_fonts::decompress_font(entry, cache.font_data)) {
         int off = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-        if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
+        if (off >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), off)) {
           cache.initialized = true;
           if (ttf_font_init(&cache.ttf, cache.font_data.data(), cache.font_data.size()) == 0) {
             cache.has_ttf_parse = true;
@@ -2461,7 +2241,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
       FontCache cache;
       if (load_font_file(cand, cache.font_data)) {
         int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-        if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
+        if (font_offset >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
           cache.initialized = true;
           font_cache_[font_name] = std::move(cache);
           SharedFontFallbackCache::instance().store(font_name, cand);
@@ -2482,7 +2263,8 @@ bool ThorVGBackend::load_fallback_font_with_hint(const std::string& font_name, c
         FontCache cache;
         if (load_font_file(cand, cache.font_data)) {
           int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-          if (stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
+          if (font_offset >= 0 &&
+          stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset)) {
             cache.initialized = true;
             font_cache_[font_name] = std::move(cache);
             SharedFontFallbackCache::instance().store(font_name, cand);
@@ -2511,14 +2293,15 @@ bool ThorVGBackend::load_font(const Pdf& pdf, const std::string& font_name, cons
   // same Pdf font is loaded by a different backend or a second page pass.
   {
     SharedFontEntry shared;
-    if (SharedFontCache::instance().find(&pdf, font_name, shared)) {
+    if (SharedFontCache::instance().find(pdf.cache_id, font_name, shared)) {
       FontCache cache;
       cache.font_data = std::move(shared.font_data);
       cache.is_embedded = shared.is_embedded;
       cache.cid_to_gid = std::move(shared.cid_to_gid);
 
       int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-      bool stbtt_ok = stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset);
+      bool stbtt_ok = font_offset >= 0 &&
+                      stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset);
 
       if (shared.has_ttf_parse &&
           ttf_font_init(&cache.ttf, cache.font_data.data(), cache.font_data.size()) == 0) {
@@ -2653,7 +2436,8 @@ bool ThorVGBackend::load_font(const Pdf& pdf, const std::string& font_name, cons
   // that case we proceed with ttf_parse as the sole outline backend. Only
   // bail to a system fallback if ttf_parse also can't read the file.
   int font_offset = stbtt_GetFontOffsetForIndex(cache.font_data.data(), 0);
-  bool stbtt_ok = stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset);
+  bool stbtt_ok = font_offset >= 0 &&
+                  stbtt_InitFont(&cache.font_info, cache.font_data.data(), font_offset);
 
   // Initialize ttf_parse for kerning lookup (GPOS and kern table support).
   // For CID subsets that fail stbtt_InitFont (no cmap table), ttf_parse is
@@ -2676,7 +2460,7 @@ bool ThorVGBackend::load_font(const Pdf& pdf, const std::string& font_name, cons
   NANOPDF_LOG_INFO("ThorVG", "Loaded embedded font '%s' (%zu bytes)", font_name.c_str(), cache.font_data.size());
 
   // Share with other backends / page passes.
-  SharedFontCache::instance().store(&pdf, font_name, {
+  SharedFontCache::instance().store(pdf.cache_id, font_name, {
     cache.font_data,  // copy
     true,             // is_embedded
     cache.has_ttf_parse,
@@ -2695,60 +2479,38 @@ ThorVGBackend::FontCache* ThorVGBackend::get_font(const std::string& font_name) 
   return nullptr;
 }
 
+float ThorVGBackend::type0_advance(FontCache* font, const Type0Font& type0,
+                                   const CompositeCode& code, float size) {
+  const auto width = type0.cid_widths.find(code.cid);
+  if (width != type0.cid_widths.end()) return width->second / 1000.0f * size;
+  // The glyphs of a collection have the default width if there is no other.
+  // Files with other fonts that are not embedded tend to lack the widths.
+  const bool known = type0.composite && type0.composite->has_collection();
+  if (!known && font && !font->is_embedded && font->has_ttf_parse) {
+    const std::vector<uint32_t> characters = code.characters(type0);
+    const uint16_t gid =
+        ttf_cmap_lookup(&font->ttf, characters.empty() ? code.code : characters[0]);
+    if (gid != 0) {
+      const uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
+      return static_cast<float>(ttf_hmtx_advance(&font->ttf, gid)) / upem * size;
+    }
+  }
+  return type0.default_width / 1000.0f * size;
+}
+
 float ThorVGBackend::calculate_text_width(const std::string& text, float font_size) {
   // First try to use PDF font width information if available
   auto* type0_font = as_type0_font(current_font_);
   if (type0_font) {
-    bool is_two_byte_cid = type0_font->is_two_byte_cid;
-
     float width = 0.0f;
     int num_chars = 0;
+    FontCache* fc = get_font(current_font_name_);
     for (size_t i = 0; i < text.length(); ) {
-      uint32_t char_code;
-      size_t bytes_consumed = 1;
-
-      if (is_two_byte_cid && i + 1 < text.length()) {
-        // Two-byte CID encoding
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        char_code = static_cast<unsigned char>(text[i]);
-      }
-
-      // Look up width in PDF font's width table
-      auto width_it = type0_font->cid_widths.find(char_code);
-      if (width_it != type0_font->cid_widths.end()) {
-        // PDF widths are in 1/1000 of text space unit
-        width += width_it->second / 1000.0f * font_size;
-      } else {
-        // Fallback: if using a substitute (non-embedded) font with ttf_parse,
-        // use the substitute's actual hmtx advance instead of the 1-em DW.
-        FontCache* fc = get_font(current_font_name_);
-        bool used_ttf = false;
-        if (fc && !fc->is_embedded && fc->has_ttf_parse) {
-          uint32_t lookup = char_code;
-          if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-            lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-          }
-          uint16_t fgid = ttf_cmap_lookup(&fc->ttf, lookup);
-          if (fgid == 0 && lookup != char_code) {
-            fgid = ttf_cmap_lookup(&fc->ttf, char_code);
-          }
-          if (fgid != 0) {
-            uint16_t fadv_units = ttf_hmtx_advance(&fc->ttf, fgid);
-            uint16_t upem = fc->ttf.units_per_em ? fc->ttf.units_per_em : 1000;
-            width += (static_cast<float>(fadv_units) / upem) * font_size;
-            used_ttf = true;
-          }
-        }
-        if (!used_ttf) {
-          width += type0_font->default_width / 1000.0f * font_size;
-        }
-      }
+      const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+      width += type0_advance(fc, *type0_font, code, font_size);
+      if (code.length == 1 && code.code == ' ') width += state_.word_spacing;
       num_chars++;
-      i += bytes_consumed;
+      i += code.length;
     }
     // Add character spacing (Tc) for each character
     width += num_chars * state_.char_spacing;
@@ -2859,39 +2621,10 @@ float ThorVGBackend::calculate_text_advance_draw_model(const std::string& text,
 
     float advance = 0.0f;
     for (size_t i = 0; i < text.length();) {
-      uint32_t char_code;
-      size_t bytes_consumed = 1;
-      if (type0_font->is_two_byte_cid && i + 1 < text.length()) {
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        char_code = static_cast<unsigned char>(text[i]);
-      }
-
-      float adv = 0.0f;
-      auto width_it = type0_font->cid_widths.find(char_code);
-      if (width_it != type0_font->cid_widths.end()) {
-        adv = width_it->second / 1000.0f * font_size;
-      } else if (!font->is_embedded && font->has_ttf_parse) {
-        uint32_t lookup = char_code;
-        if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-          lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-        }
-        uint16_t fgid = ttf_cmap_lookup(&font->ttf, lookup);
-        if (fgid == 0 && lookup != char_code) {
-          fgid = ttf_cmap_lookup(&font->ttf, char_code);
-        }
-        uint16_t fadv_units = ttf_hmtx_advance(&font->ttf, fgid);
-        uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
-        adv = (static_cast<float>(fadv_units) / upem) * font_size;
-      } else {
-        adv = type0_font->default_width / 1000.0f * font_size;
-      }
-      adv += state_.char_spacing;
-      advance += adv;
-      i += bytes_consumed;
+      const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+      advance += type0_advance(font, *type0_font, code, font_size) + state_.char_spacing;
+      if (code.length == 1 && code.code == ' ') advance += state_.word_spacing;
+      i += code.length;
     }
     return advance;
   }
@@ -2940,22 +2673,12 @@ float ThorVGBackend::calculate_vertical_advance(const std::string& text, float f
   auto* type0_font = as_type0_font(current_font_);
   if (!type0_font) return text.length() * font_size;  // fallback
 
-  bool is_two_byte_cid = type0_font->is_two_byte_cid;
-
   float advance = 0.0f;
   int num_chars = 0;
   for (size_t i = 0; i < text.length(); ) {
-    uint32_t char_code;
-    size_t bytes_consumed = 1;
-
-    if (is_two_byte_cid && i + 1 < text.length()) {
-      uint8_t high_byte = static_cast<unsigned char>(text[i]);
-      uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-      char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-      bytes_consumed = 2;
-    } else {
-      char_code = static_cast<unsigned char>(text[i]);
-    }
+    const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+    const uint32_t char_code = code.cid;
+    const size_t bytes_consumed = code.length;
 
     // Look up vertical advance width from W2/DW2
     auto vm_it = type0_font->cid_vertical_metrics.find(char_code);
@@ -2973,30 +2696,22 @@ float ThorVGBackend::calculate_vertical_advance(const std::string& text, float f
   return advance;
 }
 
-// Apply soft mask opacity to a paint object (shape or picture).
-// Samples the center region of the soft mask for an average opacity value.
-void ThorVGBackend::apply_soft_mask_opacity(tvg::Paint* paint) {
-  if (!paint || !state_.has_soft_mask || state_.soft_mask_data.empty()) return;
-  if (state_.soft_mask_width == 0 || state_.soft_mask_height == 0) return;
-
-  // Sample center 50% region for average opacity
-  uint32_t x0 = state_.soft_mask_width / 4;
-  uint32_t x1 = state_.soft_mask_width * 3 / 4;
-  uint32_t y0 = state_.soft_mask_height / 4;
-  uint32_t y1 = state_.soft_mask_height * 3 / 4;
-  if (x1 <= x0) x1 = x0 + 1;
-  if (y1 <= y0) y1 = y0 + 1;
-
-  uint64_t sum = 0;
-  uint32_t count = 0;
-  for (uint32_t y = y0; y < y1 && y < state_.soft_mask_height; ++y) {
-    for (uint32_t x = x0; x < x1 && x < state_.soft_mask_width; ++x) {
-      sum += state_.soft_mask_data[y * state_.soft_mask_width + x];
-      ++count;
-    }
+// Masks @paint with the soft mask, which covers the canvas.
+void ThorVGBackend::apply_soft_mask(tvg::Paint* paint) {
+  if (!paint) return;
+  if (state_.group_opacity < 1.0f) {
+    paint->opacity(static_cast<uint8_t>(paint->opacity() * state_.group_opacity + 0.5f));
   }
-  uint8_t mask_opacity = count > 0 ? static_cast<uint8_t>(sum / count) : 255;
-  paint->opacity(mask_opacity);
+  if (!state_.soft_mask) return;
+  // Not in the cell of a pattern, which has a canvas of its own.
+  if (state_.soft_mask->size() != static_cast<size_t>(width_) * height_) return;
+  auto mask = tvg::Picture::gen();
+  // Not copied: soft_masks_ keeps it until the next page.
+  if (mask->load(state_.soft_mask->data(), width_, height_, tvg::ColorSpace::ARGB8888, false) !=
+          tvg::Result::Success ||
+      paint->mask(mask, tvg::MaskMethod::Alpha) != tvg::Result::Success) {
+    mask->unref();
+  }
 }
 
 bool ThorVGBackend::push_with_clip(tvg::Shape* shape) {
@@ -3010,7 +2725,7 @@ bool ThorVGBackend::push_with_clip(tvg::Shape* shape) {
   }
 
   // Apply soft mask opacity
-  apply_soft_mask_opacity(shape);
+  apply_soft_mask(shape);
 
   // If there's a clipping path, apply it
   if (state_.has_clip && !state_.clip_commands.empty()) {
@@ -3046,10 +2761,9 @@ static bool evaluate_pdf_function(const Pdf& pdf, const Value& function,
                                    const std::vector<double>& inputs,
                                    std::vector<double>& outputs);
 
-bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, float width, float height,
-                               uint8_t fill_r, uint8_t fill_g, uint8_t fill_b) {
-  NANOPDF_LOG_DEBUG("ThorVG", "draw_image: %dx%d at (%.1f,%.1f) size %.1fx%.1f, data=%zu bytes",
-                    image.width, image.height, x, y, width, height, image.data.size());
+bool ThorVGBackend::draw_image(const ImageXObject& image, uint8_t fill_r, uint8_t fill_g, uint8_t fill_b) {
+  NANOPDF_LOG_DEBUG("ThorVG", "draw_image: %dx%d, data=%zu bytes",
+                    image.width, image.height, image.data.size());
 
   if (!scene_ || image.data.empty()) {
     NANOPDF_LOG_WARN("ThorVG", "draw_image: skipped (scene=%p, data.empty=%d)",
@@ -3499,45 +3213,56 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
   // Save ARGB for render cache if needed.
   last_image_argb_ = argb_data;
 
-  // Create ThorVG Picture from raw data
+  // The unit square of an image goes through the CTM, and its first row is at
+  // the top of the square.
+  const auto& ctm = state_.transform;
+  const float scale_x = std::hypot(ctm.a, ctm.b) * state_.scale / img_width;
+  const float scale_y = std::hypot(ctm.c, ctm.d) * state_.scale / img_height;
+
+  // ThorVG always smooths. Unless the PDF asks for that, repeat the pixels of an
+  // enlarged image, so that they stay sharp.
+  int repeat_x = 1, repeat_y = 1;
+  if (!image.interpolate) {
+    repeat_x = static_cast<int>(std::clamp(std::round(scale_x), 1.0f, 256.0f));
+    repeat_y = static_cast<int>(std::clamp(std::round(scale_y), 1.0f, 256.0f));
+    constexpr double kMaxPixels = 16e6;
+    while ((repeat_x > 1 || repeat_y > 1) &&
+           static_cast<double>(img_width) * repeat_x * img_height * repeat_y > kMaxPixels) {
+      repeat_x = std::max(1, repeat_x / 2);
+      repeat_y = std::max(1, repeat_y / 2);
+    }
+  }
+  const int pic_width = img_width * repeat_x;
+  const int pic_height = img_height * repeat_y;
+  const uint32_t* pixels = argb_data.data();
+  std::vector<uint32_t> repeated;
+  if (repeat_x > 1 || repeat_y > 1) {
+    repeated.resize(static_cast<size_t>(pic_width) * pic_height);
+    for (int row = 0; row < pic_height; ++row) {
+      const uint32_t* from = pixels + static_cast<size_t>(row / repeat_y) * img_width;
+      uint32_t* to = repeated.data() + static_cast<size_t>(row) * pic_width;
+      for (int col = 0; col < pic_width; ++col) to[col] = from[col / repeat_x];
+    }
+    pixels = repeated.data();
+  }
+
   auto picture = tvg::Picture::gen();
   if (!picture) {
     return false;
   }
-
-  // Load raw pixel data
-  // Note: ThorVG expects the data to persist, so we copy it
-  auto* data_copy = new uint32_t[argb_data.size()];
-  std::copy(argb_data.begin(), argb_data.end(), data_copy);
-
-  auto result = picture->load(data_copy, img_width, img_height, tvg::ColorSpace::ARGB8888, true);
-  if (result != tvg::Result::Success) {
-    delete[] data_copy;
+  if (picture->load(pixels, pic_width, pic_height, tvg::ColorSpace::ARGB8888, true) !=
+      tvg::Result::Success) {
+    picture->unref();
     return false;
   }
 
-  // Apply transformation to position and scale the image
-  // PDF coordinate: (x, y) is bottom-left, we need to flip Y for screen coordinates
-  float scale_x = width / img_width;
-  float scale_y = height / img_height;
-
-  // Convert PDF coordinates to canvas coordinates
-  // In PDF, y=0 is at bottom. In screen coords, y=0 is at top.
-  // PDF (x, y) with height h maps to canvas (x*scale, (page_h - y - h)*scale)
-  float canvas_x = x * state_.scale;
-  float canvas_y = (state_.page_height - y - height) * state_.scale;
-
-  NANOPDF_LOG_DEBUG("ThorVG", "draw_image transform: page_h=%.1f, scale=%.3f, canvas=(%.1f,%.1f)",
-                    state_.page_height, state_.scale, canvas_x, canvas_y);
-
-  // Apply transformation using matrix for non-uniform scaling
   tvg::Matrix m;
-  m.e11 = scale_x * state_.scale;
-  m.e12 = 0.0f;
-  m.e13 = canvas_x;
-  m.e21 = 0.0f;
-  m.e22 = scale_y * state_.scale;
-  m.e23 = canvas_y;
+  m.e11 = ctm.a / pic_width * state_.scale;
+  m.e12 = -ctm.c / pic_height * state_.scale;
+  m.e13 = (ctm.c + ctm.e) * state_.scale;
+  m.e21 = -ctm.b / pic_width * state_.scale;
+  m.e22 = ctm.d / pic_height * state_.scale;
+  m.e23 = (state_.page_height - ctm.d - ctm.f) * state_.scale;
   m.e31 = 0.0f;
   m.e32 = 0.0f;
   m.e33 = 1.0f;
@@ -3547,13 +3272,53 @@ bool ThorVGBackend::draw_image(const ImageXObject& image, float x, float y, floa
   if (state_.blend_mode != 0) {
     picture->blend(static_cast<tvg::BlendMethod>(state_.blend_mode));
   }
+  if (state_.fill_opacity < 1.0f) {
+    picture->opacity(
+        static_cast<uint8_t>(std::clamp(state_.fill_opacity, 0.0f, 1.0f) * 255.0f + 0.5f));
+  }
+  if (state_.has_clip && !state_.clip_commands.empty()) {
+    auto clipper = tvg::Shape::gen();
+    append_shape_geometry(clipper, state_.clip_commands, state_.clip_points);
+    clipper->fillRule(state_.clip_even_odd ? tvg::FillRule::EvenOdd : tvg::FillRule::NonZero);
+    if (picture->clip(clipper) != tvg::Result::Success) clipper->unref();
+  }
 
   // Push to scene
-  apply_soft_mask_opacity(picture);
-  auto push_result = scene_->add(picture);
-  NANOPDF_LOG_DEBUG("ThorVG", "draw_image: pushed to scene, result=%d", static_cast<int>(push_result));
+  apply_soft_mask(picture);
+  return scene_->add(picture) == tvg::Result::Success;
+}
 
-  return true;
+static bool color_array_to_rgb(const Value& v, uint8_t& r, uint8_t& g,
+                               uint8_t& b) {
+  if (v.type != Value::ARRAY) return false;
+  const auto& a = v.array;
+  auto num = [&](size_t i) -> float {
+    return (i < a.size() && a[i].type == Value::NUMBER)
+               ? static_cast<float>(a[i].number)
+               : 0.0f;
+  };
+  auto clampb = [](float f) -> uint8_t {
+    return static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, f * 255.0f)));
+  };
+  if (a.size() == 1) {
+    uint8_t y = clampb(num(0));
+    r = g = b = y;
+    return true;
+  }
+  if (a.size() >= 4) {  // CMYK
+    float c = num(0), m = num(1), yv = num(2), k = num(3);
+    r = clampb((1.0f - c) * (1.0f - k));
+    g = clampb((1.0f - m) * (1.0f - k));
+    b = clampb((1.0f - yv) * (1.0f - k));
+    return true;
+  }
+  if (a.size() >= 3) {
+    r = clampb(num(0));
+    g = clampb(num(1));
+    b = clampb(num(2));
+    return true;
+  }
+  return false;
 }
 
 // Helper function to extract color stops from a PDF function
@@ -3562,7 +3327,6 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
     const Pdf& pdf, const Value& function,
     std::unordered_map<uint32_t, ThorVGColorStopCacheEntry>* cache = nullptr) {
 
-  // Check cache first
   if (cache && function.type == Value::REFERENCE) {
     uint32_t func_obj = function.ref_object_number;
     auto it = cache->find(func_obj);
@@ -3573,15 +3337,102 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
 
   std::vector<tvg::Fill::ColorStop> stops;
 
-  if (function.type != Value::DICTIONARY) {
+  // Resolve an indirect /Function reference. Shadings commonly store /Function
+  // as an indirect object; without resolving it the checks below fall through to
+  // the default black->white gradient, which renders e.g. the white feather and
+  // shadow shadings in fig. 14 as solid dark bands.
+  Value resolved_function;
+  const Value* func_ptr = &function;
+  if (function.type == Value::REFERENCE) {
+    auto r = resolve_reference(pdf, function.ref_object_number,
+                               function.ref_generation_number);
+    if (r.success) {
+      resolved_function = std::move(r.value);
+      func_ptr = &resolved_function;
+    }
+  }
+  const Value& fn = *func_ptr;
+
+  // Primary path: densely sample the function across its [0,1] domain. This
+  // honours the sub-function exponents (N), the stitching /Encode arrays, and
+  // sampled (type-0) functions — none of which the boundary-only extraction
+  // below reproduces. fig-14's edge feathers use type-3 stitches whose ramp
+  // lives inside an Encode'd sub-function, so reading only each sub-function's
+  // C0 collapsed the ramp to a hard step (vertical feathers became a hard cut
+  // instead of a soft fade). Sampling recovers the true ramp shape.
+  {
+    const int kSamples = 48;
+    std::vector<tvg::Fill::ColorStop> sampled;
+    sampled.reserve(kSamples + 1);
+    std::vector<double> inputs(1), outputs;
+    bool ok = true;
+    for (int i = 0; i <= kSamples && ok; ++i) {
+      float t = static_cast<float>(i) / kSamples;
+      inputs[0] = t;
+      outputs.clear();
+      if (!evaluate_pdf_function(pdf, fn, inputs, outputs) ||
+          outputs.empty()) {
+        ok = false;
+        break;
+      }
+      uint8_t r = 0, g = 0, b = 0;
+      auto cl = [](double f) -> uint8_t {
+        return static_cast<uint8_t>(
+            std::min(255.0, std::max(0.0, f * 255.0)));
+      };
+      if (outputs.size() == 1) {
+        r = g = b = cl(outputs[0]);
+      } else if (outputs.size() == 3) {
+        r = cl(outputs[0]); g = cl(outputs[1]); b = cl(outputs[2]);
+      } else if (outputs.size() >= 4) {
+        double c = outputs[0], m = outputs[1], yv = outputs[2], k = outputs[3];
+        r = cl((1.0 - c) * (1.0 - k));
+        g = cl((1.0 - m) * (1.0 - k));
+        b = cl((1.0 - yv) * (1.0 - k));
+      } else {
+        ok = false;
+        break;
+      }
+      sampled.push_back({t, r, g, b, 255});
+    }
+    if (ok && sampled.size() >= 2) {
+      // Drop interior stops that lie on a straight color ramp between their
+      // neighbours, so a smooth gradient keeps just a handful of stops while a
+      // sharp knee retains its detail.
+      std::vector<tvg::Fill::ColorStop> reduced;
+      reduced.push_back(sampled.front());
+      for (size_t i = 1; i + 1 < sampled.size(); ++i) {
+        const auto& p = reduced.back();
+        const auto& cur = sampled[i];
+        const auto& nxt = sampled[i + 1];
+        float span = nxt.offset - p.offset;
+        float frac = span > 1e-6f ? (cur.offset - p.offset) / span : 0.0f;
+        auto interp = [&](uint8_t a, uint8_t bb) {
+          return static_cast<int>(a + (bb - a) * frac + 0.5f);
+        };
+        int er = std::abs(interp(p.r, nxt.r) - cur.r);
+        int eg = std::abs(interp(p.g, nxt.g) - cur.g);
+        int eb = std::abs(interp(p.b, nxt.b) - cur.b);
+        if (er > 3 || eg > 3 || eb > 3) reduced.push_back(cur);
+      }
+      reduced.push_back(sampled.back());
+      stops = std::move(reduced);
+      if (cache && function.type == Value::REFERENCE) {
+        (*cache)[function.ref_object_number].stops = stops;
+      }
+      return stops;
+    }
+  }
+
+  if (fn.type != Value::DICTIONARY) {
     // Default black to white
     stops.push_back({0.0f, 0, 0, 0, 255});
     stops.push_back({1.0f, 255, 255, 255, 255});
     return stops;
   }
 
-  auto func_type_it = function.dict.find("FunctionType");
-  if (func_type_it == function.dict.end() || func_type_it->second.type != Value::NUMBER) {
+  auto func_type_it = fn.dict.find("FunctionType");
+  if (func_type_it == fn.dict.end() || func_type_it->second.type != Value::NUMBER) {
     stops.push_back({0.0f, 0, 0, 0, 255});
     stops.push_back({1.0f, 255, 255, 255, 255});
     return stops;
@@ -3592,34 +3443,20 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
   if (func_type == 2) {
     // Type 2: Exponential interpolation function
     // C0 = color at t=0, C1 = color at t=1
-    auto c0_it = function.dict.find("C0");
-    auto c1_it = function.dict.find("C1");
+    auto c0_it = fn.dict.find("C0");
+    auto c1_it = fn.dict.find("C1");
 
     tvg::Fill::ColorStop stop0 = {0.0f, 0, 0, 0, 255};
     tvg::Fill::ColorStop stop1 = {1.0f, 255, 255, 255, 255};
 
-    if (c0_it != function.dict.end() && c0_it->second.type == Value::ARRAY &&
-        c0_it->second.array.size() >= 3) {
-      float r = c0_it->second.array[0].type == Value::NUMBER ?
-                static_cast<float>(c0_it->second.array[0].number) : 0.0f;
-      float g = c0_it->second.array[1].type == Value::NUMBER ?
-                static_cast<float>(c0_it->second.array[1].number) : 0.0f;
-      float b = c0_it->second.array[2].type == Value::NUMBER ?
-                static_cast<float>(c0_it->second.array[2].number) : 0.0f;
-      stop0 = {0.0f, static_cast<uint8_t>(r * 255),
-               static_cast<uint8_t>(g * 255), static_cast<uint8_t>(b * 255), 255};
+    if (c0_it != fn.dict.end()) {
+      uint8_t r, g, b;
+      if (color_array_to_rgb(c0_it->second, r, g, b)) stop0 = {0.0f, r, g, b, 255};
     }
 
-    if (c1_it != function.dict.end() && c1_it->second.type == Value::ARRAY &&
-        c1_it->second.array.size() >= 3) {
-      float r = c1_it->second.array[0].type == Value::NUMBER ?
-                static_cast<float>(c1_it->second.array[0].number) : 1.0f;
-      float g = c1_it->second.array[1].type == Value::NUMBER ?
-                static_cast<float>(c1_it->second.array[1].number) : 1.0f;
-      float b = c1_it->second.array[2].type == Value::NUMBER ?
-                static_cast<float>(c1_it->second.array[2].number) : 1.0f;
-      stop1 = {1.0f, static_cast<uint8_t>(r * 255),
-               static_cast<uint8_t>(g * 255), static_cast<uint8_t>(b * 255), 255};
+    if (c1_it != fn.dict.end()) {
+      uint8_t r, g, b;
+      if (color_array_to_rgb(c1_it->second, r, g, b)) stop1 = {1.0f, r, g, b, 255};
     }
 
     stops.push_back(stop0);
@@ -3630,8 +3467,8 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
     // Functions = array of sub-functions
     // Bounds = array of boundary values between sub-functions
     // Encode = array mapping each subdomain to sub-function domain
-    auto functions_it = function.dict.find("Functions");
-    auto bounds_it = function.dict.find("Bounds");
+    auto functions_it = fn.dict.find("Functions");
+    auto bounds_it = fn.dict.find("Bounds");
 
     if (functions_it == function.dict.end() || functions_it->second.type != Value::ARRAY) {
       stops.push_back({0.0f, 0, 0, 0, 255});
@@ -3669,16 +3506,10 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
 
       if (sub_func.type == Value::DICTIONARY) {
         auto sub_c0_it = sub_func.dict.find("C0");
-        if (sub_c0_it != sub_func.dict.end() && sub_c0_it->second.type == Value::ARRAY &&
-            sub_c0_it->second.array.size() >= 3) {
-          float r = sub_c0_it->second.array[0].type == Value::NUMBER ?
-                    static_cast<float>(sub_c0_it->second.array[0].number) : 0.0f;
-          float g = sub_c0_it->second.array[1].type == Value::NUMBER ?
-                    static_cast<float>(sub_c0_it->second.array[1].number) : 0.0f;
-          float b = sub_c0_it->second.array[2].type == Value::NUMBER ?
-                    static_cast<float>(sub_c0_it->second.array[2].number) : 0.0f;
-          stops.push_back({boundaries[i], static_cast<uint8_t>(r * 255),
-                           static_cast<uint8_t>(g * 255), static_cast<uint8_t>(b * 255), 255});
+        uint8_t r, g, b;
+        if (sub_c0_it != sub_func.dict.end() &&
+            color_array_to_rgb(sub_c0_it->second, r, g, b)) {
+          stops.push_back({boundaries[i], r, g, b, 255});
         }
       }
     }
@@ -3696,16 +3527,10 @@ static std::vector<tvg::Fill::ColorStop> extract_color_stops_from_function(
 
       if (last_func.type == Value::DICTIONARY) {
         auto c1_it = last_func.dict.find("C1");
-        if (c1_it != last_func.dict.end() && c1_it->second.type == Value::ARRAY &&
-            c1_it->second.array.size() >= 3) {
-          float r = c1_it->second.array[0].type == Value::NUMBER ?
-                    static_cast<float>(c1_it->second.array[0].number) : 1.0f;
-          float g = c1_it->second.array[1].type == Value::NUMBER ?
-                    static_cast<float>(c1_it->second.array[1].number) : 1.0f;
-          float b = c1_it->second.array[2].type == Value::NUMBER ?
-                    static_cast<float>(c1_it->second.array[2].number) : 1.0f;
-          stops.push_back({1.0f, static_cast<uint8_t>(r * 255),
-                           static_cast<uint8_t>(g * 255), static_cast<uint8_t>(b * 255), 255});
+        uint8_t r, g, b;
+        if (c1_it != last_func.dict.end() &&
+            color_array_to_rgb(c1_it->second, r, g, b)) {
+          stops.push_back({1.0f, r, g, b, 255});
         }
       }
     }
@@ -3743,9 +3568,26 @@ static bool evaluate_pdf_function(const Pdf& pdf, const Value& function,
 // Rasterize function-based shading to a bitmap
 static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
                                         int width, int height, float scale,
-                                        float page_height,
+                                        float page_height, const float window[4],
                                         std::vector<uint32_t>& pixels) {
-  pixels.resize(static_cast<size_t>(width) * height);
+  pixels.assign(static_cast<size_t>(width) * height, 0);
+
+  // Resolved and decoded once rather than for each pixel.
+  Value function = shading.function;
+  if (function.type == Value::REFERENCE) {
+    auto resolved =
+        resolve_reference(pdf, function.ref_object_number, function.ref_generation_number);
+    if (!resolved.success) return false;
+    function = resolved.value;
+  }
+  if (function.type == Value::STREAM) {
+    auto decoded = decode_stream(pdf, function);
+    if (!decoded.success) return false;
+    function.stream.data = std::move(decoded.data);
+    function.stream.dict.erase("Filter");
+    function.stream.dict.erase("DecodeParms");
+    function.stream.object_number = 0;  // Decrypted as well.
+  }
 
   // Get domain bounds
   double x_min = shading.domain.size() >= 1 ? shading.domain[0] : 0.0;
@@ -3764,9 +3606,7 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
   // Compute inverse matrix for device-to-domain transform
   double det = a * d - b * c;
   if (std::abs(det) < 1e-10) {
-    // Degenerate matrix, fill with background or gray
-    std::fill(pixels.begin(), pixels.end(), 0xFF808080);
-    return true;
+    return false;  // Nothing to see of it.
   }
 
   double inv_a = d / det;
@@ -3779,21 +3619,22 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
   // Rasterize each pixel
   for (int py = 0; py < height; ++py) {
     for (int px = 0; px < width; ++px) {
+      if (px + 1 < window[0] || px > window[2] || py + 1 < window[1] || py > window[3]) continue;
       // Convert pixel coords to user space (flip Y)
-      double ux = px / scale;
-      double uy = (height - 1 - py) / scale;
+      double ux = (px + 0.5) / scale;
+      double uy = (height - 0.5 - py) / scale;
 
       // Apply inverse matrix to get domain coordinates
       double dx = inv_a * ux + inv_c * uy + inv_e;
       double dy = inv_b * ux + inv_d * uy + inv_f;
 
       // Check if in domain
-      uint8_t r = 128, g = 128, b = 128, alpha = 255;
+      uint8_t r = 0, g = 0, b = 0, alpha = 255;
 
       if (dx >= x_min && dx <= x_max && dy >= y_min && dy <= y_max) {
         // Evaluate function at (dx, dy)
         std::vector<double> outputs;
-        if (evaluate_pdf_function(pdf, shading.function, {dx, dy}, outputs)) {
+        if (evaluate_pdf_function(pdf, function, {dx, dy}, outputs)) {
           if (outputs.size() >= 3) {
             r = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
             g = static_cast<uint8_t>(clamp14(outputs[1], 0.0, 1.0) * 255);
@@ -3803,6 +3644,8 @@ static bool rasterize_function_shading(const Pdf& pdf, const Shading& shading,
             uint8_t gray = static_cast<uint8_t>(clamp14(outputs[0], 0.0, 1.0) * 255);
             r = g = b = gray;
           }
+        } else {
+          alpha = 0;
         }
       } else if (!shading.background.empty()) {
         // Use background color outside domain
@@ -3884,34 +3727,9 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
     return false;
   }
 
-  // Look up shading in page resources
-  auto shading_dict_it = current_page_->resources.find("Shading");
-  if (shading_dict_it == current_page_->resources.end()) {
-    return false;
-  }
-
-  // Resolve shading dictionary if it's a reference
-  Value shading_dict_value = shading_dict_it->second;
-  if (shading_dict_value.type == Value::REFERENCE) {
-    auto resolved = resolve_reference(*current_pdf_, shading_dict_value.ref_object_number,
-                                      shading_dict_value.ref_generation_number);
-    if (!resolved.success || resolved.value.type != Value::DICTIONARY) {
-      return false;
-    }
-    shading_dict_value = resolved.value;
-  }
-
-  if (shading_dict_value.type != Value::DICTIONARY) {
-    return false;
-  }
-
-  // Find the specific shading by name
-  auto shading_it = shading_dict_value.dict.find(shading_name);
-  if (shading_it == shading_dict_value.dict.end()) {
-    return false;
-  }
-
-  const Value& shading_value = shading_it->second;
+  const Value* shading_value_ptr = lookup_resource("Shading", shading_name);
+  if (!shading_value_ptr) return false;
+  const Value& shading_value = *shading_value_ptr;
 
   // Resolve reference if needed
   Value resolved_shading = shading_value;
@@ -3965,11 +3783,21 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
       return false;
     }
 
-    // Coords are [x0, y0, x1, y1]
-    float x0 = static_cast<float>(shading->coords[0]) * state_.scale;
-    float y0 = (state_.page_height - static_cast<float>(shading->coords[1])) * state_.scale;
-    float x1 = static_cast<float>(shading->coords[2]) * state_.scale;
-    float y1 = (state_.page_height - static_cast<float>(shading->coords[3])) * state_.scale;
+    // Coords are [x0, y0, x1, y1] in the shading's own space, which the `sh`
+    // operator maps through the current CTM. Apply state_.transform before the
+    // page scale / Y-flip, otherwise the gradient axis lands at the page origin
+    // instead of where the content stream's `cm` placed it (e.g. fig-14 feather
+    // gradients) and the shading misses its clip region entirely.
+    float ax0 = static_cast<float>(shading->coords[0]);
+    float ay0 = static_cast<float>(shading->coords[1]);
+    float ax1 = static_cast<float>(shading->coords[2]);
+    float ay1 = static_cast<float>(shading->coords[3]);
+    state_.transform.transform(ax0, ay0);
+    state_.transform.transform(ax1, ay1);
+    float x0 = ax0 * state_.scale;
+    float y0 = (state_.page_height - ay0) * state_.scale;
+    float x1 = ax1 * state_.scale;
+    float y1 = (state_.page_height - ay1) * state_.scale;
 
     gradient->linear(x0, y0, x1, y1);
 
@@ -3992,13 +3820,24 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
       return false;
     }
 
-    // Coords are [x0, y0, r0, x1, y1, r1]
-    float x0 = static_cast<float>(shading->coords[0]) * state_.scale;
-    float y0 = (state_.page_height - static_cast<float>(shading->coords[1])) * state_.scale;
-    float r0 = static_cast<float>(shading->coords[2]) * state_.scale;
-    float x1 = static_cast<float>(shading->coords[3]) * state_.scale;
-    float y1 = (state_.page_height - static_cast<float>(shading->coords[4])) * state_.scale;
-    float r1 = static_cast<float>(shading->coords[5]) * state_.scale;
+    // Coords are [x0, y0, r0, x1, y1, r1]. Map the circle centres through the
+    // current CTM (see axial note above); scale the radii by the CTM's scale
+    // factor so a `cm`-placed radial shading lands correctly.
+    float cx0 = static_cast<float>(shading->coords[0]);
+    float cy0 = static_cast<float>(shading->coords[1]);
+    float cx1 = static_cast<float>(shading->coords[3]);
+    float cy1 = static_cast<float>(shading->coords[4]);
+    state_.transform.transform(cx0, cy0);
+    state_.transform.transform(cx1, cy1);
+    float ctm_scale = std::sqrt(std::abs(
+        state_.transform.a * state_.transform.d -
+        state_.transform.b * state_.transform.c));
+    float x0 = cx0 * state_.scale;
+    float y0 = (state_.page_height - cy0) * state_.scale;
+    float r0 = static_cast<float>(shading->coords[2]) * ctm_scale * state_.scale;
+    float x1 = cx1 * state_.scale;
+    float y1 = (state_.page_height - cy1) * state_.scale;
+    float r1 = static_cast<float>(shading->coords[5]) * ctm_scale * state_.scale;
 
     // ThorVG radial uses (cx, cy, r, fx, fy, fr) where:
     // - (cx, cy, r) is the outer circle
@@ -4034,105 +3873,69 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
            shading->matrix.size() >= 6 ? shading->matrix[5] : 0);
 #endif
 
-    // Rasterize the function-based shading to a bitmap
-    int raster_w = static_cast<int>(w);
-    int raster_h = static_cast<int>(h);
-    if (raster_w <= 0) raster_w = 256;
-    if (raster_h <= 0) raster_h = 256;
+    // Rasterize it over the page, a bounded number of pixels.
+    const float page_w = state_.page_width * state_.scale;
+    const float page_h = state_.page_height * state_.scale;
+    shape->unref();
+    if (page_w < 1.0f || page_h < 1.0f) return false;
+    float ratio = 1.0f;
+    const float limit = 1024.0f * 1024.0f;
+    if (limit > 0.0f && page_w * page_h > limit) ratio = std::sqrt(limit / (page_w * page_h));
+    const int raster_w = std::max(1, static_cast<int>(page_w * ratio));
+    const int raster_h = std::max(1, static_cast<int>(page_h * ratio));
 
-    // Check render cache first
-    uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_func:" + std::to_string(shading_obj) + ":" +
-                            std::to_string(raster_w) + "x" + std::to_string(raster_h);
-    RenderCacheEntry cached;
-    if (RenderCache::instance().find(cache_key, cached)) {
-      // Use cached bitmap
-      auto picture = tvg::Picture::gen();
-      if (picture) {
-        auto* data_copy = new uint32_t[cached.data.size() / sizeof(uint32_t)];
-        std::copy(reinterpret_cast<const uint32_t*>(cached.data.data()),
-                  reinterpret_cast<const uint32_t*>(cached.data.data()) + cached.data.size() / sizeof(uint32_t),
-                  data_copy);
-        auto result = picture->load(data_copy, raster_w, raster_h,
-                                     tvg::ColorSpace::ARGB8888, true);
-        if (result == tvg::Result::Success) {
-          tvg::Matrix m;
-          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-          apply_soft_mask_opacity(picture);
-          scene_->add(picture);
-          shape->unref();
-          return true;
-        } else {
-          delete[] data_copy;
-        }
+    // The shading's own matrix leads to user space, the CTM on to the page.
+    GraphicsState::Matrix m;
+    if (shading->matrix.size() >= 6) {
+      m.a = static_cast<float>(shading->matrix[0]), m.b = static_cast<float>(shading->matrix[1]);
+      m.c = static_cast<float>(shading->matrix[2]), m.d = static_cast<float>(shading->matrix[3]);
+      m.e = static_cast<float>(shading->matrix[4]), m.f = static_cast<float>(shading->matrix[5]);
+    }
+    m = m * state_.transform;
+    shading->matrix = {m.a, m.b, m.c, m.d, m.e, m.f};
+
+    // Only what the clip leaves is worth evaluating.
+    float window[4] = {0.0f, 0.0f, static_cast<float>(raster_w), static_cast<float>(raster_h)};
+    if (state_.has_clip && !state_.clip_points.empty()) {
+      float box[4] = {page_w, page_h, 0.0f, 0.0f};
+      for (const auto& point : state_.clip_points) {
+        box[0] = std::min(box[0], point.x), box[1] = std::min(box[1], point.y);
+        box[2] = std::max(box[2], point.x), box[3] = std::max(box[3], point.y);
       }
+      for (int i = 0; i < 4; ++i) window[i] = box[i] * ratio;
     }
 
     std::vector<uint32_t> pixels;
-    if (rasterize_function_shading(*current_pdf_, *shading, raster_w, raster_h,
-                                    state_.scale, state_.page_height, pixels)) {
-      // Store in render cache
-      RenderCacheEntry entry;
-      entry.width = raster_w;
-      entry.height = raster_h;
-      entry.data.resize(pixels.size() * sizeof(uint32_t));
-      std::copy(pixels.begin(), pixels.end(),
-                reinterpret_cast<uint32_t*>(entry.data.data()));
-      RenderCache::instance().store(cache_key, std::move(entry));
-
-      // Create ThorVG Picture from rasterized bitmap
-      auto picture = tvg::Picture::gen();
-      if (picture) {
-        auto* data_copy = new uint32_t[pixels.size()];
-        std::copy(pixels.begin(), pixels.end(), data_copy);
-
-        auto result = picture->load(data_copy, raster_w, raster_h,
-                                     tvg::ColorSpace::ARGB8888, true);
-        if (result == tvg::Result::Success) {
-          // Position the picture at the shape location
-          tvg::Matrix m;
-          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
-          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
-          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
-          picture->transform(m);
-
-          apply_soft_mask_opacity(picture);
-          scene_->add(picture);
-          shape->unref();  // Don't need the shape anymore
-          return true;
-        } else {
-          delete[] data_copy;
-        }
-      }
-    }
-
-    // Fallback: use gradient approximation
-#if NANOPDF_DEBUG_PRINT
-    printf("DEBUG: Function rasterization failed, using gradient fallback\n");
-#endif
-    auto gradient = tvg::LinearGradient::gen();
-    if (!gradient) {
-      shape->unref();
+    if (!rasterize_function_shading(*current_pdf_, *shading, raster_w, raster_h,
+                                    state_.scale * ratio, state_.page_height, window, pixels)) {
       return false;
     }
-
-    float x0 = 0, y0 = 0, x1 = w, y1 = 0;
-    if (shading->domain.size() >= 4 && shading->matrix.size() >= 6) {
-      float xmin = static_cast<float>(shading->domain[0]);
-      float xmax = static_cast<float>(shading->domain[1]);
-      float a = static_cast<float>(shading->matrix[0]);
-      float e = static_cast<float>(shading->matrix[4]);
-      x0 = (a * xmin + e) * state_.scale;
-      x1 = (a * xmax + e) * state_.scale;
+    auto picture = tvg::Picture::gen();
+    if (!picture) return false;
+    if (picture->load(pixels.data(), raster_w, raster_h, tvg::ColorSpace::ARGB8888, true) !=
+        tvg::Result::Success) {
+      picture->unref();
+      return false;
     }
-
-    gradient->linear(x0, y0, x1, y1);
-    auto colorStops = extract_color_stops_from_function(*current_pdf_, shading->function, &color_stop_cache_);
-    gradient->colorStops(colorStops.data(), colorStops.size());
-    shape->fill(gradient);
+    tvg::Matrix place{page_w / raster_w, 0.0f, 0.0f, 0.0f, page_h / raster_h, 0.0f,
+                      0.0f, 0.0f, 1.0f};
+    picture->transform(place);
+    if (state_.blend_mode != 0) {
+      picture->blend(static_cast<tvg::BlendMethod>(state_.blend_mode));
+    }
+    const float opacity = state_.fill_opacity;
+    if (opacity < 1.0f) {
+      picture->opacity(static_cast<uint8_t>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f + 0.5f));
+    }
+    if (state_.has_clip && !state_.clip_commands.empty()) {
+      auto clipper = tvg::Shape::gen();
+      append_shape_geometry(clipper, state_.clip_commands, state_.clip_points);
+      clipper->fillRule(state_.clip_even_odd ? tvg::FillRule::EvenOdd : tvg::FillRule::NonZero);
+      if (picture->clip(clipper) != tvg::Result::Success) clipper->unref();
+    }
+    apply_soft_mask(picture);
+    scene_->add(picture);
+    return true;
   }
   else if (shading->type == ShadingType::FreeFormTriangleMesh ||
            shading->type == ShadingType::LatticeFormTriangleMesh) {
@@ -4171,17 +3974,21 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_mesh:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_mesh:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
     if (RenderCache::instance().find(cache_key, cached)) {
       auto picture = tvg::Picture::gen();
       if (picture) {
-        if (picture->load(reinterpret_cast<uint32_t*>(cached.data.data()),
+        if (picture->load(reinterpret_cast<const uint32_t*>(cached.data.data()),
                           bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) == tvg::Result::Success) {
-          picture->translate(x, y);
-          apply_soft_mask_opacity(picture);
+          tvg::Matrix m;
+          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
+          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
+          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
+          picture->transform(m);
+          apply_soft_mask(picture);
           scene_->add(picture);
           shape->unref();
           return true;
@@ -4318,7 +4125,7 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
     }
 
     picture->translate(x, y);
-    apply_soft_mask_opacity(picture);
+    apply_soft_mask(picture);
     scene_->add(picture);
     shape->unref();  // Don't need shape wrapper
     return true;
@@ -4361,17 +4168,21 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
 
     // Check render cache first
     uint32_t shading_obj = (shading_value.type == Value::REFERENCE) ? shading_value.ref_object_number : 0;
-    std::string cache_key = "shading_patch:" + std::to_string(shading_obj) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "shading_patch:" + std::to_string(shading_obj) + ":" +
                             std::to_string(static_cast<int>(shading->type)) + ":" +
                             std::to_string(bmp_width) + "x" + std::to_string(bmp_height);
     RenderCacheEntry cached;
     if (RenderCache::instance().find(cache_key, cached)) {
       auto picture = tvg::Picture::gen();
       if (picture) {
-        if (picture->load(reinterpret_cast<uint32_t*>(cached.data.data()),
+        if (picture->load(reinterpret_cast<const uint32_t*>(cached.data.data()),
                           bmp_width, bmp_height, tvg::ColorSpace::ARGB8888S, true) == tvg::Result::Success) {
-          picture->translate(x, y);
-          apply_soft_mask_opacity(picture);
+          tvg::Matrix m;
+          m.e11 = 1.0f; m.e12 = 0.0f; m.e13 = x;
+          m.e21 = 0.0f; m.e22 = 1.0f; m.e23 = y;
+          m.e31 = 0.0f; m.e32 = 0.0f; m.e33 = 1.0f;
+          picture->transform(m);
+          apply_soft_mask(picture);
           scene_->add(picture);
           shape->unref();
           return true;
@@ -4500,14 +4311,15 @@ bool ThorVGBackend::draw_shading(const std::string& shading_name) {
     }
 
     picture->translate(x, y);
-    apply_soft_mask_opacity(picture);
+    apply_soft_mask(picture);
     scene_->add(picture);
     shape->unref();
     return true;
   }
   else {
-    // Unsupported shading type - fill with gray
-    shape->fill(128, 128, 128, 255);
+    // Not supported. Better nothing than a wrong color.
+    shape->unref();
+    return false;
   }
 
   return push_with_clip(shape);
@@ -4762,20 +4574,7 @@ bool ThorVGBackend::parse_inline_image(const std::string& content, size_t& pos) 
     image.color_space.type = ColorSpaceType::DeviceGray;
   }
 
-  // Draw the image using CTM
-  float img_x = state_.transform.e * state_.scale;
-  float img_y = state_.transform.f;
-  float img_width = state_.transform.a * state_.scale;
-  float img_height = state_.transform.d * state_.scale;
-
-  if (img_height < 0) {
-    img_y += img_height;
-    img_height = -img_height;
-  }
-  img_y = (state_.page_height - img_y) * state_.scale - img_height;
-
-  draw_image(image, img_x, img_y, img_width, img_height,
-                          state_.fill_r, state_.fill_g, state_.fill_b);
+  draw_image(image, state_.fill_r, state_.fill_g, state_.fill_b);
 
   return true;
 }
@@ -4785,39 +4584,15 @@ bool ThorVGBackend::apply_pattern_fill(tvg::Shape* shape, const std::string& pat
     return false;
   }
 
-  // Look up pattern from page resources
-  auto pattern_dict_it = current_page_->resources.find("Pattern");
-  if (pattern_dict_it == current_page_->resources.end()) {
-    NANOPDF_LOG_TRACE("ThorVG", "No Pattern resources in page");
-    return false;
-  }
-
-  // Get the pattern dictionary
-  Dictionary pattern_resources;
-  if (pattern_dict_it->second.type == Value::DICTIONARY) {
-    pattern_resources = pattern_dict_it->second.dict;
-  } else if (pattern_dict_it->second.type == Value::REFERENCE) {
-    auto resolved = resolve_reference(*current_pdf_,
-                                      pattern_dict_it->second.ref_object_number,
-                                      pattern_dict_it->second.ref_generation_number);
-    if (!resolved.success || resolved.value.type != Value::DICTIONARY) {
-      return false;
-    }
-    pattern_resources = resolved.value.dict;
-  } else {
-    return false;
-  }
-
-  // Look up the specific pattern
-  auto pattern_it = pattern_resources.find(pattern_name);
-  if (pattern_it == pattern_resources.end()) {
+  const Value* pattern_value = lookup_resource("Pattern", pattern_name);
+  if (!pattern_value) {
     NANOPDF_LOG_DEBUG("ThorVG", "Pattern '%s' not found", pattern_name.c_str());
     return false;
   }
 
   // The Value overload handles REFERENCE/DICTIONARY/STREAM triage and, for
   // Tiling patterns, decodes the stream body into pattern->tiling->content_stream.
-  auto pattern = parse_pattern(*current_pdf_, pattern_it->second, 0, 0);
+  auto pattern = parse_pattern(*current_pdf_, *pattern_value, 0, 0);
   if (!pattern) {
     NANOPDF_LOG_DEBUG("ThorVG", "Failed to parse pattern '%s'", pattern_name.c_str());
     return false;
@@ -5040,7 +4815,7 @@ bool ThorVGBackend::apply_tiling_pattern(tvg::Shape* shape, const TilingPattern*
                                     tiling->content_stream.size());
     int paint_type_int = static_cast<int>(tiling->paint_type);
     uintptr_t ptr_key = reinterpret_cast<uintptr_t>(tiling);
-    std::string cache_key = "tile:" + std::to_string(ptr_key) + ":" +
+    std::string cache_key = document_cache_key(current_pdf_) + "tile:" + std::to_string(ptr_key) + ":" +
                             std::to_string(content_hash) + ":" +
                             std::to_string(tile_px_w) + "x" +
                             std::to_string(tile_px_h) + ":" +
@@ -5338,7 +5113,7 @@ bool ThorVGBackend::apply_tiling_pattern(tvg::Shape* shape, const TilingPattern*
       if (clip_shape) {
         tiles_scene->clip(clip_shape);
       }
-      apply_soft_mask_opacity(tiles_scene);
+      apply_soft_mask(tiles_scene);
       scene_->add(tiles_scene);
       return true;
     }
@@ -5448,7 +5223,7 @@ bool ThorVGBackend::apply_tiling_pattern(tvg::Shape* shape, const TilingPattern*
           picture->clip(clip_shape);
         }
 
-        apply_soft_mask_opacity(picture);
+        apply_soft_mask(picture);
         scene_->add(picture);
         return true;
       }
@@ -5513,6 +5288,7 @@ bool ThorVGBackend::try_draw_glyph_fallback(int codepoint, float x, float y,
   // used for glyphs (Greek, math symbols) missing from an embedded subset.
   static const char* kFallbackNames[] = {
       "NotoSerifJP", "NotoSansJP",
+      "NotoSansCJKjp",  // Also Chinese and Korean
       "NotoSerif",   "NotoSans",
       "Arimo",       "Tinos",
       "Cousine",
@@ -6217,7 +5993,7 @@ bool ThorVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
   // Try render cache for pre-colored ARGB — skips per-pixel fill on hit.
   std::string glyph_cache_key;
   bool glyph_cached = false;
-  glyph_cache_key = "glyph:" + current_font_name_ + ":" +
+  glyph_cache_key = document_cache_key(current_pdf_) + "glyph:" + current_font_name_ + ":" +
                     std::to_string(glyph_index) + ":" +
                     std::to_string(size_q) + ":0:" +
                     std::to_string(r) + ":" +
@@ -6304,7 +6080,7 @@ bool ThorVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
     }
   }
 
-  apply_soft_mask_opacity(picture);
+  apply_soft_mask(picture);
   scene_->add(picture);
   return true;
 }
@@ -7719,30 +7495,15 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
           if (!gs_name.empty() && gs_name[0] == '/') {
             gs_name = gs_name.substr(1);
           }
-          // Look up ExtGState from page resources
-          auto extgstate_it = current_page_->resources.find("ExtGState");
-          if (extgstate_it != current_page_->resources.end()) {
-            Dictionary extgstate_dict;
-            if (extgstate_it->second.type == Value::DICTIONARY) {
-              extgstate_dict = extgstate_it->second.dict;
-            } else if (extgstate_it->second.type == Value::REFERENCE) {
-              auto resolved = resolve_reference(*current_pdf_,
-                                                extgstate_it->second.ref_object_number,
-                                                extgstate_it->second.ref_generation_number);
-              if (resolved.success && resolved.value.type == Value::DICTIONARY) {
-                extgstate_dict = resolved.value.dict;
-              }
-            }
-            // Find the specific graphics state
-            auto gs_it = extgstate_dict.find(gs_name);
-            if (gs_it != extgstate_dict.end()) {
+          {
+            const Value* gs_value = lookup_resource("ExtGState", gs_name);
+            if (gs_value) {
               Dictionary gs_dict;
-              if (gs_it->second.type == Value::DICTIONARY) {
-                gs_dict = gs_it->second.dict;
-              } else if (gs_it->second.type == Value::REFERENCE) {
-                auto resolved = resolve_reference(*current_pdf_,
-                                                  gs_it->second.ref_object_number,
-                                                  gs_it->second.ref_generation_number);
+              if (gs_value->type == Value::DICTIONARY) {
+                gs_dict = gs_value->dict;
+              } else if (gs_value->type == Value::REFERENCE) {
+                auto resolved = resolve_reference(*current_pdf_, gs_value->ref_object_number,
+                                                  gs_value->ref_generation_number);
                 if (resolved.success && resolved.value.type == Value::DICTIONARY) {
                   gs_dict = resolved.value.dict;
                 }
@@ -7870,10 +7631,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                   continue;
                 }
                 if (smask_it->second.type == Value::NAME && smask_it->second.name == "None") {
-                  // Clear soft mask
-                  state_.has_soft_mask = false;
-                  state_.soft_mask_type = 0;
-                  state_.soft_mask_data.clear();
+                  state_.soft_mask.reset();
                 } else if (smask_it->second.type == Value::DICTIONARY ||
                            smask_it->second.type == Value::REFERENCE) {
                   // Parse soft mask dictionary
@@ -7889,21 +7647,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                     }
                   }
                   if (!smask_dict.empty()) {
-                    state_.has_soft_mask = true;
-                    // Get soft mask type (S entry)
-                    auto s_it = smask_dict.find("S");
-                    if (s_it != smask_dict.end() && s_it->second.type == Value::NAME) {
-                      if (s_it->second.name == "Alpha") {
-                        state_.soft_mask_type = 1;
-                      } else if (s_it->second.name == "Luminosity") {
-                        state_.soft_mask_type = 2;
-                      }
-                    }
-                    // Get and render the G (transparency group) XObject
-                    auto g_it = smask_dict.find("G");
-                    if (g_it != smask_dict.end()) {
-                      render_soft_mask_group(g_it->second, state_.soft_mask_type);
-                    }
+                    if (!render_soft_mask(smask_dict)) state_.soft_mask.reset();
                   }
                 }
               }
@@ -8369,7 +8113,7 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                 if (subtype_it->second.name == "Image") {
                   // Cache key: same (obj_num, obj_gen) always produces
                   // the same decoded + color-converted pixels.
-                  std::string img_cache_key = "img:" + std::to_string(xobj_num) + ":" +
+                  std::string img_cache_key = document_cache_key(current_pdf_) + "img:" + std::to_string(xobj_num) + ":" +
                                               std::to_string(xobj_gen);
                   RenderCacheEntry img_cached;
                   if (xobj_num != 0 &&
@@ -8383,24 +8127,15 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                     memcpy(image.data.data(), img_cached.data.data(),
                            img_cached.data.size());
                     image.color_space.type = ColorSpaceType::CacheARGB;
-                    float img_x = state_.transform.e;
-                    float img_y = state_.transform.f;
-                    float img_w = state_.transform.a;
-                    float img_h = state_.transform.d;
-                    if (img_h < 0) { img_y += img_h; img_h = -img_h; }
-                    draw_image(image, img_x, img_y, img_w, img_h,
+                    const auto smooth = xobj_value.stream.dict.find("Interpolate");
+                    image.interpolate = smooth != xobj_value.stream.dict.end() &&
+                                        smooth->second.type == Value::BOOLEAN &&
+                                        smooth->second.boolean;
+                    draw_image(image,
                                state_.fill_r, state_.fill_g, state_.fill_b);
                   } else {
                     ImageXObject image = parse_image_xobject(*current_pdf_, xobj_value, xobj_num, xobj_gen);
-                    float img_x = state_.transform.e;
-                    float img_y = state_.transform.f;
-                    float img_width = state_.transform.a;
-                    float img_height = state_.transform.d;
-                    if (img_height < 0) {
-                      img_y += img_height;
-                      img_height = -img_height;
-                    }
-                    draw_image(image, img_x, img_y, img_width, img_height,
+                    draw_image(image,
                                state_.fill_r, state_.fill_g, state_.fill_b);
                     // Cache the result ARGB for future use.
                     if (xobj_num != 0 && !last_image_argb_.empty()) {
@@ -8421,6 +8156,12 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
                   auto decoded = decode_stream(*current_pdf_, xobj_value, xobj_num, xobj_gen);
                   if (decoded.success && !decoded.data.empty()) {
                     GraphicsState saved_state = state_;
+                    // The alpha is that of the group, not of what is in it.
+                    if (state_.fill_opacity < 1.0f && xobj_value.stream.dict.count("Group")) {
+                      state_.group_opacity *= state_.fill_opacity;
+                      state_.fill_opacity = 1.0f;
+                      state_.stroke_opacity = 1.0f;
+                    }
                     auto resources_it = xobj_value.stream.dict.find("Resources");
                     bool has_form_resources = false;
                     if (resources_it != xobj_value.stream.dict.end()) {
@@ -8505,298 +8246,144 @@ bool ThorVGBackend::parse_pdf_content(const std::vector<uint8_t>& content_data) 
   return true;
 }
 
-bool ThorVGBackend::render_soft_mask_group(const Value& group_xobject, int mask_type) {
+bool ThorVGBackend::render_soft_mask(const Dictionary& smask) {
   if (!current_pdf_) return false;
+  auto entry = [&](const Dictionary& dict, const char* name) -> Value {
+    const auto it = dict.find(name);
+    if (it == dict.end()) return Value();
+    if (it->second.type != Value::REFERENCE) return it->second;
+    auto resolved = resolve_reference(*current_pdf_, it->second.ref_object_number,
+                                      it->second.ref_generation_number);
+    return resolved.success ? resolved.value : Value();
+  };
+  auto numbers = [](const Value& v, size_t least) {
+    std::vector<float> out;
+    if (v.type != Value::ARRAY || v.array.size() < least) return out;
+    for (const Value& n : v.array) {
+      out.push_back(n.type == Value::NUMBER ? static_cast<float>(n.number) : 0.0f);
+    }
+    return out;
+  };
 
-  // Get the XObject stream
-  Value xobject_value = group_xobject;
-  uint32_t xobj_num = 0;
-  uint16_t xobj_gen = 0;
-  if (xobject_value.type == Value::REFERENCE) {
-    xobj_num = xobject_value.ref_object_number;
-    xobj_gen = xobject_value.ref_generation_number;
-    auto resolved = resolve_reference(*current_pdf_, xobj_num, xobj_gen);
-    if (!resolved.success) return false;
-    xobject_value = resolved.value;
-  }
+  const Value group = entry(smask, "G");
+  if (group.type != Value::STREAM) return false;
+  const Value kind = entry(smask, "S");
+  const bool luminosity = kind.type == Value::NAME && kind.name == "Luminosity";
+  uint8_t back[3] = {0, 0, 0};
+  if (luminosity) color_array_to_rgb(entry(smask, "BC"), back[0], back[1], back[2]);
+  const Value transfer = entry(smask, "TR");
 
-  if (xobject_value.type != Value::STREAM) return false;
-
-  // Check that it's a Form XObject
-  auto subtype_it = xobject_value.stream.dict.find("Subtype");
-  if (subtype_it == xobject_value.stream.dict.end() ||
-      subtype_it->second.type != Value::NAME ||
-      subtype_it->second.name != "Form") {
-    return false;
-  }
-
-  // Get dimensions from BBox
-  float bbox[4] = {0, 0, 100, 100};  // Default
-  auto bbox_it = xobject_value.stream.dict.find("BBox");
-  if (bbox_it != xobject_value.stream.dict.end() && bbox_it->second.type == Value::ARRAY) {
-    const auto& arr = bbox_it->second.array;
-    for (size_t i = 0; i < 4 && i < arr.size(); ++i) {
-      if (arr[i].type == Value::NUMBER) {
-        bbox[i] = static_cast<float>(arr[i].number);
-      }
+  // The same mask is often set again and again.
+  std::string key;
+  const auto g = smask.find("G");
+  if (g->second.type == Value::REFERENCE) {
+    char text[256];
+    const auto& t = state_.transform;
+    std::snprintf(text, sizeof(text), "%u %u %d %d,%d,%d %g %g %g %g %g %g ",
+                  static_cast<unsigned>(g->second.ref_object_number),
+                  static_cast<unsigned>(g->second.ref_generation_number), luminosity, back[0],
+                  back[1], back[2], t.a, t.b, t.c, t.d, t.e, t.f);
+    key = text;
+    const auto tr = smask.find("TR");
+    if (tr != smask.end() && tr->second.type == Value::REFERENCE) {
+      key += std::to_string(tr->second.ref_object_number);
+    } else if (transfer.type == Value::DICTIONARY || transfer.type == Value::STREAM) {
+      key.clear();
+    }
+    const auto known = key.empty() ? soft_masks_.end() : soft_masks_.find(key);
+    if (known != soft_masks_.end()) {
+      state_.soft_mask = known->second;
+      return true;
     }
   }
 
-  uint32_t mask_width = static_cast<uint32_t>(std::abs(bbox[2] - bbox[0]) * state_.scale);
-  uint32_t mask_height = static_cast<uint32_t>(std::abs(bbox[3] - bbox[1]) * state_.scale);
+  auto decoded = g->second.type == Value::REFERENCE
+                     ? decode_stream(*current_pdf_, group, g->second.ref_object_number,
+                                     g->second.ref_generation_number)
+                     : decode_stream(*current_pdf_, group);
+  if (!decoded.success) return false;
 
-  if (mask_width == 0) mask_width = width_;
-  if (mask_height == 0) mask_height = height_;
-  uint64_t mask_pixels =
-      static_cast<uint64_t>(mask_width) * static_cast<uint64_t>(mask_height);
-  uint64_t max_mask_pixels =
-      static_cast<uint64_t>(std::max<uint32_t>(1, width_)) *
-      static_cast<uint64_t>(std::max<uint32_t>(1, height_));
-  max_mask_pixels = std::max<uint64_t>(max_mask_pixels, 1024u * 1024u);
-  if (mask_pixels > max_mask_pixels) {
-    double downscale =
-        std::sqrt(static_cast<double>(max_mask_pixels) /
-                  static_cast<double>(mask_pixels));
-    mask_width = std::max<uint32_t>(
-        1, static_cast<uint32_t>(std::floor(mask_width * downscale)));
-    mask_height = std::max<uint32_t>(
-        1, static_cast<uint32_t>(std::floor(mask_height * downscale)));
-  }
-
-  // Try render cache for pre-rendered soft mask data.
-  std::string smask_cache_key;
-  bool smask_cached = false;
-  if (xobj_num != 0) {
-    smask_cache_key = "smask:" + std::to_string(xobj_num) + ":" +
-                      std::to_string(xobj_gen) + ":" +
-                      std::to_string(mask_type) + ":" +
-                      std::to_string(mask_width) + "x" +
-                      std::to_string(mask_height);
-    RenderCacheEntry smask_cached_entry;
-    if (RenderCache::instance().find(smask_cache_key, smask_cached_entry) &&
-        smask_cached_entry.width == mask_width &&
-        smask_cached_entry.height == mask_height) {
-      state_.soft_mask_width = mask_width;
-      state_.soft_mask_height = mask_height;
-      state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height);
-      memcpy(state_.soft_mask_data.data(), smask_cached_entry.data.data(),
-             smask_cached_entry.data.size());
-      smask_cached = true;
-    }
-  }
-
-  if (smask_cached) {
-    return true;
-  }
-
-  // Decode the XObject stream content
-  auto decoded = decode_stream(*current_pdf_, xobject_value);
-  if (!decoded.success) {
+  // Draw the group where it is on the page, on a canvas of its own.
+  std::vector<uint32_t> pixels(static_cast<size_t>(width_) * height_, 0);
+  std::unique_ptr<tvg::SwCanvas> canvas(tvg::SwCanvas::gen());
+  if (!canvas || canvas->target(pixels.data(), width_, width_, height_,
+                                tvg::ColorSpace::ARGB8888) != tvg::Result::Success) {
     return false;
   }
+  tvg::Scene* scene = tvg::Scene::gen();
+  if (canvas->add(scene) != tvg::Result::Success) return false;
 
-  // Create temporary canvas and scene for rendering the soft mask
-  std::vector<uint32_t> mask_buffer(mask_width * mask_height, 0);
-
-  // Initialize mask buffer based on mask type
-  if (mask_type == 2) {  // Luminosity - start with white (ARGB = 0xFFFFFFFF)
-    std::fill(mask_buffer.begin(), mask_buffer.end(), 0xFFFFFFFF);
-  }
-  // For alpha mask (type 1), buffer is already zeroed (transparent)
-
-  tvg::SwCanvas* mask_canvas = tvg::SwCanvas::gen();
-  if (!mask_canvas) {
-    // Fallback to opaque mask
-    state_.soft_mask_width = mask_width;
-    state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
-    return true;
-  }
-
-  if (mask_canvas->target(mask_buffer.data(),
-                          mask_width, mask_width, mask_height,
-                          tvg::ColorSpace::ABGR8888) != tvg::Result::Success) {
-    delete mask_canvas;
-    state_.soft_mask_width = mask_width;
-    state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
-    return true;
-  }
-
-  // Create temporary scene
-  tvg::Scene* mask_scene = tvg::Scene::gen();
-  if (!mask_scene) {
-    delete mask_canvas;
-    state_.soft_mask_width = mask_width;
-    state_.soft_mask_height = mask_height;
-    state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height, 255);
-    return true;
-  }
-
-  // Save current state
-  tvg::SwCanvas* saved_canvas = canvas_;
-  tvg::Scene* saved_scene = scene_;
-  std::vector<uint32_t> saved_buffer = std::move(buffer_);
-  uint32_t saved_width = width_;
-  uint32_t saved_height = height_;
-  GraphicsState saved_state = state_;
-
-  // Switch to mask canvas
-  canvas_ = mask_canvas;
-  scene_ = mask_scene;
-  buffer_ = std::move(mask_buffer);
-  width_ = mask_width;
-  height_ = mask_height;
-
-  // Reset graphics state for mask rendering
-  state_ = GraphicsState();
-  state_.page_width = std::abs(bbox[2] - bbox[0]);
-  state_.page_height = std::abs(bbox[3] - bbox[1]);
-  state_.scale = static_cast<float>(mask_width) / state_.page_width;
-
-  // Parse and render the XObject content to the mask canvas
-  bool progress_enabled = progress_.enabled;
-  progress_.enabled = false;
-  bool saved_rendering_soft_mask_group = rendering_soft_mask_group_;
+  const GraphicsState saved_state = state_;
+  tvg::Scene* const saved_scene = scene_;
+  const bool saved_rendering = rendering_soft_mask_group_;
+  const bool saved_progress = progress_.enabled;
+  scene_ = scene;
   rendering_soft_mask_group_ = true;
+  progress_.enabled = false;
+  state_ = GraphicsState();
+  state_.page_width = saved_state.page_width;
+  state_.page_height = saved_state.page_height;
+  state_.scale = saved_state.scale;
+  state_.transform = saved_state.transform;
+  const std::vector<float> matrix = numbers(entry(group.stream.dict, "Matrix"), 6);
+  if (!matrix.empty()) {
+    GraphicsState::Matrix m;
+    m.a = matrix[0], m.b = matrix[1], m.c = matrix[2];
+    m.d = matrix[3], m.e = matrix[4], m.f = matrix[5];
+    state_.transform = m * state_.transform;
+  }
+  const std::vector<float> box = numbers(entry(group.stream.dict, "BBox"), 4);
+  if (!box.empty()) {
+    const float corners[4][2] = {
+        {box[0], box[1]}, {box[2], box[1]}, {box[2], box[3]}, {box[0], box[3]}};
+    for (int i = 0; i < 4; ++i) {
+      float x = corners[i][0], y = corners[i][1];
+      state_.transform.transform(x, y);
+      state_.clip_commands.push_back(i ? tvg::PathCommand::LineTo : tvg::PathCommand::MoveTo);
+      state_.clip_points.push_back(
+          {x * state_.scale, (state_.page_height - y) * state_.scale});
+    }
+    state_.clip_commands.push_back(tvg::PathCommand::Close);
+    state_.has_clip = true;
+  }
+  const Value resources = entry(group.stream.dict, "Resources");
+  if (resources.type == Value::DICTIONARY) form_resources_stack_.push_back(resources.dict);
   parse_pdf_content(decoded.data);
-  rendering_soft_mask_group_ = saved_rendering_soft_mask_group;
-  progress_.enabled = progress_enabled;
-
-  // Finalize rendering
-  if (mask_canvas->add(mask_scene) == tvg::Result::Success) {
-    mask_canvas->draw(true);
-    mask_canvas->sync();
-  }
-
-  // Extract mask values from rendered buffer
-  state_.soft_mask_width = mask_width;
-  state_.soft_mask_height = mask_height;
-  state_.soft_mask_data.resize(static_cast<size_t>(mask_width) * mask_height);
-
-  for (uint32_t y = 0; y < mask_height; ++y) {
-    for (uint32_t x = 0; x < mask_width; ++x) {
-      size_t idx = y * mask_width + x;
-
-      // Extract BGRA components from ABGR8888 format pixel
-      uint32_t pixel = buffer_[idx];
-      uint8_t b = static_cast<uint8_t>(pixel & 0xFF);
-      uint8_t g = static_cast<uint8_t>((pixel >> 8) & 0xFF);
-      uint8_t r = static_cast<uint8_t>((pixel >> 16) & 0xFF);
-      uint8_t a = static_cast<uint8_t>((pixel >> 24) & 0xFF);
-
-      if (mask_type == 2) {  // Luminosity mask
-        // Convert RGB to luminance using standard coefficients
-        float luminance = 0.2126f * (r / 255.0f) + 0.7152f * (g / 255.0f) + 0.0722f * (b / 255.0f);
-        state_.soft_mask_data[idx] = static_cast<uint8_t>(luminance * 255.0f);
-      } else {  // Alpha mask
-        state_.soft_mask_data[idx] = a;  // Alpha channel
-      }
-    }
-  }
-
-  // Clean up mask canvas (scene was pushed to canvas, so canvas owns it)
-  delete mask_canvas;
-
-  // Restore original state
-  canvas_ = saved_canvas;
-  scene_ = saved_scene;
-  buffer_ = std::move(saved_buffer);
-  width_ = saved_width;
-  height_ = saved_height;
-
-  // Restore graphics state but keep the extracted soft mask data
-  auto soft_mask_data = std::move(state_.soft_mask_data);
-  auto soft_mask_width = state_.soft_mask_width;
-  auto soft_mask_height = state_.soft_mask_height;
+  if (resources.type == Value::DICTIONARY) form_resources_stack_.pop_back();
   state_ = saved_state;
-  state_.soft_mask_data = std::move(soft_mask_data);
-  state_.soft_mask_width = soft_mask_width;
-  state_.soft_mask_height = soft_mask_height;
+  scene_ = saved_scene;
+  rendering_soft_mask_group_ = saved_rendering;
+  progress_.enabled = saved_progress;
+  canvas->update();
+  canvas->draw(true);
+  canvas->sync();
 
-  // Store rendered soft mask in render cache for reuse across pages.
-  if (xobj_num != 0 && !state_.soft_mask_data.empty()) {
-    RenderCacheEntry smask_entry;
-    smask_entry.width = soft_mask_width;
-    smask_entry.height = soft_mask_height;
-    smask_entry.data = state_.soft_mask_data;
-    RenderCache::instance().store(smask_cache_key, std::move(smask_entry));
+  uint8_t levels[256];
+  for (int i = 0; i < 256; ++i) {
+    levels[i] = static_cast<uint8_t>(i);
+    std::vector<double> out;
+    if ((transfer.type == Value::DICTIONARY || transfer.type == Value::STREAM) &&
+        evaluate_pdf_function(*current_pdf_, transfer, {i / 255.0}, out) && !out.empty()) {
+      levels[i] = static_cast<uint8_t>(std::clamp(out[0], 0.0, 1.0) * 255.0 + 0.5);
+    }
   }
-
+  // Pixels are premultiplied; the backdrop shows where they are not opaque.
+  const float back_level = 0.30f * back[0] + 0.59f * back[1] + 0.11f * back[2];
+  for (uint32_t& pixel : pixels) {
+    const uint32_t alpha = pixel >> 24;
+    uint32_t level = alpha;
+    if (luminosity) {
+      const float color = 0.30f * ((pixel >> 16) & 0xFF) + 0.59f * ((pixel >> 8) & 0xFF) +
+                          0.11f * (pixel & 0xFF);
+      level = static_cast<uint32_t>(
+          std::min(255.0f, color + back_level * (255 - alpha) / 255.0f + 0.5f));
+    }
+    pixel = levels[level] * 0x01010101u;
+  }
+  if (key.empty()) key = "#" + std::to_string(soft_masks_.size());
+  state_.soft_mask = std::make_shared<const std::vector<uint32_t>>(std::move(pixels));
+  soft_masks_[key] = state_.soft_mask;
   return true;
-}
-
-void ThorVGBackend::apply_soft_mask_to_context() {
-  if (!state_.has_soft_mask || state_.soft_mask_data.empty()) {
-    return;
-  }
-
-  // Adjust fill/stroke opacity based on the soft mask.
-  // For spatially-varying masks, we sample the mask at the center of the
-  // current clip region as an approximation. A full per-pixel implementation
-  // would require rendering each masked element to an offscreen buffer and
-  // compositing per-pixel, which is planned for a future version.
-
-  if (state_.soft_mask_width > 0 && state_.soft_mask_height > 0) {
-    // Sample a region of the mask corresponding to the current drawing area.
-    // Use the center region (middle 50%) for a weighted average that better
-    // represents the visible mask effect than a global average.
-    uint32_t x0 = state_.soft_mask_width / 4;
-    uint32_t x1 = state_.soft_mask_width * 3 / 4;
-    uint32_t y0 = state_.soft_mask_height / 4;
-    uint32_t y1 = state_.soft_mask_height * 3 / 4;
-    if (x1 <= x0) x1 = x0 + 1;
-    if (y1 <= y0) y1 = y0 + 1;
-
-    uint64_t sum = 0;
-    uint64_t count = 0;
-    for (uint32_t y = y0; y < y1 && y < state_.soft_mask_height; ++y) {
-      for (uint32_t x = x0; x < x1 && x < state_.soft_mask_width; ++x) {
-        sum += state_.soft_mask_data[y * state_.soft_mask_width + x];
-        ++count;
-      }
-    }
-
-    float avg_alpha = (count > 0) ?
-        static_cast<float>(sum) / (count * 255.0f) : 1.0f;
-
-    state_.fill_opacity *= avg_alpha;
-    state_.stroke_opacity *= avg_alpha;
-  }
-}
-
-void ThorVGBackend::apply_soft_mask_to_pixels(
-    uint8_t* pixels, uint32_t width, uint32_t height) {
-  if (!state_.has_soft_mask || state_.soft_mask_data.empty()) return;
-  if (state_.soft_mask_width == 0 || state_.soft_mask_height == 0) return;
-
-  // Per-pixel soft mask compositing: multiply alpha channel of each pixel
-  // by the corresponding mask value. Handles dimension mismatches by
-  // nearest-neighbor sampling.
-  for (uint32_t y = 0; y < height; ++y) {
-    // Map to mask coordinates
-    uint32_t my = y * state_.soft_mask_height / height;
-    if (my >= state_.soft_mask_height) my = state_.soft_mask_height - 1;
-
-    for (uint32_t x = 0; x < width; ++x) {
-      uint32_t mx = x * state_.soft_mask_width / width;
-      if (mx >= state_.soft_mask_width) mx = state_.soft_mask_width - 1;
-
-      uint8_t mask_val = state_.soft_mask_data[my * state_.soft_mask_width + mx];
-
-      // Pixel format is ARGB8888 (ThorVG native)
-      size_t idx = (y * width + x) * 4;
-      // Multiply alpha by mask value
-      uint8_t a = pixels[idx + 3];
-      pixels[idx + 3] = static_cast<uint8_t>((a * mask_val + 127) / 255);
-      // Also premultiply RGB if alpha changed
-      if (mask_val < 255) {
-        pixels[idx + 0] = static_cast<uint8_t>((pixels[idx + 0] * mask_val + 127) / 255);
-        pixels[idx + 1] = static_cast<uint8_t>((pixels[idx + 1] * mask_val + 127) / 255);
-        pixels[idx + 2] = static_cast<uint8_t>((pixels[idx + 2] * mask_val + 127) / 255);
-      }
-    }
-  }
 }
 
 }  // namespace nanopdf
