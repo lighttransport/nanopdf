@@ -190,6 +190,32 @@ TEST_SUITE("Redaction") {
     CHECK(up.height > 20 && up.width < 11);
   }
 
+  TEST_CASE("Search takes look-alikes as the same") {
+    std::vector<TextChar> chars;
+    double x = 0;
+    // O ffi(ligature) C E, a compatibility form of U+7406, full-width A
+    for (uint32_t c : {0x4Fu, 0xFB03u, 0x43u, 0x45u, 0xF9E4u, 0xFF21u}) {
+      TextChar ch;
+      ch.unicode = c;
+      ch.x = x;
+      ch.width = ch.height = ch.font_size = 10;
+      x += 10;
+      chars.push_back(ch);
+    }
+    auto text = extract_text_layout_with_collector(chars, 300, 200, TextLayoutOptions());
+    auto width = [&](const char* what, bool match_case) {
+      const std::vector<TextMatch> found = text->find_matches(what, match_case);
+      return found.size() != 1
+                 ? 0.0
+                 : text->select_text_range(found[0].start, found[0].length).bounds.width;
+    };
+    CHECK_EQ(width("office", false), 40.0);
+    CHECK_EQ(width("office", true), 0.0);
+    CHECK_EQ(width("OffiCE", true), 40.0);
+    CHECK_EQ(width("\xe7\x90\x86" "a", false), 20.0);
+    CHECK_EQ(width("", false), 0.0);
+  }
+
   TEST_CASE("QuadPoints and marks added in memory") {
     const std::string file = make_pdf(kContent, "");
     Pdf pdf;

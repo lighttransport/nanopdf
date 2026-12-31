@@ -91,6 +91,12 @@ struct TextWord {
 };
 
 // Represents text layout for an entire page
+// Where in TextPage::get_text(), in bytes.
+struct TextMatch {
+  size_t start;
+  size_t length;
+};
+
 struct TextPage {
   std::vector<TextChar> chars;   // All characters (unsorted)
   std::vector<TextLine> lines;   // Lines in reading order
@@ -114,6 +120,12 @@ struct TextPage {
 
   // Find text (returns character indices)
   std::vector<int> find_text(const std::string& search_term) const;
+
+  // Find text as a reader would: look-alike characters, full-width letters,
+  // ligatures and, unless @match_case, upper and lower case count as the same.
+  // The result is for select_text_range().
+  std::vector<TextMatch> find_matches(const std::string& search_term,
+                                      bool match_case = false) const;
 
   // Text selection helpers. Ranges use positions in get_text() reading order.
   TextSelectionResult select_text_range(size_t start, size_t length) const;

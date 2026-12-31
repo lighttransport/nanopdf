@@ -2757,18 +2757,8 @@ std::vector<nanopdf::TextQuad> collect_matches(Viewer& v, int page,
   if (q.empty()) return out;
   const nanopdf::TextPage* tp = v.doc.text_page(page);
   if (!tp) return out;
-  std::vector<int> starts = tp->find_text(q);
-  const size_t qlen = q.size();  // the text page counts in bytes
-  for (int s : starts) {
-    // If case-sensitive, verify the actual text matches case.
-    if (v.search_case_sensitive) {
-      nanopdf::TextSelectionResult verify =
-          tp->select_text_range((size_t)s, (size_t)qlen);
-      if (verify.text != q) continue;
-    }
-    nanopdf::TextSelectionResult sel =
-        tp->select_text_range((size_t)s, (size_t)qlen);
-    out.push_back(sel.bounds);
+  for (const nanopdf::TextMatch& match : tp->find_matches(q, v.search_case_sensitive)) {
+    out.push_back(tp->select_text_range(match.start, match.length).bounds);
   }
   return out;
 }
