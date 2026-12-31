@@ -1,5 +1,7 @@
 // Redacted content must be gone from the file, not only covered.
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -7,6 +9,7 @@
 #include "nanopdf.hh"
 #include "nanotest.hh"
 #include "pdf-writer.hh"
+#include "text-layout.hh"
 #ifdef NANOPDF_USE_LIGHTVG
 #include "lightvg-backend.hh"
 #endif
@@ -89,6 +92,28 @@ TEST_SUITE("Redaction") {
     Pdf copy;
     REQUIRE(parse_from_memory(out.data(), out.size(), &copy));
     CHECK_EQ(copy.catalog.pages.size(), size_t{2});
+  }
+
+  TEST_CASE("Standard fonts without /Widths have their own widths") {
+    struct { const char* font; double width; } cases[] = {
+        {"Helvetica", 0.556 + 0.222 + 0.833},
+        {"Times-Bold", 0.500 + 0.278 + 0.833},
+        {"Courier", 3 * 0.600}};
+    for (const auto& c : cases) {
+      std::string file = make_pdf("BT /F1 100 Tf 10 50 Td (aim) Tj ET", "");
+      // Same length, so that the offsets stay right.
+      std::string name = std::string("/") + c.font;
+      name.resize(10, ' ');
+      if (std::string(c.font).size() > 9) name = std::string("/") + c.font;
+      file.replace(file.find("/Helvetica"), 10, name);
+      Pdf pdf;
+      REQUIRE(parse(file, &pdf));
+      auto text = extract_text_layout(pdf, pdf.catalog.pages[1]);
+      REQUIRE(text != nullptr);
+      TextSelectionResult all = text->select_text_range(0, 3);
+      CHECK_EQ(all.text, std::string("aim"));
+      CHECK(std::abs(all.bounds.width - 100 * c.width) < 0.5);
+    }
   }
 
   TEST_CASE("QuadPoints and marks added in memory") {
@@ -198,6 +223,89 @@ TEST_SUITE("Redaction") {
   }
 
 #ifdef NANOPDF_USE_LIGHTVG
+  // Annotations are drawn in place and upright, also on turned pages and in
+  // encrypted files.
+  TEST_CASE("Added annotations show up") {
+    for (const char* rotate : {"", "/Rotate 90 ", "/Rotate 180 ", "/Rotate 270 "}) {
+      for (bool locked : {false, true}) {
+        // Importing for encryption turns the content instead.
+        if (locked && *rotate) continue;
+        const int turn = *rotate ? std::atoi(rotate + 8) : 0;
+        const bool swap = turn % 180 != 0;
+        std::string file = make_pdf("", "");
+        const std::string type = "<< /Type /Page ";
+        for (size_t at = 0; (at = file.find(type, at)) != std::string::npos; ++at) {
+          file.replace(at, type.size(), type + rotate);
+        }
+        std::vector<uint8_t> in(file.begin(), file.end());
+        Pdf plain;
+        REQUIRE(parse_from_memory(in.data(), in.size(), &plain));
+        if (locked) {
+          PdfWriter lock;
+          EncryptionConfig config;
+          config.algorithm = EncryptionAlgorithm::AES_256;
+          config.user_password = "usr";
+          config.owner_password = "own";
+          lock.set_encryption(config);
+          REQUIRE(lock.import_pages_from(plain) == 2);
+          std::vector<uint8_t> out;
+          REQUIRE(lock.write_to_memory(out).success);
+          in = out;
+        }
+        PdfWriter writer;
+        std::string error;
+        REQUIRE(writer.load_existing(in, &error, locked ? "usr" : ""));
+        // Upright: red above blue, twice as wide as high.
+        ImageStampConfig stamp;
+        stamp.x = 100;
+        stamp.y = 50;
+        stamp.width = swap ? 40 : 80;
+        stamp.height = swap ? 80 : 40;
+        stamp.image_width = 1;
+        stamp.image_height = 2;
+        stamp.rgba = {255, 0, 0, 255, 0, 0, 255, 255};
+        stamp.page_rotation = turn;
+        CHECK(writer.add_image_stamp_to_existing_page(0, stamp));
+        stamp.image_width = 3;
+        CHECK(!writer.add_image_stamp_to_existing_page(0, stamp));
+        CircleConfig oval;
+        oval.cx = 250;
+        oval.cy = 100;
+        oval.rx = oval.ry = 20;
+        oval.fill_r = 0;
+        oval.fill_g = 1;
+        oval.fill_b = 0;
+        oval.fill_alpha = 1;
+        CHECK(writer.add_circle_to_existing_page(0, oval));
+        std::vector<uint8_t> out;
+        REQUIRE(writer.write_incremental(out).success);
+
+        Pdf pdf;
+        if (locked) pdf.password = "usr";
+        REQUIRE(parse_from_memory(out.data(), out.size(), &pdf));
+        pdf.load_document_structure();
+        LightVGBackend backend;
+        REQUIRE(backend.initialize(300, 200));
+        const auto pixels = backend.render_page(pdf, pdf.catalog.pages[0]).pixels;
+        REQUIRE(pixels.size() == size_t{300 * 200 * 4});
+        auto color = [&](double x, double y) {
+          const uint8_t* p =
+              &pixels[(static_cast<size_t>(199 - y) * 300 + static_cast<size_t>(x)) * 4];
+          return (p[0] > 200 ? 4 : 0) + (p[1] > 200 ? 2 : 0) + (p[2] > 200 ? 1 : 0);
+        };
+        const double cx = stamp.x + stamp.width / 2, cy = stamp.y + stamp.height / 2;
+        // Upwards as shown, in the coordinates of the page.
+        const double ux = turn == 90 ? -10 : turn == 270 ? 10 : 0;
+        const double uy = turn == 0 ? 10 : turn == 180 ? -10 : 0;
+        CHECK_EQ(color(cx + ux, cy + uy), 4);
+        CHECK_EQ(color(cx - ux, cy - uy), 1);
+        CHECK_EQ(color(250, 100), 2);
+        CHECK_EQ(color(238, 90), 2);
+        CHECK_EQ(color(262, 110), 2);
+      }
+    }
+  }
+
   // Marks are placed on what is drawn, so it must be where the page has it.
   TEST_CASE("A page box that does not start at 0 is drawn in place") {
     auto draw = [](const std::string& content, const char* box) {

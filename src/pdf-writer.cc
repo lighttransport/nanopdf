@@ -2454,6 +2454,7 @@ struct PdfWriter::Impl {
     AddLine,
     AddInk,
     AddFreeText,
+    AddImageStamp,
     Delete
   };
 
@@ -2488,6 +2489,9 @@ struct PdfWriter::Impl {
 
     // For AddFreeText:
     FreeTextConfig freetext_config;
+
+    // For AddImageStamp:
+    ImageStampConfig stamp_config;
 
     // For Delete:
     int annot_index{0};
@@ -4308,7 +4312,8 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                upd->update_type == Impl::AnnotationUpdateType::AddCircle ||
                upd->update_type == Impl::AnnotationUpdateType::AddLine ||
                upd->update_type == Impl::AnnotationUpdateType::AddInk ||
-               upd->update_type == Impl::AnnotationUpdateType::AddFreeText);
+               upd->update_type == Impl::AnnotationUpdateType::AddFreeText ||
+               upd->update_type == Impl::AnnotationUpdateType::AddImageStamp);
           const bool needs_ap = is_markup || is_shape;
           TextMarkupConfig markup_cfg;
           double mk_minx = 0, mk_miny = 0, mk_maxx = 0, mk_maxy = 0;
@@ -4598,11 +4603,13 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                                  annot_obj_id, ftc.text)
                           << "\n";
             {
-              std::string da_str = std::to_string((int)ftc.font_size) + " Tf " +
+              std::string da_str = "/Helv " + format_number(ftc.font_size) + " Tf " +
                                    format_number(ftc.r) + " " +
                                    format_number(ftc.g) + " " +
                                    format_number(ftc.b) + " rg";
-              impl_->output << "/DA (" << da_str << ")\n";
+              impl_->output << "/DA "
+                            << impl_->format_pdf_string_for_object(annot_obj_id, da_str)
+                            << "\n";
             }
             impl_->output << "/Q " << ftc.quadding << "\n";
             impl_->output << "/C [" << format_number(ftc.r) << " "
@@ -4616,6 +4623,16 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             if (ap_obj_id) {
               impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
             }
+          } else if (upd->update_type == Impl::AnnotationUpdateType::AddImageStamp) {
+            const auto& stc = upd->stamp_config;
+            impl_->output << "/Subtype /Stamp\n";
+            impl_->output << "/Rect [" << format_number(stc.x) << " "
+                          << format_number(stc.y) << " "
+                          << format_number(stc.x + stc.width) << " "
+                          << format_number(stc.y + stc.height) << "]\n";
+            impl_->output << "/F " << (stc.print ? 4 : 0) << "\n";
+            impl_->output << "/P " << page_obj_num << " " << page_gen << " R\n";
+            impl_->output << "/AP << /N " << ap_obj_id << " 0 R >>\n";
           }
 
           impl_->output << ">>\n";
@@ -4628,6 +4645,15 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             std::string ap_content;
             double bbox_w = 0, bbox_h = 0;
             bool need_multiply = false;
+            int turn = 0;  // counterclockwise, to be upright on a turned page
+            int image_obj_id = 0;
+            auto upright_box = [&](int page_rotation, double w, double h) {
+              turn = ((page_rotation % 360) + 360) % 360;
+              if (turn % 90) turn = 0;
+              if (turn % 180) std::swap(w, h);
+              bbox_w = w;
+              bbox_h = h;
+            };
 
             if (is_markup) {
               const double ox = mk_minx, oy = mk_miny;
@@ -4720,12 +4746,11 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               int segs = 60;
               for (int i = 0; i <= segs; ++i) {
                 double a = 2 * 3.14159265 * i / segs;
-                double px = cx * std::cos(a), py = cy * std::sin(a);
+                double px = cx + cc.rx * std::cos(a), py = cy + cc.ry * std::sin(a);
                 ap << format_number(px) << " " << format_number(py);
                 ap << (i == 0 ? " m\n" : " l\n");
               }
-              if (cc.fill_alpha > 0) ap << "f\n";
-              ap << "S\nQ\n";
+              ap << (cc.fill_alpha > 0 ? "B\nQ\n" : "S\nQ\n");
               bbox_w = w; bbox_h = h;
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddLine) {
@@ -4775,17 +4800,16 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddFreeText) {
               const auto& ftc = upd->freetext_config;
-              bbox_w = ftc.width;
-              bbox_h = ftc.height;
+              upright_box(ftc.page_rotation, ftc.width, ftc.height);
               std::ostringstream ap;
               double fs = std::max(4.0, ftc.font_size);
               ap << "BT\n"
                  << "/F1 " << format_number(fs) << " Tf\n"
                  << format_number(ftc.r) << " " << format_number(ftc.g) << " "
                  << format_number(ftc.b) << " rg\n";
-              double tx = 2, ty = ftc.height - fs - 2;
-              if (ftc.quadding == 1) tx = ftc.width / 2.0;
-              else if (ftc.quadding == 2) tx = ftc.width - 2;
+              double tx = 2, ty = bbox_h - fs - 2;
+              if (ftc.quadding == 1) tx = bbox_w / 2.0;
+              else if (ftc.quadding == 2) tx = bbox_w - 2;
               ap << format_number(tx) << " " << format_number(ty) << " Td\n";
               // Escape special PDF string chars.
               std::string escaped;
@@ -4796,24 +4820,68 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               ap << "(" << escaped << ") Tj\n"
                  << "ET\n";
               ap_content = ap.str();
+            } else if (upd->update_type == Impl::AnnotationUpdateType::AddImageStamp) {
+              const auto& stc = upd->stamp_config;
+              upright_box(stc.page_rotation, stc.width, stc.height);
+              ap_content = "q " + format_number(bbox_w) + " 0 0 " +
+                           format_number(bbox_h) + " 0 0 cm /Im0 Do Q\n";
+              std::vector<uint8_t> rgb, alpha;
+              bool opaque = true;
+              for (size_t k = 0; k + 3 < stc.rgba.size(); k += 4) {
+                rgb.insert(rgb.end(), &stc.rgba[k], &stc.rgba[k] + 3);
+                alpha.push_back(stc.rgba[k + 3]);
+                opaque = opaque && alpha.back() == 255;
+              }
+              auto write_image = [&](const std::vector<uint8_t>& pixels,
+                                     const char* color_space, int mask) {
+                const int id = impl_->next_obj_id++;
+                const std::vector<uint8_t> data = impl_->prepare_stream_data(
+                    id, compress_data(pixels.data(), pixels.size()));
+                new_obj_offsets.push_back({id, base_offset + impl_->output.tellp()});
+                impl_->output << id << " 0 obj\n<<\n/Type /XObject /Subtype /Image"
+                              << " /Width " << stc.image_width << " /Height "
+                              << stc.image_height << " /ColorSpace " << color_space
+                              << " /BitsPerComponent 8 /Filter /FlateDecode";
+                if (mask) impl_->output << " /SMask " << mask << " 0 R";
+                impl_->output << " /Length " << data.size() << " >>\nstream\n";
+                impl_->output.write(reinterpret_cast<const char*>(data.data()),
+                                    static_cast<std::streamsize>(data.size()));
+                impl_->output << "\nendstream\nendobj\n";
+                return id;
+              };
+              const int mask = opaque ? 0 : write_image(alpha, "/DeviceGray", 0);
+              image_obj_id = write_image(rgb, "/DeviceRGB", mask);
             }
 
             if (!ap_content.empty()) {
               size_t ap_offset = base_offset + impl_->output.tellp();
               new_obj_offsets.push_back({ap_obj_id, ap_offset});
+              const std::vector<uint8_t> ap_data = impl_->prepare_stream_data(
+                  ap_obj_id,
+                  std::vector<uint8_t>(ap_content.begin(), ap_content.end()));
               impl_->output << ap_obj_id << " 0 obj\n<<\n"
                             << "/Type /XObject /Subtype /Form /FormType 1\n"
                             << "/BBox [0 0 " << format_number(bbox_w) << " "
                             << format_number(bbox_h) << "]\n"
+                            << (turn == 90    ? "/Matrix [0 1 -1 0 0 0]\n"
+                                : turn == 180 ? "/Matrix [-1 0 0 -1 0 0]\n"
+                                : turn == 270 ? "/Matrix [0 -1 1 0 0 0]\n"
+                                              : "")
                             << "/Resources << "
+                            << (image_obj_id ? "/XObject << /Im0 " +
+                                                   std::to_string(image_obj_id) +
+                                                   " 0 R >>"
+                                             : std::string())
                             << (need_multiply ? "/ExtGState << /GS << /Type /ExtGState /BM /Multiply >> >>"
                                               : "")
                             << (upd->update_type == Impl::AnnotationUpdateType::AddFreeText
                                    ? "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
                                    : "")
                             << " >>\n"
-                            << "/Length " << ap_content.size() << " >>\nstream\n"
-                            << ap_content << "endstream\nendobj\n";
+                            << "/Length " << ap_data.size() << " >>\nstream\n";
+              impl_->output.write(reinterpret_cast<const char*>(ap_data.data()),
+                                  static_cast<std::streamsize>(ap_data.size()));
+              impl_->output << "\nendstream\nendobj\n";
             }
           }
         }
@@ -9436,6 +9504,22 @@ bool PdfWriter::add_free_text_to_existing_page(int page_index,
   update.page_index = page_index;
   update.freetext_config = config;
   impl_->annotation_updates.push_back(update);
+  return true;
+}
+
+bool PdfWriter::add_image_stamp_to_existing_page(int page_index,
+                                                 const ImageStampConfig& config) {
+  if (!impl_->has_existing || config.image_width <= 0 ||
+      config.image_height <= 0 ||
+      config.rgba.size() / 4 / static_cast<size_t>(config.image_width) !=
+          static_cast<size_t>(config.image_height)) {
+    return false;
+  }
+  Impl::AnnotationUpdate update;
+  update.update_type = Impl::AnnotationUpdateType::AddImageStamp;
+  update.page_index = page_index;
+  update.stamp_config = config;
+  impl_->annotation_updates.push_back(std::move(update));
   return true;
 }
 

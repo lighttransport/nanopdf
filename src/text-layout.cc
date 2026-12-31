@@ -12,6 +12,9 @@
 #include <limits>
 #include <set>
 
+#include "npdf-fallback-font.h"
+#include "npdf-std-widths.h"
+
 namespace nanopdf {
 
 namespace {
@@ -1287,6 +1290,24 @@ private:
     return map_char_to_unicode(text_state_.current_font, char_code);
   }
 
+  // The width in the standard font that stands in for one without /Widths.
+  double standard_width(const BaseFont& font, uint32_t char_code) {
+    const uint32_t flags =
+        font.descriptor ? static_cast<uint32_t>(font.descriptor->flags) : 0;
+    const int face = npdf_fallback_font_match(font.base_font.c_str(), flags, 0, 0);
+    if (face >= NPDF_FACE_SYMBOL) return 500.0;
+    if (face >= NPDF_FACE_MONO) return 600.0;
+    // Slanted sans is as wide as upright.
+    const int column =
+        1 + (face >= NPDF_FACE_SERIF ? 2 + (face - NPDF_FACE_SERIF) : face % 2);
+    const uint32_t unicode = map_to_unicode(char_code);
+    const auto* end = std::end(kStdWidths);
+    const auto* row = std::lower_bound(
+        std::begin(kStdWidths), end, unicode,
+        [](const uint16_t(&r)[7], uint32_t value) { return r[0] < value; });
+    return row != end && (*row)[0] == unicode ? (*row)[column] : 500.0;
+  }
+
   double get_char_width(uint32_t char_code) {
     if (!text_state_.current_font) {
       return 500.0;  // Default width
@@ -1314,6 +1335,10 @@ private:
       }
     }
 
+    if (font->widths.empty() && font->subtype != "Type0" &&
+        font->subtype != "Type3") {
+      return standard_width(*font, char_code);
+    }
     return 500.0;  // Fallback
   }
 

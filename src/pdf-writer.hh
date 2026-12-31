@@ -760,6 +760,18 @@ struct FreeTextConfig {
   int quadding = 0;  // 0=left, 1=center, 2=right
   bool print = true;
   std::string author;
+  // The page's /Rotate (0, 90, 180 or 270), for text that is upright on the
+  // page as it is shown. The rectangle is in the page's own coordinates.
+  int page_rotation = 0;
+};
+
+/// An image on top of an existing page, as a stamp annotation
+struct ImageStampConfig {
+  double x = 0, y = 0, width = 100, height = 100;
+  int image_width = 0, image_height = 0;
+  std::vector<uint8_t> rgba;  // rows from the top, not premultiplied
+  bool print = true;
+  int page_rotation = 0;  // as in FreeTextConfig
 };
 
 // ============================================================
@@ -1763,6 +1775,10 @@ class PdfWriter {
   /// @return true if the annotation was queued
   bool add_free_text_to_existing_page(int page_index,
                                        const FreeTextConfig& config);
+
+  /// Returns false if the size of the image and its data do not match.
+  bool add_image_stamp_to_existing_page(int page_index,
+                                        const ImageStampConfig& config);
 
   /// Delete an annotation from an existing PDF page by index.
   /// The index corresponds to the order of annotations in the page's /Annots array.

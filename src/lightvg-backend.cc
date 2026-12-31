@@ -2221,7 +2221,7 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
     float cursor_x = x;
     float scale = font->has_type1
         ? size * static_cast<float>(font->type1.font_matrix[0])
-        : stbtt_ScaleForPixelHeight(&font->font_info, size);
+        : stbtt_ScaleForMappingEmToPixels(&font->font_info, size);
 
     // Use outer text direction variables for cursor advance
     float cos_tm = cos_tm_outer;
@@ -3741,7 +3741,7 @@ float LightVGBackend::calculate_text_width(const std::string& text, float font_s
     return text.length() * font_size * 0.5f;
   }
 
-  float scale = stbtt_ScaleForPixelHeight(&font->font_info, font_size);
+  float scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, font_size);
   float width = 0.0f;
 
   for (size_t i = 0; i < text.length(); i++) {
@@ -3881,7 +3881,7 @@ float LightVGBackend::calculate_text_advance_draw_model(const std::string& text,
       }
       float em_scale = (font->ttf.units_per_em > 0)
           ? (font_size / static_cast<float>(font->ttf.units_per_em))
-          : stbtt_ScaleForPixelHeight(&font->font_info, font_size);
+          : stbtt_ScaleForMappingEmToPixels(&font->font_info, font_size);
       adv = adv_units * em_scale;
     }
     adv += state_.char_spacing;
@@ -7592,12 +7592,12 @@ bool LightVGBackend::draw_glyph(int codepoint, float x, float y, float size,
   }
 
   // Both code paths use the same em-based scale: size (canvas px) per em unit.
-  // ttf_parse stores units_per_em; fall back to stbtt's ScaleForPixelHeight.
+  // ttf_parse stores units_per_em; fall back to the em size from stbtt.
   float scale = 0.0f;
   if (have_ttf_outline && font->ttf.units_per_em > 0) {
     scale = size / static_cast<float>(font->ttf.units_per_em);
   } else {
-    scale = stbtt_ScaleForPixelHeight(&font->font_info, size);
+    scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, size);
   }
 
   // Compute rotation from text matrix for rotated text (e.g., [0 -8 8 0])
@@ -7826,7 +7826,7 @@ bool LightVGBackend::draw_glyph_by_index(int glyph_index, float x, float y, floa
   if (have_ttf_outline && font->ttf.units_per_em > 0) {
     scale = size / static_cast<float>(font->ttf.units_per_em);
   } else {
-    scale = stbtt_ScaleForPixelHeight(&font->font_info, size);
+    scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, size);
   }
 
   float font_scale_tm = std::sqrt(state_.text_matrix.a * state_.text_matrix.a +
@@ -8014,7 +8014,7 @@ bool LightVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
             (font->ttf.units_per_em > 0)
                 ? ((size * oversample) /
                    static_cast<float>(font->ttf.units_per_em))
-                : stbtt_ScaleForPixelHeight(&font->font_info,
+                : stbtt_ScaleForMappingEmToPixels(&font->font_info,
                                             size * oversample);
         rast_bitmap_t bm{};
         if (rast_glyph(&outline, em_scale, &bm) == 0 && bm.pixels &&
@@ -8087,7 +8087,7 @@ bool LightVGBackend::draw_glyph_bitmap_by_index(int glyph_index, float x,
 
     if (!produced) {
       float scale_ss =
-          stbtt_ScaleForPixelHeight(&font->font_info, size * oversample);
+          stbtt_ScaleForMappingEmToPixels(&font->font_info, size * oversample);
       int w_ss, h_ss, xoff_ss, yoff_ss;
       unsigned char* bmp_ss = stbtt_GetGlyphBitmapSubpixel(
           &font->font_info, scale_ss, scale_ss, 0, 0, glyph_index, &w_ss,

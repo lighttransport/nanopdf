@@ -246,8 +246,12 @@ struct Viewer {
     double w, h;            // display size in page points
     std::vector<uint32_t> argb;  // image pixels
     int img_w = 0, img_h = 0;
-    lvg_surface_view_t surf{};   // wrapping surface for rendering
-    bool surf_valid = false;
+
+    // For drawing: only while this stamp is not changed or moved in memory.
+    lvg_surface_view_t surface() const {
+      return lvg_surface_wrap(const_cast<uint32_t*>(argb.data()), argb.size(),
+                              img_w, img_h, img_w);
+    }
   };
   std::vector<ImageStamp> image_stamps;
   bool stamp_placing = false;
@@ -2089,14 +2093,15 @@ void draw(Viewer& v, lvg_surface_t* surf) {
         }
         // Image stamp annotations.
         for (const auto& is : v.image_stamps) {
-          if (is.page != v.page || !is.surf_valid) continue;
+          if (is.page != v.page) continue;
           int sx, sy, sx2, sy2;
           pdf_to_screen(v, is.x, is.y, &sx, &sy);
           pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
           int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
           int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
           if (iw > 2 && ih > 2) {
-            lvg_canvas_draw_image(&c, ix, iy, iw, ih, &is.surf, nullptr,
+            const lvg_surface_view_t surf = is.surface();
+            lvg_canvas_draw_image(&c, ix, iy, iw, ih, &surf, nullptr,
                                   LVG_IMAGE_FILTER_BILINEAR);
           }
         }
@@ -3032,14 +3037,15 @@ void save_flattened(Viewer& v) {
     }
     // Draw image stamps.
     for (const auto& is : v.image_stamps) {
-      if (is.page != p || !is.surf_valid) continue;
+      if (is.page != p) continue;
       int sx, sy, sx2, sy2;
       pdf_to_screen(v, is.x, is.y, &sx, &sy);
       pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
       int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
       int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
       if (iw > 2 && ih > 2) {
-        lvg_canvas_draw_image(&c, ix, iy, iw, ih, &is.surf, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+        const lvg_surface_view_t surf = is.surface();
+        lvg_canvas_draw_image(&c, ix, iy, iw, ih, &surf, nullptr, LVG_IMAGE_FILTER_BILINEAR);
       }
     }
     v.page = saved_page;
@@ -3115,47 +3121,13 @@ bool apply_redactions_to_doc(const std::vector<uint8_t>& src_data,
   return wr.success;
 }
 
-// Write the document plus this session's markup annotations to a sibling
-// "<name>.annotated.pdf" via a nanopdf incremental update. Sets v.toast.
-void save_markups(Viewer& v) {
-  if (v.markups.empty() && v.notes.empty() && v.shapes.empty() &&
-      v.ink_strokes.empty() && v.freetexts.empty() && v.redactions.empty()) {
-    v.toast = "No annotations to save";
-    return;
-  }
-  // If we have redactions, use apply_redactions instead of incremental update.
-  if (!v.redactions.empty()) {
-    std::vector<uint8_t> redacted;
-    std::string err, note;
-    if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
-                                redacted, err, note)) {
-      std::string out = v.doc_path;
-      size_t dot = out.find_last_of('.');
-      out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".redacted.pdf";
-      FILE* f = std::fopen(out.c_str(), "wb");
-      if (f) {
-        std::fwrite(redacted.data(), 1, redacted.size(), f);
-        std::fclose(f);
-        v.toast = std::string("Redacted -> ") + out + note;
-        if (!v.markups.empty() || !v.notes.empty() || !v.shapes.empty() ||
-            !v.ink_strokes.empty() || !v.freetexts.empty()) {
-          v.toast += "  (without your other annotations)";
-        }
-        std::printf("pdfview: wrote %s (%zu bytes)\n", out.c_str(), redacted.size());
-      } else {
-        v.toast = "Redact write failed";
-      }
-    } else {
-      v.toast = "Redact failed: " + err;
-    }
-    return;
-  }
-  nanopdf::PdfWriter w;
-  std::string err;
-  if (!w.load_existing(v.doc.data(), &err, v.doc.password())) {
-    v.toast = "Save failed (load): " + err;
-    return;
-  }
+size_t session_annotation_count(const Viewer& v) {
+  return v.markups.size() + v.notes.size() + v.shapes.size() + v.ink_strokes.size() +
+         v.freetexts.size() + v.image_stamps.size();
+}
+
+// Add what was drawn on the pages in this session to a loaded document.
+void add_session_annotations(const Viewer& v, nanopdf::PdfWriter& w) {
   for (const auto& n : v.notes) {
     // Note anchor is the top-left; give it a small icon-sized rect.
     w.add_text_annotation_to_existing_page(n.page, n.x, n.y - 18, 18, 18,
@@ -3222,15 +3194,70 @@ void save_markups(Viewer& v) {
     cfg.text = ft.text;
     cfg.font_size = 14.0;
     cfg.r = ft.r; cfg.g = ft.g; cfg.b = ft.b;
+    cfg.page_rotation = v.doc.page_rotation(ft.page);
     w.add_free_text_to_existing_page(ft.page, cfg);
   }
+  for (const auto& is : v.image_stamps) {
+    nanopdf::ImageStampConfig cfg;
+    cfg.x = is.x; cfg.y = is.y;
+    cfg.width = is.w; cfg.height = is.h;
+    cfg.image_width = is.img_w; cfg.image_height = is.img_h;
+    cfg.rgba.reserve(is.argb.size() * 4);
+    for (uint32_t p : is.argb) {
+      for (int shift : {16, 8, 0, 24}) cfg.rgba.push_back((uint8_t)(p >> shift));
+    }
+    cfg.page_rotation = v.doc.page_rotation(is.page);
+    w.add_image_stamp_to_existing_page(is.page, cfg);
+  }
+}
+
+// Write the document plus this session's markup annotations to a sibling
+// "<name>.annotated.pdf" via a nanopdf incremental update. Sets v.toast.
+void save_markups(Viewer& v) {
+  if (session_annotation_count(v) == 0 && v.redactions.empty()) {
+    v.toast = "No annotations to save";
+    return;
+  }
+  // If we have redactions, use apply_redactions instead of incremental update.
+  if (!v.redactions.empty()) {
+    std::vector<uint8_t> redacted;
+    std::string err, note;
+    if (apply_redactions_to_doc(v.doc.data(), v.doc.password(), v.redactions,
+                                redacted, err, note)) {
+      std::string out = v.doc_path;
+      size_t dot = out.find_last_of('.');
+      out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".redacted.pdf";
+      FILE* f = std::fopen(out.c_str(), "wb");
+      if (f) {
+        std::fwrite(redacted.data(), 1, redacted.size(), f);
+        std::fclose(f);
+        v.toast = std::string("Redacted -> ") + out + note;
+        if (session_annotation_count(v) != 0) {
+          v.toast += "  (without your other annotations)";
+        }
+        std::printf("pdfview: wrote %s (%zu bytes)\n", out.c_str(), redacted.size());
+      } else {
+        v.toast = "Redact write failed";
+      }
+    } else {
+      v.toast = "Redact failed: " + err;
+    }
+    return;
+  }
+  nanopdf::PdfWriter w;
+  std::string err;
+  if (!w.load_existing(v.doc.data(), &err, v.doc.password())) {
+    v.toast = "Save failed (load): " + err;
+    return;
+  }
+  add_session_annotations(v, w);
   std::string out = v.doc_path;
   size_t dot = out.find_last_of('.');
   out = (dot == std::string::npos ? out : out.substr(0, dot)) + ".annotated.pdf";
   nanopdf::WriteResult wr = w.write_incremental_to_file(out);
   if (wr.success) {
     const char* slash = std::strrchr(out.c_str(), '/');
-    int n = (int)(v.markups.size() + v.notes.size() + v.shapes.size());
+    int n = (int)session_annotation_count(v);
     v.toast = std::string("Saved ") + std::to_string(n) +
               " annotation(s) -> " + (slash ? slash + 1 : out.c_str());
     std::printf("pdfview: wrote %s\n", out.c_str());
@@ -3294,6 +3321,7 @@ void do_export(Viewer& v, const std::string& raw) {
     double max_dim = std::min(page_w * 0.4, 200.0);
     double scale = std::min(max_dim / w, max_dim / h);
     is.w = w * scale; is.h = h * scale;
+    if (v.doc.page_rotation(v.page) % 180) std::swap(is.w, is.h);  // upright as shown
     // Place at center of viewport.
     double left, bottom, right, top;
     v.doc.page_box(v.page, &left, &bottom, &right, &top);
@@ -3309,8 +3337,6 @@ void do_export(Viewer& v, const std::string& raw) {
       }
     }
     stbi_image_free(data);
-    is.surf = lvg_surface_wrap(is.argb.data(), is.argb.size(), w, h, w);
-    is.surf_valid = true;
     v.image_stamps.push_back(is);
     // Enter placement mode - click on page to place.
     v.stamp_placing = true;
@@ -3508,40 +3534,7 @@ void do_export(Viewer& v, const std::string& raw) {
       v.toast = "Export failed (load): " + err;
       return;
     }
-    // Add all markups/notes/shapes.
-    for (const auto& n : v.notes)
-      w.add_text_annotation_to_existing_page(n.page, n.x, n.y - 18, 18, 18, n.text);
-    for (const auto& m : v.markups) {
-      std::vector<nanopdf::QuadPoints> quads;
-      for (const auto& q : m.quads)
-        quads.push_back(nanopdf::quad_from_rect(q.x, q.y, q.width, q.height));
-      nanopdf::TextMarkupConfig cfg;
-      cfg.page = m.page; cfg.quads = quads; cfg.type = m.type;
-      cfg.r = m.r; cfg.g = m.g; cfg.b = m.b;
-      w.add_text_markup_to_existing_page(m.page, cfg);
-    }
-    for (const auto& s : v.shapes) {
-      if (s.kind == Viewer::ShapeKind::Rectangle) {
-        nanopdf::SquareConfig c;
-        c.page = s.page; c.x = std::min(s.x1,s.x2); c.y = std::min(s.y1,s.y2);
-        c.width = std::abs(s.x2-s.x1); c.height = std::abs(s.y2-s.y1);
-        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
-        c.fill_alpha = s.fill_alpha;
-        w.add_square_to_existing_page(s.page, c);
-      } else if (s.kind == Viewer::ShapeKind::Oval) {
-        nanopdf::CircleConfig c;
-        c.page = s.page; c.cx = (s.x1+s.x2)/2; c.cy = (s.y1+s.y2)/2;
-        c.rx = std::abs(s.x2-s.x1)/2; c.ry = std::abs(s.y2-s.y1)/2;
-        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
-        c.fill_alpha = s.fill_alpha;
-        w.add_circle_to_existing_page(s.page, c);
-      } else if (s.kind == Viewer::ShapeKind::Line) {
-        nanopdf::LineConfig c;
-        c.page = s.page; c.x1 = s.x1; c.y1 = s.y1; c.x2 = s.x2; c.y2 = s.y2;
-        c.r = s.r; c.g = s.g; c.b = s.b; c.line_width = s.line_width;
-        w.add_line_to_existing_page(s.page, c);
-      }
-    }
+    add_session_annotations(v, w);
     nanopdf::WriteResult wr = w.write_incremental_to_file(path);
     if (wr.success) {
       const char* slash = std::strrchr(path.c_str(), '/');
@@ -6150,6 +6143,10 @@ int main(int argc, char** argv) {
               mx < W - right_w && viewer.doc.loaded()) {
             double gx, gy;
             screen_to_page(viewer, mx, my, &gx, &gy);
+            if ((viewer.doc.page_rotation(viewer.page) -
+                 viewer.doc.page_rotation(viewer.image_stamps.back().page)) % 180) {
+              std::swap(viewer.image_stamps.back().w, viewer.image_stamps.back().h);
+            }
             viewer.image_stamps.back().x = gx - viewer.image_stamps.back().w / 2;
             viewer.image_stamps.back().y = gy - viewer.image_stamps.back().h / 2;
             viewer.image_stamps.back().page = viewer.page;
@@ -6167,8 +6164,16 @@ int main(int argc, char** argv) {
             screen_to_page(viewer, mx, my, &gx, &gy);
             Viewer::FreeTextAnno ft;
             ft.page = viewer.page;
-            ft.x = gx; ft.y = gy;
-            ft.w = 200; ft.h = 30;
+            // 200 to the right and 30 up from the click, on the page as it is shown.
+            double dx = 200, dy = 30;
+            switch (viewer.doc.page_rotation(viewer.page)) {
+              case 90:  dx = -30; dy = 200; break;
+              case 180: dx = -200; dy = -30; break;
+              case 270: dx = 30; dy = -200; break;
+              default: break;
+            }
+            ft.x = std::min(gx, gx + dx); ft.y = std::min(gy, gy + dy);
+            ft.w = std::abs(dx); ft.h = std::abs(dy);
             ft.r = viewer.anno_color_r;
             ft.g = viewer.anno_color_g;
             ft.b = viewer.anno_color_b;
