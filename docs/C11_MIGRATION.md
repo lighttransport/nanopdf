@@ -454,7 +454,8 @@ readable, as the format demands. Checking the permissions is up to the caller. T
 
 **Resolution chart (done):** `nanopdf_c11_resolution_chart` renders
 `data/iso-12233-resolution-chart-a4.pdf` at five sizes and measures grays, slanted edges,
-fine lines and a ruler against their known geometry. It showed that fills, strokes and
+fine lines and a ruler against their known geometry. The chart is not in git, and the test is
+skipped without it (source in `docs/THIRD_PARTY.md`). It showed that fills, strokes and
 text cut colors down to 8 bits instead of rounding them, up to one level too dark.
 Since then, pixel rows in which a side ends or runs flat are sampled 20 times instead of
 4, so that thin lying lines keep their ink as well as upright ones.

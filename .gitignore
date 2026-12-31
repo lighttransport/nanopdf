@@ -49,7 +49,7 @@ Thumbs.db
 # Test/temp data
 *.pdf
 !data/standardencoding/*.pdf
-!data/iso-12233-resolution-chart-a4.pdf
+data/standardencoding/pdfa_font_encoding.pdf
 !tests/fixtures/signature_docmdp.pdf
 !tests/fixtures/visual/*.pdf
 !tests/fixtures/report/*.pdf

@@ -220,6 +220,8 @@ else()
       add_test(NAME nanopdf_c11_${test} COMMAND nanopdf_c11_${test})
       set_tests_properties(nanopdf_c11_${test} PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     endforeach()
+    # Its chart is not in git (docs/THIRD_PARTY.md).
+    set_tests_properties(nanopdf_c11_resolution_chart PROPERTIES SKIP_RETURN_CODE 77)
     # Test-only CMS helper on ncrypto, host-compiled like vendored sources.
     npdf_add_plain_c_library(npdf-sign-test-helper tests/c/sign_cms_helper.c)
     target_link_libraries(npdf-sign-test-helper PUBLIC nanopdf-c-sign)

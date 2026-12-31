@@ -4,7 +4,7 @@
  * without a reference image.
  *
  * data/iso-12233-resolution-chart-a4.pdf by CamTestKit, CC BY 4.0
- * (docs/THIRD_PARTY.md).
+ * (docs/THIRD_PARTY.md). The file is not in git; without it the test is skipped.
  */
 #include <math.h>
 #include <stdio.h>
@@ -177,8 +177,10 @@ static void check_text(npdf_document *doc) {
 
 int main(void) {
   FILE *f = fopen(CHART, "rb");
-  CHECK(f != NULL, "%s", CHART);
-  if (!f) return 1;
+  if (!f) {
+    printf("SKIP: no %s\n", CHART);
+    return 77; /* SKIP_RETURN_CODE in cmake/npdf-pure.cmake */
+  }
   enum { ROOM = 1 << 16 };
   uint8_t *data = (uint8_t *)malloc(ROOM);
   size_t size = data ? fread(data, 1, ROOM, f) : 0;
