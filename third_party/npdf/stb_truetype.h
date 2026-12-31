@@ -1159,7 +1159,8 @@ static void stbtt__buf_seek(stbtt__buf *b, int o)
 
 static void stbtt__buf_skip(stbtt__buf *b, int o)
 {
-   stbtt__buf_seek(b, b->cursor + o);
+   /* nanopdf: no overflow for the offsets of a damaged font */
+   stbtt__buf_seek(b, o > b->size - b->cursor ? b->size : b->cursor + o);
 }
 
 static stbtt_uint32 stbtt__buf_get(stbtt__buf *b, int n)
@@ -1266,7 +1267,8 @@ static int stbtt__cff_index_count(stbtt__buf *b)
 
 static stbtt__buf stbtt__cff_index_get(stbtt__buf b, int i)
 {
-   int count, offsize, start, end;
+   int count, offsize;
+   stbtt_uint32 start, end;
    stbtt__buf_seek(&b, 0);
    count = stbtt__buf_get16(&b);
    offsize = stbtt__buf_get8(&b);
@@ -1275,7 +1277,9 @@ static stbtt__buf stbtt__cff_index_get(stbtt__buf b, int i)
    stbtt__buf_skip(&b, i*offsize);
    start = stbtt__buf_get(&b, offsize);
    end = stbtt__buf_get(&b, offsize);
-   return stbtt__buf_range(&b, 2+(count+1)*offsize+start, end - start);
+   /* nanopdf: a damaged font can give any offsets here */
+   if (start > end || end > (stbtt_uint32) b.size) return stbtt__new_buf(NULL, 0);
+   return stbtt__buf_range(&b, 2+(count+1)*offsize+(int) start, (int) (end - start));
 }
 
 //////////////////////////////////////////////////////////////////////////

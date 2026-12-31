@@ -201,7 +201,11 @@ static int find_cs(const npdf_type1* t1, const char *__bidi_indexable nm) {
   return -1;
 }
 
+/* A damaged font can give any number for a subroutine. */
+enum { T1_MAX_SUBRS = 65536 };
+
 __unsafe static int ensure_subr(npdf_type1* t1, size_t index) {
+  if (index >= T1_MAX_SUBRS) return 0;
   if (index >= t1->capsubrs) {
     size_t capacity = t1->capsubrs ? t1->capsubrs : 32;
     while (capacity <= index) {
@@ -297,7 +301,7 @@ static long parse_int(const char *__bidi_indexable s, size_t len, int* out) {
   if (pos >= len || s[pos] < '0' || s[pos] > '9') return -1;
   long v = 0;
   while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
-    v = v * 10 + (s[pos] - '0');
+    if (v < 100000000) v = v * 10 + (s[pos] - '0');
     pos++;
   }
   *out = (int)(neg ? -v : v);
@@ -356,6 +360,12 @@ typedef struct {
   int other_sp;
 } t1_interp;
 
+/* A damaged font can compute any number, which a cast alone cannot take. */
+static int clamp_int(double v, int limit) {
+  if (!(v > -limit)) return v <= -limit ? -limit : 0; /* 0 if not a number */
+  return v < limit ? (int)v : limit;
+}
+
 static int ob_add(t1_interp* ti, double x, double y, int on) {
   if (ti->num_pts >= ti->cap_pts) {
     int nc = ti->cap_pts ? ti->cap_pts * 2 : 64;
@@ -370,8 +380,8 @@ static int ob_add(t1_interp* ti, double x, double y, int on) {
   }
   npdf_t1_point *_Nullable __bidi_indexable pts = ti->pts;
   if (!pts) return -1;
-  pts[ti->num_pts].x = (int16_t)x;
-  pts[ti->num_pts].y = (int16_t)y;
+  pts[ti->num_pts].x = (int16_t)clamp_int(x, 32767);
+  pts[ti->num_pts].y = (int16_t)clamp_int(y, 32767);
   pts[ti->num_pts].on_curve = on;
   ti->num_pts++;
   return 0;
@@ -501,7 +511,7 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       ti->sp = 0;
     } else if (b0 == 10) { /* callsubr */
       if (ti->sp < 1) break;
-      int idx = (int)ti->stack[--ti->sp];
+      int idx = clamp_int(ti->stack[--ti->sp], 1000000);
       if (idx >= 0 && (size_t)idx < subs->n && subs->p) {
         const t1_subr* sub = &subs->p[idx];
         if (sub->data)
@@ -523,7 +533,7 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
         if (ti->sp >= 4) {
           ti->x = ti->stack[ti->sp - 4];
           ti->y = ti->stack[ti->sp - 3];
-          ti->width = (int)ti->stack[ti->sp - 2];
+          ti->width = clamp_int(ti->stack[ti->sp - 2], 1000000);
           ti->width_set = 1;
         }
         ti->sp = 0;
@@ -532,8 +542,8 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
           ti->sp = 0;
           break;
         }
-        int os = (int)ti->stack[ti->sp - 1];
-        int nargs = (int)ti->stack[ti->sp - 2];
+        int os = clamp_int(ti->stack[ti->sp - 1], 1000000);
+        int nargs = clamp_int(ti->stack[ti->sp - 2], 1000000);
         if (nargs < 0) nargs = 0;
         int arg_start = ti->sp - 2 - nargs;
         if (arg_start < 0) {
@@ -597,7 +607,7 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       if (ti->sp >= 2) {
         ti->x = ti->stack[ti->sp - 2];
         ti->y = 0;
-        ti->width = (int)ti->stack[ti->sp - 1];
+        ti->width = clamp_int(ti->stack[ti->sp - 1], 1000000);
         ti->width_set = 1;
       }
       ti->sp = 0;
@@ -1064,7 +1074,7 @@ __unsafe npdf_type1* _Nullable _Owned npdf_type1_load(const uint8_t* data,
   return t1;
 }
 
-/* atoi for fixed-length string */
+/* atoi for fixed-length string; the digits a number is too long for are left out */
 static int atoi_s(const char* __counted_by(len) s, int len) {
   if (len <= 0) return 0;
   int v = 0, neg = 0;
@@ -1074,7 +1084,7 @@ static int atoi_s(const char* __counted_by(len) s, int len) {
     i++;
   }
   for (; i < len; i++) {
-    if (s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i] - '0');
+    if (s[i] >= '0' && s[i] <= '9' && v < 100000000) v = v * 10 + (s[i] - '0');
   }
   return neg ? -v : v;
 }
