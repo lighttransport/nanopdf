@@ -813,6 +813,8 @@ struct BaseFont {
 };
 
 // Type0 (CID) font structure
+class CompositeEncoding;  // composite-text.hh
+
 struct Type0Font : public BaseFont {
   FontKind kind() const override { return FontKind::Type0; }
 
@@ -822,6 +824,9 @@ struct Type0Font : public BaseFont {
 
   // CMap for character encoding
   CMap encoding_cmap;
+  // The same with codes of any length, or null if it is not known: then codes
+  // have two bytes and are the CIDs.
+  std::shared_ptr<const CompositeEncoding> composite;
 
   int default_width{1000};
   std::map<uint32_t, int> cid_widths;

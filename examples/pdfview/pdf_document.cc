@@ -69,6 +69,9 @@ int register_bundled_fonts(const std::string& dir) {
        false},
       {"noto-sans-jp", "NotoSansJP-Bold.otf", "NotoSansJP", FC::kCJKSans, 700,
        false},
+      // For what these lack, such as Korean.
+      {"noto-sans-jp", "NotoSansCJKjp-Regular.otf", "NotoSansCJKjp", FC::kCJKSans,
+       350, false},
       {"noto-serif-jp", "NotoSerifJP-Regular.otf", "NotoSerifJP", FC::kCJKSerif,
        400, false},
       {"noto-serif-jp", "NotoSerifJP-Bold.otf", "NotoSerifJP", FC::kCJKSerif, 700,

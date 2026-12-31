@@ -37,6 +37,7 @@
 #include "jpx-decoder.hh"
 #include "nanopdf-log.hh"
 #include "nanopdf.hh"
+#include "composite-text.hh"
 #include "cff-parser.hh"
 #include "stb_image.h"
 #include "stream-reader.hh"
@@ -9377,6 +9378,33 @@ bool parse_cmap_value(const Pdf& pdf, const Value& value, CMap* cmap) {
 
 }  // namespace
 
+// Read a composite font's /Encoding into @encoding, with what it is based on.
+static void load_composite_encoding(const Pdf& pdf, const Value& value, int depth,
+                                    CompositeEncoding* encoding) {
+  Value resolved;
+  if (depth > 4 || !resolve_indirect_value(pdf, value, &resolved)) return;
+  if (resolved.type == Value::NAME) {
+    encoding->load_predefined(resolved.name);
+    return;
+  }
+  if (resolved.type != Value::STREAM) return;
+  const Dictionary& dict = resolved.stream.dict;
+  const auto base = dict.find("UseCMap");
+  if (base != dict.end()) load_composite_encoding(pdf, base->second, depth + 1, encoding);
+  uint32_t object = 0;
+  uint16_t generation = 0;
+  if (value.type == Value::REFERENCE) {
+    object = value.ref_object_number;
+    generation = value.ref_generation_number;
+  }
+  const DecodedStream decoded = decode_stream(pdf, resolved, object, generation);
+  if (decoded.success) encoding->add_embedded(decoded.data.data(), decoded.data.size());
+  const auto mode = dict.find("WMode");
+  if (mode != dict.end() && mode->second.type == Value::NUMBER) {
+    encoding->set_vertical(mode->second.number == 1);
+  }
+}
+
 // Parse Type0 (CID) font
 // Parse an embedded TrueType (FontFile2) cmap and build a GID->Unicode map by
 // reversing the font's Unicode cmap subtable (formats 4 and 12). Used to make
@@ -9694,6 +9722,16 @@ std::unique_ptr<BaseFont> parse_type0_font(const Pdf& pdf, const Dictionary& fon
   }
   if (font->supplement == 0 && font->encoding_cmap.supplement != 0) {
     font->supplement = font->encoding_cmap.supplement;
+  }
+
+  if (encoding_it != font_dict.end()) {
+    auto encoding = std::make_shared<CompositeEncoding>();
+    load_composite_encoding(pdf, encoding_it->second, 0, encoding.get());
+    if (encoding->valid()) {
+      encoding->set_collection(font->ordering);
+      font->is_vertical = encoding->vertical();
+      font->composite = std::move(encoding);
+    }
   }
 
   return font;

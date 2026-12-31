@@ -51,6 +51,8 @@ struct LightVGColorStopCacheEntry {
 using LightVGRenderResult  = RenderResult;
 using LightVGRenderOptions = RenderOptions;
 
+struct CompositeCode;
+
 class LightVGBackend : public RenderBackend {
 public:
   LightVGBackend();
@@ -393,6 +395,9 @@ private:
   uint16_t glyph_advance_units(FontCache* font, uint16_t gid);
 
   // Calculate text width using font metrics (returns width in text space units)
+  // How far @code goes on in horizontal text, without spacing.
+  float type0_advance(FontCache* font, const Type0Font& type0, const CompositeCode& code,
+                      float size);
   float calculate_text_width(const std::string& text, float font_size);
   // Calculate text advance using the same glyph-advance model as draw_text.
   float calculate_text_advance_draw_model(const std::string& text,

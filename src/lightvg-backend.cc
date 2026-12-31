@@ -4,6 +4,7 @@
 #ifdef NANOPDF_USE_LIGHTVG
 
 #include "lightvg-backend.hh"
+#include "composite-text.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -977,216 +978,6 @@ static const uint16_t kMacRomanEncoding[256] = {
     0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7
 };
 
-// Adobe-Japan1 CID to Unicode mapping. Best-effort fallback when the PDF
-// omits a ToUnicode CMap; authoritative coverage requires the Adobe-Japan1
-// CMap resources. Regular closed-form ranges live in
-// adobe_japan1_cid_to_unicode_regular; this function adds a hand-maintained
-// table of common punctuation and kanji that show up in sample corpora.
-static uint32_t adobe_japan1_cid_to_unicode(uint32_t cid) {
-  if (uint32_t u = adobe_japan1_cid_to_unicode_regular(cid)) return u;
-
-  // Common punctuation and symbols
-  static const std::map<uint32_t, uint32_t> punct_map = {
-    {631, 0x3001},  // 、 IDEOGRAPHIC COMMA
-    {632, 0x3002},  // 。 IDEOGRAPHIC FULL STOP
-    {633, 0xFF0C},  // ， FULLWIDTH COMMA
-    {634, 0xFF0E},  // ． FULLWIDTH FULL STOP
-    {635, 0x30FB},  // ・ KATAKANA MIDDLE DOT
-    {636, 0xFF1A},  // ： FULLWIDTH COLON
-    {637, 0xFF1B},  // ； FULLWIDTH SEMICOLON
-    {638, 0x3059},  // す
-    {639, 0xFF1F},  // ？ FULLWIDTH QUESTION MARK
-    {640, 0xFF01},  // ！ FULLWIDTH EXCLAMATION MARK
-    {674, 0x306E},  // の
-    {675, 0x306F},  // は
-    {676, 0x3070},  // ば
-    {677, 0x3071},  // ぱ
-    {678, 0x3072},  // ひ
-    {720, 0x300C},  // 「 LEFT CORNER BRACKET
-    {721, 0x300D},  // 」 RIGHT CORNER BRACKET
-    {722, 0x300E},  // 『 LEFT WHITE CORNER BRACKET
-    {723, 0x300F},  // 』 RIGHT WHITE CORNER BRACKET
-    {724, 0xFF08},  // （ FULLWIDTH LEFT PARENTHESIS
-    {725, 0xFF09},  // ） FULLWIDTH RIGHT PARENTHESIS
-    {783, 0x30C8},  // ト
-    {803, 0x30E9},  // ラ
-  };
-
-  auto punct_it = punct_map.find(cid);
-  if (punct_it != punct_map.end()) {
-    return punct_it->second;
-  }
-
-  // Common Kanji mappings (subset of most frequent characters)
-  static const std::map<uint32_t, uint32_t> kanji_map = {
-    // Numbers/counting
-    {1866, 0x4E00}, // 一
-    {1867, 0x4E8C}, // 二
-    {1868, 0x4E09}, // 三
-    {1869, 0x56DB}, // 四
-    {1870, 0x4E94}, // 五
-    {1871, 0x516D}, // 六
-    {1872, 0x4E03}, // 七
-    {1873, 0x516B}, // 八
-    {1874, 0x4E5D}, // 九
-    {1875, 0x5341}, // 十
-    {1876, 0x767E}, // 百
-    {1877, 0x5343}, // 千
-    {1878, 0x4E07}, // 万
-    {1879, 0x5104}, // 億
-    // Common characters
-    {1908, 0x5927}, // 大
-    {1909, 0x5C0F}, // 小
-    {1910, 0x4E2D}, // 中
-    {1911, 0x9AD8}, // 高
-    {1912, 0x4F4E}, // 低
-    {1913, 0x65B0}, // 新
-    {1914, 0x53E4}, // 古
-    {1915, 0x826F}, // 良
-    {1916, 0x60AA}, // 悪
-    {1917, 0x591A}, // 多
-    {1918, 0x5C11}, // 少
-    {1919, 0x5168}, // 全
-    {1920, 0x534A}, // 半
-    {1921, 0x6700}, // 最
-    {1922, 0x521D}, // 初
-    {1923, 0x5F8C}, // 後
-    {1924, 0x524D}, // 前
-    {1925, 0x6B21}, // 次
-    {1926, 0x4ECA}, // 今
-    {1927, 0x6628}, // 昨
-    {1928, 0x660E}, // 明
-    {1929, 0x65E5}, // 日
-    {1930, 0x6708}, // 月
-    {1931, 0x5E74}, // 年
-    {1932, 0x6642}, // 時
-    {1933, 0x5206}, // 分
-    {1934, 0x79D2}, // 秒
-    {1935, 0x9031}, // 週
-    {1936, 0x66DC}, // 曜
-    {1937, 0x706B}, // 火
-    {1938, 0x6C34}, // 水
-    {1939, 0x6728}, // 木
-    {1940, 0x91D1}, // 金
-    {1941, 0x571F}, // 土
-    {1942, 0x65E5}, // 日
-    {1943, 0x6625}, // 春
-    {1944, 0x590F}, // 夏
-    {1945, 0x79CB}, // 秋
-    {1946, 0x51AC}, // 冬
-    {1947, 0x6771}, // 東
-    {1948, 0x897F}, // 西
-    {1949, 0x5357}, // 南
-    {1950, 0x5317}, // 北
-    {1951, 0x4E0A}, // 上
-    {1952, 0x8A00}, // 言
-    {1953, 0x4E0B}, // 下
-    {1954, 0x5DE6}, // 左
-    {1955, 0x53F3}, // 右
-    {1956, 0x5185}, // 内
-    {1957, 0x5916}, // 外
-    // More common kanji
-    {2028, 0x4EBA}, // 人
-    {2029, 0x5B50}, // 子
-    {2030, 0x5973}, // 女
-    {2031, 0x7537}, // 男
-    {2032, 0x7236}, // 父
-    {2033, 0x6BCD}, // 母
-    {2034, 0x5144}, // 兄
-    {2035, 0x59C9}, // 姉
-    {2036, 0x5F1F}, // 弟
-    {2037, 0x59B9}, // 妹
-    {2038, 0x592B}, // 夫
-    {2039, 0x59BB}, // 妻
-    {2040, 0x53CB}, // 友
-    {2041, 0x5148}, // 先
-    {2042, 0x751F}, // 生
-    {2043, 0x5B66}, // 学
-    {2044, 0x6821}, // 校
-    {2045, 0x793E}, // 社
-    {2046, 0x4F1A}, // 会
-    {2047, 0x56FD}, // 国
-    {2048, 0x5E02}, // 市
-    {2049, 0x753A}, // 町
-    {2050, 0x6751}, // 村
-    {2051, 0x5C71}, // 山
-    {2052, 0x5DDD}, // 川
-    {2053, 0x6D77}, // 海
-    {2054, 0x7A7A}, // 空
-    {2055, 0x5730}, // 地
-    {2056, 0x5929}, // 天
-    {2057, 0x98A8}, // 風
-    {2058, 0x96E8}, // 雨
-    {2059, 0x96EA}, // 雪
-    {2060, 0x82B1}, // 花
-    {2061, 0x8349}, // 草
-    {2062, 0x6728}, // 木
-    {2063, 0x68EE}, // 森
-    {2064, 0x6797}, // 林
-    // Language/expression kanji
-    {2248, 0x80FD}, // 能
-    {2269, 0x660E}, // 明
-    // More kanji
-    {2890, 0x8A9E}, // 語
-    {2956, 0x529B}, // 力
-    {3592, 0x8A66}, // 試
-    {3824, 0x65E5}, // 日
-    {4011, 0x672C}, // 本
-    {4782, 0x8A9E}, // 語
-    // Additional common kanji
-    {2100, 0x898B}, // 見
-    {2101, 0x805E}, // 聞
-    {2102, 0x8AAD}, // 読
-    {2103, 0x66F8}, // 書
-    {2104, 0x8A71}, // 話
-    {2105, 0x601D}, // 思
-    {2106, 0x8003}, // 考
-    {2107, 0x77E5}, // 知
-    {2108, 0x4F7F}, // 使
-    {2109, 0x4F5C}, // 作
-    {2110, 0x52D5}, // 動
-    {2111, 0x6B62}, // 止
-    {2112, 0x884C}, // 行
-    {2113, 0x6765}, // 来
-    {2114, 0x5E30}, // 帰
-    {2115, 0x5165}, // 入
-    {2116, 0x51FA}, // 出
-    {2117, 0x7ACB}, // 立
-    {2118, 0x5EA7}, // 座
-    {2119, 0x98DF}, // 食
-    {2120, 0x98F2}, // 飲
-    {2121, 0x7720}, // 睡
-    {2122, 0x8D77}, // 起
-    {2123, 0x5BC4}, // 寄
-    {2124, 0x4E57}, // 乗
-    {2125, 0x964D}, // 降
-    {2126, 0x8D70}, // 走
-    {2127, 0x6B69}, // 歩
-    {2128, 0x6CF3}, // 泳
-    {2129, 0x98DB}, // 飛
-    {2130, 0x843D}, // 落
-    // Common verbs and adjectives
-    {2150, 0x3042}, // あ (hiragana a - sometimes mapped here)
-    {2151, 0x3044}, // い
-    {2152, 0x3046}, // う
-    {2153, 0x3048}, // え
-    {2154, 0x304A}, // お
-    // Additional important kanji
-    {2197, 0x793A}, // 示
-    {2198, 0x4F1D}, // 伝
-    {2199, 0x5831}, // 報
-    {2200, 0x77E5}, // 知
-  };
-
-  auto it = kanji_map.find(cid);
-  if (it != kanji_map.end()) {
-    return it->second;
-  }
-
-  // Not found - return 0 to indicate no mapping
-  return 0;
-}
-
 // Common Adobe glyph name to Unicode mapping
 // glyph_name_to_unicode is now in font-unicode-map.hh (shared, sorted-array+bsearch)
 
@@ -1723,7 +1514,7 @@ static uint32_t map_char_to_unicode(uint32_t char_code, const BaseFont* font) {
   return map_char_to_unicode_generic(
       char_code, font, kWinAnsiEncoding, kMacRomanEncoding,
       glyph_name_to_unicode,
-      [](uint32_t cid) { return adobe_japan1_cid_to_unicode(cid); });
+      adobe_japan1_cid_to_unicode_regular);
 }
 
 LightVGBackend::LightVGBackend() {
@@ -2229,7 +2020,6 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
 
     // Use pre-computed flags from Type0Font (set during PDF parse)
     auto* type0_font = as_type0_font(current_font_);
-    bool is_two_byte_cid = type0_font ? type0_font->is_two_byte_cid : false;
     bool is_vertical = type0_font ? type0_font->is_vertical : false;
 
     // For vertical mode, track cursor_y separately
@@ -2290,18 +2080,13 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
 
     uint16_t prev_simple_gid = 0;
     for (size_t i = 0; i < text.length(); ) {
-      uint32_t char_code;
+      uint32_t char_code = static_cast<unsigned char>(text[i]);
       size_t bytes_consumed = 1;
-
-      if (type0_font && is_two_byte_cid && i + 1 < text.length()) {
-        // Two-byte CID encoding: high byte first, then low byte
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        // Single-byte encoding
-        char_code = static_cast<unsigned char>(text[i]);
+      CompositeCode composite;
+      if (type0_font) {
+        composite = CompositeCode::at(*type0_font, text, i);
+        char_code = composite.cid;
+        bytes_consumed = composite.length;
       }
 
       // Type0/CID font dispatch: embedded fonts use glyph indices directly,
@@ -2310,15 +2095,18 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
         bool using_embedded = font->is_embedded;
         uint32_t mapped_unicode = 0;
         bool has_mapped_unicode =
-            try_map_tounicode(char_code, current_font_, &mapped_unicode);
-        const std::vector<uint32_t>* unicode_sequence = nullptr;
-        bool has_unicode_sequence =
-            try_map_tounicode_sequence(char_code, current_font_,
-                                       &unicode_sequence);
-        const bool has_rich_sequence =
-            has_unicode_sequence && unicode_sequence && unicode_sequence->size() > 1;
-        const uint32_t fallback_unicode =
-            has_mapped_unicode ? mapped_unicode : map_char_to_unicode(char_code, current_font_);
+            try_map_tounicode(composite.code, current_font_, &mapped_unicode);
+        std::vector<uint32_t> characters;
+        if (!using_embedded || type0_font->to_unicode_cmap.code_to_unicode_sequence.size()) {
+          characters = composite.characters(*type0_font);
+        }
+        const bool has_rich_sequence = characters.size() > 1;
+        auto fallback_unicode = [&]() -> uint32_t {
+          if (has_mapped_unicode) return mapped_unicode;
+          if (characters.empty()) characters = composite.characters(*type0_font);
+          return characters.empty() ? map_char_to_unicode(composite.code, current_font_)
+                                    : characters[0];
+        };
 
         // Character spacing (Tc) is common to both single glyph and sequence
         // drawing and must be added to advance calculations for text positions.
@@ -2331,24 +2119,10 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
         if (is_vertical) {
           sequence_advance = type0_font->default_width / 1000.0f * size + tc_canvas;
         } else {
-          auto width_it = type0_font->cid_widths.find(char_code);
-          if (width_it != type0_font->cid_widths.end()) {
-            sequence_advance = width_it->second / 1000.0f * size + tc_canvas;
-          } else if (!using_embedded && font->has_ttf_parse) {
-            uint32_t lookup = char_code;
-            if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-              lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-            }
-            uint16_t fgid = ttf_cmap_lookup(&font->ttf, lookup);
-            if (fgid == 0 && lookup != char_code) {
-              fgid = ttf_cmap_lookup(&font->ttf, char_code);
-            }
-            uint16_t fadv_units = glyph_advance_units(font, fgid);
-            uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
-            sequence_advance = (static_cast<float>(fadv_units) / upem) * size + tc_canvas;
-          } else {
-            sequence_advance = type0_font->default_width / 1000.0f * size + tc_canvas;
-          }
+          sequence_advance = type0_advance(font, *type0_font, composite, size) + tc_canvas;
+        }
+        if (bytes_consumed == 1 && composite.code == ' ' && std::abs(state_.font_size) > 0.001f) {
+          sequence_advance += state_.word_spacing * size / state_.font_size;
         }
 
         // Compute glyph draw position
@@ -2409,7 +2183,7 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
           }
           if (!drawn) {
             if (has_rich_sequence) {
-              drawn = draw_unicode_sequence(*unicode_sequence, draw_x, draw_y,
+              drawn = draw_unicode_sequence(characters, draw_x, draw_y,
                                             sequence_advance);
             }
             if (!drawn && has_mapped_unicode) {
@@ -2418,7 +2192,7 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
               drawn = true;
             }
             if (!drawn) {
-              draw_glyph(static_cast<int>(fallback_unicode), draw_x, draw_y, size,
+              draw_glyph(static_cast<int>(fallback_unicode()), draw_x, draw_y, size,
                          r, g, b, a);
             }
           }
@@ -2426,11 +2200,11 @@ bool LightVGBackend::draw_text(float x, float y, const std::string& text, float 
           // Fallback font: always draw by Unicode semantics.
           bool drawn = false;
           if (has_rich_sequence) {
-            drawn = draw_unicode_sequence(*unicode_sequence, draw_x, draw_y,
+            drawn = draw_unicode_sequence(characters, draw_x, draw_y,
                                          sequence_advance);
           }
           if (!drawn) {
-            draw_glyph(static_cast<int>(fallback_unicode), draw_x, draw_y, size,
+            draw_glyph(static_cast<int>(fallback_unicode()), draw_x, draw_y, size,
                        r, g, b, a);
           }
         }
@@ -3192,7 +2966,8 @@ bool LightVGBackend::load_fallback_font_with_hint(const std::string& font_name, 
     }
     // Use weight/style-aware matching instead of first-match
     auto ws = parse_font_weight_style(hint_name);
-    const ProvidedFont* pf = provider.find_for(hint_name, pcat, ws.first, ws.second);
+    const ProvidedFont* pf = font ? nullptr : provider.find_by_name(font_name);
+    if (!pf) pf = provider.find_for(hint_name, pcat, ws.first, ws.second);
     // For CJK, fall back to CJK sans if specific variant not found
     if (!pf && category == 4) pf = provider.find_best_match(
         FontCategory::kCJKSans, ws.first, ws.second);
@@ -3648,60 +3423,38 @@ uint16_t LightVGBackend::glyph_advance_units(FontCache* font, uint16_t gid) {
   return adv;
 }
 
+float LightVGBackend::type0_advance(FontCache* font, const Type0Font& type0,
+                                    const CompositeCode& code, float size) {
+  const auto width = type0.cid_widths.find(code.cid);
+  if (width != type0.cid_widths.end()) return width->second / 1000.0f * size;
+  // The glyphs of a collection have the default width if there is no other.
+  // Files with other fonts that are not embedded tend to lack the widths.
+  const bool known = type0.composite && type0.composite->has_collection();
+  if (!known && font && !font->is_embedded && font->has_ttf_parse) {
+    const std::vector<uint32_t> characters = code.characters(type0);
+    const uint16_t gid =
+        ttf_cmap_lookup(&font->ttf, characters.empty() ? code.code : characters[0]);
+    if (gid != 0) {
+      const uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
+      return static_cast<float>(glyph_advance_units(font, gid)) / upem * size;
+    }
+  }
+  return type0.default_width / 1000.0f * size;
+}
+
 float LightVGBackend::calculate_text_width(const std::string& text, float font_size) {
   // First try to use PDF font width information if available
   auto* type0_font = as_type0_font(current_font_);
   if (type0_font) {
-    bool is_two_byte_cid = type0_font->is_two_byte_cid;
-
     float width = 0.0f;
     int num_chars = 0;
+    FontCache* fc = get_font(current_font_name_);
     for (size_t i = 0; i < text.length(); ) {
-      uint32_t char_code;
-      size_t bytes_consumed = 1;
-
-      if (is_two_byte_cid && i + 1 < text.length()) {
-        // Two-byte CID encoding
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        char_code = static_cast<unsigned char>(text[i]);
-      }
-
-      // Look up width in PDF font's width table
-      auto width_it = type0_font->cid_widths.find(char_code);
-      if (width_it != type0_font->cid_widths.end()) {
-        // PDF widths are in 1/1000 of text space unit
-        width += width_it->second / 1000.0f * font_size;
-      } else {
-        // Fallback: if using a substitute (non-embedded) font with ttf_parse,
-        // use the substitute's actual hmtx advance instead of the 1-em DW.
-        FontCache* fc = get_font(current_font_name_);
-        bool used_ttf = false;
-        if (fc && !fc->is_embedded && fc->has_ttf_parse) {
-          uint32_t lookup = char_code;
-          if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-            lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-          }
-          uint16_t fgid = ttf_cmap_lookup(&fc->ttf, lookup);
-          if (fgid == 0 && lookup != char_code) {
-            fgid = ttf_cmap_lookup(&fc->ttf, char_code);
-          }
-          if (fgid != 0) {
-            uint16_t fadv_units = glyph_advance_units(fc, fgid);
-            uint16_t upem = fc->ttf.units_per_em ? fc->ttf.units_per_em : 1000;
-            width += (static_cast<float>(fadv_units) / upem) * font_size;
-            used_ttf = true;
-          }
-        }
-        if (!used_ttf) {
-          width += type0_font->default_width / 1000.0f * font_size;
-        }
-      }
+      const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+      width += type0_advance(fc, *type0_font, code, font_size);
+      if (code.length == 1 && code.code == ' ') width += state_.word_spacing;
       num_chars++;
-      i += bytes_consumed;
+      i += code.length;
     }
     // Add character spacing (Tc) for each character
     width += num_chars * state_.char_spacing;
@@ -3812,39 +3565,10 @@ float LightVGBackend::calculate_text_advance_draw_model(const std::string& text,
 
     float advance = 0.0f;
     for (size_t i = 0; i < text.length();) {
-      uint32_t char_code;
-      size_t bytes_consumed = 1;
-      if (type0_font->is_two_byte_cid && i + 1 < text.length()) {
-        uint8_t high_byte = static_cast<unsigned char>(text[i]);
-        uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-        char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-        bytes_consumed = 2;
-      } else {
-        char_code = static_cast<unsigned char>(text[i]);
-      }
-
-      float adv = 0.0f;
-      auto width_it = type0_font->cid_widths.find(char_code);
-      if (width_it != type0_font->cid_widths.end()) {
-        adv = width_it->second / 1000.0f * font_size;
-      } else if (!font->is_embedded && font->has_ttf_parse) {
-        uint32_t lookup = char_code;
-        if (!type0_font->to_unicode_cmap.code_to_unicode.empty()) {
-          lookup = type0_font->to_unicode_cmap.map_code_to_unicode(char_code);
-        }
-        uint16_t fgid = ttf_cmap_lookup(&font->ttf, lookup);
-        if (fgid == 0 && lookup != char_code) {
-          fgid = ttf_cmap_lookup(&font->ttf, char_code);
-        }
-        uint16_t fadv_units = glyph_advance_units(font, fgid);
-        uint16_t upem = font->ttf.units_per_em ? font->ttf.units_per_em : 1000;
-        adv = (static_cast<float>(fadv_units) / upem) * font_size;
-      } else {
-        adv = type0_font->default_width / 1000.0f * font_size;
-      }
-      adv += state_.char_spacing;
-      advance += adv;
-      i += bytes_consumed;
+      const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+      advance += type0_advance(font, *type0_font, code, font_size) + state_.char_spacing;
+      if (code.length == 1 && code.code == ' ') advance += state_.word_spacing;
+      i += code.length;
     }
     return advance;
   }
@@ -3898,21 +3622,12 @@ float LightVGBackend::calculate_vertical_advance(const std::string& text, float 
   auto* type0_font = as_type0_font(current_font_);
   if (!type0_font) return text.length() * font_size;  // fallback
 
-  // Use pre-computed flag from Type0Font
   float advance = 0.0f;
   int num_chars = 0;
   for (size_t i = 0; i < text.length(); ) {
-    uint32_t char_code;
-    size_t bytes_consumed = 1;
-
-    if (type0_font->is_two_byte_cid && i + 1 < text.length()) {
-      uint8_t high_byte = static_cast<unsigned char>(text[i]);
-      uint8_t low_byte = static_cast<unsigned char>(text[i + 1]);
-      char_code = (static_cast<uint32_t>(high_byte) << 8) | low_byte;
-      bytes_consumed = 2;
-    } else {
-      char_code = static_cast<unsigned char>(text[i]);
-    }
+    const CompositeCode code = CompositeCode::at(*type0_font, text, i);
+    const uint32_t char_code = code.cid;
+    const size_t bytes_consumed = code.length;
 
     // Look up vertical advance width from W2/DW2
     auto vm_it = type0_font->cid_vertical_metrics.find(char_code);
@@ -7348,6 +7063,7 @@ bool LightVGBackend::try_draw_glyph_fallback(int codepoint, float x, float y,
   // The first font in font_cache_ that has the codepoint wins.
   static const char* kFallbackNames[] = {
       "NotoSerifJP", "NotoSansJP",      // CJK (embedded if NANOPDF_EMBED_CJK_FONTS)
+      "NotoSansCJKjp",                   // Also Chinese and Korean
       "NotoSerif",   "NotoSans",         // Serif / Sans
       "Arimo",       "Tinos",            // Embedded fallbacks
       "Cousine",                          // Monospace

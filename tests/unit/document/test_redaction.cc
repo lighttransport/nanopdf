@@ -190,6 +190,34 @@ TEST_SUITE("Redaction") {
     CHECK(up.height > 20 && up.width < 11);
   }
 
+  TEST_CASE("Fonts with predefined CJK encodings that are not embedded") {
+    struct {
+      const char *encoding, *ordering, *codes, *text;
+    } cases[] = {
+        // The last of each has one byte.
+        {"90ms-RKSJ-H", "Japan1", "93FA967B8CEA41", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e" "A"},
+        {"GBK-EUC-H", "GB1", "D6D0CEC441", "\xe4\xb8\xad\xe6\x96\x87" "A"},
+        {"ETen-B5-H", "CNS1", "A4A4A4E541", "\xe4\xb8\xad\xe6\x96\x87" "A"},
+        {"KSCms-UHC-H", "Korea1", "C7D1B1B941", "\xed\x95\x9c\xea\xb5\xad" "A"},
+    };
+    for (const auto& c : cases) {
+      std::string file = make_pdf(std::string("BT /F1 10 Tf 10 50 Td <") + c.codes + "> Tj ET", "");
+      size_t at = file.rfind("<<", file.find("/Helvetica"));
+      REQUIRE(at != std::string::npos);
+      file.replace(at, file.find(">>", at) + 2 - at,
+                   std::string("<< /Type /Font /Subtype /Type0 /BaseFont /None /Encoding /") +
+                       c.encoding +
+                       " /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /None "
+                       "/CIDSystemInfo << /Registry (Adobe) /Ordering (" +
+                       c.ordering + ") /Supplement 0 >> >>] >>");
+      Pdf pdf;
+      REQUIRE(parse(file, &pdf));
+      auto text = extract_text_layout(pdf, pdf.catalog.pages[1]);
+      REQUIRE(text != nullptr);
+      CHECK_EQ(text->get_text(), std::string(c.text) + "\n");
+    }
+  }
+
   TEST_CASE("Search takes look-alikes as the same") {
     std::vector<TextChar> chars;
     double x = 0;

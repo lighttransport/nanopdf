@@ -187,6 +187,7 @@ set(NANOPDF_SOURCES
   src/pdf-attachments.cc
   src/color-transform.cc
   src/tiff-decoder.cc
+  src/composite-text.cc
   src/text-layout.cc
   src/table-extraction.cc
   src/form-manipulation.cc

@@ -12,12 +12,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <set>
 
-extern "C" {
-#include "npdf-cmap.h"
-}
+#include "composite-text.hh"
 #include "npdf-fallback-font.h"
 #include "npdf-std-widths.h"
 #include "search-fold.inc"
@@ -1564,49 +1561,7 @@ private:
     }
   }
 
-  // What the predefined encodings and glyph collections of the C library say
-  // about a composite font. Without an encoding, codes have two bytes and are CIDs.
-  struct CompositeFont {
-    std::shared_ptr<npdf_cmap> encoding;
-    const npdf_collection_text* characters = nullptr;
-  };
-  std::map<const BaseFont*, CompositeFont> composite_fonts_;
-
-  static const npdf_collection_text* collection(int number) {
-    static std::mutex mutex;
-    static std::map<int, npdf_collection_text> loaded;  // kept: there are few
-    if (number <= 0) return nullptr;
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto known = loaded.find(number);
-    if (known != loaded.end()) return known->second.data ? &known->second : nullptr;
-    npdf_collection_text& text = loaded[number];
-    if (!npdf_collection_load(number, &text)) text = npdf_collection_text();
-    return text.data ? &text : nullptr;
-  }
-
-  const CompositeFont& composite_font(const BaseFont* font) {
-    const auto known = composite_fonts_.find(font);
-    if (known != composite_fonts_.end()) return known->second;
-    CompositeFont& composite = composite_fonts_[font];
-    const Type0Font* type0 = as_type0_font(font);
-    if (!type0) return composite;
-    std::string name = type0->encoding_cmap.name;
-    if (!name.empty() && name[0] == '/') name.erase(0, 1);
-    std::shared_ptr<npdf_cmap> encoding(new npdf_cmap(), [](npdf_cmap* map) {
-      npdf_cmap_destroy(map);
-      delete map;
-    });
-    if (name.empty() || !npdf_cmap_predefined(name.c_str(), encoding.get())) return composite;
-    composite.encoding = encoding;
-    const std::string& ordering = type0->ordering;
-    int number = npdf_collection_find(reinterpret_cast<const uint8_t*>(ordering.data()),
-                                      ordering.size());
-    if (!number) number = encoding->collection;
-    composite.characters = collection(number);
-    return composite;
-  }
-
-  // The characters that the font's /ToUnicode gives for a code.
+  // The characters that the /ToUnicode of a simple font gives for a code.
   std::vector<uint32_t> known_characters(uint32_t code) const {
     const std::vector<uint32_t>* sequence = nullptr;
     if (try_map_tounicode_sequence(code, text_state_.current_font, &sequence)) return *sequence;
@@ -1615,52 +1570,23 @@ private:
     return {};
   }
 
-  static std::vector<uint32_t> from_utf8(const char* text) {
-    std::vector<uint32_t> characters;
-    for (; *text; ++text) {
-      const unsigned char c = static_cast<unsigned char>(*text);
-      if ((c & 0xC0) == 0x80 && !characters.empty()) {
-        characters.back() = characters.back() << 6 | (c & 0x3F);
-      } else {
-        characters.push_back(c >= 0xF0 ? c & 7 : c >= 0xE0 ? c & 15 : c >= 0xC0 ? c & 31 : c);
-      }
-    }
-    return characters;
-  }
-
   void extract_characters_from_string(const std::string& str) {
     std::string raw = decode_pdf_string_raw(str);
 
-    const CompositeFont& composite = composite_font(text_state_.current_font);
+    const Type0Font* composite = as_type0_font(text_state_.current_font);
     for (size_t i = 0; i < raw.size(); ) {
       // Extract character code (single or multi-byte)
       uint32_t char_code = static_cast<uint8_t>(raw[i]);
       size_t code_len = 1;
       std::vector<uint32_t> characters;
 
-      if (composite.encoding) {
-        uint32_t cid = 0;
-        uint32_t code = 0;
-        code_len = std::max<size_t>(
-            1, npdf_cmap_next(composite.encoding.get(),
-                              reinterpret_cast<const uint8_t*>(raw.data()) + i,
-                              raw.size() - i, &code, &cid));
-        characters = known_characters(code);
-        char text[64];
-        if (characters.empty() && composite.characters &&
-            npdf_collection_get(composite.characters, cid, text)) {
-          characters = from_utf8(text);
-        }
-        // The widths and the rest go by glyph.
-        if (characters.empty()) characters.push_back(map_to_unicode(code));
-        char_code = cid;
+      if (composite) {
+        const CompositeCode code = CompositeCode::at(*composite, raw, i);
+        code_len = code.length;
+        characters = code.characters(*composite);
+        if (characters.empty()) characters.push_back(map_to_unicode(code.code));
+        char_code = code.cid;  // The widths and the rest go by glyph.
       } else {
-        // For CID fonts, use 2-byte codes
-        if (text_state_.current_font && text_state_.current_font->subtype == "Type0" &&
-            i + 1 < raw.size()) {
-          char_code = (static_cast<uint8_t>(raw[i]) << 8) | static_cast<uint8_t>(raw[i + 1]);
-          code_len = 2;
-        }
         characters = known_characters(char_code);
         if (characters.empty()) characters.push_back(map_to_unicode(char_code));
       }
