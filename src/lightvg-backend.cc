@@ -797,25 +797,13 @@ constexpr T clamp14(const T& v, const T& lo, const T& hi) {
   return std::clamp(v, lo, hi);
 }
 
-// Improved CMYK to RGB conversion using Ghostscript-style under-color removal.
-// The naive formula R=(1-C)*(1-K) loses shadow detail. The additive formula
-// R=1-min(1,C+K) preserves more detail in dark regions.
-// Input: c, m, y, k in [0, 1] range. Output: r, g, b as uint8_t.
+// c, m, y, k in [0, 1].
 static inline void cmyk_to_rgb(float c, float m, float y, float k,
                                 uint8_t& r, uint8_t& g, uint8_t& b) {
-  c = clamp14(c, 0.0f, 1.0f);
-  m = clamp14(m, 0.0f, 1.0f);
-  y = clamp14(y, 0.0f, 1.0f);
-  k = clamp14(k, 0.0f, 1.0f);
-
-  // Ghostscript-style: additive under-color removal
-  float r_f = 1.0f - std::min(1.0f, c + k);
-  float g_f = 1.0f - std::min(1.0f, m + k);
-  float b_f = 1.0f - std::min(1.0f, y + k);
-
-  r = static_cast<uint8_t>(r_f * 255.0f + 0.5f);
-  g = static_cast<uint8_t>(g_f * 255.0f + 0.5f);
-  b = static_cast<uint8_t>(b_f * 255.0f + 0.5f);
+  const color::RGB rgb = color::cmyk_to_rgb(c, m, y, k);
+  r = static_cast<uint8_t>(rgb.r * 255.0f + 0.5f);
+  g = static_cast<uint8_t>(rgb.g * 255.0f + 0.5f);
+  b = static_cast<uint8_t>(rgb.b * 255.0f + 0.5f);
 }
 
 // WinAnsiEncoding to Unicode mapping table
@@ -899,223 +887,23 @@ static const uint16_t kMacRomanEncoding[256] = {
 // Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
 // ========================================================================
 
-// ICC Profile parsing helpers
-enum class ICCColorSpaceType {
-  Unknown,
-  Gray,
-  RGB,
-  CMYK,
-  Lab
-};
-
-struct ICCProfileInfo {
-  uint32_t size{0};
-  uint32_t version{0};
-  ICCColorSpaceType color_space{ICCColorSpaceType::Unknown};
-  std::string description;
-  bool is_srgb{false};
-  bool is_adobe_rgb{false};
-};
-
-// Parse ICC profile header to extract basic info
-static ICCProfileInfo parse_icc_profile(const std::vector<uint8_t>& data) {
-  ICCProfileInfo info;
-
-  if (data.size() < 128) {
-    return info;  // ICC header is at least 128 bytes
-  }
-
-  // Profile size (bytes 0-3, big-endian)
-  info.size = (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
-
-  // Profile version (bytes 8-11)
-  info.version = (data[8] << 24) | (data[9] << 16) | (data[10] << 8) | data[11];
-
-  // Color space signature (bytes 16-19)
-  uint32_t cs_sig = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
-
-  // 'RGB ' = 0x52474220, 'CMYK' = 0x434D594B, 'GRAY' = 0x47524159, 'Lab ' = 0x4C616220
-  if (cs_sig == 0x52474220) {
-    info.color_space = ICCColorSpaceType::RGB;
-  } else if (cs_sig == 0x434D594B) {
-    info.color_space = ICCColorSpaceType::CMYK;
-  } else if (cs_sig == 0x47524159) {
-    info.color_space = ICCColorSpaceType::Gray;
-  } else if (cs_sig == 0x4C616220) {
-    info.color_space = ICCColorSpaceType::Lab;
-  }
-
-  // Check for sRGB by looking at profile description tag
-  // Tag table starts at byte 128, first 4 bytes = tag count
-  if (data.size() > 132) {
-    uint32_t tag_count = (data[128] << 24) | (data[129] << 16) | (data[130] << 8) | data[131];
-
-    // Each tag entry is 12 bytes: signature(4) + offset(4) + size(4)
-    for (uint32_t i = 0; i < tag_count && (132 + i * 12 + 11) < data.size(); i++) {
-      size_t entry_offset = 132 + i * 12;
-      uint32_t tag_sig = (data[entry_offset] << 24) | (data[entry_offset + 1] << 16) |
-                         (data[entry_offset + 2] << 8) | data[entry_offset + 3];
-      uint32_t tag_offset = (data[entry_offset + 4] << 24) | (data[entry_offset + 5] << 16) |
-                            (data[entry_offset + 6] << 8) | data[entry_offset + 7];
-      uint32_t tag_size = (data[entry_offset + 8] << 24) | (data[entry_offset + 9] << 16) |
-                          (data[entry_offset + 10] << 8) | data[entry_offset + 11];
-
-      // 'desc' = 0x64657363 - profile description
-      if (tag_sig == 0x64657363 && tag_offset + tag_size <= data.size()) {
-        // Read description (simplified - just check for keywords)
-        std::string desc;
-        for (size_t j = tag_offset; j < tag_offset + tag_size && j < data.size(); j++) {
-          if (data[j] >= 32 && data[j] < 127) {
-            desc += static_cast<char>(data[j]);
-          }
-        }
-        info.description = desc;
-
-        // Check for common profile names
-        if (desc.find("sRGB") != std::string::npos ||
-            desc.find("IEC 61966-2.1") != std::string::npos) {
-          info.is_srgb = true;
-        } else if (desc.find("Adobe RGB") != std::string::npos) {
-          info.is_adobe_rgb = true;
-        }
-      }
-    }
-  }
-
-  return info;
-}
-
-// Convert ICC-based pixel data to sRGB
-// This is a simplified conversion that handles common cases
-static void convert_icc_to_srgb(
-    const std::vector<uint8_t>& src_data,
-    std::vector<uint8_t>& dst_data,
-    int width, int height,
-    const ColorSpace& color_space) {
-
-  ICCProfileInfo profile_info;
-  if (!color_space.icc_profile_data.empty()) {
-    profile_info = parse_icc_profile(color_space.icc_profile_data);
-  }
-
-  int num_components = color_space.num_components;
-  if (num_components == 0) {
-    // Guess from ICC profile
-    switch (profile_info.color_space) {
-      case ICCColorSpaceType::Gray: num_components = 1; break;
-      case ICCColorSpaceType::CMYK: num_components = 4; break;
-      case ICCColorSpaceType::Lab: num_components = 3; break;
-      default: num_components = 3; break;
-    }
-  }
-
-  dst_data.resize(static_cast<size_t>(width) * height * 3);  // Output is always RGB
-
-  if (num_components == 1) {
-    // Grayscale - simple expansion
-    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-      uint8_t gray = (i < src_data.size()) ? src_data[i] : 0;
-      dst_data[i * 3] = gray;
-      dst_data[i * 3 + 1] = gray;
-      dst_data[i * 3 + 2] = gray;
-    }
-  } else if (num_components == 3) {
-    // RGB profile
-    if (profile_info.is_srgb) {
-      // sRGB - direct copy
-      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-        size_t src_idx = i * 3;
-        if (src_idx + 2 < src_data.size()) {
-          dst_data[i * 3] = src_data[src_idx];
-          dst_data[i * 3 + 1] = src_data[src_idx + 1];
-          dst_data[i * 3 + 2] = src_data[src_idx + 2];
-        }
-      }
-    } else if (profile_info.is_adobe_rgb) {
-      // Adobe RGB to sRGB approximate conversion
-      // Adobe RGB has gamma 2.2 and wider gamut
-      for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-        size_t src_idx = i * 3;
-        if (src_idx + 2 < src_data.size()) {
-          // Simplified conversion: apply gamut compression
-          float r = src_data[src_idx] / 255.0f;
-          float g = src_data[src_idx + 1] / 255.0f;
-          float b = src_data[src_idx + 2] / 255.0f;
-
-          // Adobe RGB to XYZ (D65)
-          float x = 0.5767309f * r + 0.1855540f * g + 0.1881852f * b;
-          float y = 0.2973769f * r + 0.6273491f * g + 0.0752741f * b;
-          float z = 0.0270343f * r + 0.0706872f * g + 0.9911085f * b;
-
-          // XYZ to sRGB
-          float sr = 3.2404542f * x - 1.5371385f * y - 0.4985314f * z;
-          float sg = -0.9692660f * x + 1.8760108f * y + 0.0415560f * z;
-          float sb = 0.0556434f * x - 0.2040259f * y + 1.0572252f * z;
-
-          // Clamp and convert to 8-bit
-          dst_data[i * 3] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, sr)) * 255);
-          dst_data[i * 3 + 1] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, sg)) * 255);
-          dst_data[i * 3 + 2] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, sb)) * 255);
-        }
-      }
-    } else {
-      // Unknown RGB profile - try to use full ICC profile parsing
-      color::IccProfileInfo full_profile;
-      if (!color_space.icc_profile_data.empty()) {
-        uint64_t icc_hash = 0xcbf29ce484222325ULL;
-        for (uint8_t b : color_space.icc_profile_data) {
-          icc_hash ^= b;
-          icc_hash *= 0x1000000000000043ULL;
-        }
-
-        if (!SharedIccCache::instance().find(icc_hash, full_profile)) {
-          full_profile = color::parse_icc_profile(
-              color_space.icc_profile_data.data(),
-              color_space.icc_profile_data.size());
-
-          if (full_profile.valid) {
-            SharedIccCache::instance().store(icc_hash, full_profile);
-          }
-        }
-      }
-
-      if (full_profile.valid && full_profile.is_matrix_profile) {
-        // Use TRC curves and colorant matrix for accurate conversion
-        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-          size_t src_idx = i * 3;
-          if (src_idx + 2 < src_data.size()) {
-            float components[3] = {
-                src_data[src_idx] / 255.0f,
-                src_data[src_idx + 1] / 255.0f,
-                src_data[src_idx + 2] / 255.0f
-            };
-            color::RGB rgb = color::iccbased_to_rgb(components, 3, full_profile);
-            dst_data[i * 3] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, rgb.r)) * 255);
-            dst_data[i * 3 + 1] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, rgb.g)) * 255);
-            dst_data[i * 3 + 2] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, rgb.b)) * 255);
-          }
-        }
-      } else {
-        // Fallback - direct copy assuming sRGB-like
-        for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-          size_t src_idx = i * 3;
-          if (src_idx + 2 < src_data.size()) {
-            dst_data[i * 3] = src_data[src_idx];
-            dst_data[i * 3 + 1] = src_data[src_idx + 1];
-            dst_data[i * 3 + 2] = src_data[src_idx + 2];
-          }
-        }
-      }
-    }
-  } else if (num_components == 4) {
-    // CMYK profile - convert to RGB
-    for (size_t i = 0; i < static_cast<size_t>(width) * height; i++) {
-      size_t src_idx = i * 4;
-      if (src_idx + 3 < src_data.size()) {
-        cmyk_to_rgb(src_data[src_idx] / 255.0f, src_data[src_idx + 1] / 255.0f,
-                    src_data[src_idx + 2] / 255.0f, src_data[src_idx + 3] / 255.0f,
-                    dst_data[i * 3], dst_data[i * 3 + 1], dst_data[i * 3 + 2]);
-      }
+// The samples of an image whose profile is unknown or near sRGB, by their number
+// of components. Others were converted by normalize_image().
+static void convert_icc_to_srgb(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst,
+                                int width, int height, const ColorSpace& color_space) {
+  const size_t count = static_cast<size_t>(width) * height;
+  const size_t n = color_space.num_components > 0 ? color_space.num_components : 3;
+  dst.assign(count * 3, 0);
+  for (size_t i = 0; i < count && (i + 1) * n <= src.size(); ++i) {
+    const uint8_t* from = src.data() + i * n;
+    uint8_t* to = dst.data() + i * 3;
+    if (n == 1) {
+      to[0] = to[1] = to[2] = from[0];
+    } else if (n == 4) {
+      cmyk_to_rgb(from[0] / 255.0f, from[1] / 255.0f, from[2] / 255.0f, from[3] / 255.0f,
+                  to[0], to[1], to[2]);
+    } else if (n == 3) {
+      std::copy_n(from, 3, to);
     }
   }
 }
@@ -6014,6 +5802,7 @@ bool LightVGBackend::draw_glyph(int codepoint, float x, float y, float size,
     // so this path only runs when ttf_parse is unavailable.
     num_verts = stbtt_GetGlyphShape(&font->font_info, gid, &vertices);
     if (num_verts == 0 || !vertices) {
+      if (vertices) stbtt_FreeShape(&font->font_info, vertices);
       if (codepoint == 0x20 || codepoint == 0x09 || codepoint == 0x0A ||
           codepoint == 0x0D || codepoint == 0x00A0) {
         return true;
@@ -6149,6 +5938,7 @@ bool LightVGBackend::draw_glyph(int codepoint, float x, float y, float size,
 
   // Mode 7: clip only - don't render visible shape
   if (render_mode == 7 || invisible) {
+    shape->unref();
     return true;
   }
 
@@ -6253,6 +6043,7 @@ bool LightVGBackend::draw_glyph_by_index(int glyph_index, float x, float y, floa
   if (!have_ttf_outline) {
     num_verts = stbtt_GetGlyphShape(&font->font_info, glyph_index, &vertices);
     if (num_verts == 0 || !vertices) {
+      if (vertices) stbtt_FreeShape(&font->font_info, vertices);
       draw_missing_glyph_placeholder(x, y, size, r, g, b, a);
       return true;
     }
@@ -6370,6 +6161,7 @@ bool LightVGBackend::draw_glyph_by_index(int glyph_index, float x, float y, floa
   }
 
   if (render_mode == 7 || invisible) {
+    shape->unref();
     return true;
   }
 

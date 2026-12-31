@@ -7,6 +7,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -33,6 +35,53 @@ int color_component_count(const ColorSpace* space) {
   }
 }
 
+std::shared_ptr<const color::IccProfileInfo> load_icc_profile(const Pdf& pdf, const Value& stream,
+                                                              int components) {
+  if (stream.type != Value::STREAM) return nullptr;
+  const DecodedStream decoded = decode_stream(pdf, stream);
+  if (!decoded.success || decoded.data.empty()) return nullptr;
+
+  // Pages mostly name the same few profiles again and again.
+  using Known = std::pair<uint64_t, std::shared_ptr<const color::IccProfileInfo>>;
+  static std::mutex mutex;
+  static std::vector<Known> known;
+  uint64_t key = 0xcbf29ce484222325ull ^ static_cast<uint64_t>(components);
+  for (uint8_t byte : decoded.data) key = (key ^ byte) * 0x100000001b3ull;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const Known& one : known) {
+      if (one.first == key) return one.second;
+    }
+  }
+
+  auto profile = std::make_shared<color::IccProfileInfo>(
+      color::parse_icc_profile(decoded.data.data(), decoded.data.size()));
+  bool used = profile->valid && profile->num_components == components &&
+              (profile->has_clut || profile->is_matrix_profile);
+  if (used && components != 4) {
+    float most = 0;
+    const int steps = components == 1 ? 17 : 5;
+    const int total = components == 1 ? steps : steps * steps * steps;
+    for (int i = 0; i < total; ++i) {
+      const float scale = 1.0f / static_cast<float>(steps - 1);
+      const float in[3] = {(i % steps) * scale, (i / steps % steps) * scale,
+                           (i / steps / steps) * scale};
+      const color::RGB out = color::iccbased_to_rgb(in, components, *profile);
+      const color::RGB plain = components == 1 ? color::gray_to_rgb(in[0])
+                                               : color::RGB(in[0], in[1], in[2]);
+      most = std::max({most, std::abs(out.r - plain.r), std::abs(out.g - plain.g),
+                       std::abs(out.b - plain.b)});
+    }
+    used = most > 3.0f / 255.0f;
+  }
+  std::shared_ptr<const color::IccProfileInfo> result;
+  if (used) result = std::move(profile);
+  std::lock_guard<std::mutex> lock(mutex);
+  if (known.size() >= 16) known.erase(known.begin());
+  known.emplace_back(key, result);
+  return result;
+}
+
 color::RGB color_to_rgb(const Pdf& pdf, const ColorSpace* space,
                         const std::vector<double>& values, int depth) {
   auto at = [&](size_t i) { return i < values.size() ? static_cast<float>(values[i]) : 0.0f; };
@@ -57,6 +106,11 @@ color::RGB color_to_rgb(const Pdf& pdf, const ColorSpace* space,
       }
       return color::gray_to_rgb(1.0f - at(0));
     }
+    case ColorSpaceType::ICCBased: {
+      if (!space->icc) break;
+      const float in[4] = {at(0), at(1), at(2), at(3)};
+      return color::iccbased_to_rgb(in, space->num_components, *space->icc);
+    }
     case ColorSpaceType::Indexed: {
       const ColorSpace* base = space->base_color_space.get();
       const size_t count = static_cast<size_t>(color_component_count(base));
@@ -76,11 +130,8 @@ color::RGB color_to_rgb(const Pdf& pdf, const ColorSpace* space,
   switch (color_component_count(space)) {
     case 1:
       return color::gray_to_rgb(at(0));
-    case 4: {
-      // As the backends do for `k`: the black is added to each ink.
-      auto left = [&](size_t i) { return std::clamp(1.0f - at(i) - at(3), 0.0f, 1.0f); };
-      return color::RGB(left(0), left(1), left(2));
-    }
+    case 4:
+      return color::cmyk_to_rgb(at(0), at(1), at(2), at(3));
     default:
       return color::RGB(at(0), at(1), at(2));
   }
@@ -224,7 +275,7 @@ void normalize_image(const Pdf& pdf, ImageXObject& image) {
   const bool one_gray =
       space.type == ColorSpaceType::DeviceGray || space.type == ColorSpaceType::CalGray;
   const bool other = indexed || lab || space.type == ColorSpaceType::Separation ||
-                     space.type == ColorSpaceType::DeviceN;
+                     space.type == ColorSpaceType::DeviceN || (space.icc != nullptr);
   const bool convert = decoded || other || !(bits == 8 || (bits == 1 && one_gray));
   if (!convert && !keyed) return;
 

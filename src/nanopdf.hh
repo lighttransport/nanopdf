@@ -34,6 +34,10 @@ using namespace nanostl;
 
 namespace nanopdf {
 
+namespace color {
+struct IccProfileInfo;
+}
+
 #if 0
 struct Value
 {
@@ -201,6 +205,8 @@ struct ColorSpace {
   // For ICCBased
   int num_components{0};
   std::vector<uint8_t> icc_profile_data;
+  // The profile, if colors must be converted by it: not for those near sRGB.
+  std::shared_ptr<const color::IccProfileInfo> icc;
 
   ColorSpace() : type(ColorSpaceType::DeviceGray) {}
   explicit ColorSpace(ColorSpaceType t) : type(t) {}
@@ -217,7 +223,8 @@ struct ColorSpace {
         gamma(other.gamma),
         matrix(other.matrix),
         num_components(other.num_components),
-        icc_profile_data(other.icc_profile_data) {
+        icc_profile_data(other.icc_profile_data),
+        icc(other.icc) {
     if (other.base_color_space) {
       base_color_space.reset(new ColorSpace(*other.base_color_space));
     }
@@ -242,6 +249,7 @@ struct ColorSpace {
       matrix = other.matrix;
       num_components = other.num_components;
       icc_profile_data = other.icc_profile_data;
+      icc = other.icc;
     }
     return *this;
   }

@@ -118,8 +118,7 @@ bool AnnotationAppearances::is_shown(const Annotation& annotation) const {
 
 Value AnnotationAppearances::make(const Annotation& annotation) {
   Value form;
-  // The frames that links may have are left out, as they always were.
-  if (annotation.object_number == 0 || annotation.type == AnnotationType::Link ||
+  if (annotation.object_number == 0 ||
       annotation.type == AnnotationType::Popup || annotation.rect.size() < 4 || !pdf_.data) {
     return form;
   }

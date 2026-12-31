@@ -2295,6 +2295,7 @@ Result SwCanvas::draw(bool clear_first) {
             lvg_rect_t bc{base_clip.x, y0, base_clip.width, y1 - y0};
             lvg_canvas_set_clip(&local, &bc);
             for (Paint* p : paints_) p->draw_on(&local);
+            lvg_canvas_release_thread_cache();
           });
         }
         for (auto& th : pool) th.join();

@@ -167,6 +167,10 @@ void lvg_canvas_flush(lvg_canvas_t *canvas);
  * Pending polygon batches are preserved. Flush first to release their arenas. */
 void lvg_canvas_trim_raster_cache(void);
 
+/* Release the raster storage of the calling thread only. A thread that drew
+ * must call this before it ends, after a flush, or the storage is lost. */
+void lvg_canvas_release_thread_cache(void);
+
 /**
  * Tear down any backend-owned state held by @canvas. Safe to call on a
  * software-backed canvas. After this call the canvas must not be used.

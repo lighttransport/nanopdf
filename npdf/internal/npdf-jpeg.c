@@ -937,11 +937,6 @@ static inline void jpg_ycc_to_rgb(int y, int cb, int cr, uint8_t *__counted_by(3
   out[2] = jpg_clamp(b >> 20);
 }
 
-static uint8_t jpg_blinn(uint8_t x, uint8_t y) {
-  unsigned t = (unsigned)x * y + 128;
-  return (uint8_t)((t + (t >> 8)) >> 8);
-}
-
 /* Line buffers for the (at most 4) components. */
 typedef struct {
   size_t len;
@@ -986,7 +981,7 @@ static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
   int reduce = j->reduce;
   int output_x = (j->img_x + reduce - 1) / reduce;
   int output_y = (j->img_y + reduce - 1) / reduce;
-  int n = j->img_n >= 3 ? 3 : 1;
+  int n = j->img_n >= 3 ? j->img_n : 1;
   int is_rgb = j->img_n == 3 && (j->rgb == 3 || (j->app14_color_transform == 0 && !j->jfif));
   int decode_n = j->img_n;
   size_t total = 0;
@@ -1037,31 +1032,30 @@ static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
       for (int x = 0; x < output_x; ++x) output[row + (size_t)x] = l0[x];
       continue;
     }
+    if (n == 4) { /* the inks as they are stored */
+      for (int x = 0; x < output_x; ++x) {
+        size_t o = row + (size_t)x * 4u;
+        uint8_t px[3] = {l0[x], l1[x], l2[x]};
+        if (j->app14_color_transform == 2) { /* YCCK */
+          jpg_ycc_to_rgb(l0[x], l1[x], l2[x], px);
+          for (int k = 0; k < 3; ++k) px[k] = (uint8_t)(255 - px[k]);
+        }
+        output[o] = px[0];
+        output[o + 1] = px[1];
+        output[o + 2] = px[2];
+        output[o + 3] = l3[x];
+      }
+      continue;
+    }
     for (int x = 0; x < output_x; ++x) {
       size_t o = row + (size_t)x * 3u;
       uint8_t px[3];
-      if (j->img_n == 3) {
-        if (is_rgb) {
-          px[0] = l0[x];
-          px[1] = l1[x];
-          px[2] = l2[x];
-        } else {
-          jpg_ycc_to_rgb(l0[x], l1[x], l2[x], px);
-        }
-      } else { /* 4 components */
-        uint8_t k4 = l3[x];
-        if (j->app14_color_transform == 0) { /* CMYK */
-          px[0] = jpg_blinn(l0[x], k4);
-          px[1] = jpg_blinn(l1[x], k4);
-          px[2] = jpg_blinn(l2[x], k4);
-        } else if (j->app14_color_transform == 2) { /* YCCK */
-          jpg_ycc_to_rgb(l0[x], l1[x], l2[x], px);
-          px[0] = jpg_blinn((uint8_t)(255 - px[0]), k4);
-          px[1] = jpg_blinn((uint8_t)(255 - px[1]), k4);
-          px[2] = jpg_blinn((uint8_t)(255 - px[2]), k4);
-        } else {
-          jpg_ycc_to_rgb(l0[x], l1[x], l2[x], px);
-        }
+      if (is_rgb) {
+        px[0] = l0[x];
+        px[1] = l1[x];
+        px[2] = l2[x];
+      } else {
+        jpg_ycc_to_rgb(l0[x], l1[x], l2[x], px);
       }
       output[o] = px[0];
       output[o + 1] = px[1];

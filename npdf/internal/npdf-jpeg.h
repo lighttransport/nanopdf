@@ -14,7 +14,8 @@ extern "C" {
 #endif
 
 /* Decode a JPEG to interleaved 8-bit pixels: 1 channel (grayscale) or 3
- * (RGB; CMYK/YCCK are converted, as before). `reduction` 2, 4 or 8 decodes
+ * (RGB) or 4 (CMYK/YCCK: the inks as they are stored, which a PDF file may
+ * invert with /Decode). `reduction` 2, 4 or 8 decodes
  * baseline images at 1/2, 1/4 or 1/8 size in the DCT domain (progressive
  * images decode at full size); anything else means 1. The result is
  * malloc'd; width/height/channels report its geometry. NULL on failure. */

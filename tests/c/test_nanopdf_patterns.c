@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npdf-jpeg.h"
 #include "npdf.h"
 
 static _Atomic int failures = 0;
@@ -151,7 +152,58 @@ static void with(const char *path, void (*check)(npdf_document *)) {
   free(_Take(pdf.data));
 }
 
+/* CMYK colors look like printed ink, and JPEG images hold the inks as stored. */
+static void test_cmyk(void) {
+  static const char pdf[] =
+      "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+      "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+      "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 30 10]/Contents 4 0 R"
+      "/Resources<</XObject<</A 5 0 R>>>>>>endobj\n"
+      "4 0 obj<</Length 63>>stream\n"
+      "0 1 0 0 k 0 0 10 10 re f 0 0 0 1 k 10 0 10 10 re f              \nendstream endobj\n"
+      "5 0 obj<<>>endobj\ntrailer<</Root 1 0 R/Size 6>>\n%%EOF\n";
+  npdf_document_out opened = {0};
+  int ok = npdf_document_open((const uint8_t *)pdf, sizeof(pdf) - 1, &opened);
+  npdf_document *_Owned _Nullable doc = _Take(opened.doc);
+  CHECK(ok && doc);
+  if (!doc) return;
+  image im = {0};
+  render(doc, 0, &im);
+  CHECK(at(&im, 5, 5) == 0xec008cu);
+  CHECK(at(&im, 15, 5) == 0x231f20u);
+  CHECK(at(&im, 25, 5) == WHITE);
+  free(_Take(im.rgb));
+  npdf_document_close(doc);
+
+  static const char hex[] =
+      "FFD8FFEE000E41646F626500640000000002FFDB0043000D090A0B0A080D0B0A0B0E0E0D0F132015"
+      "13121213271C1E17202E2931302E292D2C333A4A3E333646372C2D405741464C4E525352323E5A61"
+      "5A50604A51524FFFDB0043010E0E0E131113261515264F352D354F4F4F4F4F4F4F4F4F4F4F4F4F4F"
+      "4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4FFFC00014"
+      "080008000804012200021101031101042200FFC40016000101010000000000000000000000000000"
+      "0507FFC40014100100000000000000000000000000000000FFC40015010101000000000000000000"
+      "00000000000507FFC40014110100000000000000000000000000000000FFDA000E04010002110311"
+      "0400003F00BE0194D9A700FFD9";
+  uint8_t jpeg[(sizeof(hex) - 1) / 2];
+  for (size_t i = 0; i < sizeof(jpeg); ++i) {
+    unsigned byte = 0;
+    for (int k = 0; k < 2; ++k) {
+      char c = hex[2 * i + (size_t)k];
+      byte = byte * 16 + (unsigned)(c <= '9' ? c - '0' : c - 'A' + 10);
+    }
+    jpeg[i] = (uint8_t)byte;
+  }
+  size_t size = 0;
+  int w = 0, h = 0, channels = 0;
+  uint8_t *_Owned _Nullable px =
+      npdf_jpeg_decode(jpeg, sizeof(jpeg), 1, &size, &w, &h, &channels);
+  CHECK(px && channels == 4 && size == 8 * 8 * 4);
+  if (px && size >= 4) CHECK(px[0] > 250 && px[1] < 5 && px[2] < 5 && px[3] > 250);
+  free(_Take(px));
+}
+
 int main(void) {
+  test_cmyk();
   with("tests/fixtures/visual/test_patterns.pdf", test_patterns);
   if (failures) return 1;
   printf("patterns: OK\n");

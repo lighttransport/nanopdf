@@ -3602,7 +3602,7 @@ static void *lvg__pool_worker_main(void *arg)
     }
     pthread_mutex_unlock(&lvg__pool.mu);
 
-    lvg__free_scratch(&scr);
+    lvg__trim_scratch(&scr, 0);
     return NULL;
 }
 
@@ -3724,6 +3724,12 @@ static int lvg__pool_dispatch_rows(void (*row_fn)(const void *, int, int),
     return 1;
 }
 #endif /* LVG_HAVE_PTHREADS */
+
+void lvg_canvas_release_thread_cache(void)
+{
+    lvg__trim_scratch(&lvg__serial_scratch, 0);
+    lvg__trim_batch(0);
+}
 
 void lvg_canvas_trim_raster_cache(void)
 {

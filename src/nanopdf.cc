@@ -42,8 +42,10 @@
 #include "text-layout.hh"
 #include "type1-parser.hh"
 #include "string-parse.hh"
+#include "color-values.hh"
 #include "npdf-fallback-font.h"
 #include "npdf-jbig2-api.h"
+#include "npdf-jpeg.h"
 #include "npdf-jpx-api.h"
 #include "npdf-std-widths.h"
 
@@ -1945,13 +1947,44 @@ DecodedStream decode_runlength(const uint8_t *data, size_t size,
   return result;
 }
 
+namespace {
+
+// Of the frame, 0 if there is none.
+int jpeg_component_count(const uint8_t* data, size_t size) {
+  size_t at = 2;
+  while (at + 9 < size) {
+    if (data[at] != 0xff) return 0;
+    const uint8_t marker = data[at + 1];
+    if (marker == 0xff) {
+      ++at;
+      continue;
+    }
+    if (marker >= 0xc0 && marker <= 0xc2) return data[at + 9];
+    at += 2 + (static_cast<size_t>(data[at + 2]) << 8 | data[at + 3]);
+  }
+  return 0;
+}
+
+}  // namespace
+
 // DCTDecode (JPEG) implementation using stb_image
 DecodedStream decode_dct(const uint8_t *data, size_t size,
                         const DecodeParams & /*params*/) {
   DecodedStream result;
 
-  // Use stb_image to decode JPEG data
+  // stb_image makes RGB of CMYK in its own way: that needs the color space.
   int width, height, channels;
+  if (jpeg_component_count(data, size) == 4) {
+    size_t inks_size = 0;
+    if (uint8_t* inks = npdf_jpeg_decode(data, size, 1, &inks_size, &width, &height, &channels)) {
+      result.data.assign(inks, inks + inks_size);
+      std::free(inks);
+      result.success = true;
+      return result;
+    }
+  }
+
+  // Use stb_image to decode JPEG data
   unsigned char *decoded = stbi_load_from_memory(data, static_cast<int>(size),
                                                   &width, &height, &channels, 0);
   if (!decoded) {
@@ -7280,14 +7313,21 @@ ColorSpace parse_color_space(const Pdf& pdf, const Value& cs_value) {
         }
       } else if (type_name == "ICCBased") {
         color_space.type = ColorSpaceType::ICCBased;
-        if (cs_value.array.size() > 1 && cs_value.array[1].type == Value::STREAM) {
+        Value profile = cs_value.array.size() > 1 ? cs_value.array[1] : Value();
+        if (profile.type == Value::REFERENCE) {
+          ResolvedObject resolved =
+              resolve_reference(pdf, profile.ref_object_number, profile.ref_generation_number);
+          profile = resolved.success ? resolved.value : Value();
+        }
+        if (profile.type == Value::STREAM) {
           // Get number of components from stream dictionary
-          auto n_it = cs_value.array[1].stream.dict.find("N");
-          if (n_it != cs_value.array[1].stream.dict.end() && n_it->second.type == Value::NUMBER) {
+          auto n_it = profile.stream.dict.find("N");
+          if (n_it != profile.stream.dict.end() && n_it->second.type == Value::NUMBER) {
             color_space.num_components = static_cast<int>(n_it->second.number);
           }
+          color_space.icc = load_icc_profile(pdf, profile, color_space.num_components);
           // Store ICC profile data
-          color_space.icc_profile_data = cs_value.array[1].stream.data;
+          color_space.icc_profile_data = std::move(profile.stream.data);
         }
       } else if (type_name == "Indexed") {
         color_space.type = ColorSpaceType::Indexed;

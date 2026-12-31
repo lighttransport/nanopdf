@@ -77,6 +77,9 @@ npdf_color_space *_Owned _Nullable npdf_color_resolve_name(npdf_document *_Nulla
 
 void npdf_color_space_destroy(npdf_color_space *_Owned cs);
 
+/* DeviceCMYK, 0..1, to sRGB as printed ink looks. */
+void npdf_cmyk_to_rgb(double c, double m, double y, double k, double *r, double *g, double *b);
+
 /* Convert `n` component values in `cs` to 0..1 sRGB, written to *r,*g,*b. */
 void npdf_color_to_rgb(const npdf_color_space *cs, const double *__counted_by(n) comps, int n,
                        double *r, double *g, double *b);

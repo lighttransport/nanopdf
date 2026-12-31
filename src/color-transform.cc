@@ -5,6 +5,8 @@
 
 #include "color-transform.hh"
 
+#include "npdf-color.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -557,7 +559,7 @@ IccTRC parse_trc_tag(const uint8_t* data, size_t data_size,
                      uint32_t offset, uint32_t size) {
   IccTRC trc;
 
-  if (offset + size > data_size || size < 12) {
+  if (static_cast<size_t>(offset) + size > data_size || size < 12) {
     return trc;
   }
 
@@ -585,7 +587,7 @@ IccTRC parse_trc_tag(const uint8_t* data, size_t data_size,
       }
     } else {
       // Curve table (16-bit values)
-      if (size >= 12 + count * 2) {
+      if (count <= (size - 12) / 2) {
         trc.valid = true;
         trc.is_gamma = false;
         trc.curve.resize(count);
@@ -654,7 +656,7 @@ IccTRC parse_trc_tag(const uint8_t* data, size_t data_size,
 bool parse_xyz_tag(const uint8_t* data, size_t data_size,
                    uint32_t offset, uint32_t size,
                    float* x, float* y, float* z) {
-  if (offset + size > data_size || size < 20) {
+  if (static_cast<size_t>(offset) + size > data_size || size < 20) {
     return false;
   }
 
@@ -677,9 +679,9 @@ bool parse_xyz_tag(const uint8_t* data, size_t data_size,
 // Parse mft2 (lut16Type) or mft1 (lut8Type) tag for CLUT-based transforms
 // Returns true if CLUT was successfully parsed into the profile info
 bool parse_clut_tag(const uint8_t* data, size_t data_size,
-                    uint32_t offset, uint32_t tag_size,
+                    uint32_t offset, uint32_t tag_size, int outputs,
                     IccProfileInfo* info) {
-  if (offset + tag_size > data_size || tag_size < 52) return false;
+  if (static_cast<size_t>(offset) + tag_size > data_size || tag_size < 52) return false;
 
   const uint8_t* t = data + offset;
   uint32_t type_sig = read_be_u32(t);
@@ -697,6 +699,8 @@ bool parse_clut_tag(const uint8_t* data, size_t data_size,
       output_channels < 1 || output_channels > 4 ||
       grid_points < 2) return false;
 
+  if (input_channels != info->num_components || output_channels != outputs) return false;
+  info->clut_is_16bit = is_16bit;
   info->clut_input_channels = input_channels;
   info->clut_output_channels = output_channels;
   info->clut_grid_points.assign(input_channels, grid_points);
@@ -836,9 +840,10 @@ void interpolate_clut(const IccProfileInfo& info, const float* components,
 
   // Compute strides for each dimension
   int stride[4] = {0};
-  stride[0] = n_out;
-  for (int i = 1; i < n_in; ++i) {
-    stride[i] = stride[i - 1] * grid[i - 1];
+  // The first component is the one that varies slowest.
+  stride[n_in - 1] = n_out;
+  for (int i = n_in - 2; i >= 0; --i) {
+    stride[i] = stride[i + 1] * grid[i + 1];
   }
 
   // For CMYK (4D) or RGB (3D) - use multilinear interpolation
@@ -862,6 +867,45 @@ void interpolate_clut(const IccProfileInfo& info, const float* components,
       }
     }
   }
+}
+
+}  // namespace
+
+namespace {
+
+// The white point of the connection space, which is D50.
+constexpr float kPcsWhite[3] = {0.9642f, 1.0f, 0.8249f};
+
+void apply_clut(const IccProfileInfo& profile, const float* components, float out[4]) {
+  float in[4] = {0};
+  for (int i = 0; i < profile.clut_input_channels; ++i) {
+    in[i] = clamp01(profile.clut_input_curves[i].apply(components[i]));
+  }
+  interpolate_clut(profile, in, out);
+  for (int i = 0; i < profile.clut_output_channels; ++i) {
+    out[i] = clamp01(profile.clut_output_curves[i].apply(out[i]));
+  }
+}
+
+XYZ clut_to_xyz(const IccProfileInfo& profile, const float* components) {
+  float out[4] = {0};
+  apply_clut(profile, components, out);
+  if (profile.pcs == ICC_SIG_XYZ) {
+    const float scale = 1.0f + 32767.0f / 32768.0f;
+    return XYZ(out[0] * scale, out[1] * scale, out[2] * scale);
+  }
+  // With 16 bits 100% is at 0xFF00, not at 0xFFFF.
+  const float scale = profile.clut_is_16bit ? 65535.0f / 65280.0f : 1.0f;
+  const Lab lab(out[0] * scale * 100.0f, out[1] * scale * 255.0f - 128.0f,
+                out[2] * scale * 255.0f - 128.0f);
+  return lab_to_xyz(lab, {kPcsWhite[0], kPcsWhite[1], kPcsWhite[2]});
+}
+
+// From the connection space, with the white point adapted to that of sRGB.
+RGB pcs_to_rgb(const XYZ& p) {
+  return RGB(clamp01(srgb_gamma(3.1338561f * p.x - 1.6168667f * p.y - 0.4906146f * p.z)),
+             clamp01(srgb_gamma(-0.9787684f * p.x + 1.9161415f * p.y + 0.0334540f * p.z)),
+             clamp01(srgb_gamma(0.0719453f * p.x - 0.2289914f * p.y + 1.4052427f * p.z)));
 }
 
 }  // namespace
@@ -958,10 +1002,11 @@ IccProfileInfo parse_icc_profile(const uint8_t* data, size_t size) {
   // For CMYK profiles (or RGB without matrix), try CLUT-based A2B0 tag
   if (info.color_space == ICC_SIG_CMYK ||
       (info.color_space == ICC_SIG_RGB && !info.is_matrix_profile)) {
-    const IccTag* a2b0 = find_tag(ICC_TAG_A2B0);
-    if (!a2b0) a2b0 = find_tag(ICC_TAG_A2B1);
+    // Relative colorimetric, else perceptual.
+    const IccTag* a2b0 = find_tag(ICC_TAG_A2B1);
+    if (!a2b0) a2b0 = find_tag(ICC_TAG_A2B0);
     if (a2b0) {
-      parse_clut_tag(data, size, a2b0->offset, a2b0->size, &info);
+      parse_clut_tag(data, size, a2b0->offset, a2b0->size, 3, &info);
     }
   }
 
@@ -970,6 +1015,26 @@ IccProfileInfo parse_icc_profile(const uint8_t* data, size_t size) {
   if (wtpt) {
     parse_xyz_tag(data, size, wtpt->offset, wtpt->size,
                   &info.white_point[0], &info.white_point[1], &info.white_point[2]);
+  }
+
+  if (info.has_clut) {
+    // The darkest color is made black, as viewers do. Of inks that is what the
+    // profile prints black with, rather than all that there is of each.
+    float darkest[4] = {0, 0, 0, 0};
+    if (info.color_space == ICC_SIG_CMYK) {
+      std::fill(darkest, darkest + 4, 1.0f);
+      IccProfileInfo print;
+      print.num_components = 3;
+      const IccTag* b2a0 = find_tag(ICC_TAG_B2A0);
+      if (info.pcs == ICC_SIG_LAB && b2a0 &&
+          parse_clut_tag(data, size, b2a0->offset, b2a0->size, 4, &print)) {
+        const float middle = print.clut_is_16bit ? 32768.0f / 65535.0f : 128.0f / 255.0f;
+        const float lab[3] = {0.0f, middle, middle};
+        apply_clut(print, lab, darkest);
+      }
+    }
+    const XYZ dark = clut_to_xyz(info, darkest);
+    if (dark.y > 0.0f && dark.y < 0.2f) info.black_level = dark.y;
   }
 
   return info;
@@ -981,96 +1046,29 @@ RGB iccbased_to_rgb(const float* components, int num_components,
     return iccbased_to_rgb_simple(components, num_components);
   }
 
-  // Handle based on profile color space
   if (profile.color_space == ICC_SIG_GRAY && num_components >= 1) {
-    float gray = clamp01(components[0]);
-
-    // Apply gray TRC if available
-    if (profile.trc_gray.valid) {
-      gray = profile.trc_gray.apply(gray);
-    }
-
-    return RGB(gray, gray, gray);
+    if (!profile.trc_gray.valid) return gray_to_rgb(components[0]);
+    return gray_to_rgb(srgb_gamma(profile.trc_gray.apply(components[0])));
   }
 
-  if (profile.color_space == ICC_SIG_RGB && num_components >= 3) {
-    float r = clamp01(components[0]);
-    float g = clamp01(components[1]);
-    float b = clamp01(components[2]);
-
-    if (profile.is_matrix_profile) {
-      // Apply TRC curves (linearize)
-      if (profile.trc_r.valid) r = profile.trc_r.apply(r);
-      if (profile.trc_g.valid) g = profile.trc_g.apply(g);
-      if (profile.trc_b.valid) b = profile.trc_b.apply(b);
-
-      // Apply colorant matrix to get XYZ
-      float x = profile.colorant_matrix[0] * r +
-                profile.colorant_matrix[1] * g +
-                profile.colorant_matrix[2] * b;
-      float y = profile.colorant_matrix[3] * r +
-                profile.colorant_matrix[4] * g +
-                profile.colorant_matrix[5] * b;
-      float z = profile.colorant_matrix[6] * r +
-                profile.colorant_matrix[7] * g +
-                profile.colorant_matrix[8] * b;
-
-      // Convert XYZ to sRGB
-      return xyz_to_rgb(XYZ(x, y, z));
-    }
-
-    // Non-matrix profile - return as-is (assuming sRGB)
-    return RGB(r, g, b);
+  if (profile.color_space == ICC_SIG_RGB && num_components >= 3 && profile.is_matrix_profile) {
+    const float r = profile.trc_r.apply(components[0]);
+    const float g = profile.trc_g.apply(components[1]);
+    const float b = profile.trc_b.apply(components[2]);
+    const float* m = profile.colorant_matrix;
+    return pcs_to_rgb(XYZ(m[0] * r + m[1] * g + m[2] * b, m[3] * r + m[4] * g + m[5] * b,
+                          m[6] * r + m[7] * g + m[8] * b));
   }
 
-  if (profile.color_space == ICC_SIG_CMYK && num_components >= 4) {
-    if (profile.has_clut && profile.clut_output_channels >= 3) {
-      // Apply input curves
-      float adjusted[4];
-      for (int i = 0; i < 4; ++i) {
-        adjusted[i] = clamp01(components[i]);
-        if (i < static_cast<int>(profile.clut_input_curves.size()) &&
-            profile.clut_input_curves[i].valid) {
-          adjusted[i] = profile.clut_input_curves[i].apply(adjusted[i]);
-        }
-      }
-
-      // Interpolate CLUT
-      float output[4] = {0};
-      interpolate_clut(profile, adjusted, output);
-
-      // Apply output curves
-      for (int i = 0; i < profile.clut_output_channels && i < 4; ++i) {
-        if (i < static_cast<int>(profile.clut_output_curves.size()) &&
-            profile.clut_output_curves[i].valid) {
-          output[i] = profile.clut_output_curves[i].apply(output[i]);
-        }
-      }
-
-      // Output is in PCS (XYZ or Lab) - convert to sRGB
-      if (profile.pcs == ICC_SIG_XYZ) {
-        // CLUT output is XYZ (s15Fixed16-like, but normalized)
-        // ICC PCS XYZ is encoded as X/1.0+32768/65535 range
-        return xyz_to_rgb(XYZ(output[0] * 1.999969482421875f,
-                               output[1] * 1.999969482421875f,
-                               output[2] * 1.999969482421875f));
-      } else if (profile.pcs == ICC_SIG_LAB) {
-        Lab lab;
-        lab.L = output[0] * 100.0f;
-        lab.a = output[1] * 255.0f - 128.0f;
-        lab.b = output[2] * 255.0f - 128.0f;
-        std::vector<double> wp = {
-            static_cast<double>(profile.white_point[0]),
-            static_cast<double>(profile.white_point[1]),
-            static_cast<double>(profile.white_point[2])};
-        return lab_to_rgb(lab, wp);
-      }
-      // Assume output is already RGB
-      return RGB(clamp01(output[0]), clamp01(output[1]), clamp01(output[2]));
+  if (profile.has_clut && num_components >= profile.clut_input_channels) {
+    XYZ p = clut_to_xyz(profile, components);
+    if (profile.black_level > 0.0f) {
+      const float scale = 1.0f / (1.0f - profile.black_level);
+      p.x = (p.x - kPcsWhite[0] * profile.black_level) * scale;
+      p.y = (p.y - kPcsWhite[1] * profile.black_level) * scale;
+      p.z = (p.z - kPcsWhite[2] * profile.black_level) * scale;
     }
-    // Fall back to simple CMYK conversion
-    return cmyk_to_rgb(components[0], components[1],
-                       components[2], components[3]);
+    return pcs_to_rgb(p);
   }
 
   if (profile.color_space == ICC_SIG_LAB && num_components >= 3) {
@@ -1098,14 +1096,9 @@ RGB gray_to_rgb(float gray) {
 }
 
 RGB cmyk_to_rgb(float c, float m, float y, float k) {
-  // Simple CMYK to RGB conversion (not color-managed)
-  // Formula: RGB = (1 - C) * (1 - K)
-  float ik = 1.0f - clamp01(k);
-  float r = (1.0f - clamp01(c)) * ik;
-  float g = (1.0f - clamp01(m)) * ik;
-  float b = (1.0f - clamp01(y)) * ik;
-
-  return RGB(clamp01(r), clamp01(g), clamp01(b));
+  double r, g, b;
+  npdf_cmyk_to_rgb(c, m, y, k, &r, &g, &b);
+  return RGB(static_cast<float>(r), static_cast<float>(g), static_cast<float>(b));
 }
 
 RGB calgray_to_rgb(float gray,
@@ -1291,11 +1284,9 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
   // Pre-parse ICC profile if available (once, before pixel loop)
   IccProfileInfo icc_profile;
   bool have_icc_profile = false;
-  if (color_space.type == ColorSpaceType::ICCBased &&
-      !color_space.icc_profile_data.empty()) {
-    icc_profile = parse_icc_profile(color_space.icc_profile_data.data(),
-                                    color_space.icc_profile_data.size());
-    have_icc_profile = icc_profile.valid && icc_profile.is_matrix_profile;
+  if (color_space.type == ColorSpaceType::ICCBased && color_space.icc) {
+    icc_profile = *color_space.icc;
+    have_icc_profile = true;
   }
 
   // Transform pixel by pixel

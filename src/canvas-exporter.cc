@@ -2319,13 +2319,11 @@ bool CanvasExporter::convert_cmyk_to_rgb(const ImageXObject& image,
     double y = apply_decode_component(image, 2, static_cast<double>(image.data[i + 2]) / 255.0);
     double k = apply_decode_component(image, 3, static_cast<double>(image.data[i + 3]) / 255.0);
 
-    double r = 1.0 - std::min(1.0, c + k);
-    double g = 1.0 - std::min(1.0, m + k);
-    double b = 1.0 - std::min(1.0, y + k);
-
-    out[j++] = static_cast<uint8_t>(std::round(r * 255.0));
-    out[j++] = static_cast<uint8_t>(std::round(g * 255.0));
-    out[j++] = static_cast<uint8_t>(std::round(b * 255.0));
+    const color::RGB rgb = color::cmyk_to_rgb(static_cast<float>(c), static_cast<float>(m),
+                                              static_cast<float>(y), static_cast<float>(k));
+    out[j++] = static_cast<uint8_t>(std::round(rgb.r * 255.0f));
+    out[j++] = static_cast<uint8_t>(std::round(rgb.g * 255.0f));
+    out[j++] = static_cast<uint8_t>(std::round(rgb.b * 255.0f));
   }
 
   return true;
@@ -3221,10 +3219,9 @@ std::string CanvasExporter::cmyk_to_hex(double c, double m, double y, double k) 
   m = std::max(0.0, std::min(1.0, m));
   y = std::max(0.0, std::min(1.0, y));
   k = std::max(0.0, std::min(1.0, k));
-  double r = (1.0 - c) * (1.0 - k);
-  double g = (1.0 - m) * (1.0 - k);
-  double b = (1.0 - y) * (1.0 - k);
-  return rgb_to_hex(r, g, b);
+  const color::RGB rgb = color::cmyk_to_rgb(static_cast<float>(c), static_cast<float>(m),
+                                            static_cast<float>(y), static_cast<float>(k));
+  return rgb_to_hex(rgb.r, rgb.g, rgb.b);
 }
 
 // Decode a PDF string (literal or hex) for display as text
@@ -4560,13 +4557,9 @@ std::string CanvasExporter::resolve_color_with_space(const ColorSpace& cs,
           components[i] = static_cast<float>(nanopdf::stod_or(operands[i]));
         }
 
-        if (!cs.icc_profile_data.empty()) {
-          color::IccProfileInfo profile = color::parse_icc_profile(
-              cs.icc_profile_data.data(), cs.icc_profile_data.size());
-          if (profile.valid && (profile.is_matrix_profile || profile.has_clut)) {
-            color::RGB rgb = color::iccbased_to_rgb(components, nc, profile);
-            return rgb_to_hex(rgb.r, rgb.g, rgb.b);
-          }
+        if (cs.icc) {
+          color::RGB rgb = color::iccbased_to_rgb(components, nc, *cs.icc);
+          return rgb_to_hex(rgb.r, rgb.g, rgb.b);
         }
         // Fallback: interpret based on component count
         if (nc == 1) return rgb_to_hex(components[0], components[0], components[0]);

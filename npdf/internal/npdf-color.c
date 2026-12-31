@@ -22,23 +22,38 @@ static void gray_to_rgb(double g, double *r, double *gg, double *b) {
   *r = g; *gg = g; *b = g;
 }
 
-static void cmyk_to_rgb(double c, double m, double y, double k, double *r,
-                         double *g, double *b) {
-  double ik = 1.0 - (k < 0 ? 0 : (k > 1 ? 1 : k));
-  double rr = (1.0 - (c < 0 ? 0 : (c > 1 ? 1 : c))) * ik;
-  double gg = (1.0 - (m < 0 ? 0 : (m > 1 ? 1 : m))) * ik;
-  double bb = (1.0 - (y < 0 ? 0 : (y > 1 ? 1 : y))) * ik;
-  *r = rr; *g = gg; *b = bb;
+static double clamp01_color(double v) {
+  /* Not a number gives 0. */
+  return v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
+}
+
+void npdf_cmyk_to_rgb(double c, double m, double y, double k, double *r, double *g, double *b) {
+  /* The colors that the inks give on paper, each alone and over each other, and
+   * what lies between them by interpolation. Index: 8 C, 4 M, 2 Y, 1 K. */
+  static const double inks[16][3] = {
+      {1.0, 1.0, 1.0},          {0.1373, 0.1216, 0.1255}, {1.0, 0.9490, 0.0},
+      {0.1098, 0.1020, 0.0},    {0.9255, 0.0, 0.5490},    {0.1412, 0.0, 0.0},
+      {0.9294, 0.1098, 0.1412}, {0.1333, 0.0, 0.0},       {0.0, 0.6784, 0.9373},
+      {0.0, 0.0588, 0.1412},    {0.0, 0.6510, 0.3137},    {0.0, 0.0745, 0.0},
+      {0.1804, 0.1922, 0.5725}, {0.0, 0.0, 0.0078},       {0.2118, 0.2119, 0.2235},
+      {0.0, 0.0, 0.0}};
+  const double part[4] = {clamp01_color(c), clamp01_color(m), clamp01_color(y), clamp01_color(k)};
+  double out[3];
+  for (int channel = 0; channel < 3; ++channel) {
+    double v[16];
+    for (int i = 0; i < 16; ++i) v[i] = inks[i][channel];
+    for (int i = 0, half = 8; i < 4; ++i, half /= 2)
+      for (int j = 0; j < half; ++j) v[j] += (v[j + half] - v[j]) * part[i];
+    out[channel] = clamp01_color(v[0]);
+  }
+  *r = out[0];
+  *g = out[1];
+  *b = out[2];
 }
 
 static double srgb_gamma(double v) {
   if (v <= 0.0031308) return 12.92 * v;
   return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
-
-static double clamp01_color(double v) {
-  /* Not a number gives 0. */
-  return v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
 }
 
 static void xyz_to_srgb(double x, double y, double z, double *r, double *g,
@@ -467,7 +482,7 @@ static void resolve_base_rgb(const npdf_color_space *cs,
     case NPDF_CS_CMYK: {
       double c = n > 0 ? comps[0] : 0, m = n > 1 ? comps[1] : 0,
              y = n > 2 ? comps[2] : 0, k = n > 3 ? comps[3] : 0;
-      cmyk_to_rgb(c, m, y, k, r, g, b);
+      npdf_cmyk_to_rgb(c, m, y, k, r, g, b);
       break;
     }
     case NPDF_CS_CALGRAY: calgray_to_rgb(cs, n > 0 ? comps[0] : 0, r, g, b); break;

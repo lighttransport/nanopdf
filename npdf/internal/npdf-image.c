@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "npdf-color.h"
 #include "npdf-content.h"
 #include "npdf-jpx-samples.h"
 #include "npdf-text-util.h"
@@ -17,7 +18,7 @@ typedef enum {
   CS_DEVICE_RGB = 3,
   CS_DEVICE_CMYK = 4,
   CS_INDEXED = 0
-} npdf_cs_kind;
+} image_cs_kind;
 
 /* Growable list of decoded images. Each element is owned separately so the
  * array can grow without moving an owning struct. */
@@ -86,7 +87,7 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
   int bits = jpx_channels > 0 ? 8 : out->bits_per_component;
 
   const npdf_value *cs_v = npdf_value_dict_get_const(image_dict, "ColorSpace");
-  npdf_cs_kind cs = CS_DEVICE_RGB;
+  image_cs_kind cs = CS_DEVICE_RGB;
   int components = 3;
   int is_indexed = 0;
   int indexed_hival = 255;
@@ -168,8 +169,9 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
             npdf_resolved_object io;
             npdf_document_load_object(
                 doc, iccp->ref.object_number, iccp->ref.generation, &io);
-            if (io.success && io.value.kind == NPDF_VALUE_DICT) {
-              const npdf_value *n = npdf_value_dict_get_const(&io.value, "N");
+            if (io.success && io.value.kind == NPDF_VALUE_STREAM) {
+              const npdf_value *n =
+                  npdf_value_dict_get_const(npdf_value_stream_dict_const(&io.value), "N");
               if (n && n->kind == NPDF_VALUE_NUMBER) {
                 int nc = (int)npdf_value_as_integer(n);
                 if (nc == 1) { cs = CS_DEVICE_GRAY; components = 1; }
@@ -290,10 +292,11 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
       if (cs == CS_DEVICE_GRAY) {
         r = g = b = (uint8_t)(c[0] * 255.0 + 0.5);
       } else if (cs == CS_DEVICE_CMYK) {
-        double kk = c[3];
-        r = (uint8_t)(255.0 * (1.0 - c[0]) * (1.0 - kk) + 0.5);
-        g = (uint8_t)(255.0 * (1.0 - c[1]) * (1.0 - kk) + 0.5);
-        b = (uint8_t)(255.0 * (1.0 - c[2]) * (1.0 - kk) + 0.5);
+        double red, green, blue;
+        npdf_cmyk_to_rgb(c[0], c[1], c[2], c[3], &red, &green, &blue);
+        r = (uint8_t)(red * 255.0 + 0.5);
+        g = (uint8_t)(green * 255.0 + 0.5);
+        b = (uint8_t)(blue * 255.0 + 0.5);
       } else {
         r = (uint8_t)(c[0] * 255.0 + 0.5);
         g = (uint8_t)(c[1] * 255.0 + 0.5);

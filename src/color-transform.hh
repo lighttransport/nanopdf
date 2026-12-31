@@ -153,6 +153,7 @@ constexpr uint32_t ICC_TAG_kTRC = 0x6B545243;
 constexpr uint32_t ICC_TAG_wtpt = 0x77747074;
 constexpr uint32_t ICC_TAG_A2B0 = 0x41324230;
 constexpr uint32_t ICC_TAG_A2B1 = 0x41324231;
+constexpr uint32_t ICC_TAG_B2A0 = 0x42324130;
 constexpr uint32_t ICC_TAG_desc = 0x64657363;
 
 struct IccParametricCurve {
@@ -193,6 +194,8 @@ struct IccProfileInfo {
   float white_point[3]{0.9505f, 1.0f, 1.0889f};
 
   bool has_clut{false};
+  bool clut_is_16bit{false};
+  float black_level{0.0f};  // Of the darkest color, relative to white
   int clut_input_channels{0};
   int clut_output_channels{0};
   std::vector<int> clut_grid_points;

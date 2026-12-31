@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "nanopdf.hh"
+#include "pdf-writer.hh"
 #ifdef NANOPDF_USE_LIGHTVG
 #include "lightvg-backend.hh"
 #endif
@@ -250,7 +251,7 @@ TEST_CASE("colors follow their color space") {
   for (const Drawn& d : draw(pdf)) {
     CHECK(d.is(10, 50, 255, 0, 0));
     CHECK(d.is(30, 50, 255, 128, 128));
-    CHECK(d.is(50, 50, 0, 255, 255));
+    CHECK(d.is(50, 50, 0, 173, 239));
     CHECK(d.is(70, 50, 128, 128, 128));
   }
 }
@@ -315,6 +316,64 @@ TEST_CASE("annotations without an appearance are drawn, hidden ones are not") {
     CHECK(d.is(20, 20, 255, 0, 0));
     CHECK(d.is(80, 20, 255, 255, 255));
     CHECK(d.is(50, 80, 255, 255, 255));  // Not signed yet: no box
+  }
+}
+
+TEST_CASE("a profile in an object of its own tells the number of components") {
+  const std::string pdf =
+      make_pdf("/ColorSpace<</G[/ICCBased 5 0 R]/K[/ICCBased 6 0 R]>>",
+               "/G cs 0.5 scn 0 0 50 100 re f /K cs 0 1 0 0 scn 50 0 50 100 re f",
+               {stream("/N 1", "unknown"), stream("/N 4", "unknown")});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(25, 50, 128, 128, 128));
+    CHECK(d.is(75, 50, 236, 0, 140));
+  }
+}
+
+// Full magenta and yellow, stored inverted as most programs do.
+const char kInkJpeg[] =
+    "FFD8FFEE000E41646F626500640000000002FFDB0043000D090A0B0A080D0B0A0B0E0E0D0F132015131212"
+    "13271C1E17202E2931302E292D2C333A4A3E333646372C2D405741464C4E525352323E5A615A50604A5152"
+    "4FFFDB0043010E0E0E131113261515264F352D354F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F"
+    "4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4F4FFFC00014080008000804012200021101"
+    "031101042200FFC400160001010100000000000000000000000000000507FFC40014100100000000000000"
+    "000000000000000000FFC4001501010100000000000000000000000000000507FFC4001411010000000000"
+    "0000000000000000000000FFDA000E040100021103110400003F00BE0194D9A700FFD9";
+
+TEST_CASE("a CMYK JPEG is inverted only if the file says so") {
+  const std::string jpeg = kInkJpeg;
+  const std::string image =
+      "/Type/XObject/Subtype/Image/Width 8/Height 8/BitsPerComponent 8/ColorSpace/DeviceCMYK"
+      "/Filter[/ASCIIHexDecode/DCTDecode]";
+  const std::string pdf = make_pdf(
+      "/XObject<</A 5 0 R/B 6 0 R>>",
+      "q 50 0 0 100 0 0 cm /A Do Q q 50 0 0 100 50 0 cm /B Do Q",
+      {stream(image, jpeg + ">"), stream(image + "/Decode[1 0 1 0 1 0 1 0]", jpeg + ">")});
+  for (const Drawn& d : draw(pdf)) {
+    CHECK(d.is(25, 50, 0, 15, 36));
+    CHECK(d.is(75, 50, 237, 28, 36));
+  }
+}
+
+TEST_CASE("part of a CMYK JPEG is redacted") {
+  using namespace nanopdf;
+  const std::string file = make_pdf(
+      "/XObject<</A 5 0 R>>", "q 100 0 0 100 0 0 cm /A Do Q",
+      {stream("/Type/XObject/Subtype/Image/Width 8/Height 8/BitsPerComponent 8/ColorSpace"
+              "/DeviceCMYK/Filter[/ASCIIHexDecode/DCTDecode]/Decode[1 0 1 0 1 0 1 0]",
+              std::string(kInkJpeg) + ">")},
+      "/Annots[<</Type/Annot/Subtype/Redact/Rect[0 0 50 100]/IC[0 0 1]>>]");
+  Pdf pdf;
+  REQUIRE(parse_from_memory(reinterpret_cast<const uint8_t*>(file.data()), file.size(), &pdf));
+  REQUIRE(pdf.load_document_structure());
+  RedactionOptions options;
+  options.allow_pictures = false;
+  std::vector<uint8_t> out;
+  const WriteResult result = PdfWriter::apply_redactions(pdf, out, options);
+  REQUIRE(result.success);
+  for (const Drawn& d : draw(std::string(out.begin(), out.end()))) {
+    CHECK(d.is(25, 50, 0, 0, 255));
+    CHECK(d.is(80, 50, 237, 28, 36));
   }
 }
 

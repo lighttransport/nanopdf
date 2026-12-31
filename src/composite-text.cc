@@ -19,7 +19,8 @@ namespace {
 
 const npdf_collection_text* load_collection(int number) {
   static std::mutex mutex;
-  static std::map<int, npdf_collection_text> loaded;  // kept: there are few
+  // Kept until the program ends: there are few.
+  static auto& loaded = *new std::map<int, npdf_collection_text>();
   if (number <= 0) return nullptr;
   std::lock_guard<std::mutex> lock(mutex);
   const auto known = loaded.find(number);
