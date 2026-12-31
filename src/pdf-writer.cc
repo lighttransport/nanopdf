@@ -4654,6 +4654,22 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                 }
               };
 
+          // A shape's box, with room around it for half the width of its line.
+          auto shape_rect = [](double x1, double y1, double x2, double y2,
+                               double margin, bool differences) {
+            const std::string m = format_number(margin);
+            return "/Rect [" + format_number(x1 - margin) + " " + format_number(y1 - margin) +
+                   " " + format_number(x2 + margin) + " " + format_number(y2 + margin) + "]\n" +
+                   (differences ? "/RD [" + m + " " + m + " " + m + " " + m + "]\n" : "");
+          };
+          auto line_margin = [](const LineConfig& line) {
+            const double half = line.line_width / 2;
+            return line.arrow ? half + arrow_head_length(line.line_width,
+                                                         std::hypot(line.x2 - line.x1,
+                                                                    line.y2 - line.y1)) / 2
+                              : half;
+          };
+
           if (upd->update_type == Impl::AnnotationUpdateType::AddText) {
             impl_->output << "/Subtype /Text\n";
             impl_->output << "/Rect [" << format_number(upd->x) << " "
@@ -4701,10 +4717,8 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
           } else if (upd->update_type == Impl::AnnotationUpdateType::AddSquare) {
             const auto& sc = upd->square_config;
             impl_->output << "/Subtype /Square\n";
-            impl_->output << "/Rect [" << format_number(sc.x) << " "
-                          << format_number(sc.y) << " "
-                          << format_number(sc.x + sc.width) << " "
-                          << format_number(sc.y + sc.height) << "]\n";
+            impl_->output << shape_rect(sc.x, sc.y, sc.x + sc.width, sc.y + sc.height,
+                                        sc.line_width / 2, true);
             impl_->output << "/C [" << format_number(sc.r) << " "
                           << format_number(sc.g) << " "
                           << format_number(sc.b) << "]\n";
@@ -4733,10 +4747,7 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             double x = cc.cx - cc.rx, y = cc.cy - cc.ry;
             double w = cc.rx * 2, h = cc.ry * 2;
             impl_->output << "/Subtype /Circle\n";
-            impl_->output << "/Rect [" << format_number(x) << " "
-                          << format_number(y) << " "
-                          << format_number(x + w) << " "
-                          << format_number(y + h) << "]\n";
+            impl_->output << shape_rect(x, y, x + w, y + h, cc.line_width / 2, true);
             impl_->output << "/C [" << format_number(cc.r) << " "
                           << format_number(cc.g) << " "
                           << format_number(cc.b) << "]\n";
@@ -4765,13 +4776,12 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             double x = std::min(lc.x1, lc.x2), y = std::min(lc.y1, lc.y2);
             double w = std::max(lc.x1, lc.x2) - x;
             double h = std::max(lc.y1, lc.y2) - y;
-            if (w < 0.01) w = 0.01;
-            if (h < 0.01) h = 0.01;
             impl_->output << "/Subtype /Line\n";
-            impl_->output << "/Rect [" << format_number(x) << " "
-                          << format_number(y) << " "
-                          << format_number(x + w) << " "
-                          << format_number(y + h) << "]\n";
+            impl_->output << shape_rect(x, y, x + w, y + h, line_margin(lc), false);
+            if (lc.arrow) {
+              impl_->output << "/LE [/None /ClosedArrow] /IC [" << format_number(lc.r) << " "
+                            << format_number(lc.g) << " " << format_number(lc.b) << "]\n";
+            }
             impl_->output << "/L [" << format_number(lc.x1) << " "
                           << format_number(lc.y1) << " "
                           << format_number(lc.x2) << " "
@@ -4806,13 +4816,8 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                 maxy = std::max(maxy, pt.second);
               }
             }
-            double w = std::max(0.01, maxx - minx);
-            double h = std::max(0.01, maxy - miny);
             impl_->output << "/Subtype /Ink\n";
-            impl_->output << "/Rect [" << format_number(minx) << " "
-                          << format_number(miny) << " "
-                          << format_number(minx + w) << " "
-                          << format_number(miny + h) << "]\n";
+            impl_->output << shape_rect(minx, miny, maxx, maxy, ic.line_width / 2, false);
             impl_->output << "/InkList [";
             for (size_t si = 0; si < ic.strokes.size(); ++si) {
               if (si > 0) impl_->output << " ";
@@ -4893,6 +4898,8 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
             bool need_multiply = false;
             int turn = 0;  // counterclockwise, to be upright on a turned page
             int image_obj_id = 0;
+            double margin = 0;  // around the box, for the width of lines
+            double fill_alpha = 1, stroke_alpha = 1;
             auto upright_box = [&](int page_rotation, double w, double h) {
               turn = ((page_rotation % 360) + 360) % 360;
               if (turn % 90) turn = 0;
@@ -4976,6 +4983,9 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                  << "q " << format_number(sc.line_width) << " w\n"
                  << "0 0 " << format_number(w) << " " << format_number(h) << " re\nS\nQ\n";
               bbox_w = w; bbox_h = h;
+              margin = sc.line_width / 2;
+              fill_alpha = sc.fill_alpha;
+              stroke_alpha = sc.alpha;
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddCircle) {
               const auto& cc = upd->circle_config;
@@ -4998,20 +5008,41 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               }
               ap << (cc.fill_alpha > 0 ? "B\nQ\n" : "S\nQ\n");
               bbox_w = w; bbox_h = h;
+              margin = cc.line_width / 2;
+              fill_alpha = cc.fill_alpha;
+              stroke_alpha = cc.alpha;
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddLine) {
               const auto& lc = upd->line_config;
               double minx = std::min(lc.x1, lc.x2), miny = std::min(lc.y1, lc.y2);
               double maxx = std::max(lc.x1, lc.x2), maxy = std::max(lc.y1, lc.y2);
-              bbox_w = std::max(0.01, maxx - minx);
-              bbox_h = std::max(0.01, maxy - miny);
+              bbox_w = maxx - minx;
+              bbox_h = maxy - miny;
+              margin = line_margin(lc);
+              fill_alpha = stroke_alpha = lc.alpha;
+              const double length = std::hypot(lc.x2 - lc.x1, lc.y2 - lc.y1);
+              double endx = lc.x2 - minx, endy = lc.y2 - miny;
               std::ostringstream ap;
+              if (lc.arrow && length > 0) {
+                const double head = arrow_head_length(lc.line_width, length);
+                const double ux = (lc.x2 - lc.x1) / length * head;
+                const double uy = (lc.y2 - lc.y1) / length * head;
+                ap << format_number(lc.r) << " " << format_number(lc.g) << " "
+                   << format_number(lc.b) << " rg\n"
+                   << format_number(endx) << " " << format_number(endy) << " m "
+                   << format_number(endx - ux - uy / 2) << " "
+                   << format_number(endy - uy + ux / 2) << " l "
+                   << format_number(endx - ux + uy / 2) << " "
+                   << format_number(endy - uy - ux / 2) << " l f\n";
+                endx -= ux;  // not to blunt the tip
+                endy -= uy;
+              }
               ap << format_number(lc.r) << " " << format_number(lc.g) << " "
                  << format_number(lc.b) << " RG\n"
                  << "q " << format_number(lc.line_width) << " w\n"
                  << format_number(lc.x1 - minx) << " " << format_number(lc.y1 - miny)
                  << " m\n"
-                 << format_number(lc.x2 - minx) << " " << format_number(lc.y2 - miny)
+                 << format_number(endx) << " " << format_number(endy)
                  << " l S\nQ\n";
               ap_content = ap.str();
             } else if (upd->update_type == Impl::AnnotationUpdateType::AddInk) {
@@ -5025,8 +5056,10 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                   maxy = std::max(maxy, p.second);
                 }
               }
-              bbox_w = std::max(0.01, maxx - minx);
-              bbox_h = std::max(0.01, maxy - miny);
+              bbox_w = maxx - minx;
+              bbox_h = maxy - miny;
+              margin = ic.line_width / 2;
+              stroke_alpha = ic.alpha;
               std::ostringstream ap;
               ap << format_number(ic.r) << " " << format_number(ic.g) << " "
                  << format_number(ic.b) << " RG\n"
@@ -5095,6 +5128,12 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
               image_obj_id = write_image(rgb, "/DeviceRGB", mask);
             }
 
+            if (margin > 0) {
+              const std::string m = format_number(margin);
+              ap_content = "/GS gs 1 0 0 1 " + m + " " + m + " cm\n" + ap_content;
+              bbox_w += 2 * margin;
+              bbox_h += 2 * margin;
+            }
             if (!ap_content.empty()) {
               size_t ap_offset = base_offset + impl_->output.tellp();
               new_obj_offsets.push_back({ap_obj_id, ap_offset});
@@ -5115,7 +5154,11 @@ WriteResult PdfWriter::write_incremental_for_signing(std::vector<uint8_t>& outpu
                                                    " 0 R >>"
                                              : std::string())
                             << (need_multiply ? "/ExtGState << /GS << /Type /ExtGState /BM /Multiply >> >>"
-                                              : "")
+                                : margin > 0
+                                    ? "/ExtGState << /GS << /Type /ExtGState /ca " +
+                                          format_number(fill_alpha) + " /CA " +
+                                          format_number(stroke_alpha) + " >> >>"
+                                    : std::string())
                             << (upd->update_type == Impl::AnnotationUpdateType::AddFreeText
                                    ? "/Font << /F1 << /Type /Font /Subtype /Type1 "
                                      "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >>" +

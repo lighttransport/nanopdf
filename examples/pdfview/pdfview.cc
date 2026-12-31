@@ -1738,6 +1738,8 @@ void ensure_rev_render(Viewer& v, const pdfview::RenderedPage* after) {
 void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
                         int* sw, int* sh);
 void pdf_to_screen(Viewer& v, double gx, double gy, int* sx, int* sy);
+void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen);
+void draw_redactions(Viewer& v, lvg_canvas_t* c, bool outlined);
 
 int utf8_char_count(const std::string& s);
 void open_password_prompt(Viewer& v, const std::string& path, bool wrong);
@@ -2000,154 +2002,6 @@ void draw(Viewer& v, lvg_surface_t* surf) {
                             LVG_IMAGE_FILTER_BILINEAR);
 
       if (show == rp) {  // overlays apply to the normal (after) view only
-        // Markup annotations created this session.
-        for (const auto& m : v.markups) {
-          if (m.page != v.page) continue;
-          for (const auto& q : m.quads) {
-            int sx, sy, sw, sh;
-            map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
-            const int t = std::max(1, ui_px(2));
-            lvg_color_t col = LVG_COLOR_ARGB(
-                m.type == nanopdf::MarkupType::Highlight ? 0x66 : 0xFF,
-                (int)(m.r * 255), (int)(m.g * 255), (int)(m.b * 255));
-            switch (m.type) {
-              case nanopdf::MarkupType::Underline:
-                lvg_canvas_fill_rect(&c, sx, sy + sh - t, sw, t, col);
-                break;
-              case nanopdf::MarkupType::StrikeOut:
-                lvg_canvas_fill_rect(&c, sx, sy + sh / 2, sw, t, col);
-                break;
-              case nanopdf::MarkupType::Squiggly: {
-                // Draw wavy line below the text.
-                int ly = sy + sh - sh / 4;
-                int amp = std::max(1, sh / 8);
-                int step = std::max(4, sh / 3);
-                // Draw segments approximated as small rects.
-                bool up = true;
-                for (int xx = sx; xx < sx + sw; xx += step) {
-                  int segw = std::min(step, sx + sw - xx);
-                  int yy = ly + (up ? -amp : 0);
-                  lvg_canvas_fill_rect(&c, xx, yy, segw, t, col);
-                  up = !up;
-                }
-                break;
-              }
-              default:  // Highlight
-                lvg_canvas_fill_rect(&c, sx, sy, sw, sh, col);
-                break;
-            }
-          }
-        }
-        // Shape annotations.
-        for (const auto& s : v.shapes) {
-          if (s.page != v.page) continue;
-          lvg_color_t stroke = LVG_COLOR_ARGB(
-              (int)(s.alpha * 255), (int)(s.r * 255),
-              (int)(s.g * 255), (int)(s.b * 255));
-          int sx1, sy1, sx2, sy2;
-          pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
-          pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
-          const int lw = std::max(1, (int)(s.line_width * v.page_scale + 0.5f));
-          if (s.kind == Viewer::ShapeKind::Rectangle) {
-            int rx = std::min(sx1, sx2), ry = std::min(sy1, sy2);
-            int rw = std::abs(sx2 - sx1), rh = std::abs(sy2 - sy1);
-            if (s.fill_alpha > 0) {
-              lvg_color_t fill = LVG_COLOR_ARGB(
-                  (int)(s.fill_alpha * 255), (int)(s.fill_r * 255),
-                  (int)(s.fill_g * 255), (int)(s.fill_b * 255));
-              lvg_canvas_fill_rect(&c, rx, ry, rw, rh, fill);
-            }
-            lvg_canvas_fill_rect(&c, rx, ry, rw, lw, stroke);
-            lvg_canvas_fill_rect(&c, rx, ry + rh - lw, rw, lw, stroke);
-            lvg_canvas_fill_rect(&c, rx, ry, lw, rh, stroke);
-            lvg_canvas_fill_rect(&c, rx + rw - lw, ry, lw, rh, stroke);
-          } else if (s.kind == Viewer::ShapeKind::Oval) {
-            // Approximate ellipse as a polygon with 32 segments.
-            int cx = (sx1 + sx2) / 2, cy = (sy1 + sy2) / 2;
-            int rx = std::abs(sx2 - sx1) / 2, ry = std::abs(sy2 - sy1) / 2;
-            if (rx < 1 || ry < 1) continue;
-            const int nsegs = 32;
-            std::vector<lvg_pointf_t> poly;
-            poly.reserve(nsegs + 1);
-            for (int i = 0; i <= nsegs; ++i) {
-              double a = 2.0 * 3.14159265 * i / nsegs;
-              poly.push_back({(float)(cx + rx * std::cos(a)),
-                              (float)(cy + ry * std::sin(a))});
-            }
-            if (s.fill_alpha > 0) {
-              lvg_color_t fill = LVG_COLOR_ARGB(
-                  (int)(s.fill_alpha * 255), (int)(s.fill_r * 255),
-                  (int)(s.fill_g * 255), (int)(s.fill_b * 255));
-              int clens[] = {nsegs + 1};
-              lvg_canvas_fill_polygonsf_ex(&c, poly.data(), nsegs + 1, clens, 1, fill,
-                                           LVG_FILL_RULE_NONZERO);
-            }
-            // Draw outline using filled rect segments (poor man's thick stroke).
-            for (int i = 0; i < nsegs; ++i) {
-              double a1 = 2.0 * 3.14159265 * i / nsegs;
-              double a2 = 2.0 * 3.14159265 * (i + 1) / nsegs;
-              double xa = cx + rx * std::cos(a1), ya = cy + ry * std::sin(a1);
-              double xb = cx + rx * std::cos(a2), yb = cy + ry * std::sin(a2);
-              double mx = (xa + xb) / 2.0, my = (ya + yb) / 2.0;
-              double dx = -my + cy, dy = mx - cx;
-              double dl = std::sqrt(dx * dx + dy * dy);
-              if (dl < 0.5) continue;
-              double nx = -dy / dl * lw * 0.5, ny = dx / dl * lw * 0.5;
-              std::vector<lvg_pointf_t> seg = {
-                  {(float)(xa + nx), (float)(ya + ny)},
-                  {(float)(xa - nx), (float)(ya - ny)},
-                  {(float)(xb - nx), (float)(yb - ny)},
-                  {(float)(xb + nx), (float)(yb + ny)},
-              };
-              int scl[] = {4};
-              lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1,
-                                           stroke, LVG_FILL_RULE_NONZERO);
-            }
-          } else if (s.kind == Viewer::ShapeKind::Line) {
-            // Draw line via a thin filled rect between the two points.
-            double dx = sx2 - sx1, dy = sy2 - sy1;
-            double len = std::sqrt(dx * dx + dy * dy);
-            if (len < 1.0) continue;
-            double nx = -dy / len * lw, ny = dx / len * lw;
-            std::vector<lvg_pointf_t> pts = {
-                {(float)(sx1 + nx), (float)(sy1 + ny)},
-                {(float)(sx1 - nx), (float)(sy1 - ny)},
-                {(float)(sx2 - nx), (float)(sy2 - ny)},
-                {(float)(sx2 + nx), (float)(sy2 + ny)},
-            };
-            int clens[] = {4};
-            lvg_canvas_fill_polygonsf_ex(&c, pts.data(), 4, clens, 1, stroke,
-                                         LVG_FILL_RULE_NONZERO);
-          } else if (s.kind == Viewer::ShapeKind::Arrow) {
-            // Line with arrowhead at the end.
-            double dx = sx2 - sx1, dy = sy2 - sy1;
-            double len = std::sqrt(dx * dx + dy * dy);
-            if (len < 1.0) continue;
-            double nx = -dy / len * lw, ny = dx / len * lw;
-            double ux = dx / len, uy = dy / len;
-            std::vector<lvg_pointf_t> pts = {
-                {(float)(sx1 + nx), (float)(sy1 + ny)},
-                {(float)(sx1 - nx), (float)(sy1 - ny)},
-                {(float)(sx2 - nx), (float)(sy2 - ny)},
-                {(float)(sx2 + nx), (float)(sy2 + ny)},
-            };
-            int clens[] = {4};
-            lvg_canvas_fill_polygonsf_ex(&c, pts.data(), 4, clens, 1, stroke,
-                                         LVG_FILL_RULE_NONZERO);
-            // Arrowhead at sx2,sy2.
-            double ah = std::max((double)lw * 3.5, 8.0);
-            double aw = ah * 0.5;
-            double bx = sx2 - ux * ah, by = sy2 - uy * ah;
-            std::vector<lvg_pointf_t> head = {
-                {(float)sx2, (float)sy2},
-                {(float)(bx - uy * aw), (float)(by + ux * aw)},
-                {(float)(bx + uy * aw), (float)(by - ux * aw)},
-            };
-            int hclens[] = {3};
-            lvg_canvas_fill_polygonsf_ex(&c, head.data(), 3, hclens, 1, stroke,
-                                         LVG_FILL_RULE_NONZERO);
-          }
-        }
         // Form field highlights + values.
         {
           const nanopdf::Pdf* pdf = v.doc.pdf();
@@ -2178,83 +2032,8 @@ void draw(Viewer& v, lvg_surface_t* surf) {
             }
           }
         }
-        // Free text annotations.
-        for (size_t i = 0; i < v.freetexts.size(); ++i) {
-          const auto& ft = v.freetexts[i];
-          if (ft.page != v.page) continue;
-          int sx, sy, sx2, sy2;
-          pdf_to_screen(v, ft.x, ft.y, &sx, &sy);
-          pdf_to_screen(v, ft.x + ft.w, ft.y + ft.h, &sx2, &sy2);
-          int fx = std::min(sx, sx2), fy = std::min(sy, sy2);
-          int fw = std::abs(sx2 - sx), fh = std::abs(sy2 - sy);
-          lvg_canvas_fill_rect(&c, fx, fy, fw, fh, LVG_COLOR_ARGB(0x22, 0xFF, 0xFF, 0xFF));
-          lvg_color_t fc = LVG_COLOR_ARGB(
-              0xFF, (int)(ft.r * 255), (int)(ft.g * 255), (int)(ft.b * 255));
-          if (v.font) {
-            bool editing = v.freetext_typing && i == v.freetexts.size() - 1;
-            std::string txt = editing ? ft.text + "_" : ft.text;
-            if (!txt.empty()) {
-              draw_note_text(&c, ft, fx, fy, fw, fh, txt, fc);
-            }
-          }
-        }
-        // Image stamp annotations.
-        for (const auto& is : v.image_stamps) {
-          if (is.page != v.page) continue;
-          int sx, sy, sx2, sy2;
-          pdf_to_screen(v, is.x, is.y, &sx, &sy);
-          pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
-          int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
-          int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
-          if (iw > 2 && ih > 2) {
-            const lvg_surface_view_t surf = is.surface();
-            lvg_canvas_draw_image(&c, ix, iy, iw, ih, &surf, nullptr,
-                                  LVG_IMAGE_FILTER_BILINEAR);
-          }
-        }
-        // Redaction marks.
-        for (const auto& r : v.redactions) {
-          if (r.page != v.page) continue;
-          int rx1, ry1, rx2, ry2;
-          pdf_to_screen(v, r.x1, r.y1, &rx1, &ry1);
-          pdf_to_screen(v, r.x2, r.y2, &rx2, &ry2);
-          int rx = std::min(rx1, rx2), ry = std::min(ry1, ry2);
-          int rw = std::abs(rx2 - rx1), rh = std::abs(ry2 - ry1);
-          lvg_canvas_fill_rect(&c, rx, ry, rw, rh, LVG_COLOR_RGB(0x00, 0x00, 0x00));
-          if (v.redact_mode) {
-            lvg_canvas_fill_rect(&c, rx, ry, rw, 2, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
-            lvg_canvas_fill_rect(&c, rx, ry + rh - 2, rw, 2, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
-            lvg_canvas_fill_rect(&c, rx, ry, 2, rh, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
-            lvg_canvas_fill_rect(&c, rx + rw - 2, ry, 2, rh, LVG_COLOR_RGB(0xFF, 0x00, 0x00));
-          }
-        }
-        // Freehand/ink strokes.
-        for (const auto& ik : v.ink_strokes) {
-          if (ik.page != v.page || ik.points.size() < 2) continue;
-          lvg_color_t icol = LVG_COLOR_ARGB(
-              (int)(ik.alpha * 255), (int)(ik.r * 255),
-              (int)(ik.g * 255), (int)(ik.b * 255));
-          for (size_t i = 1; i < ik.points.size(); ++i) {
-            int x1, y1, x2, y2;
-            pdf_to_screen(v, ik.points[i-1].first, ik.points[i-1].second, &x1, &y1);
-            pdf_to_screen(v, ik.points[i].first, ik.points[i].second, &x2, &y2);
-            // Draw segment as a small line via filled polygon.
-            double dx = x2 - x1, dy = y2 - y1;
-            double len = std::sqrt(dx * dx + dy * dy);
-            if (len < 0.5) continue;
-            double nx = -dy / len * ik.line_width * v.page_scale * 0.5;
-            double ny = dx / len * ik.line_width * v.page_scale * 0.5;
-            std::vector<lvg_pointf_t> seg = {
-                {(float)(x1 + nx), (float)(y1 + ny)},
-                {(float)(x1 - nx), (float)(y1 - ny)},
-                {(float)(x2 - nx), (float)(y2 - ny)},
-                {(float)(x2 + nx), (float)(y2 + ny)},
-            };
-            int scl[] = {4};
-            lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1, icol,
-                                         LVG_FILL_RULE_NONZERO);
-          }
-        }
+        draw_annotations(v, &c, true);
+        draw_redactions(v, &c, v.redact_mode);
         // Highlight the annotation selected in the marks panel.
         if (v.anno_sel >= 0) {
           int idx = 0;
@@ -2649,6 +2428,189 @@ void map_quad_to_screen(Viewer& v, const nanopdf::TextQuad& q, int* sx, int* sy,
   *sy = y0;
   *sw = std::max(1, x1 - x0);
   *sh = std::max(1, y1 - y0);
+}
+
+// The boxes with their corners in the direction of the text in them, as lines
+// under or through it need.
+std::vector<nanopdf::TextQuad> along_text(Viewer& v, int page,
+                                          std::vector<nanopdf::TextQuad> quads) {
+  const nanopdf::TextPage* text = v.doc.text_page(page);
+  for (auto& q : quads) {
+    int turn = 0;
+    if (text) {
+      for (const auto& ch : text->chars) {
+        const double x = ch.quad.x + ch.quad.width / 2, y = ch.quad.y + ch.quad.height / 2;
+        if (ch.quad.width <= 0 || ch.quad.height <= 0 || x < q.x || y < q.y ||
+            x > q.x + q.width || y > q.y + q.height) {
+          continue;
+        }
+        const double dx = ch.quad.x2 - ch.quad.x1, dy = ch.quad.y2 - ch.quad.y1;
+        turn = std::fabs(dx) >= std::fabs(dy) ? (dx < 0 ? 2 : 0) : dy > 0 ? 1 : 3;
+        break;
+      }
+    }
+    const double xs[4] = {q.x, q.x + q.width, q.x + q.width, q.x};
+    const double ys[4] = {q.y, q.y, q.y + q.height, q.y + q.height};
+    double* corners[4][2] = {{&q.x1, &q.y1}, {&q.x2, &q.y2}, {&q.x3, &q.y3}, {&q.x4, &q.y4}};
+    for (int i = 0; i < 4; ++i) {
+      *corners[i][0] = xs[(i + turn) % 4];
+      *corners[i][1] = ys[(i + turn) % 4];
+    }
+  }
+  return quads;
+}
+
+// Draw this session's annotations over the current page, with the sizes
+// add_session_annotations() saves. @on_screen adds what helps while editing.
+void draw_annotations(Viewer& v, lvg_canvas_t* c, bool on_screen) {
+  const double scale = v.page_scale > 0 ? v.page_scale : 1;
+  auto at = [&](double gx, double gy) {
+    double x, y;
+    pdf_to_shown(v, gx, gy, &x, &y);
+    return lvg_pointf_t{(float)(v.page_px + x), (float)(v.page_py + y)};
+  };
+  auto color = [](float alpha, float r, float g, float b) {
+    return LVG_COLOR_ARGB((int)(alpha * 255), (int)(r * 255), (int)(g * 255), (int)(b * 255));
+  };
+  auto fill = [&](const std::vector<lvg_pointf_t>& points, lvg_color_t col) {
+    const int count = (int)points.size();
+    lvg_canvas_fill_polygonsf_ex(c, points.data(), count, &count, 1, col, LVG_FILL_RULE_NONZERO);
+  };
+  // @width in points.
+  auto stroke = [&](const std::vector<lvg_pointf_t>& points, double width, bool closed,
+                    lvg_color_t col, bool round = false) {
+    lvg_canvas_draw_styled_polyline(c, points.data(), (int)points.size(), col,
+                                    (float)std::max(1.0, width * scale), closed,
+                                    round ? LVG_LINE_CAP_ROUND : LVG_LINE_CAP_BUTT,
+                                    round ? LVG_LINE_JOIN_ROUND : LVG_LINE_JOIN_MITER);
+  };
+
+  for (const auto& m : v.markups) {
+    if (m.page != v.page) continue;
+    for (const auto& q : m.quads) {
+      if (m.type == nanopdf::MarkupType::Highlight) {
+        int sx, sy, sw, sh;
+        map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
+        lvg_canvas_fill_rect(c, sx, sy, sw, sh, color(0.4f, m.r, m.g, m.b));
+        continue;
+      }
+      const double length = std::hypot(q.x2 - q.x1, q.y2 - q.y1);
+      const double height = std::hypot(q.x4 - q.x1, q.y4 - q.y1);
+      if (!(length > 0 && height > 0)) continue;
+      auto point = [&](double along, double up) {
+        along /= length;
+        up /= height;
+        return at(q.x1 + along * (q.x2 - q.x1) + up * (q.x4 - q.x1),
+                  q.y1 + along * (q.y2 - q.y1) + up * (q.y4 - q.y1));
+      };
+      const double line = height * (m.type == nanopdf::MarkupType::StrikeOut ? 0.5 : 0.08);
+      std::vector<lvg_pointf_t> points = {point(0, line)};
+      if (m.type == nanopdf::MarkupType::Squiggly) {
+        const double step = std::max(2.0, height * 0.4);
+        bool up = true;
+        for (double x = 0; x <= length; x += step, up = !up) {
+          points.push_back(point(x, line + (up ? height * 0.12 : 0)));
+        }
+      } else {
+        points.push_back(point(length, line));
+      }
+      stroke(points, 1.2, false, color(1, m.r, m.g, m.b));
+    }
+  }
+
+  for (const auto& s : v.shapes) {
+    if (s.page != v.page) continue;
+    const lvg_color_t line = color(s.alpha, s.r, s.g, s.b);
+    const lvg_color_t inside = color(s.fill_alpha, s.fill_r, s.fill_g, s.fill_b);
+    if (s.kind == Viewer::ShapeKind::Rectangle || s.kind == Viewer::ShapeKind::Oval) {
+      std::vector<lvg_pointf_t> points;
+      if (s.kind == Viewer::ShapeKind::Rectangle) {
+        points = {at(s.x1, s.y1), at(s.x2, s.y1), at(s.x2, s.y2), at(s.x1, s.y2)};
+      } else {
+        for (int i = 0; i < 60; ++i) {
+          const double a = 2 * 3.14159265 * i / 60;
+          points.push_back(at((s.x1 + s.x2) / 2 + (s.x2 - s.x1) / 2 * std::cos(a),
+                              (s.y1 + s.y2) / 2 + (s.y2 - s.y1) / 2 * std::sin(a)));
+        }
+      }
+      if (s.fill_alpha > 0) fill(points, inside);
+      stroke(points, s.line_width, true, line);
+      continue;
+    }
+    const double length = std::hypot(s.x2 - s.x1, s.y2 - s.y1);
+    if (!(length > 0)) continue;
+    double ex = s.x2, ey = s.y2;
+    if (s.kind == Viewer::ShapeKind::Arrow) {
+      const double head = nanopdf::arrow_head_length(s.line_width, length);
+      const double ux = (s.x2 - s.x1) / length * head, uy = (s.y2 - s.y1) / length * head;
+      ex -= ux;
+      ey -= uy;
+      fill({at(s.x2, s.y2), at(ex - uy / 2, ey + ux / 2), at(ex + uy / 2, ey - ux / 2)}, line);
+      if (head >= length) continue;
+    }
+    stroke({at(s.x1, s.y1), at(ex, ey)}, s.line_width, false, line);
+  }
+
+  for (const auto& ik : v.ink_strokes) {
+    if (ik.page != v.page || ik.points.size() < 2) continue;
+    std::vector<lvg_pointf_t> points;
+    for (const auto& p : ik.points) points.push_back(at(p.first, p.second));
+    stroke(points, ik.line_width, false, color(ik.alpha, ik.r, ik.g, ik.b), true);
+  }
+
+  // Added text and image stamps.
+  auto box = [&](double x, double y, double w, double h, int* sx, int* sy, int* sw, int* sh) {
+    int x1, y1, x2, y2;
+    pdf_to_screen(v, x, y, &x1, &y1);
+    pdf_to_screen(v, x + w, y + h, &x2, &y2);
+    *sx = std::min(x1, x2);
+    *sy = std::min(y1, y2);
+    *sw = std::abs(x2 - x1);
+    *sh = std::abs(y2 - y1);
+  };
+  for (size_t i = 0; i < v.freetexts.size(); ++i) {
+    const auto& ft = v.freetexts[i];
+    if (ft.page != v.page) continue;
+    int x, y, w, h;
+    box(ft.x, ft.y, ft.w, ft.h, &x, &y, &w, &h);
+    std::string text = ft.text;
+    if (on_screen) {
+      lvg_canvas_fill_rect(c, x, y, w, h, LVG_COLOR_ARGB(0x22, 0xFF, 0xFF, 0xFF));
+      if (v.freetext_typing && i == v.freetexts.size() - 1) text += "_";
+    }
+    if (v.font && !text.empty()) draw_note_text(c, ft, x, y, w, h, text, color(1, ft.r, ft.g, ft.b));
+  }
+  for (const auto& is : v.image_stamps) {
+    if (is.page != v.page) continue;
+    int x, y, w, h;
+    box(is.x, is.y, is.w, is.h, &x, &y, &w, &h);
+    if (w <= 2 || h <= 2) continue;
+    const lvg_surface_view_t image = is.surface();
+    lvg_canvas_draw_image(c, x, y, w, h, &image, nullptr, LVG_IMAGE_FILTER_BILINEAR);
+  }
+}
+
+// Black out the redaction marks of the current page, over everything else.
+void draw_redactions(Viewer& v, lvg_canvas_t* c, bool outlined) {
+  for (const auto& r : v.redactions) {
+    if (r.page != v.page) continue;
+    double x1, y1, x2, y2;
+    pdf_to_shown(v, r.x1, r.y1, &x1, &y1);
+    pdf_to_shown(v, r.x2, r.y2, &x2, &y2);
+    // Also the pixels it covers in part.
+    const int x = v.page_px + (int)std::floor(std::min(x1, x2));
+    const int y = v.page_py + (int)std::floor(std::min(y1, y2));
+    const int w = v.page_px + (int)std::ceil(std::max(x1, x2)) - x;
+    const int h = v.page_py + (int)std::ceil(std::max(y1, y2)) - y;
+    lvg_canvas_fill_rect(c, x, y, w, h, LVG_COLOR_RGB(0x00, 0x00, 0x00));
+    if (outlined) {
+      const lvg_color_t red = LVG_COLOR_RGB(0xFF, 0x00, 0x00);
+      lvg_canvas_fill_rect(c, x, y, w, 2, red);
+      lvg_canvas_fill_rect(c, x, y + h - 2, w, 2, red);
+      lvg_canvas_fill_rect(c, x, y, 2, h, red);
+      lvg_canvas_fill_rect(c, x + w - 2, y, 2, h, red);
+    }
+  }
 }
 
 // Scroll the viewport to center on the selected annotation. Uses the anno_sel
@@ -3051,7 +3013,7 @@ void load_embedded_files(Viewer& v) {
 void save_flattened(Viewer& v) {
   if (!v.doc.loaded()) { v.toast = "No document"; return; }
   int npages = v.doc.page_count();
-  float scale = 1.5f;  // ~150 DPI
+  const float scale = 150 / 72.0f;
   nanopdf::PdfWriter w;
   w.set_creator("nanopdf pdfview flattened");
   if (!w.copy_encryption(*v.doc.pdf())) {
@@ -3060,7 +3022,10 @@ void save_flattened(Viewer& v) {
   }
   for (int p = 0; p < npages; ++p) {
     const pdfview::RenderedPage* rp = v.doc.render(p, scale);
-    if (!rp || !rp->valid()) continue;
+    if (!rp || !rp->valid()) {
+      v.toast = "Flatten failed: cannot draw page " + std::to_string(p + 1);
+      return;
+    }
     // Copy ARGB pixels and draw annotation overlays.
     std::vector<uint32_t> pixels = rp->argb;  // copy
     lvg_surface_view_t surf = lvg_surface_wrap(pixels.data(), pixels.size(),
@@ -3075,89 +3040,8 @@ void save_flattened(Viewer& v) {
     v.rotation = 0;
     v.page_px = v.page_py = 0;
     v.page_scale = rp->scale;
-    // Draw markups.
-    for (const auto& m : v.markups) {
-      if (m.page != p) continue;
-      for (const auto& q : m.quads) {
-        int sx, sy, sw, sh;
-        map_quad_to_screen(v, q, &sx, &sy, &sw, &sh);
-        lvg_color_t col = LVG_COLOR_ARGB(
-            m.type == nanopdf::MarkupType::Highlight ? 0x66 : 0xFF,
-            (int)(m.r * 255), (int)(m.g * 255), (int)(m.b * 255));
-        lvg_canvas_fill_rect(&c, sx, sy, sw, sh, col);
-      }
-    }
-    // Draw shapes.
-    for (const auto& s : v.shapes) {
-      if (s.page != p) continue;
-      lvg_color_t stroke = LVG_COLOR_ARGB(
-          0xFF, (int)(s.r * 255), (int)(s.g * 255), (int)(s.b * 255));
-      int sx1, sy1, sx2, sy2;
-      pdf_to_screen(v, s.x1, s.y1, &sx1, &sy1);
-      pdf_to_screen(v, s.x2, s.y2, &sx2, &sy2);
-      int lw = std::max(1, (int)(s.line_width * scale + 0.5f));
-      int rx = std::min(sx1, sx2), ry = std::min(sy1, sy2);
-      int rw = std::abs(sx2 - sx1), rh = std::abs(sy2 - sy1);
-      if (s.fill_alpha > 0) {
-        lvg_color_t fill = LVG_COLOR_ARGB((int)(s.fill_alpha * 255),
-            (int)(s.fill_r * 255), (int)(s.fill_g * 255), (int)(s.fill_b * 255));
-        lvg_canvas_fill_rect(&c, rx, ry, rw, rh, fill);
-      }
-      lvg_canvas_fill_rect(&c, rx, ry, rw, lw, stroke);
-      lvg_canvas_fill_rect(&c, rx, ry + rh - lw, rw, lw, stroke);
-      lvg_canvas_fill_rect(&c, rx, ry, lw, rh, stroke);
-      lvg_canvas_fill_rect(&c, rx + rw - lw, ry, lw, rh, stroke);
-    }
-    // Draw ink strokes.
-    for (const auto& ik : v.ink_strokes) {
-      if (ik.page != p || ik.points.size() < 2) continue;
-      lvg_color_t icol = LVG_COLOR_ARGB(
-          0xFF, (int)(ik.r * 255), (int)(ik.g * 255), (int)(ik.b * 255));
-      for (size_t i = 1; i < ik.points.size(); ++i) {
-        int x1, y1, x2, y2;
-        pdf_to_screen(v, ik.points[i-1].first, ik.points[i-1].second, &x1, &y1);
-        pdf_to_screen(v, ik.points[i].first, ik.points[i].second, &x2, &y2);
-        double dx = x2 - x1, dy = y2 - y1;
-        double len = std::sqrt(dx * dx + dy * dy);
-        if (len < 0.5) continue;
-        double nx = -dy / len * ik.line_width * scale * 0.5;
-        double ny = dx / len * ik.line_width * scale * 0.5;
-        std::vector<lvg_pointf_t> seg = {
-            {(float)(x1 + nx), (float)(y1 + ny)},
-            {(float)(x1 - nx), (float)(y1 - ny)},
-            {(float)(x2 - nx), (float)(y2 - ny)},
-            {(float)(x2 + nx), (float)(y2 + ny)},
-        };
-        int scl[] = {4};
-        lvg_canvas_fill_polygonsf_ex(&c, seg.data(), 4, scl, 1, icol, LVG_FILL_RULE_NONZERO);
-      }
-    }
-    // Draw freetext.
-    for (const auto& ft : v.freetexts) {
-      if (ft.page != p) continue;
-      int sx, sy, sx2, sy2;
-      pdf_to_screen(v, ft.x, ft.y, &sx, &sy);
-      pdf_to_screen(v, ft.x + ft.w, ft.y + ft.h, &sx2, &sy2);
-      int fx = std::min(sx, sx2), fy = std::min(sy, sy2);
-      {
-        lvg_color_t fc = LVG_COLOR_ARGB(
-            0xFF, (int)(ft.r * 255), (int)(ft.g * 255), (int)(ft.b * 255));
-        draw_note_text(&c, ft, fx, fy, std::abs(sx2 - sx), std::abs(sy2 - sy), ft.text, fc);
-      }
-    }
-    // Draw image stamps.
-    for (const auto& is : v.image_stamps) {
-      if (is.page != p) continue;
-      int sx, sy, sx2, sy2;
-      pdf_to_screen(v, is.x, is.y, &sx, &sy);
-      pdf_to_screen(v, is.x + is.w, is.y + is.h, &sx2, &sy2);
-      int ix = std::min(sx, sx2), iy = std::min(sy, sy2);
-      int iw = std::abs(sx2 - sx), ih = std::abs(sy2 - sy);
-      if (iw > 2 && ih > 2) {
-        const lvg_surface_view_t surf = is.surface();
-        lvg_canvas_draw_image(&c, ix, iy, iw, ih, &surf, nullptr, LVG_IMAGE_FILTER_BILINEAR);
-      }
-    }
+    draw_annotations(v, &c, false);
+    draw_redactions(v, &c, false);
     v.page = saved_page;
     v.rotation = saved_rotation;
     v.page_px = saved_px;
@@ -3180,7 +3064,12 @@ void save_flattened(Viewer& v) {
     img.height = rp->height;
     img.channels = 3;
     img.format = nanopdf::ImageFormat::Unknown;
-    w.add_image_page_fit(img, 0);
+    const std::string name = w.add_image(img);
+    nanopdf::PageSize size{0, 0};
+    v.doc.page_size_points(p, &size.width, &size.height);
+    w.add_page(size, [&](nanopdf::PageBuilder& page) {
+      page.draw_image(name, 0, 0, size.width, size.height);
+    });
   }
   std::string out = v.doc_path;
   size_t dot = out.find_last_of('.');
@@ -3189,6 +3078,7 @@ void save_flattened(Viewer& v) {
   if (wr.success) {
     const char* slash = std::strrchr(out.c_str(), '/');
     v.toast = std::string("Flattened -> ") + (slash ? slash + 1 : out.c_str());
+    if (!v.notes.empty()) v.toast += "  (without your sticky notes)";
     std::printf("pdfview: flattened %d pages -> %s\n", npages, out.c_str());
   } else {
     v.toast = "Flatten failed: " + wr.error;
@@ -3262,7 +3152,7 @@ void add_session_annotations(const Viewer& v, nanopdf::PdfWriter& w) {
   for (const auto& m : v.markups) {
     std::vector<nanopdf::QuadPoints> quads;
     for (const auto& q : m.quads)
-      quads.push_back(nanopdf::quad_from_rect(q.x, q.y, q.width, q.height));
+      quads.push_back({q.x1, q.y1, q.x2, q.y2, q.x3, q.y3, q.x4, q.y4});
     nanopdf::TextMarkupConfig cfg;
     cfg.page = m.page;
     cfg.quads = quads;
@@ -3292,8 +3182,9 @@ void add_session_annotations(const Viewer& v, nanopdf::PdfWriter& w) {
       cfg.fill_alpha = s.fill_alpha;
       cfg.line_width = s.line_width;
       w.add_circle_to_existing_page(s.page, cfg);
-    } else if (s.kind == Viewer::ShapeKind::Line) {
+    } else {
       nanopdf::LineConfig cfg;
+      cfg.arrow = s.kind == Viewer::ShapeKind::Arrow;
       cfg.page = s.page;
       cfg.x1 = s.x1; cfg.y1 = s.y1; cfg.x2 = s.x2; cfg.y2 = s.y2;
       cfg.r = s.r; cfg.g = s.g; cfg.b = s.b;
@@ -5721,7 +5612,7 @@ int main(int argc, char** argv) {
                                              : nanopdf::MarkupType::Highlight;
               Viewer::Markup mk;
               mk.page = viewer.sel_page;
-              mk.quads = viewer.sel_quads;
+              mk.quads = along_text(viewer, viewer.sel_page, viewer.sel_quads);
               mk.type = ty;
               mk.r = viewer.anno_color_r;
               mk.g = viewer.anno_color_g;

@@ -735,7 +735,14 @@ struct LineConfig {
   bool print = true;
   std::string author;
   std::string contents;
+  bool arrow = false;        // Arrowhead at (x2, y2)
 };
+
+/// Length of the head of an arrow, in points. It is as wide as it is long.
+inline double arrow_head_length(double line_width, double line_length) {
+  const double length = line_width * 4 > 8 ? line_width * 4 : 8;
+  return length < line_length ? length : line_length;
+}
 
 /// Ink/freehand annotation configuration
 struct InkConfig {

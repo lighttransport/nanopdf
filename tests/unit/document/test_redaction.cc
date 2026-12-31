@@ -322,6 +322,25 @@ TEST_SUITE("Redaction") {
         oval.fill_b = 0;
         oval.fill_alpha = 1;
         CHECK(writer.add_circle_to_existing_page(0, oval));
+        // Thin boxes: these must not be cut off, nor the arrow's head.
+        LineConfig line;
+        line.x1 = 200;
+        line.x2 = 280;
+        line.y1 = line.y2 = 170;
+        line.line_width = 6;
+        CHECK(writer.add_line_to_existing_page(0, line));
+        line.y1 = line.y2 = 30;
+        line.arrow = true;
+        CHECK(writer.add_line_to_existing_page(0, line));
+        SquareConfig square;
+        square.x = 20;
+        square.y = 20;
+        square.width = square.height = 30;
+        square.line_width = 8;
+        square.fill_r = square.fill_g = 0;
+        square.fill_b = 1;
+        square.fill_alpha = 0.1;
+        CHECK(writer.add_square_to_existing_page(0, square));
         std::vector<uint8_t> out;
         REQUIRE(writer.write_incremental(out).success);
 
@@ -347,6 +366,15 @@ TEST_SUITE("Redaction") {
         CHECK_EQ(color(250, 100), 2);
         CHECK_EQ(color(238, 90), 2);
         CHECK_EQ(color(262, 110), 2);
+        CHECK_EQ(color(240, 172), 4);
+        CHECK_EQ(color(240, 167), 4);
+        CHECK_EQ(color(240, 175), 7);
+        CHECK_EQ(color(210, 32), 4);
+        CHECK_EQ(color(258, 38), 4);
+        CHECK_EQ(color(276, 38), 7);
+        CHECK_EQ(color(17, 35), 4);   // outer half of the outline
+        CHECK_EQ(color(23, 35), 4);   // inner half
+        CHECK_EQ(color(35, 35), 7);   // a light tint, not solid
       }
     }
   }
