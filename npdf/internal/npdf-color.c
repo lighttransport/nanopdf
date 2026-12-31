@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "npdf-document.h"
+#include "npdf-document-impl.h"
 #include "npdf-function.h"
 
 #define D65_X 0.95047f
@@ -191,6 +191,25 @@ static int get_doubles(const npdf_value *v, double *__counted_by(maxn) out, int 
   return k;
 }
 
+__unsafe const npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
+    npdf_document *doc, const npdf_value *stream, int components) {
+  const uint32_t number = stream->object_number;
+  for (const npdf_known_profile *_Nullable known = doc->color_profiles; known; known = known->next)
+    if (number && known->number == number && known->components == components) return known->profile;
+  npdf_known_profile *_Owned _Nullable known = calloc(1, sizeof(npdf_known_profile));
+  if (!known) return NULL;
+  npdf_decoded_stream d;
+  if (npdf_document_decode_stream(doc, stream, number, stream->generation, &d) && d.data)
+    known->profile = npdf_color_profile_load(npdf_bytes_view(d.data, d.size), d.size, components);
+  npdf_decoded_stream_destroy(&d);
+  known->number = number;
+  known->components = components;
+  known->next = _Take(doc->color_profiles);
+  const npdf_color_profile *_Nullable _Unchecked found = known->profile;
+  doc->color_profiles = known;
+  return found;
+}
+
 static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
                                        const npdf_value *_Nullable resources, int depth);
@@ -372,6 +391,7 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
         else if (c->n_comps == 1) c->icc_alt = npdf_color_resolve_name(doc, "DeviceGray");
         else c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
       }
+      if (doc) __unsafe { c->profile = npdf_document_color_profile(doc, stream, c->n_comps); }
     } else {
       c->n_comps = 3;
       c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
@@ -471,6 +491,15 @@ static void resolve_base_rgb(const npdf_color_space *cs,
                             const double *__counted_by(n) comps,
                             int n, double *r, double *g, double *b) {
   switch (cs->kind) {
+    case NPDF_CS_ICCBASED:
+      if (cs->profile) {
+        __unsafe { npdf_color_profile_to_rgb(cs->profile, comps, n, r, g, b); }
+      } else if (cs->icc_alt) {
+        resolve_base_rgb(cs->icc_alt, comps, n, r, g, b);
+      } else {
+        gray_to_rgb(0, r, g, b);
+      }
+      break;
     case NPDF_CS_GRAY: gray_to_rgb(n > 0 ? comps[0] : 0, r, g, b); break;
     case NPDF_CS_RGB: {
       double rr = n > 0 ? comps[0] : 0, gg = n > 1 ? comps[1] : 0, bb = n > 2 ? comps[2] : 0;
@@ -515,6 +544,12 @@ void npdf_color_to_rgb(const npdf_color_space *cs,
                     ? cs->lookup[off] / 255.0
                     : 0.0;
       }
+      if (cs->indexed_base && cs->indexed_base->kind == NPDF_CS_LAB && bn == 3) {
+        const double *range = cs->indexed_base->lab_range;
+        bc[0] *= 100;
+        bc[1] = range[0] + bc[1] * (range[1] - range[0]);
+        bc[2] = range[2] + bc[2] * (range[3] - range[2]);
+      }
       if (cs->indexed_base)
         resolve_base_rgb(cs->indexed_base, bc, bn, r, g, b);
       else
@@ -540,8 +575,7 @@ void npdf_color_to_rgb(const npdf_color_space *cs,
       break;
     }
     case NPDF_CS_ICCBASED:
-      if (cs->icc_alt) resolve_base_rgb(cs->icc_alt, comps, n, r, g, b);
-      else resolve_base_rgb(cs, comps, n, r, g, b);
+      resolve_base_rgb(cs, comps, n, r, g, b);
       break;
     case NPDF_CS_PATTERN:
       if (cs->alt) resolve_base_rgb(cs->alt, comps, n, r, g, b);

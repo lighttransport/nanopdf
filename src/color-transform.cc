@@ -5,6 +5,7 @@
 
 #include "color-transform.hh"
 
+#include "npdf-color-profile.h"
 #include "npdf-color.h"
 
 #include <algorithm>
@@ -1281,13 +1282,13 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
     return result;
   }
 
-  // Pre-parse ICC profile if available (once, before pixel loop)
-  IccProfileInfo icc_profile;
-  bool have_icc_profile = false;
-  if (color_space.type == ColorSpaceType::ICCBased && color_space.icc) {
-    icc_profile = *color_space.icc;
-    have_icc_profile = true;
-  }
+  auto by_profile = [&](const float* components) {
+    if (!color_space.icc) return iccbased_to_rgb_simple(components, src_components);
+    const double in[4] = {components[0], components[1], components[2], components[3]};
+    double r, g, b;
+    npdf_color_profile_to_rgb(color_space.icc.get(), in, std::min(src_components, 4), &r, &g, &b);
+    return RGB(static_cast<float>(r), static_cast<float>(g), static_cast<float>(b));
+  };
 
   // Transform pixel by pixel
   for (size_t i = 0; i < num_pixels; ++i) {
@@ -1340,11 +1341,7 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
         }
 
         case ColorSpaceType::ICCBased:
-          if (have_icc_profile) {
-            rgb = iccbased_to_rgb(components, src_components, icc_profile);
-          } else {
-            rgb = iccbased_to_rgb_simple(components, src_components);
-          }
+          rgb = by_profile(components);
           break;
 
         default:
@@ -1393,11 +1390,7 @@ TransformResult transform_to_rgb(const ColorSpace& color_space,
           break;
         }
         case ColorSpaceType::ICCBased:
-          if (have_icc_profile) {
-            rgb = iccbased_to_rgb(components, src_components, icc_profile);
-          } else {
-            rgb = iccbased_to_rgb_simple(components, src_components);
-          }
+          rgb = by_profile(components);
           break;
         default:
           rgb = RGB(0.5f, 0.5f, 0.5f);

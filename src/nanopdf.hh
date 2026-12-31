@@ -32,11 +32,9 @@ using namespace nanostl;
 #include "stb_truetype.h"
 #endif
 
-namespace nanopdf {
+struct npdf_color_profile;
 
-namespace color {
-struct IccProfileInfo;
-}
+namespace nanopdf {
 
 #if 0
 struct Value
@@ -206,7 +204,7 @@ struct ColorSpace {
   int num_components{0};
   std::vector<uint8_t> icc_profile_data;
   // The profile, if colors must be converted by it: not for those near sRGB.
-  std::shared_ptr<const color::IccProfileInfo> icc;
+  std::shared_ptr<const npdf_color_profile> icc;
 
   ColorSpace() : type(ColorSpaceType::DeviceGray) {}
   explicit ColorSpace(ColorSpaceType t) : type(t) {}

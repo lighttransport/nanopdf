@@ -63,6 +63,7 @@ struct npdf_color_space {
 
   /* ICCBased */
   npdf_color_space *_Nullable _Owned icc_alt; /* owned alternate */
+  const struct npdf_color_profile *_Nullable _Unchecked profile; /* of the document; NULL: as icc_alt */
 };
 
 /* Resolve a color space object into an owned npdf_color_space. `resources`
@@ -76,6 +77,11 @@ npdf_color_space *_Owned _Nullable npdf_color_resolve(npdf_document *_Nullable d
 npdf_color_space *_Owned _Nullable npdf_color_resolve_name(npdf_document *_Nullable doc, const char *name);
 
 void npdf_color_space_destroy(npdf_color_space *_Owned cs);
+
+/* The profile in `stream` for colors with `components`, or NULL if it is of no
+ * use or changes nothing. It belongs to the document. */
+const struct npdf_color_profile *_Nullable _Unchecked npdf_document_color_profile(
+    npdf_document *doc, const npdf_value *stream, int components);
 
 /* DeviceCMYK, 0..1, to sRGB as printed ink looks. */
 void npdf_cmyk_to_rgb(double c, double m, double y, double k, double *r, double *g, double *b);

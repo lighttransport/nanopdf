@@ -16,6 +16,7 @@
 
 #include "canvas-exporter.hh"
 #include "color-transform.hh"
+#include "color-values.hh"
 #include "pdf-function.hh"
 #include "string-parse.hh"
 #include "common-macros.inc"
@@ -4558,7 +4559,8 @@ std::string CanvasExporter::resolve_color_with_space(const ColorSpace& cs,
         }
 
         if (cs.icc) {
-          color::RGB rgb = color::iccbased_to_rgb(components, nc, *cs.icc);
+          const color::RGB rgb =
+              color_to_rgb(*current_pdf_, &cs, std::vector<double>(components, components + std::min(nc, 4)));
           return rgb_to_hex(rgb.r, rgb.g, rgb.b);
         }
         // Fallback: interpret based on component count

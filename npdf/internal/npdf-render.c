@@ -2002,7 +2002,7 @@ static int npdf_vec_plain_jpeg(const npdf_renderer* r,
     if (npdf_value_dict_get_const(dict, others[i])) return 0;
   return (cs->n_comps == 1 || cs->n_comps == 3) &&
          (cs->kind == NPDF_CS_GRAY || cs->kind == NPDF_CS_RGB ||
-          cs->kind == NPDF_CS_ICCBASED);
+          (cs->kind == NPDF_CS_ICCBASED && !cs->profile));
 }
 
 /* The image as RGBA, `w` by `h` with samples repeated or skipped. Returns

@@ -8,6 +8,7 @@
 #ifndef NPDF_DOCUMENT_IMPL_H_
 #define NPDF_DOCUMENT_IMPL_H_
 
+#include "npdf-color-profile.h"
 #include "npdf-document.h"
 #include "npdf-fallback-font.h"
 #include "npdf-flate.h"
@@ -36,6 +37,14 @@ typedef struct {
   uint16_t generation;
   uint32_t node; /* index of its parent in page_nodes */
 } npdf_page_ref;
+
+/* A color profile that was looked at; kept until the document is closed. */
+typedef struct npdf_known_profile {
+  uint32_t number; /* of its stream */
+  int components;
+  npdf_color_profile *_Owned _Nullable profile; /* NULL if there is no use for it */
+  struct npdf_known_profile *_Owned _Nullable next;
+} npdf_known_profile;
 
 struct npdf_document {
   const uint8_t *_Unchecked __counted_by_or_null(data_size) data; /* borrowed from the caller */
@@ -82,6 +91,8 @@ struct npdf_document {
   size_t layer_total;
   size_t layer_count;   /* without groups that are only in /ON or /OFF */
   npdf_imap layer_index; /* object number -> index */
+
+  npdf_known_profile *_Owned _Nullable color_profiles;
 
   unsigned hidden_annotations; /* npdf_annotation_kinds */
 

@@ -2883,6 +2883,12 @@ __unsafe void npdf_document_close(npdf_document *_Owned doc) {
   npdf_imap_destroy(&doc->object_stream_cache);
   npdf_flate_context_destroy(doc->flate_context);
   npdf_fallback_fonts_destroy(doc->fallback_fonts);
+  while (doc->color_profiles) {
+    npdf_known_profile *_Owned known = _Take(doc->color_profiles);
+    doc->color_profiles = _Take(known->next);
+    npdf_color_profile_destroy(_Take(known->profile));
+    free(known);
+  }
   free(doc);
 }
 

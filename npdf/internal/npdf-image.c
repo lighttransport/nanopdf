@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "npdf-color-profile.h"
 #include "npdf-color.h"
 #include "npdf-content.h"
 #include "npdf-jpx-samples.h"
@@ -88,6 +89,7 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
 
   const npdf_value *cs_v = npdf_value_dict_get_const(image_dict, "ColorSpace");
   image_cs_kind cs = CS_DEVICE_RGB;
+  const npdf_color_profile *_Nullable _Unchecked profile = NULL;
   int components = 3;
   int is_indexed = 0;
   int indexed_hival = 255;
@@ -170,13 +172,14 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
             npdf_document_load_object(
                 doc, iccp->ref.object_number, iccp->ref.generation, &io);
             if (io.success && io.value.kind == NPDF_VALUE_STREAM) {
-              const npdf_value *n =
-                  npdf_value_dict_get_const(npdf_value_stream_dict_const(&io.value), "N");
+              const npdf_value *icc = npdf_value_stream_dict_const(&io.value);
+              const npdf_value *n = icc ? npdf_value_dict_get_const(icc, "N") : NULL;
               if (n && n->kind == NPDF_VALUE_NUMBER) {
                 int nc = (int)npdf_value_as_integer(n);
                 if (nc == 1) { cs = CS_DEVICE_GRAY; components = 1; }
                 else if (nc == 4) { cs = CS_DEVICE_CMYK; components = 4; }
                 else { cs = CS_DEVICE_RGB; components = 3; }
+                __unsafe { profile = npdf_document_color_profile(doc, &io.value, components); }
               }
             }
             npdf_resolved_object_destroy(&io);
@@ -289,7 +292,13 @@ static int npdf_image_to_rgb(npdf_document *doc, const npdf_value *image_dict,
                          v * (decode_hi[k] - decode_lo[k]) / 255.0);
       }
       uint8_t r, g, b;
-      if (cs == CS_DEVICE_GRAY) {
+      if (profile) {
+        double red, green, blue;
+        __unsafe { npdf_color_profile_to_rgb(profile, c, components, &red, &green, &blue); }
+        r = (uint8_t)(red * 255.0 + 0.5);
+        g = (uint8_t)(green * 255.0 + 0.5);
+        b = (uint8_t)(blue * 255.0 + 0.5);
+      } else if (cs == CS_DEVICE_GRAY) {
         r = g = b = (uint8_t)(c[0] * 255.0 + 0.5);
       } else if (cs == CS_DEVICE_CMYK) {
         double red, green, blue;

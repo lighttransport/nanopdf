@@ -30,6 +30,7 @@ READER_SOURCES_OWNED npdf/internal/npdf-xml.c
 READER_SOURCES_OWNED npdf/internal/npdf-xmp.c
 READER_SOURCES_OWNED npdf/internal/npdf-pdfa.c
 READER_SOURCES_OWNED npdf/internal/npdf-icc.c
+READER_SOURCES_OWNED npdf/internal/npdf-color-profile.c
 READER_SOURCES_OWNED npdf/internal/npdf-shrink.c
 READER_SOURCES_OWNED npdf/internal/npdf-jpeg-write.c
 READER_SOURCES_OWNED npdf/internal/npdf-pages.c

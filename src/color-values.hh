@@ -18,8 +18,8 @@
 namespace nanopdf {
 
 // The profile in @stream, or null if it is not known or changes nothing much.
-std::shared_ptr<const color::IccProfileInfo> load_icc_profile(const Pdf& pdf, const Value& stream,
-                                                              int components);
+std::shared_ptr<const npdf_color_profile> load_icc_profile(const Pdf& pdf, const Value& stream,
+                                                           int components);
 
 // How many values a color in @space has. None (null) counts as RGB.
 int color_component_count(const ColorSpace* space);

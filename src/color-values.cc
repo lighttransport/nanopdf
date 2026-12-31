@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "npdf-color-profile.h"
 #include "pdf-function.hh"
 
 namespace nanopdf {
@@ -35,14 +36,14 @@ int color_component_count(const ColorSpace* space) {
   }
 }
 
-std::shared_ptr<const color::IccProfileInfo> load_icc_profile(const Pdf& pdf, const Value& stream,
-                                                              int components) {
+std::shared_ptr<const npdf_color_profile> load_icc_profile(const Pdf& pdf, const Value& stream,
+                                                           int components) {
   if (stream.type != Value::STREAM) return nullptr;
   const DecodedStream decoded = decode_stream(pdf, stream);
   if (!decoded.success || decoded.data.empty()) return nullptr;
 
   // Pages mostly name the same few profiles again and again.
-  using Known = std::pair<uint64_t, std::shared_ptr<const color::IccProfileInfo>>;
+  using Known = std::pair<uint64_t, std::shared_ptr<const npdf_color_profile>>;
   static std::mutex mutex;
   static std::vector<Known> known;
   uint64_t key = 0xcbf29ce484222325ull ^ static_cast<uint64_t>(components);
@@ -54,28 +55,11 @@ std::shared_ptr<const color::IccProfileInfo> load_icc_profile(const Pdf& pdf, co
     }
   }
 
-  auto profile = std::make_shared<color::IccProfileInfo>(
-      color::parse_icc_profile(decoded.data.data(), decoded.data.size()));
-  bool used = profile->valid && profile->num_components == components &&
-              (profile->has_clut || profile->is_matrix_profile);
-  if (used && components != 4) {
-    float most = 0;
-    const int steps = components == 1 ? 17 : 5;
-    const int total = components == 1 ? steps : steps * steps * steps;
-    for (int i = 0; i < total; ++i) {
-      const float scale = 1.0f / static_cast<float>(steps - 1);
-      const float in[3] = {(i % steps) * scale, (i / steps % steps) * scale,
-                           (i / steps / steps) * scale};
-      const color::RGB out = color::iccbased_to_rgb(in, components, *profile);
-      const color::RGB plain = components == 1 ? color::gray_to_rgb(in[0])
-                                               : color::RGB(in[0], in[1], in[2]);
-      most = std::max({most, std::abs(out.r - plain.r), std::abs(out.g - plain.g),
-                       std::abs(out.b - plain.b)});
-    }
-    used = most > 3.0f / 255.0f;
-  }
-  std::shared_ptr<const color::IccProfileInfo> result;
-  if (used) result = std::move(profile);
+  std::shared_ptr<const npdf_color_profile> result(
+      npdf_color_profile_load(decoded.data.data(), decoded.data.size(), components),
+      [](const npdf_color_profile* profile) {
+        npdf_color_profile_destroy(const_cast<npdf_color_profile*>(profile));
+      });
   std::lock_guard<std::mutex> lock(mutex);
   if (known.size() >= 16) known.erase(known.begin());
   known.emplace_back(key, result);
@@ -108,8 +92,11 @@ color::RGB color_to_rgb(const Pdf& pdf, const ColorSpace* space,
     }
     case ColorSpaceType::ICCBased: {
       if (!space->icc) break;
-      const float in[4] = {at(0), at(1), at(2), at(3)};
-      return color::iccbased_to_rgb(in, space->num_components, *space->icc);
+      const double in[4] = {at(0), at(1), at(2), at(3)};
+      double r, g, b;
+      npdf_color_profile_to_rgb(space->icc.get(), in, std::min(space->num_components, 4), &r, &g,
+                                &b);
+      return color::RGB(static_cast<float>(r), static_cast<float>(g), static_cast<float>(b));
     }
     case ColorSpaceType::Indexed: {
       const ColorSpace* base = space->base_color_space.get();

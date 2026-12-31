@@ -9,6 +9,7 @@ npdf/internal/npdf-changes.h
 npdf/internal/npdf-cmap-data.h
 npdf/internal/npdf-cmap.h
 npdf/internal/npdf-codec.h
+npdf/internal/npdf-color-profile.h
 npdf/internal/npdf-color.h
 npdf/internal/npdf-content.h
 npdf/internal/npdf-crypto.h
