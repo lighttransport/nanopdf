@@ -7,12 +7,25 @@ name: Pure C (nanopdf-c)
 on:
   push:
     branches: [main]
-    paths: ['npdf/**', 'third_party/npdf/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   pull_request:
-    paths: ['npdf/**', 'third_party/npdf/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   workflow_dispatch:
 
 jobs:
+  ncrypto-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja and Clang
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends ninja-build clang
+      - name: Configure ncrypto with ASan and UBSan
+        run: cmake -S ncrypto -B build-ncrypto -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined'
+      - name: Build and test ncrypto
+        run: |
+          cmake --build build-ncrypto
+          ctest --test-dir build-ncrypto --output-on-failure
+
   c11:
     runs-on: ubuntu-latest
     env:

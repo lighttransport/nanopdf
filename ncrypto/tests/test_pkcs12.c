@@ -62,7 +62,8 @@ static int b64_decode(const char* in, uint8_t* out, size_t outcap) {
   static const int8_t T_INIT = -1;
   int8_t tbl[256];
   int i;
-  int bits = 0, acc = 0;
+  int bits = 0;
+  uint32_t acc = 0;
   size_t olen = 0;
   for (i = 0; i < 256; i++) tbl[i] = T_INIT;
   for (i = 0; i < 26; i++) {
@@ -82,7 +83,7 @@ static int b64_decode(const char* in, uint8_t* out, size_t outcap) {
     }
     v = tbl[c];
     if (v < 0) return -1;
-    acc = (acc << 6) | v;
+    acc = (acc << 6) | (uint32_t)v;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;

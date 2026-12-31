@@ -82,11 +82,12 @@ static size_t pem_to_der(const char* pem, const char* label, uint8_t* out,
   for (int i = 0; i < 64; ++i) dtab[(unsigned char)B64[i]] = i;
 
   size_t n = 0;
-  int val = 0, bits = 0;
+  uint32_t val = 0;
+  int bits = 0;
   for (const char* p = b; p < e; ++p) {
     int dv = dtab[(unsigned char)*p];
     if (dv < 0) continue; /* skip whitespace/newlines/padding */
-    val = (val << 6) | dv;
+    val = (val << 6) | (uint32_t)dv;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
