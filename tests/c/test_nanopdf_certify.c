@@ -219,6 +219,61 @@ static void test_levels(void) {
   drop(&form);
 }
 
+/* Deep nested values must survive the iterative structural comparison. */
+__unsafe static void test_deep_compare(void) {
+  blob form = {0}, base = {0}, signed_ = {0};
+  read_file("tests/fixtures/forms/form.pdf", &form);
+  CHECK(form.data);
+  if (!form.data) return;
+  npdf_writer *w = npdf_writer_create();
+  npdf_document_out in = {0};
+  CHECK(w && npdf_writer_load_existing(w, view(&form), form.size));
+  CHECK(npdf_document_open(view(&form), form.size, &in));
+  npdf_resolved_object root = {0};
+  const uint32_t root_number = npdf_document_root_object(in.doc);
+  npdf_document_load_object(in.doc, root_number, 0, &root);
+  npdf_value deep;
+  npdf_value_init(&deep);
+  npdf_value_set_integer(&deep, 1);
+  int built = 1;
+  for (int i = 0; i < 60 && built; ++i) {
+    npdf_value outer;
+    npdf_value_init(&outer);
+    npdf_value_set_array(&outer);
+    int pushed = npdf_value_array_push(&outer, &deep);
+    npdf_value_destroy(&deep);
+    if (!pushed) {
+      npdf_value_destroy(&outer);
+      built = 0;
+      break;
+    }
+    npdf_value_move(&deep, &outer);
+    npdf_value_destroy(&outer);
+  }
+  CHECK(built);
+  if (built) {
+    int ok = npdf_value_dict_set(&root.value, "Deep", &deep);
+    npdf_value_destroy(&deep);
+    CHECK(ok && npdf_writer_replace_value(w, root_number, &root.value));
+  } else {
+    npdf_value_destroy(&deep);
+  }
+  npdf_resolved_object_destroy(&root);
+  CHECK(npdf_writer_write_incremental(w, &base.data, &base.size));
+  npdf_document_close(in.doc);
+  npdf_writer_destroy(w);
+  CHECK(sign(&base, "signer", "First", NPDF_CERTIFY_NOT, &signed_) == NPDF_SIGN_OK);
+  size_t range[4] = {0};
+  CHECK(signed_.data && npdf_signature_last_range(view(&signed_), signed_.size, range));
+  if (signed_.data && built) {
+    const npdf_signature_changes r = changes(&signed_, range);
+    CHECK(r.changes == 0 && r.allowed);
+  }
+  drop(&signed_);
+  drop(&base);
+  drop(&form);
+}
+
 /* A signature that locks a field; only its /ByteRange is real. */
 __unsafe static void test_locked(const char *action, const char *fields, int locked) {
   blob form = {0}, signed_ = {0};
@@ -385,6 +440,7 @@ int main(int argc, char **argv) {
   test_revisions();
   test_certificate_files();
   test_levels();
+  test_deep_compare();
   test_locked("All", "", 1);
   test_locked("Include", "(name)", 1);
   test_locked("Include", "(nam) (addr)", 0);

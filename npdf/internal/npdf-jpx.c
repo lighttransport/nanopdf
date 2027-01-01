@@ -3105,7 +3105,13 @@ static int jpx_subband_setup(
       jpx_alloc_tag_tree(&context->allocator, prec_count, &incl_cap);
   npdf_jpx_tag_tree* _Nullable zbp =
       jpx_alloc_tag_tree(&context->allocator, prec_count, &zbp_cap);
-  jpx_set_subband_trees(subband, _Take(incl), _Take(zbp), incl_cap);
+  jpx_set_subband_trees(subband, _Take(incl), _Take(zbp), prec_count);
+  if (subband->incl_trees)
+    jpx_zero_tag_tree(subband->incl_trees, 0,
+                      sizeof(npdf_jpx_tag_tree) * prec_count);
+  if (subband->zbp_trees)
+    jpx_zero_tag_tree(subband->zbp_trees, 0,
+                      sizeof(npdf_jpx_tag_tree) * prec_count);
   if (!subband->incl_trees || !subband->zbp_trees) {
     return 0;
   }
@@ -3118,8 +3124,6 @@ static int jpx_subband_setup(
                                                            : subband->num_xcb;
     int cy1 = cy0 + subband->prec_ycb < subband->num_ycb ? cy0 + subband->prec_ycb
                                                            : subband->num_ycb;
-    npdf_jpx_tag_tree_init(&subband->incl_trees[p]);
-    npdf_jpx_tag_tree_init(&subband->zbp_trees[p]);
     if (cx1 > cx0 && cy1 > cy0 &&
         (!npdf_jpx_tag_tree_build(context, &subband->incl_trees[p], cx1 - cx0, cy1 - cy0) ||
          !npdf_jpx_tag_tree_build(context, &subband->zbp_trees[p], cx1 - cx0, cy1 - cy0))) {

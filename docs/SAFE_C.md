@@ -191,8 +191,10 @@ modules). The `nanopdf_c11_hardening` test exercises a 10,000-level
 value tree, a 100,000-entry wide array (copy and destroy), parser depth limits
 at the boundary, malformed nesting, a 100-level nested Indexed color-space chain, 100-level
 stitching-function nesting, a malformed type 3 range/output mismatch, and
-custom allocator tracking through the JPEG and CCITT allocator-aware entry
-points. Value copy/destroy worklists are not
+custom allocator tracking (with realloc accounting) and allocation-failure
+injection through JPEG, CCITT, JBIG2, and JPX decode paths. The certify test
+also exercises structural comparison over a 60-level nested catalog value.
+Value copy/destroy worklists are not
 artificially depth-capped and grow with overflow checks, so large flat
 containers are handled iteratively as well.
 
