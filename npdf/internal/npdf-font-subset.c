@@ -759,7 +759,8 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
   write_index(b, c, n, pieces, count);
 
   /* Private DICTs with their subroutines, and the Font DICTs */
-  npdf_sfnt_span dict_at[256];
+  npdf_sfnt_span *dict_at = (npdf_sfnt_span *)calloc(256, sizeof(npdf_sfnt_span));
+  if (!dict_at) return 0;
   for (size_t k = 0; k < fds && k < 256; ++k) {
     npdf_sfnt_span dict = f.fdselect ? npdf_sfnt_cff_element(
                                            c, n, f.fontdicts, fd_used[k])
@@ -768,10 +769,16 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
     for (size_t i = 0; i < count; ++i) {
       if (used && !used[glyphs[i]]) continue;
       if (f.fdselect && npdf_sfnt_cff_fd(c, n, f.fdselect, glyphs[i]) != fd_used[k]) continue;
-      if (!npdf_sfnt_cff_walk(c, n, glyphs[i], marks, NPDF_SFNT_MARKS)) return 0;
+      if (!npdf_sfnt_cff_walk(c, n, glyphs[i], marks, NPDF_SFNT_MARKS)) {
+        free(dict_at);
+        return 0;
+      }
     }
     size_t private_at = b->size, private_len = 0;
-    if (!write_private(b, c, n, dict, marks + 65536, pieces, &private_len)) return 0;
+    if (!write_private(b, c, n, dict, marks + 65536, pieces, &private_len)) {
+      free(dict_at);
+      return 0;
+    }
     dict_at[k].at = dicts->size;
     if (f.fdselect) copy_operator(dicts, c, n, dict, 0x107);
     dict_int(dicts, (uint32_t)private_len);
@@ -779,9 +786,13 @@ static int cff_subset(const uint8_t *__counted_by(n) c, size_t n,
     out_int(dicts, 18, 1);
     dict_at[k].len = dicts->size - dict_at[k].at;
   }
-  if (dicts->failed || !dicts->data) return 0;
+  if (dicts->failed || !dicts->data) {
+    free(dict_at);
+    return 0;
+  }
   out_patch(b, fdarray, (uint32_t)b->size, 4);
   write_index(b, dicts->data, dicts->size, dict_at, fds);
+  free(dict_at);
   return !b->failed;
 }
 

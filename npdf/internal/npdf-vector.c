@@ -83,7 +83,7 @@ static void put_color(npdf_buffer *b, const uint8_t rgb[3]) {
 static void put_base64(npdf_buffer *b, const uint8_t *__counted_by(size) data, size_t size) {
   static const char code[65] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  char chunk[1024];
+  char chunk[256];
   size_t n = 0;
   for (size_t i = 0; i < size; i += 3) {
     uint32_t v = (uint32_t)data[i] << 16;

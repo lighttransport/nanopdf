@@ -265,14 +265,19 @@ static int w_bytes(npdf_writer *w, const void *data, size_t len) {
 }
 
 __unsafe static int w_printf(npdf_writer *w, const char *fmt, ...) {
-  char buf[1024];
+  char *_Owned _Nullable buf = (char *)malloc(1024);
+  if (!buf) return 0;
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  int n = vsnprintf(buf, 1024, fmt, ap);
   va_end(ap);
-  if (n < 0) return 0;
-  if ((size_t)n >= sizeof(buf)) return 0;
-  return w_bytes(w, buf, (size_t)n);
+  if (n < 0 || (size_t)n >= 1024) {
+    free(buf);
+    return 0;
+  }
+  int ok = w_bytes(w, buf, (size_t)n);
+  free(buf);
+  return ok;
 }
 
 __unsafe int npdf_writer_add_page(npdf_writer *w, double width, double height,

@@ -2,6 +2,7 @@
  * npdf-fallback-font.c — substitute fonts for text whose font is not embedded
  */
 #include "npdf-fallback-font.h"
+#include "npdf-safemath.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,17 +158,25 @@ int npdf_fallback_font_load(const npdf_document *doc, int face,
     if (!copy) return 0;
     npdf_memcpy_bytes(copy, set, size);
   } else {
-    char path[1200];
-    char dir[NPDF_FONT_DIR_MAX] = NPDF_DEFAULT_FONT_DIR;
+    const char *dir = NPDF_DEFAULT_FONT_DIR;
+    if (fonts && fonts->has_dir) dir = fonts->dir;
     const char *file = kFaceFiles[face];
-    if (fonts && fonts->has_dir) {
-      npdf_memcpy_bytes(dir, fonts->dir, sizeof(dir));
-      dir[sizeof(dir) - 1] = '\0';
+    if (!dir || !dir[0]) return 0;
+    size_t dir_len = strlen(dir);
+    size_t file_len = strlen(file);
+    size_t path_size = 0;
+    if (!npdf_size_add(dir_len, file_len, &path_size) ||
+        !npdf_size_add(path_size, 2, &path_size))
+      return 0;
+    char *_Owned _Nullable path = (char *)malloc(path_size);
+    if (!path) return 0;
+    int len = snprintf(path, path_size, "%s/%s", dir, file);
+    if (len <= 0 || (size_t)len >= path_size) {
+      free(path);
+      return 0;
     }
-    if (!dir[0]) return 0;
-    int len = snprintf(path, sizeof(path), "%s/%s", dir, file);
-    if (len <= 0 || (size_t)len >= sizeof(path)) return 0;
     FILE *f = fopen(path, "rb");
+    free(path);
     if (!f) return 0;
     long end = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
     if (end <= 0 || end > FONT_FILE_MAX || fseek(f, 0, SEEK_SET) != 0) {

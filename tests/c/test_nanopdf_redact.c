@@ -128,7 +128,7 @@ __unsafe static int text_is(npdf_document *_Nullable doc, uint32_t page,
 }
 
 /* The color at a point of a page, as RRGGBB. */
-__unsafe static unsigned color(npdf_document *_Nullable doc, uint32_t page, double x, double y) {
+static unsigned color(npdf_document *_Nullable doc, uint32_t page, double x, double y) {
   npdf_value v;
   npdf_value_init(&v);
   uint8_t *__single _Owned _Nullable px = NULL;

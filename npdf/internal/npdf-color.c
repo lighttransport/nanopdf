@@ -2,6 +2,7 @@
  * npdf-color.c — Pure C11 PDF color space resolution & conversion.
  */
 #include "npdf-color.h"
+#include "npdf-worklist.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -192,35 +193,64 @@ static int get_doubles(const npdf_value *v, double *__counted_by(maxn) out, int 
   return k;
 }
 
-static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
-                                       const npdf_value *arr,
-                                       const npdf_value *_Nullable resources, int depth);
-
-static npdf_color_space *_Owned _Nullable resolve_inner(npdf_document *_Nullable doc,
-                                       const npdf_value *cs_obj,
-                                       const npdf_value *_Nullable resources, int depth) {
-  /* A space may refer to itself, and a missing object stays a reference. */
-  if (!cs_obj || depth > 16) return NULL;
-  if (cs_obj->kind == NPDF_VALUE_NAME) {
-    return npdf_color_resolve_name(doc, npdf_value_name(cs_obj));
+static void apply_color_child(npdf_document *_Nullable doc, npdf_color_space *c, int kind,
+                              npdf_color_space *_Owned _Nullable child) {
+  switch (kind) {
+    case 1: { /* Indexed base */
+      npdf_color_space *_Owned _Nullable value = child;
+      if (!value) value = npdf_color_resolve_name(doc, "DeviceRGB");
+      npdf_color_space *_Owned _Nullable old = _Take(c->indexed_base);
+      if (old) npdf_color_space_destroy(old);
+      c->indexed_base = _Take(value);
+      c->base_n = c->indexed_base ? c->indexed_base->n_comps : 3;
+      break;
+    }
+    case 2: { /* Separation / DeviceN alternate */
+      npdf_color_space *_Owned _Nullable value = child;
+      if (!value) value = npdf_color_resolve_name(doc, "DeviceRGB");
+      npdf_color_space *_Owned _Nullable old = _Take(c->alt);
+      if (old) npdf_color_space_destroy(old);
+      c->alt = _Take(value);
+      break;
+    }
+    case 3: { /* ICCBased alternate */
+      npdf_color_space *_Owned _Nullable value = child;
+      if (!value) {
+        if (c->n_comps == 4) value = npdf_color_resolve_name(doc, "DeviceCMYK");
+        else if (c->n_comps == 1) value = npdf_color_resolve_name(doc, "DeviceGray");
+        else value = npdf_color_resolve_name(doc, "DeviceRGB");
+      }
+      npdf_color_space *_Owned _Nullable old = _Take(c->icc_alt);
+      if (old) npdf_color_space_destroy(old);
+      c->icc_alt = _Take(value);
+      break;
+    }
+    case 4: { /* Pattern base */
+      npdf_color_space *_Owned _Nullable old = _Take(c->alt);
+      if (old) npdf_color_space_destroy(old);
+      c->alt = child;
+      c->n_comps = c->alt ? c->alt->n_comps : 0;
+      break;
+    }
+    default: {
+      npdf_color_space *_Owned _Nullable old = _Take(c->alt);
+      if (old) npdf_color_space_destroy(old);
+      c->alt = child;
+      break;
+    }
   }
-  if (cs_obj->kind == NPDF_VALUE_ARRAY) {
-    return resolve_array(doc, cs_obj, resources, depth + 1);
-  }
-  if (cs_obj->kind == NPDF_VALUE_REFERENCE) {
-    npdf_value scratch;
-    npdf_value_init(&scratch);
-    const npdf_value *r = resolve_ref(&scratch, cs_obj, doc);
-    npdf_color_space *out = resolve_inner(doc, r, resources, depth + 1);
-    npdf_value_destroy(&scratch);
-    return out;
-  }
-  return NULL;
 }
 
+/* Build a color space from an array. If the array needs a child color space
+ * resolved, its owned raw value is placed in `child_out` and
+ * `child_kind_out` names the field; the caller resolves it iteratively. */
 static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable doc,
                                        const npdf_value *arr,
-                                       const npdf_value *_Nullable resources, int depth) {
+                                       const npdf_value *_Nullable resources, int depth,
+                                       npdf_value *child_out, int *child_kind_out) {
+  (void)resources;
+  (void)depth;
+  *child_kind_out = 0;
   if (npdf_value_array_length(arr) == 0) return NULL;
   const npdf_value *name_v = npdf_value_array_get_const(arr, 0);
   if (!name_v || name_v->kind != NPDF_VALUE_NAME) return NULL;
@@ -288,11 +318,12 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
     c->kind = NPDF_CS_INDEXED; c->n_comps = 1;
     const npdf_value *base = npdf_value_array_get_const(arr, 1);
     const npdf_value *hl = npdf_value_array_get_const(arr, 2);
-    c->indexed_base = resolve_inner(doc, base, resources, depth + 1);
-    if (!c->indexed_base) {
+    if (base && npdf_value_copy(child_out, base)) {
+      *child_kind_out = 1;
+    } else {
       c->indexed_base = npdf_color_resolve_name(doc, "DeviceRGB");
+      c->base_n = c->indexed_base ? c->indexed_base->n_comps : 3;
     }
-    c->base_n = c->indexed_base ? c->indexed_base->n_comps : 3;
     c->hival = hl ? (int)npdf_value_as_integer(hl) : 255;
     const npdf_value *tbl = npdf_value_array_get_const(arr, 3);
     if (tbl) {
@@ -336,8 +367,11 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
     c->kind = NPDF_CS_SEPARATION; c->n_comps = 1;
     const npdf_value *alt = npdf_value_array_get_const(arr, 2);
     const npdf_value *tint = npdf_value_array_get_const(arr, 3);
-    c->alt = resolve_inner(doc, alt, resources, depth + 1);
-    if (!c->alt) c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
+    if (alt && npdf_value_copy(child_out, alt)) {
+      *child_kind_out = 2;
+    } else {
+      c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
+    }
     if (tint) c->tint = npdf_function_parse(doc, tint);
     c->n_comps = 1;
   } else if (strcmp(name, "DeviceN") == 0) {
@@ -351,8 +385,11 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
     if (c->n_seps < 1) c->n_seps = 1;
     if (c->n_seps > 8) c->n_seps = 8;
     c->n_comps = c->n_seps;
-    c->alt = resolve_inner(doc, alt, resources, depth + 1);
-    if (!c->alt) c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
+    if (alt && npdf_value_copy(child_out, alt)) {
+      *child_kind_out = 2;
+    } else {
+      c->alt = npdf_color_resolve_name(doc, "DeviceRGB");
+    }
     if (tint) c->tint = npdf_function_parse(doc, tint);
   } else if (strcmp(name, "ICCBased") == 0) {
     c->kind = NPDF_CS_ICCBASED;
@@ -367,11 +404,14 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
       if (c->n_comps != 1 && c->n_comps != 3 && c->n_comps != 4)
         c->n_comps = 3;
       const npdf_value *alt = sd ? npdf_value_dict_get_const(sd, "Alternate") : NULL;
-      c->icc_alt = resolve_inner(doc, alt, resources, depth + 1);
-      if (!c->icc_alt) {
-        if (c->n_comps == 4) c->icc_alt = npdf_color_resolve_name(doc, "DeviceCMYK");
-        else if (c->n_comps == 1) c->icc_alt = npdf_color_resolve_name(doc, "DeviceGray");
-        else c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
+      if (alt && npdf_value_copy(child_out, alt)) {
+        *child_kind_out = 3;
+      } else if (c->n_comps == 4) {
+        c->icc_alt = npdf_color_resolve_name(doc, "DeviceCMYK");
+      } else if (c->n_comps == 1) {
+        c->icc_alt = npdf_color_resolve_name(doc, "DeviceGray");
+      } else {
+        c->icc_alt = npdf_color_resolve_name(doc, "DeviceRGB");
       }
       if (doc) c->profile = npdf_document_color_profile(doc, stream, c->n_comps);
     } else {
@@ -382,12 +422,170 @@ static npdf_color_space *_Owned _Nullable resolve_array(npdf_document *_Nullable
   } else if (strcmp(name, "Pattern") == 0) {
     c->kind = NPDF_CS_PATTERN;
     const npdf_value *base = npdf_value_array_get_const(arr, 1);
-    c->alt = resolve_inner(doc, base, resources, depth + 1);
-    c->n_comps = c->alt ? c->alt->n_comps : 0;
+    if (base && npdf_value_copy(child_out, base)) {
+      *child_kind_out = 4;
+    } else {
+      c->alt = NULL;
+      c->n_comps = 0;
+    }
   } else {
     c->kind = NPDF_CS_UNKNOWN; c->n_comps = 1;
   }
   return c;
+}
+
+typedef struct {
+  npdf_value value;
+  npdf_color_space *_Owned _Nullable resolved;
+  int stage; /* 0 = resolve value, 1 = waiting for child result */
+  int child_kind;
+  int depth;
+} color_frame;
+
+static npdf_color_space *_Owned _Nullable resolve_inner(npdf_document *_Nullable doc,
+                                       const npdf_value *cs_obj,
+                                       const npdf_value *_Nullable resources, int depth) {
+  if (!cs_obj) return NULL;
+  color_frame frames[19];
+  for (int i = 0; i < 19; ++i) {
+    npdf_value_init(&frames[i].value);
+    frames[i].resolved = NULL;
+    frames[i].stage = 0;
+    frames[i].child_kind = 0;
+    frames[i].depth = 0;
+  }
+  if (!npdf_value_copy(&frames[0].value, cs_obj)) {
+    for (int i = 0; i < 19; ++i) npdf_value_destroy(&frames[i].value);
+    return NULL;
+  }
+  frames[0].depth = depth;
+  int nf = 1;
+  int have_child = 0;
+  npdf_color_space *_Owned _Nullable child_result = NULL;
+  int failed = 0;
+
+  while (nf > 0) {
+    color_frame *f = &frames[nf - 1];
+    if (f->stage == 1) {
+      npdf_color_space *_Owned _Nullable c = _Take(f->resolved);
+      if (!c) {
+        failed = 1;
+        break;
+      }
+      apply_color_child(doc, c, f->child_kind, _Take(child_result));
+      {
+        npdf_color_space *_Owned _Nullable stale = _Take(child_result);
+        if (stale) npdf_color_space_destroy(stale);
+      }
+      child_result = _Take(c);
+      have_child = 1;
+      nf--;
+      continue;
+    }
+    if (f->depth > 16) {
+      failed = 1;
+      break;
+    }
+    if (f->value.kind == NPDF_VALUE_REFERENCE) {
+      npdf_value scratch;
+      npdf_value_init(&scratch);
+      const npdf_value *_Nullable r = resolve_ref(&scratch, &f->value, doc);
+      if (!r) {
+        npdf_value_destroy(&scratch);
+        failed = 1;
+        break;
+      }
+      npdf_value_destroy(&f->value);
+      npdf_value_move(&f->value, &scratch);
+      f->depth++;
+      continue;
+    }
+    if (f->value.kind == NPDF_VALUE_NAME) {
+      {
+        npdf_color_space *_Owned _Nullable stale = _Take(child_result);
+        if (stale) npdf_color_space_destroy(stale);
+      }
+      child_result = npdf_color_resolve_name(doc, npdf_value_name(&f->value));
+      have_child = 1;
+      npdf_value_destroy(&f->value);
+      nf--;
+      continue;
+    }
+    if (f->value.kind == NPDF_VALUE_ARRAY) {
+      npdf_value child;
+      npdf_value_init(&child);
+      int ckind = 0;
+      npdf_color_space *_Owned _Nullable c =
+          resolve_array(doc, &f->value, resources, f->depth + 1, &child, &ckind);
+      if (!c) {
+        npdf_value_destroy(&child);
+        {
+          npdf_color_space *_Owned _Nullable stale = _Take(child_result);
+          if (stale) npdf_color_space_destroy(stale);
+        }
+        child_result = NULL;
+        have_child = 1;
+        npdf_value_destroy(&f->value);
+        nf--;
+        continue;
+      }
+      if (ckind == 0) {
+        npdf_value_destroy(&child);
+        {
+          npdf_color_space *_Owned _Nullable stale = _Take(child_result);
+          if (stale) npdf_color_space_destroy(stale);
+        }
+        child_result = _Take(c);
+        have_child = 1;
+        npdf_value_destroy(&f->value);
+        nf--;
+        continue;
+      }
+      if (nf >= 19) {
+        npdf_value_destroy(&child);
+        npdf_color_space_destroy(_Take(c));
+        failed = 1;
+        break;
+      }
+      npdf_value_destroy(&f->value);
+      f->stage = 1;
+      {
+        npdf_color_space *_Owned _Nullable old_resolved = _Take(f->resolved);
+        if (old_resolved) npdf_color_space_destroy(old_resolved);
+      }
+      f->resolved = _Take(c);
+      f->child_kind = ckind;
+      int next_depth = f->depth + 1;
+      npdf_value_move(&frames[nf].value, &child);
+      frames[nf].depth = next_depth;
+      frames[nf].stage = 0;
+      frames[nf].child_kind = 0;
+      frames[nf].resolved = NULL;
+      nf++;
+      have_child = 0;
+      continue;
+    }
+    {
+      npdf_color_space *_Owned _Nullable stale = _Take(child_result);
+      if (stale) npdf_color_space_destroy(stale);
+    }
+    child_result = NULL;
+    have_child = 1;
+    npdf_value_destroy(&f->value);
+    nf--;
+  }
+  (void)have_child;
+  for (int i = 0; i < 19; ++i) {
+    npdf_value_destroy(&frames[i].value);
+    npdf_color_space *_Owned _Nullable orphan = _Take(frames[i].resolved);
+    if (orphan) npdf_color_space_destroy(orphan);
+  }
+  if (failed) {
+    npdf_color_space *_Owned _Nullable lost = _Take(child_result);
+    if (lost) npdf_color_space_destroy(lost);
+    return NULL;
+  }
+  return _Take(child_result);
 }
 
 npdf_color_space *_Nullable npdf_color_resolve_name(npdf_document *_Nullable doc,
@@ -456,15 +654,44 @@ npdf_color_space *_Nullable npdf_color_resolve(npdf_document *_Nullable doc, con
   return resolve_inner(doc, cs_obj, resources, 0);
 }
 
-void npdf_color_space_destroy(npdf_color_space *_Owned cs) {
+__unsafe void npdf_color_space_destroy(npdf_color_space *_Owned cs) {
   if (!cs) return;
-  npdf_color_space_destroy(_Take(cs->indexed_base));
-  npdf_color_space_destroy(_Take(cs->alt));
-  npdf_color_space_destroy(_Take(cs->icc_alt));
-  struct npdf_function *_Owned _Nullable tint = _Take(cs->tint);
-  if (tint) npdf_function_destroy(tint);
-  free(_Take(cs->lookup));
-  free(cs);
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 16);
+  if (!npdf_worklist_push(&work, (uintptr_t)cs)) {
+    npdf_worklist_destroy(&work);
+    free(_Take(cs->lookup));
+    struct npdf_function *_Owned _Nullable tint = _Take(cs->tint);
+    if (tint) npdf_function_destroy(tint);
+    npdf_color_space *_Owned _Nullable children[3];
+    children[0] = _Take(cs->indexed_base);
+    children[1] = _Take(cs->alt);
+    children[2] = _Take(cs->icc_alt);
+    for (int i = 0; i < 3; ++i) {
+      if (!children[i]) continue;
+      free(_Take(children[i]->lookup));
+      struct npdf_function *_Owned _Nullable ct = _Take(children[i]->tint);
+      if (ct) npdf_function_destroy(ct);
+      free(children[i]);
+    }
+    free(cs);
+    return;
+  }
+  while (work.count) {
+    npdf_color_space *cur = NULL;
+    __unsafe { cur = __unsafe_forge_single(npdf_color_space *, (void *)npdf_worklist_pop(&work)); }
+    npdf_color_space *_Owned _Nullable base = _Take(cur->indexed_base);
+    if (base) (void)npdf_worklist_push(&work, (uintptr_t)base);
+    npdf_color_space *_Owned _Nullable alt = _Take(cur->alt);
+    if (alt) (void)npdf_worklist_push(&work, (uintptr_t)alt);
+    npdf_color_space *_Owned _Nullable icc = _Take(cur->icc_alt);
+    if (icc) (void)npdf_worklist_push(&work, (uintptr_t)icc);
+    struct npdf_function *_Owned _Nullable tint = _Take(cur->tint);
+    if (tint) npdf_function_destroy(tint);
+    free(_Take(cur->lookup));
+    free(cur);
+  }
+  npdf_worklist_destroy(&work);
 }
 
 /* ---- conversion ---- */

@@ -712,7 +712,7 @@ int npdf_content_inline_image(npdf_parser *p, npdf_value *out) {
     npdf_value_init(&value);
     int parsed = npdf_parse_name(p, &key) && key.name &&
                  npdf_parser_skip_whitespace(p) && npdf_parse_object(p, &value);
-    if (parsed) {
+    if (parsed && key.name) {
       const char *full = npdf_expand(NPDF_INLINE_KEY, key.name);
       if (!full) full = key.name;
       if (strcmp(full, "ColorSpace") == 0)

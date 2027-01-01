@@ -273,7 +273,8 @@ static void sort_ranges(npdf_cmap_range *__counted_by(n) r, size_t n) {
     }
 }
 
-int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cmap *m) {
+static int cmap_parse_impl(const uint8_t *__counted_by(size) data, size_t size,
+                           npdf_cmap *m, int allow_usecmap) {
   enum { NOTHING, SPACES, RANGES, CHARS } mode = NOTHING;
   npdf_parser p;
   npdf_parser_init(&p, data, size);
@@ -285,14 +286,15 @@ int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cm
   while (ok && npdf_content_next(&p, &a) && a.kind != NPDF_CTOK_EOF) {
     uint32_t lo = 0, hi = 0, len = 0, hi_len = 0;
     if (a.kind == NPDF_CTOK_OPERATOR) {
-      if (is_op(&a, "usecmap") && !based && used == first && !m->space_count) {
+      if (is_op(&a, "usecmap") && allow_usecmap && !based && used == first &&
+          !m->space_count) {
         npdf_cmap other = {0};
         if (load_named(name, &other)) {
           other.vertical |= m->vertical;
           npdf_cmap_destroy(m);
           move_cmap(m, &other);
           npdf_content_token_destroy(&a);
-          return npdf_cmap_parse(data, size, m);
+          return cmap_parse_impl(data, size, m, 0);
         }
         npdf_cmap_destroy(&other);
       }
@@ -358,6 +360,10 @@ int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cm
     m->layer_end[m->layer_count++] = used;
   }
   return ok;
+}
+
+int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cmap *m) {
+  return cmap_parse_impl(data, size, m, 1);
 }
 
 /* ---- characters ---- */

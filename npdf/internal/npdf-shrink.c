@@ -6,6 +6,7 @@
  * into object streams.
  */
 #include "npdf-shrink.h"
+#include "npdf-worklist.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -196,35 +197,55 @@ __unsafe static int add_object(shrink *s, uint64_t key) {
   return npdf_imap_set(&s->index, key, s->count, 0);
 }
 
-/* Add the objects a value refers to. */
-static int add_references(shrink *s, const npdf_value *v, int depth) {
+/* Add the objects a value refers to. Iterative over the value tree. */
+__unsafe static int add_references(shrink *s, const npdf_value *v, int depth) {
   if (depth > SHRINK_MAX_DEPTH) {
     s->error = "nested too deeply";
     return 0;
   }
-  if (v->kind == NPDF_VALUE_REFERENCE) {
-    return add_object(s, key_of(v));
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 20);
+  if (!npdf_worklist_push(&work, (uintptr_t)v)) {
+    npdf_worklist_destroy(&work);
+    s->error = "out of memory";
+    return 0;
   }
-  if (v->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(v);
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *item = npdf_value_array_get_const(v, i);
-      if (item && !add_references(s, item, depth + 1)) return 0;
+  int ok = 1;
+  while (work.count && ok) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&work));
+    if (cur->kind == NPDF_VALUE_REFERENCE) {
+      ok = add_object(s, key_of(cur));
+    } else if (cur->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(cur);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *item = npdf_value_array_get_const(cur, i - 1);
+        if (item && !npdf_worklist_push(&work, (uintptr_t)item)) {
+          ok = 0;
+          break;
+        }
+      }
+    } else if (cur->kind == NPDF_VALUE_DICT) {
+      if (!s->allow_signed && npdf_value_dict_get_const(cur, "ByteRange")) {
+        s->error = "the file is signed";
+        ok = 0;
+      } else {
+        size_t n = npdf_value_dict_length(cur);
+        const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(cur);
+        for (size_t i = n; i > 0 && e; --i) {
+          if (!npdf_worklist_push(&work, (uintptr_t)&e[i - 1].value)) {
+            ok = 0;
+            break;
+          }
+        }
+      }
+    } else if (cur->kind == NPDF_VALUE_STREAM) {
+      const npdf_value *dict = npdf_value_stream_dict_const(cur);
+      if (dict && !npdf_worklist_push(&work, (uintptr_t)dict)) ok = 0;
     }
-  } else if (v->kind == NPDF_VALUE_DICT) {
-    if (!s->allow_signed && npdf_value_dict_get_const(v, "ByteRange")) {
-      s->error = "the file is signed";
-      return 0;
-    }
-    size_t n = npdf_value_dict_length(v);
-    const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
-    for (size_t i = 0; i < n && e; ++i)
-      if (!add_references(s, &e[i].value, depth + 1)) return 0;
-  } else if (v->kind == NPDF_VALUE_STREAM) {
-    const npdf_value *dict = npdf_value_stream_dict_const(v);
-    if (dict) return add_references(s, dict, depth + 1);
   }
-  return 1;
+  npdf_worklist_destroy(&work);
+  return ok;
 }
 
 static int set_null(npdf_value *dict, const char *__null_terminated _Noescape key) {
@@ -351,20 +372,35 @@ static int int_entry(const npdf_value *dict, const char *__null_terminated _Noes
   return n > 0 && n < 1 << 20 ? (int)n : 0;
 }
 
-static int has_reference(const npdf_value *_Nullable v) {
+__unsafe static int has_reference(const npdf_value *_Nullable v) {
   if (!v) return 0;
-  if (v->kind == NPDF_VALUE_REFERENCE) return 1;
-  if (v->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(v);
-    for (size_t i = 0; i < n; ++i)
-      if (has_reference(npdf_value_array_get_const(v, i))) return 1;
-  } else if (v->kind == NPDF_VALUE_DICT) {
-    size_t n = npdf_value_dict_length(v);
-    const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
-    for (size_t i = 0; i < n && e; ++i)
-      if (has_reference(&e[i].value)) return 1;
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 18);
+  if (!npdf_worklist_push(&work, (uintptr_t)v)) {
+    npdf_worklist_destroy(&work);
+    return 0;
   }
-  return 0;
+  int found = 0;
+  while (work.count && !found) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&work));
+    if (cur->kind == NPDF_VALUE_REFERENCE) {
+      found = 1;
+    } else if (cur->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(cur);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *item = npdf_value_array_get_const(cur, i - 1);
+        if (item && !npdf_worklist_push(&work, (uintptr_t)item)) break;
+      }
+    } else if (cur->kind == NPDF_VALUE_DICT) {
+      size_t n = npdf_value_dict_length(cur);
+      const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(cur);
+      for (size_t i = n; i > 0 && e; --i)
+        if (!npdf_worklist_push(&work, (uintptr_t)&e[i - 1].value)) break;
+    }
+  }
+  npdf_worklist_destroy(&work);
+  return found;
 }
 
 static void drop(npdf_flate_out *f) {
@@ -929,15 +965,16 @@ __unsafe static size_t set_font(shrink *s, font_scan *f, const npdf_value *_Null
     const npdf_value *map = entry(s, font, "Encoding", NULL);
     u->unclear = !has_name(map, "Identity-H") && !has_name(map, "Identity-V");
   } else if (!u->type3) {
-    npdf_font loaded;
+    npdf_font *_Owned _Nullable loaded = (npdf_font *)calloc(1, sizeof(*loaded));
     u->named = has_name(kind, "Type1") || has_name(kind, "MMType1");
     u->unclear = !u->named && !has_name(kind, "TrueType");
-    if (!u->unclear && npdf_font_load(s->doc, resources, name, &loaded)) {
-      for (size_t i = 0; i < 256; ++i) u->unicode[i] = loaded.encoding[i];
-      npdf_font_destroy(&loaded);
+    if (loaded && !u->unclear && npdf_font_load(s->doc, resources, name, loaded)) {
+      for (size_t i = 0; i < 256; ++i) u->unicode[i] = loaded->encoding[i];
+      npdf_font_destroy(loaded);
     } else {
       u->unclear = 1;
     }
+    free(loaded);
   }
   u->file = font_file(s, u->leaf);
   return f->count++;

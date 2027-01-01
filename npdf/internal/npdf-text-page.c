@@ -299,7 +299,10 @@ static size_t match(const npdf_text_page *p, size_t at, const uint32_t *__counte
 
 int npdf_text_page_find(const npdf_text_page *p, const char *__null_terminated query,
                         int case_sensitive, size_t from, size_t *first, size_t *last) {
-  uint32_t wanted[NPDF_QUERY_MAX];
+  uint32_t *_Owned _Nullable wanted =
+      (uint32_t *)calloc(NPDF_QUERY_MAX, sizeof(*wanted));
+  if (!wanted) return 0;
+  int found = 0;
   size_t n = 0;
   const size_t bytes = strlen(query);
   const char *__bidi_indexable text = __null_terminated_to_indexable(query);
@@ -310,19 +313,22 @@ int npdf_text_page_find(const npdf_text_page *p, const char *__null_terminated q
     for (size_t j = 0; j < count; ++j) {
       const uint32_t c = fold(l[j], case_sensitive);
       if (c == ' ' && n && wanted[n - 1] == ' ') continue;
-      if (n == NPDF_QUERY_MAX) return 0;
+      if (n == NPDF_QUERY_MAX) goto done;
       wanted[n++] = c;
     }
   }
-  if (!n) return 0;
+  if (!n) goto done;
   for (size_t i = from; i < p->count; ++i) {
     const size_t end = match(p, i, wanted, n, case_sensitive);
     if (!end) continue;
     *first = i;
     *last = end - 1;
-    return 1;
+    found = 1;
+    break;
   }
-  return 0;
+done:
+  free(wanted);
+  return found;
 }
 
 int npdf_text_page_nearest(const npdf_text_page *p, double x, double y, size_t *index,

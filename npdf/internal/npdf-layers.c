@@ -2,6 +2,7 @@
  * npdf-layers — optional content visibility
  */
 #include "npdf-layers.h"
+#include "npdf-worklist.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -107,29 +108,139 @@ static void npdf_layers_add_heading(npdf_document *doc, const npdf_value *text, 
 
 /* /Order: groups, and arrays of what is below the group before them or below
  * their first element, a title. `budget` bounds arrays that share parts. */
-static void npdf_layers_order(npdf_document *doc, const npdf_value *list, int depth,
+typedef struct _View {
+  const npdf_value *list;
+  const npdf_value *text;
+  uint32_t number;
+  uint16_t generation;
+  int depth;
+  int nesting;
+  int kind; /* 0 list, 1 heading, 2 reference */
+} npdf_layer_task;
+
+__unsafe static void npdf_layers_order(npdf_document *doc, const npdf_value *list, int depth,
                               int nesting, int *budget) {
-  if (list->kind != NPDF_VALUE_ARRAY || nesting > 16) return;
-  for (size_t i = 0; i < npdf_value_array_length(list); ++i) {
-    if (--*budget < 0) return;
-    const npdf_value *_Nullable item = npdf_value_array_get_const(list, i);
-    if (!item) continue;
-    if (item->kind == NPDF_VALUE_STRING) {
-      if (i == 0 && nesting > 0) {
-        npdf_layers_add_heading(doc, item, depth - 1);
+  if (!list || list->kind != NPDF_VALUE_ARRAY || nesting > 16) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 18);
+  npdf_worklist_init(&cleanup, (size_t)1 << 18);
+  npdf_layer_task *first = (npdf_layer_task *)malloc(sizeof(*first));
+  if (!first) goto done;
+  first->list = list;
+  first->text = NULL;
+  first->number = 0;
+  first->generation = 0;
+  first->depth = depth;
+  first->nesting = nesting;
+  first->kind = 0;
+  if (!npdf_worklist_push(&stack, (uintptr_t)first)) {
+    free(first);
+    goto done;
+  }
+  while (stack.count) {
+    npdf_layer_task *task =
+        __unsafe_forge_single(npdf_layer_task *, (void *)npdf_worklist_pop(&stack));
+    const npdf_value *cur = task->list;
+    const npdf_value *text = task->text;
+    uint32_t number = task->number;
+    uint16_t generation = task->generation;
+    int dep = task->depth;
+    int nest = task->nesting;
+    int kind = task->kind;
+    free(task);
+    if (kind == 3) {
+      if (--*budget < 0) goto done;
+      continue;
+    }
+    if (kind == 1) {
+      if (--*budget < 0) goto done;
+      npdf_layers_add_heading(doc, text, dep);
+      continue;
+    }
+    if (kind == 2) {
+      if (--*budget < 0) goto done;
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) continue;
+      npdf_document_load_object(doc, number, generation, ro);
+      if (ro->success && ro->value.kind == NPDF_VALUE_ARRAY && nest + 1 <= 16) {
+        npdf_layer_task *next = (npdf_layer_task *)malloc(sizeof(*next));
+        if (next) {
+          next->list = &ro->value;
+          next->text = NULL;
+          next->number = 0;
+          next->generation = 0;
+          next->depth = dep + 1;
+          next->nesting = nest + 1;
+          next->kind = 0;
+          if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+        }
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)ro)) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+        }
+      } else {
+        if (ro->success && ro->value.kind == NPDF_VALUE_DICT)
+          npdf_layers_add(doc, number, dep, 1);
+        npdf_resolved_object_destroy(ro);
+        free(ro);
       }
-    } else if (item->kind == NPDF_VALUE_ARRAY) {
-      npdf_layers_order(doc, item, depth + 1, nesting + 1, budget);
-    } else if (item->kind == NPDF_VALUE_REFERENCE) {
-      npdf_resolved_object ro;
-      npdf_document_load_object(doc, item->ref.object_number, item->ref.generation, &ro);
-      if (ro.success && ro.value.kind == NPDF_VALUE_ARRAY)
-        npdf_layers_order(doc, &ro.value, depth + 1, nesting + 1, budget);
-      else if (ro.success && ro.value.kind == NPDF_VALUE_DICT)
-        npdf_layers_add(doc, item->ref.object_number, depth, 1);
-      npdf_resolved_object_destroy(&ro);
+      continue;
+    }
+    if (cur->kind != NPDF_VALUE_ARRAY || nest > 16) continue;
+    size_t n = npdf_value_array_length(cur);
+    for (size_t i = n; i > 0; --i) {
+      size_t idx = i - 1;
+      const npdf_value *_Nullable item = npdf_value_array_get_const(cur, idx);
+      if (!item) continue;
+      npdf_layer_task *next = (npdf_layer_task *)malloc(sizeof(*next));
+      if (!next) continue;
+      next->list = NULL;
+      next->text = NULL;
+      next->number = 0;
+      next->generation = 0;
+      next->depth = dep;
+      next->nesting = nest;
+      next->kind = 0;
+      if (item->kind == NPDF_VALUE_STRING) {
+        if (idx == 0 && nest > 0) {
+          next->kind = 1;
+          next->text = item;
+          next->depth = dep - 1;
+          if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+        } else {
+          /* String entries still consume budget in the recursive walk. */
+          next->kind = 3;
+          if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+        }
+      } else if (item->kind == NPDF_VALUE_ARRAY) {
+        next->kind = 0;
+        next->list = item;
+        next->depth = dep + 1;
+        next->nesting = nest + 1;
+        if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+      } else if (item->kind == NPDF_VALUE_REFERENCE) {
+        next->kind = 2;
+        next->number = item->ref.object_number;
+        next->generation = item->ref.generation;
+        next->depth = dep;
+        next->nesting = nest;
+        if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+      } else {
+        next->kind = 3;
+        if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+      }
     }
   }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 typedef enum { LAYERS_KNOWN, LAYERS_SWITCHED, LAYERS_LOCKED } npdf_layers_role;
@@ -309,30 +420,166 @@ static int npdf_layers_group_on(const npdf_document *doc, uint32_t number) {
 
 /* Visibility expression: a group, or [/And|/Or|/Not operand...]. `budget`
  * bounds the work on expressions that share parts or contain themselves. */
-static int npdf_layers_expression(npdf_document *doc, 
-                                  const npdf_value *e, int depth, int *budget) {
-  if (depth > 16 || --*budget < 0) return 1;
-  if (e->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object ro;
-    npdf_document_load_object(doc, e->ref.object_number, e->ref.generation, &ro);
-    int on = ro.success && ro.value.kind == NPDF_VALUE_ARRAY
-                 ? npdf_layers_expression(doc, &ro.value, depth + 1, budget)
-                 : npdf_layers_group_on(doc, e->ref.object_number);
-    npdf_resolved_object_destroy(&ro);
-    return on;
+typedef struct {
+  const npdf_value *_Unchecked e;
+  npdf_value *_Nullable _Owned owned;
+  int depth;
+  int stage;
+  int all;
+  int invert;
+  size_t n;
+  size_t i;
+} npdf_expr_frame;
+
+static void npdf_expr_frame_drop(npdf_expr_frame *f) {
+  npdf_value *_Nullable _Owned o = _Take(f->owned);
+  if (o) {
+    npdf_value_destroy(o);
+    free(o);
   }
-  if (e->kind != NPDF_VALUE_ARRAY || npdf_value_array_length(e) < 2) return 1;
-  const npdf_value *_Nullable op = npdf_value_array_get_const(e, 0);
-  const int all = npdf_layers_is_name(op, "And");
-  const int invert = npdf_layers_is_name(op, "Not");
-  size_t n = invert ? 2 : npdf_value_array_length(e);
-  for (size_t i = 1; i < n; ++i) {
-    const npdf_value *_Nullable part = npdf_value_array_get_const(e, i);
-    int on = part ? npdf_layers_expression(doc, part, depth + 1, budget) : 1;
-    if (invert) return !on;
-    if (on != all) return on; /* decided */
+}
+
+__unsafe static int npdf_layers_expression(npdf_document *doc, const npdf_value *root, int depth,
+                                  int *budget) {
+  npdf_expr_frame stack[20];
+  int nf = 0;
+  int result = 1;
+  int have_result = 0;
+  if (!root) return 1;
+  stack[nf].e = root;
+  stack[nf].owned = NULL;
+  stack[nf].depth = depth;
+  stack[nf].stage = 0;
+  stack[nf].all = 0;
+  stack[nf].invert = 0;
+  stack[nf].n = 0;
+  stack[nf].i = 0;
+  nf++;
+  while (nf > 0) {
+    npdf_expr_frame *f = &stack[nf - 1];
+    if (have_result) {
+      have_result = 0;
+      if (f->stage != 1) {
+        result = 1;
+        continue;
+      }
+      int child = result;
+      if (f->invert) {
+        result = !child;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+      } else if (child != f->all) {
+        result = child;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+      } else {
+        f->i++;
+        if (f->i < f->n) {
+          const npdf_value *part = npdf_value_array_get_const(f->e, f->i);
+          if (!part) {
+            result = 1;
+            have_result = 1;
+            continue;
+          }
+          if (nf >= 20 || f->depth + 1 > 16) {
+            result = 1;
+            have_result = 1;
+            continue;
+          }
+          stack[nf].e = part;
+          stack[nf].owned = NULL;
+          stack[nf].depth = f->depth + 1;
+          stack[nf].stage = 0;
+          stack[nf].all = 0;
+          stack[nf].invert = 0;
+          stack[nf].n = 0;
+          stack[nf].i = 0;
+          nf++;
+        } else {
+          result = f->all;
+          npdf_expr_frame_drop(f);
+          nf--;
+          have_result = 1;
+        }
+      }
+      continue;
+    }
+    /* entering a frame */
+    if (f->stage == 0) {
+      if (f->depth > 16 || --*budget < 0) {
+        result = 1;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+        continue;
+      }
+      const npdf_value *e = f->e;
+      if (!e) {
+        result = 1;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+        continue;
+      }
+      if (e->kind == NPDF_VALUE_REFERENCE) {
+        npdf_resolved_object ro;
+        npdf_document_load_object(doc, e->ref.object_number, e->ref.generation, &ro);
+        if (ro.success && ro.value.kind == NPDF_VALUE_ARRAY && f->depth < 16) {
+          npdf_value *_Nullable _Owned owned = (npdf_value *)calloc(1, sizeof(*owned));
+          if (owned) {
+            npdf_value_init(owned);
+            npdf_value_move(owned, &ro.value);
+            f->owned = _Take(owned);
+            f->e = owned;
+            f->depth++;
+            (void)budget;
+            npdf_resolved_object_destroy(&ro);
+            continue;
+          }
+        }
+        int on = ro.success && ro.value.kind == NPDF_VALUE_ARRAY
+                     ? 1
+                     : npdf_layers_group_on(doc, e->ref.object_number);
+        npdf_resolved_object_destroy(&ro);
+        result = on;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+        continue;
+      }
+      if (e->kind != NPDF_VALUE_ARRAY || npdf_value_array_length(e) < 2) {
+        result = 1;
+        npdf_expr_frame_drop(f);
+        nf--;
+        have_result = 1;
+        continue;
+      }
+      const npdf_value *_Nullable op = npdf_value_array_get_const(e, 0);
+      f->all = npdf_layers_is_name(op, "And");
+      f->invert = npdf_layers_is_name(op, "Not");
+      f->n = f->invert ? 2 : npdf_value_array_length(e);
+      f->i = 1;
+      f->stage = 1;
+      const npdf_value *part = npdf_value_array_get_const(e, 1);
+      if (!part || nf >= 20) {
+        result = 1;
+        have_result = 1;
+        continue;
+      }
+      stack[nf].e = part;
+      stack[nf].owned = NULL;
+      stack[nf].depth = f->depth + 1;
+      stack[nf].stage = 0;
+      stack[nf].all = 0;
+      stack[nf].invert = 0;
+      stack[nf].n = 0;
+      stack[nf].i = 0;
+      nf++;
+    }
   }
-  return all;
+  return result;
 }
 
 /* Membership dictionary: an expression, or a policy over some groups. */

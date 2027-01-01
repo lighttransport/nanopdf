@@ -4,7 +4,6 @@
 #include "npdf-image.h"
 
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "npdf-color-profile.h"
@@ -13,6 +12,17 @@
 #include "npdf-jpx-samples.h"
 #include "npdf-text-util.h"
 #include "npdf-safemath.h"
+
+static void copy_cstr(char *dst, size_t cap, const char *_Nullable __null_terminated src) {
+  if (!dst || cap == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1;
+  const char *__bidi_indexable s = __null_terminated_to_indexable(src);
+  char *__bidi_indexable d = npdf_mut_chars_view(dst, cap);
+  for (size_t i = 0; i < n; ++i) d[i] = s[i];
+  d[n] = '\0';
+}
 
 typedef enum {
   CS_DEVICE_GRAY = 1,
@@ -410,10 +420,10 @@ static int npdf_image_decode(npdf_document *doc, const npdf_value *resolved,
   if (cs && cs->kind == NPDF_VALUE_NAME) {
     const char *csn = npdf_name_cstr(cs);
     if (csn) {
-      snprintf(out->colorspace, sizeof(out->colorspace), "%s", csn);
+      copy_cstr(out->colorspace, sizeof(out->colorspace), csn);
     }
   } else if (cs && cs->kind == NPDF_VALUE_ARRAY) {
-    snprintf(out->colorspace, sizeof(out->colorspace), "%s", "Array");
+    copy_cstr(out->colorspace, sizeof(out->colorspace), "Array");
   }
   if (resolved->kind != NPDF_VALUE_STREAM) {
     npdf_image_destroy(out);
@@ -440,7 +450,7 @@ static int npdf_image_decode(npdf_document *doc, const npdf_value *resolved,
         } else if (dec_channels <= 2) {
           csn = "DeviceGray";
         }
-        snprintf(out->colorspace, sizeof(out->colorspace), "%s", csn);
+        copy_cstr(out->colorspace, sizeof(out->colorspace), csn);
       }
     }
   }
@@ -607,7 +617,7 @@ static void npdf_collect_content_images(npdf_document *doc,
     }
     if (tok.kind == NPDF_CTOK_NAME) {
       if (tok.name) {
-        snprintf(pending_xobj, sizeof(pending_xobj), "%s", tok.name);
+        copy_cstr(pending_xobj, sizeof(pending_xobj), tok.name);
       }
     } else if (tok.kind == NPDF_CTOK_OPERATOR) {
       const int is_do = npdf_op_eq(tok.op, tok.op_len, "Do", 2);

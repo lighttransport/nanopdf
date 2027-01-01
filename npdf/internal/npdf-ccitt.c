@@ -6,10 +6,30 @@
  */
 #include "npdf-ccitt.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #define CCITT_MAX_IMAGE_DIMENSION 65535
+
+static const npdf_codec_allocator kDefaultAllocator = {NULL, NULL, NULL, NULL};
+
+static void ccitt_free(const npdf_codec_allocator *_Nullable a,
+                       void *_Owned _Nullable p) {
+  if (p) npdf_codec_free(a ? a : &kDefaultAllocator, p);
+}
+
+__unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(count)
+ccitt_alloc_bytes(const npdf_codec_allocator *_Nullable a, size_t count) {
+  __unsafe {
+    void *_Owned _Nullable __single raw =
+        npdf_codec_alloc(a ? a : &kDefaultAllocator, count);
+    if (!raw) return NULL;
+    uint8_t *_Owned _Nullable __bidi_indexable p =
+        (uint8_t *_Owned __counted_by(count) __bidi_indexable)
+            __unsafe_forge_bidi_indexable(uint8_t *, raw, count);
+    npdf_memset_bytes(p, 0, count);
+    return p;
+  }
+}
 
 static const uint8_t kOneLeadPos[256] = {
     8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -433,10 +453,11 @@ static void ccitt_invert(uint8_t *__counted_by(size) buf, size_t size) {
   }
 }
 
-uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
-npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size,
-                  int width, int height, int k, int end_of_line,
-                  int encoded_byte_align, int black_is_1, size_t *out_size) {
+static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_ccitt_decode_impl(const npdf_codec_allocator *_Nullable allocator,
+                       const uint8_t *__counted_by(src_size) src_data, size_t src_size,
+                       int width, int height, int k, int end_of_line,
+                       int encoded_byte_align, int black_is_1, size_t *out_size) {
   *out_size = 0;
 
   if (width <= 0 || width > CCITT_MAX_IMAGE_DIMENSION || height <= 0 ||
@@ -446,18 +467,17 @@ npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_siz
 
   int pitch = (width + 7) / 8;
   size_t out_len = (size_t)pitch * (size_t)height;
-  uint8_t *_Owned _Nullable output = (uint8_t *)malloc(out_len);
+  uint8_t *_Owned _Nullable output = ccitt_alloc_bytes(allocator, out_len);
   if (!output) {
     return NULL;
   }
-  npdf_memset_bytes(output, 0, out_len);
 
-  uint8_t *ref_buf = (uint8_t *)malloc((size_t)pitch);
-  uint8_t *scanline = (uint8_t *)malloc((size_t)pitch);
+  uint8_t *_Owned _Nullable ref_buf = ccitt_alloc_bytes(allocator, (size_t)pitch);
+  uint8_t *_Owned _Nullable scanline = ccitt_alloc_bytes(allocator, (size_t)pitch);
   if (!ref_buf || !scanline) {
-    free(ref_buf);
-    free(scanline);
-    free(output);
+    ccitt_free(allocator, _Take(ref_buf));
+    ccitt_free(allocator, _Take(scanline));
+    ccitt_free(allocator, _Take(output));
     return NULL;
   }
   npdf_memset_bytes(ref_buf, 0xff, (size_t)pitch);
@@ -519,8 +539,25 @@ npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_siz
     npdf_memcpy_bytes(output + (size_t)row * pitch, scanline, (size_t)pitch);
   }
 
-  free(ref_buf);
-  free(scanline);
+  ccitt_free(allocator, _Take(ref_buf));
+  ccitt_free(allocator, _Take(scanline));
   *out_size = out_len;
   return output;
+}
+
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_ccitt_decode_alloc(const npdf_codec_allocator *_Nullable allocator,
+                        const uint8_t *__counted_by(src_size) src_data, size_t src_size,
+                        int width, int height, int k, int end_of_line,
+                        int encoded_byte_align, int black_is_1, size_t *out_size) {
+  return npdf_ccitt_decode_impl(allocator, src_data, src_size, width, height, k, end_of_line,
+                                encoded_byte_align, black_is_1, out_size);
+}
+
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+npdf_ccitt_decode(const uint8_t *__counted_by(src_size) src_data, size_t src_size,
+                  int width, int height, int k, int end_of_line,
+                  int encoded_byte_align, int black_is_1, size_t *out_size) {
+  return npdf_ccitt_decode_impl(NULL, src_data, src_size, width, height, k, end_of_line,
+                                encoded_byte_align, black_is_1, out_size);
 }

@@ -42,7 +42,7 @@ typedef struct {
   int charset_cap;
 
   /* String INDEX (for SIDs >= 391) */
-  npdf_cff_str *_Nullable _Owned _Unchecked strings;
+  npdf_cff_str *_Nullable _Owned strings;
   int string_count;
 } npdf_cff_info;
 

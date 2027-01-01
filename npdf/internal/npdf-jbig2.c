@@ -33,6 +33,23 @@ __unsafe static void jbig2_free_raw_bytes(
     const npdf_codec_allocator *a, uint8_t *_Unchecked _Nullable p) {
   npdf_codec_free(a, (void *)p);
 }
+static void jbig2_free_owned_bytes(
+    const npdf_codec_allocator *a, uint8_t *_Owned _Nullable p) {
+  npdf_codec_free(a, (void *)p);
+}
+static const npdf_codec_allocator kJbig2DefaultAllocator = {NULL, NULL, NULL, NULL};
+
+__unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(count)
+jbig2_alloc_owned_bytes(const npdf_codec_allocator *a, size_t count) {
+  __unsafe {
+    const npdf_codec_allocator *use = a ? a : &kJbig2DefaultAllocator;
+    void *_Owned _Nullable __single raw = npdf_codec_alloc(use, count);
+    if (!raw) return NULL;
+    return (uint8_t *_Owned __counted_by(count) __bidi_indexable)
+        __unsafe_forge_bidi_indexable(uint8_t *, raw, count);
+  }
+}
+
 __unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(*out_cap)
 jbig2_realloc_raw_bytes(
     const npdf_codec_allocator *a, uint8_t *_Unchecked _Nullable old,
@@ -1597,8 +1614,7 @@ __unsafe void npdf_jbig2_segment_destroy(
     npdf_jbig2_huffman_table_destroy(context, huffman);
     jbig2_free_huffman_table(context ? &context->allocator : NULL, huffman);
   }
-  if (context) npdf_codec_free(&context->allocator, refs);
-  else free(refs);
+  npdf_codec_free(context ? &context->allocator : &kJbig2DefaultAllocator, refs);
 }
 
 int npdf_jbig2_segment_set_referred_count(
@@ -1759,17 +1775,11 @@ void npdf_jbig2_huffman_table_destroy(
   pl = _Take(table->prefix_lengths);
   rl = _Take(table->range_lengths);
   low = _Take(table->range_lows);
-  if (context) {
-    npdf_codec_free(&context->allocator, codes);
-    npdf_codec_free(&context->allocator, pl);
-    npdf_codec_free(&context->allocator, rl);
-    npdf_codec_free(&context->allocator, low);
-  } else {
-    free(codes);
-    free(pl);
-    free(rl);
-    free(low);
-  }
+  const npdf_codec_allocator *a = context ? &context->allocator : &kJbig2DefaultAllocator;
+  npdf_codec_free(a, codes);
+  npdf_codec_free(a, pl);
+  npdf_codec_free(a, rl);
+  npdf_codec_free(a, low);
   npdf_jbig2_huffman_table_init(table);
 }
 
@@ -2247,21 +2257,15 @@ static int shift_or(int value, int bit) {
   return (value << 1) | bit;
 }
 
-static size_t arith_int_recursive_decode(
-    npdf_jbig2_arith_decoder* arith_decoder,
-    npdf_jbig2_arith_ctx* __counted_by(512) contexts,
-    int* prev,
-    size_t depth) {
-  int bit;
-  if (depth == 5) {
-    return 5;
+static size_t arith_int_decode_bits(npdf_jbig2_arith_decoder* arith_decoder,
+                                    npdf_jbig2_arith_ctx* __counted_by(512) contexts,
+                                    int* prev) {
+  for (size_t depth = 0; depth < 5; ++depth) {
+    const int bit = npdf_jbig2_arith_decode(arith_decoder, &contexts[*prev]);
+    *prev = shift_or(*prev, bit);
+    if (!bit) return depth;
   }
-  bit = npdf_jbig2_arith_decode(arith_decoder, &contexts[*prev]);
-  *prev = shift_or(*prev, bit);
-  if (!bit) {
-    return depth;
-  }
-  return arith_int_recursive_decode(arith_decoder, contexts, prev, depth + 1);
+  return 5;
 }
 
 int npdf_jbig2_arith_int_decode(
@@ -2280,7 +2284,7 @@ int npdf_jbig2_arith_int_decode(
   }
   sign = npdf_jbig2_arith_decode(arith_decoder, &decoder->iax[prev]);
   prev = shift_or(prev, sign);
-  decode_index = arith_int_recursive_decode(arith_decoder, decoder->iax, &prev, 0);
+  decode_index = arith_int_decode_bits(arith_decoder, decoder->iax, &prev);
   for (i = 0; i < k_arith_int_decode_data[decode_index].need_bits; ++i) {
     int bit = npdf_jbig2_arith_decode(arith_decoder, &decoder->iax[prev]);
     prev = shift_or(prev, bit);
@@ -2623,28 +2627,29 @@ int npdf_jbig2_grd_proc_decode_mmr(
   }
 
   /* MMR generic region == CCITT G4 (K<0), black-is-1, no EOL/alignment. */
-  decoded = npdf_ccitt_decode(jbig2_view_const(source, source_size), source_size,
-                              (int)proc->width, (int)proc->height, -1, 0, 0, 1,
-                              &decoded_size);
+  decoded = npdf_ccitt_decode_alloc(&context->allocator,
+                                    jbig2_view_const(source, source_size), source_size,
+                                    (int)proc->width, (int)proc->height, -1, 0, 0, 1,
+                                    &decoded_size);
   if (!decoded) {
     return 0;
   }
   if (!npdf_jbig2_image_init(context, out_image, (int32_t)proc->width, (int32_t)proc->height)) {
-    free(decoded);
+    jbig2_free_owned_bytes(&context->allocator, _Take(decoded));
     return 0;
   }
 
   ccitt_pitch = ((int)proc->width + 7) / 8;
   if (decoded_size < (size_t)ccitt_pitch * (size_t)proc->height) {
     npdf_jbig2_image_destroy(context, out_image);
-    free(decoded);
+    jbig2_free_owned_bytes(&context->allocator, _Take(decoded));
     return 0;
   }
   for (y = 0; y < (int)proc->height; ++y) {
     uint8_t* dest = npdf_jbig2_image_get_line(out_image, y);
     if (!dest) {
       npdf_jbig2_image_destroy(context, out_image);
-      free(decoded);
+      jbig2_free_owned_bytes(&context->allocator, _Take(decoded));
       return 0;
     }
     npdf_memcpy_bytes(dest, decoded + (size_t)y * (size_t)ccitt_pitch, (size_t)ccitt_pitch);
@@ -2655,7 +2660,7 @@ int npdf_jbig2_grd_proc_decode_mmr(
       }
     }
   }
-  free(decoded);
+  jbig2_free_owned_bytes(&context->allocator, _Take(decoded));
   npdf_jbig2_bitstream_set_offset(stream, (uint32_t)stream->size);
   return 1;
 }
@@ -3042,7 +3047,6 @@ __unsafe int npdf_jbig2_decode_page(
       npdf_jbig2_segment_destroy(context, &segment);
       npdf_jbig2_image_destroy(context, &page);
       jbig2_segment_table_destroy(context, &segment_table);
-      free(_Take(segment.referred_to_segment_numbers));
       return -1;
     }
     parsed_any = 1;
@@ -3449,7 +3453,7 @@ npdf_jbig2_decode_pdf(const uint8_t *__counted_by(size) data, size_t size,
     return NULL;
   }
   total = row_bytes * (size_t)page.height;
-  out = (uint8_t *)malloc(total);
+  out = jbig2_alloc_owned_bytes(&ctx.allocator, total);
   if (!out) {
     npdf_jbig2_image_destroy(&ctx, &page);
     return NULL;

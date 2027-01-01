@@ -67,7 +67,7 @@ static size_t ink(npdf_document *doc, uint32_t page) {
 }
 
 /* Whether the page's extracted text contains `want`. */
-__unsafe static int has_text(npdf_document *doc, uint32_t page, const char *want) {
+static int has_text(npdf_document *doc, uint32_t page, const char *want) {
   npdf_value value;
   npdf_value_init(&value);
   int found = 0;

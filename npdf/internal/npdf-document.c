@@ -23,6 +23,7 @@
 #include "npdf-safemath.h"
 #include "npdf-security.h"
 #include "npdf-text-util.h"
+#include "npdf-worklist.h"
 #include "npdf-document-impl.h"
 
 static void npdf_doc_sha256(
@@ -1481,32 +1482,66 @@ static int npdf_contents_append(npdf_contents_buffer *out,
   return 1;
 }
 
-static void npdf_contents_collect(npdf_document *doc, const npdf_value *v,
+__unsafe static void npdf_contents_collect(npdf_document *doc, const npdf_value *v,
                                   npdf_contents_buffer *out, uint32_t *failed,
                                   int depth) {
-  if (depth > 16) {
+  (void)depth;
+  if (!v) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)v)) {
     ++*failed;
-    return;
+    goto done;
   }
-  if (v->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object ro;
-    npdf_document_load_object(doc, v->ref.object_number, v->ref.generation, &ro);
-    if (ro.success)
-      npdf_contents_collect(doc, &ro.value, out, failed, depth + 1);
-    else
-      ++*failed;
-    npdf_resolved_object_destroy(&ro);
-  } else if (v->kind == NPDF_VALUE_ARRAY) {
-    for (size_t i = 0; i < npdf_value_array_length(v); ++i) {
-      const npdf_value *_Nullable item = npdf_value_array_get_const(v, i);
-      if (item) npdf_contents_collect(doc, item, out, failed, depth + 1);
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (cur->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) {
+        ++*failed;
+        continue;
+      }
+      npdf_document_load_object(doc, cur->ref.object_number, cur->ref.generation, ro);
+      if (ro->success) {
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+            !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+          ++*failed;
+        }
+      } else {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        ++*failed;
+      }
+    } else if (cur->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(cur);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *item = npdf_value_array_get_const(cur, i - 1);
+        if (item && !npdf_worklist_push(&stack, (uintptr_t)item)) {
+          ++*failed;
+          break;
+        }
+      }
+    } else if (cur->kind == NPDF_VALUE_STREAM) {
+      npdf_decoded_stream part;
+      npdf_document_decode_stream(doc, cur, cur->object_number, cur->generation, &part);
+      if (!part.success || !npdf_contents_append(out, &part)) ++*failed;
+      npdf_decoded_stream_destroy(&part);
     }
-  } else if (v->kind == NPDF_VALUE_STREAM) {
-    npdf_decoded_stream part;
-    npdf_document_decode_stream(doc, v, v->object_number, v->generation, &part);
-    if (!part.success || !npdf_contents_append(out, &part)) ++*failed;
-    npdf_decoded_stream_destroy(&part);
   }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 int npdf_document_stream_is_empty(npdf_document *doc, const npdf_value *stream_obj,
@@ -1689,8 +1724,7 @@ __unsafe static int npdf_load_object_from_stream(npdf_document *doc,
   }
   /* Compressed objects are always generation 0 per PDF spec. */
   if (generation != 0) {
-    return npdf_load_object_from_stream(doc, object_number, 0,
-                                        stream_object_number, index, out);
+    generation = 0;
   }
 
   npdf_resolved_object stream_obj;
@@ -2499,23 +2533,56 @@ typedef struct {
 } npdf_tree;
 
 /* Go through what is left of the tree below object `number`. */
-static void npdf_tree_mark(npdf_document *doc, npdf_tree *t, uint32_t number, int depth) {
-  npdf_resolved_object o;
-  const int ok = npdf_load_dict(doc, number, &o);
-  npdf_imap_set(&t->seen, number, !ok, 0);
-  if (!ok) npdf_q64_push(&t->lost, number);
-  const npdf_value *kids =
-      ok && !npdf_is_type(&o.value, "Page") ? npdf_value_dict_get_const(&o.value, "Kids") : NULL;
-  if (kids && kids->kind == NPDF_VALUE_ARRAY && depth < NPDF_TREE_MAX_DEPTH) {
-    const size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (kid && kid->kind == NPDF_VALUE_REFERENCE &&
-          !npdf_imap_contains(&t->seen, kid->ref.object_number))
-        npdf_tree_mark(doc, t, kid->ref.object_number, depth + 1);
-    }
+typedef struct {
+  uint32_t number;
+  int depth;
+} npdf_mark_task;
+
+__unsafe static void npdf_tree_mark(npdf_document *doc, npdf_tree *t, uint32_t number, int depth) {
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_mark_task *first = (npdf_mark_task *)malloc(sizeof(*first));
+  if (!first) {
+    npdf_worklist_destroy(&stack);
+    return;
   }
-  npdf_resolved_object_destroy(&o);
+  first->number = number;
+  first->depth = depth;
+  if (!npdf_worklist_push(&stack, (uintptr_t)first)) {
+    free(first);
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  while (stack.count) {
+    npdf_mark_task *task =
+        __unsafe_forge_single(npdf_mark_task *, (void *)npdf_worklist_pop(&stack));
+    uint32_t cur = task->number;
+    int dep = task->depth;
+    free(task);
+    npdf_resolved_object o;
+    const int ok = npdf_load_dict(doc, cur, &o);
+    if (!npdf_imap_contains(&t->seen, cur)) {
+      npdf_imap_set(&t->seen, cur, !ok, 0);
+      if (!ok) npdf_q64_push(&t->lost, cur);
+    }
+    const npdf_value *kids =
+        ok && !npdf_is_type(&o.value, "Page") ? npdf_value_dict_get_const(&o.value, "Kids") : NULL;
+    if (kids && kids->kind == NPDF_VALUE_ARRAY && dep < NPDF_TREE_MAX_DEPTH) {
+      const size_t n = npdf_value_array_length(kids);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *kid = npdf_value_array_get_const(kids, i - 1);
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+        if (npdf_imap_contains(&t->seen, kid->ref.object_number)) continue;
+        npdf_mark_task *next = (npdf_mark_task *)malloc(sizeof(*next));
+        if (!next) continue;
+        next->number = kid->ref.object_number;
+        next->depth = dep + 1;
+        if (!npdf_worklist_push(&stack, (uintptr_t)next)) free(next);
+      }
+    }
+    npdf_resolved_object_destroy(&o);
+  }
+  npdf_worklist_destroy(&stack);
 }
 
 /* Add `kid` to the node at `index`. */
@@ -2584,45 +2651,131 @@ static void npdf_tree_place(npdf_document *doc, npdf_tree *t, uint32_t page, uin
 
 /* Make the counts below object `number` right and drop kids that are not there.
  * Returns the number of pages. */
-static uint32_t npdf_tree_tidy(npdf_document *doc, npdf_imap *seen, uint32_t number, int depth) {
-  npdf_imap_set(seen, number, 0, 0);
+typedef struct {
   npdf_resolved_object o;
-  uint32_t pages = 0;
-  const int ok = npdf_load_dict(doc, number, &o);
-  const npdf_value *kids = ok ? npdf_value_dict_get_const(&o.value, "Kids") : NULL;
-  if (ok && npdf_is_type(&o.value, "Page")) {
-    pages = 1;
-  } else if (kids && kids->kind == NPDF_VALUE_ARRAY && depth < NPDF_TREE_MAX_DEPTH) {
-    npdf_value kept, count;
-    npdf_value_init(&kept);
-    npdf_value_init(&count);
-    npdf_value_set_array(&kept);
-    const size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (!kid || kid->kind != NPDF_VALUE_REFERENCE || npdf_imap_contains(seen, kid->ref.object_number))
-        continue;
-      const uint32_t below = npdf_tree_tidy(doc, seen, kid->ref.object_number, depth + 1);
-      if (!below) continue;
-      pages += below;
-      npdf_value ref;
-      npdf_value_init(&ref);
-      npdf_value_set_reference(&ref, kid->ref.object_number, kid->ref.generation);
-      npdf_value_array_push(&kept, &ref);
-      npdf_value_destroy(&ref);
+  npdf_value kept;
+  uint32_t number;
+  uint32_t pages;
+  size_t i;
+  size_t n;
+  int depth;
+  int phase;
+  int ok;
+  int leaf;
+} npdf_tidy_frame;
+
+static uint32_t npdf_tree_tidy(npdf_document *doc, npdf_imap *seen, uint32_t number, int depth) {
+  npdf_tidy_frame *frames =
+      (npdf_tidy_frame *)calloc((size_t)NPDF_TREE_MAX_DEPTH + 2, sizeof(*frames));
+  if (!frames) return 0;
+  size_t nf = 0;
+  uint32_t result = 0;
+  int have_result = 0;
+  frames[nf].number = number;
+  frames[nf].depth = depth;
+  frames[nf].phase = 0;
+  nf++;
+  while (nf > 0) {
+    npdf_tidy_frame *f = &frames[nf - 1];
+    if (have_result) {
+      have_result = 0;
+      uint32_t below = result;
+      if (below) {
+        f->pages += below;
+        const npdf_value *kids_v = npdf_value_dict_get_const(&f->o.value, "Kids");
+        const npdf_value *kid =
+            kids_v ? npdf_value_array_get_const(kids_v, f->i - 1) : NULL;
+        if (kid && kid->kind == NPDF_VALUE_REFERENCE) {
+          npdf_value ref;
+          npdf_value_init(&ref);
+          npdf_value_set_reference(&ref, kid->ref.object_number, kid->ref.generation);
+          npdf_value_array_push(&f->kept, &ref);
+          npdf_value_destroy(&ref);
+        }
+      }
+      continue;
     }
-    const npdf_value *said = npdf_value_dict_get_const(&o.value, "Count");
-    if (npdf_value_array_length(&kept) != n || !said || said->kind != NPDF_VALUE_NUMBER ||
-        npdf_value_as_integer(said) != (int64_t)pages) {
-      npdf_value_set_integer(&count, pages);
-      if (npdf_value_dict_set(&o.value, "Kids", &kept) && npdf_value_dict_set(&o.value, "Count", &count))
-        npdf_put_object(doc, (uint64_t)number << 32, &o.value);
+    if (f->phase == 0) {
+      npdf_imap_set(seen, f->number, 0, 0);
+      f->ok = npdf_load_dict(doc, f->number, &f->o);
+      f->pages = 0;
+      f->leaf = 0;
+      npdf_value_init(&f->kept);
+      const npdf_value *kids_v =
+          f->ok ? npdf_value_dict_get_const(&f->o.value, "Kids") : NULL;
+      if (f->ok && npdf_is_type(&f->o.value, "Page")) {
+        f->leaf = 1;
+        f->pages = 1;
+        f->phase = 2;
+      } else if (kids_v && kids_v->kind == NPDF_VALUE_ARRAY &&
+                 f->depth < NPDF_TREE_MAX_DEPTH) {
+        f->n = npdf_value_array_length(kids_v);
+        npdf_value_set_array(&f->kept);
+        f->i = 0;
+        f->phase = 1;
+      } else {
+        f->phase = 2;
+      }
     }
-    npdf_value_destroy(&kept);
-    npdf_value_destroy(&count);
+    if (f->phase == 1) {
+      int pushed = 0;
+      while (f->i < f->n) {
+        const npdf_value *kids_v = npdf_value_dict_get_const(&f->o.value, "Kids");
+        const npdf_value *kid =
+            kids_v ? npdf_value_array_get_const(kids_v, f->i) : NULL;
+        f->i++;
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE ||
+            npdf_imap_contains(seen, kid->ref.object_number))
+          continue;
+        if (nf >= (size_t)NPDF_TREE_MAX_DEPTH + 2) break;
+        uint32_t kid_number = kid->ref.object_number;
+        int kid_depth = f->depth + 1;
+        npdf_tidy_frame *child = &frames[nf++];
+        child->o.success = 0;
+        npdf_value_init(&child->o.value);
+        child->o.error = NULL;
+        npdf_value_init(&child->kept);
+        child->pages = 0;
+        child->i = 0;
+        child->n = 0;
+        child->ok = 0;
+        child->leaf = 0;
+        child->number = kid_number;
+        child->depth = kid_depth;
+        child->phase = 0;
+        pushed = 1;
+        break;
+      }
+      if (pushed) continue;
+      f = &frames[nf - 1];
+      f->phase = 2;
+    }
+    if (f->phase == 2) {
+      const npdf_value *kids_v =
+          f->ok ? npdf_value_dict_get_const(&f->o.value, "Kids") : NULL;
+      if (!f->leaf && f->ok && kids_v && kids_v->kind == NPDF_VALUE_ARRAY) {
+        const npdf_value *said = npdf_value_dict_get_const(&f->o.value, "Count");
+        if (npdf_value_array_length(&f->kept) != f->n || !said ||
+            said->kind != NPDF_VALUE_NUMBER ||
+            npdf_value_as_integer(said) != (int64_t)f->pages) {
+          npdf_value count;
+          npdf_value_init(&count);
+          npdf_value_set_integer(&count, f->pages);
+          if (npdf_value_dict_set(&f->o.value, "Kids", &f->kept) &&
+              npdf_value_dict_set(&f->o.value, "Count", &count))
+            npdf_put_object(doc, (uint64_t)f->number << 32, &f->o.value);
+          npdf_value_destroy(&count);
+        }
+      }
+      npdf_value_destroy(&f->kept);
+      result = f->pages;
+      npdf_resolved_object_destroy(&f->o);
+      nf--;
+      have_result = 1;
+    }
   }
-  npdf_resolved_object_destroy(&o);
-  return pages;
+  free(frames);
+  return result;
 }
 
 /* Keep a dictionary of that type as object `number`, with one more entry. */
@@ -3060,63 +3213,73 @@ char *_Nullable _Owned __null_terminated npdf_document_last_error(const npdf_doc
 /* page tree                                                           */
 /* ------------------------------------------------------------------ */
 
-static int npdf_pages_walk(npdf_document *doc, npdf_value *node,
+__unsafe static int npdf_pages_walk(npdf_document *doc, npdf_value *node,
                            uint32_t want, uint32_t *cur, npdf_value *out,
                            int depth, npdf_imap *visited) {
-  if (depth > 32) {
-    return 0;
-  }
-  const npdf_value *type_v = npdf_value_dict_get_const(node, "Type");
-  if (type_v && type_v->kind == NPDF_VALUE_NAME &&
-      strcmp(npdf_name_cstr(type_v), "Page") == 0) {
-    if (*cur == want) {
-      npdf_value_copy(out, node);
-      return 1;
-    }
-    (*cur)++;
-    return 0;
-  }
-  const npdf_value *kids_v = npdf_value_dict_get_const(node, "Kids");
-  if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) {
-    return 0;
-  }
-  size_t n = npdf_value_array_length(kids_v);
-  for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get_const(kids_v, i);
-    if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
+  (void)depth;
+  if (!node) return 0;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  int found = 0;
+  if (!npdf_worklist_push(&stack, (uintptr_t)node)) goto done;
+  while (stack.count && !found) {
+    const npdf_value *cur_node =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    const npdf_value *type_v = npdf_value_dict_get_const(cur_node, "Type");
+    if (type_v && type_v->kind == NPDF_VALUE_NAME &&
+        strcmp(npdf_name_cstr(type_v), "Page") == 0) {
+      if (*cur == want) {
+        if (npdf_value_copy(out, cur_node)) found = 1;
+      } else {
+        (*cur)++;
+      }
       continue;
     }
-    /* Skip kids we already visited (DAG amplification / cycle defense). */
-    if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) {
-      continue;
-    }
-    npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0);
-    npdf_resolved_object ro;
-    npdf_document_load_object(
-        doc, kid->ref.object_number, kid->ref.generation, &ro);
-    if (!ro.success) {
-      npdf_resolved_object_destroy(&ro);
-      continue;
-    }
-    if (ro.value.kind == NPDF_VALUE_DICT) {
+    const npdf_value *kids_v = npdf_value_dict_get_const(cur_node, "Kids");
+    if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(kids_v);
+    for (size_t i = n; i > 0; --i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids_v, i - 1);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+      if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
+      if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) continue;
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) continue;
+      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+      if (!ro->success || ro->value.kind != NPDF_VALUE_DICT) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        continue;
+      }
       static const char *const inherited[] = {"Resources", "MediaBox", "CropBox", "Rotate"};
       for (size_t k = 0; k < 4; ++k) {
-        const npdf_value *v = npdf_value_dict_get_const(node, inherited[k]);
-        if (v && !npdf_value_dict_get_const(&ro.value, inherited[k])) {
-          npdf_value copy; npdf_value_init(&copy);
-          if (npdf_value_copy(&copy, v)) npdf_value_dict_set(&ro.value, inherited[k], &copy);
+        const npdf_value *v = npdf_value_dict_get_const(cur_node, inherited[k]);
+        if (v && !npdf_value_dict_get_const(&ro->value, inherited[k])) {
+          npdf_value copy;
+          npdf_value_init(&copy);
+          if (npdf_value_copy(&copy, v)) npdf_value_dict_set(&ro->value, inherited[k], &copy);
           npdf_value_destroy(&copy);
         }
       }
-      if (npdf_pages_walk(doc, &ro.value, want, cur, out, depth + 1,
-                          visited)) {
-        npdf_resolved_object_destroy(&ro);
-        return 1;
+      if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+          !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
       }
     }
-    npdf_resolved_object_destroy(&ro);
   }
-  return 0;
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
+  return found;
 }
 
 int npdf_document_get_pages(npdf_document *doc, npdf_value *out_pages) {
@@ -3206,31 +3369,98 @@ __unsafe static uint32_t npdf_page_add_node(npdf_document *doc, const npdf_value
 }
 
 /* The same traversal as npdf_pages_walk. */
-static void npdf_page_index_walk(npdf_document *doc, const npdf_value *node, uint32_t parent,
-                                 int depth, npdf_imap *visited) {
-  if (depth > 32) return;
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  if (!kids || kids->kind != NPDF_VALUE_ARRAY) return;
-  uint32_t index = npdf_page_add_node(doc, node, parent);
-  if (index == UINT32_MAX) return;
-  size_t n = npdf_value_array_length(kids);
-  for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get_const(kids, i);
-    if (!kid || kid->kind != NPDF_VALUE_REFERENCE ||
-        npdf_imap_contains(visited, kid->ref.object_number))
-      continue;
-    npdf_imap_set(visited, kid->ref.object_number, 0, 0);
-    npdf_resolved_object ro;
-    npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
-    if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
-      const npdf_value *type = npdf_value_dict_get_const(&ro.value, "Type");
-      if (type && type->kind == NPDF_VALUE_NAME && strcmp(npdf_name_cstr(type), "Page") == 0)
-        npdf_page_add_ref(doc, kid->ref.object_number, kid->ref.generation, index);
-      else
-        npdf_page_index_walk(doc, &ro.value, index, depth + 1, visited);
-    }
-    npdf_resolved_object_destroy(&ro);
+typedef struct _View {
+  const npdf_value *node;
+  uint32_t parent;
+  int leaf_page;
+  uint32_t number;
+  uint16_t generation;
+} npdf_page_task;
+
+__unsafe static int npdf_page_task_push(npdf_worklist *stack, const npdf_value *node,
+                                        uint32_t parent, int leaf, uint32_t number,
+                                        uint16_t generation) {
+  npdf_page_task *t = (npdf_page_task *)malloc(sizeof(*t));
+  if (!t) return 0;
+  t->node = node;
+  t->parent = parent;
+  t->leaf_page = leaf;
+  t->number = number;
+  t->generation = generation;
+  if (!npdf_worklist_push(stack, (uintptr_t)t)) {
+    free(t);
+    return 0;
   }
+  return 1;
+}
+
+__unsafe static void npdf_page_index_walk(npdf_document *doc, const npdf_value *node,
+                                          uint32_t parent, int depth, npdf_imap *visited) {
+  (void)depth;
+  if (!node) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_page_task_push(&stack, node, parent, 0, 0, 0)) goto done;
+  while (stack.count) {
+    npdf_page_task *task =
+        __unsafe_forge_single(npdf_page_task *, (void *)npdf_worklist_pop(&stack));
+    const npdf_value *cur = task->node;
+    uint32_t par = task->parent;
+    int leaf = task->leaf_page;
+    uint32_t leaf_num = task->number;
+    uint16_t leaf_gen = task->generation;
+    free(task);
+    if (leaf) {
+      (void)npdf_page_add_ref(doc, leaf_num, leaf_gen, par);
+      continue;
+    }
+    const npdf_value *kids = npdf_value_dict_get_const(cur, "Kids");
+    if (!kids || kids->kind != NPDF_VALUE_ARRAY) continue;
+    uint32_t index = npdf_page_add_node(doc, cur, par);
+    if (index == UINT32_MAX) continue;
+    size_t n = npdf_value_array_length(kids);
+    for (size_t i = n; i > 0; --i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids, i - 1);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE ||
+          npdf_imap_contains(visited, kid->ref.object_number))
+        continue;
+      if (!npdf_imap_set(visited, kid->ref.object_number, 0, 0)) continue;
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) continue;
+      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+      if (!ro->success || ro->value.kind != NPDF_VALUE_DICT) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        continue;
+      }
+      const npdf_value *type = npdf_value_dict_get_const(&ro->value, "Type");
+      int is_page = type && type->kind == NPDF_VALUE_NAME &&
+                    strcmp(npdf_name_cstr(type), "Page") == 0;
+      if (!npdf_worklist_push(&cleanup, (uintptr_t)ro)) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        continue;
+      }
+      int pushed = is_page
+                       ? npdf_page_task_push(&stack, NULL, index, 1,
+                                             kid->ref.object_number, kid->ref.generation)
+                       : npdf_page_task_push(&stack, &ro->value, index, 0, 0, 0);
+      if (!pushed) {
+        /* leave ro for cleanup */
+      }
+    }
+  }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 static void npdf_page_index_build(npdf_document *doc) {
@@ -3336,58 +3566,69 @@ void npdf_outline_item_destroy(npdf_outline_item *_Empties item) {
 /* Same traversal rules as npdf_pages_walk (skip kids already visited), so a
  * page index here matches npdf_document_get_page and a DAG-shaped /Kids tree
  * stays linear instead of 2^depth. */
-static void npdf_collect_page_objects(npdf_document *doc, npdf_value *node,
-                                      int depth, npdf_imap *visited) {
-  if (depth > 32) {
-    return;
-  }
-  const npdf_value *type_v = npdf_value_dict_get_const(node, "Type");
-  if (type_v && type_v->kind == NPDF_VALUE_NAME &&
-      strcmp(npdf_name_cstr(type_v), "Page") == 0) {
-    if (doc->page_obj_count >= doc->page_obj_cap) {
-      size_t nc = doc->page_obj_cap ? doc->page_obj_cap * 2 : 16;
-      uint32_t *_Owned tmp = (uint32_t *)calloc(nc, sizeof(uint32_t));
-      if (!tmp) {
-        return;
+__unsafe static void npdf_collect_page_objects(npdf_document *doc, npdf_value *node,
+                                       int depth, npdf_imap *visited) {
+  (void)depth;
+  if (!node) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)node)) goto done;
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    const npdf_value *type_v = npdf_value_dict_get_const(cur, "Type");
+    if (type_v && type_v->kind == NPDF_VALUE_NAME &&
+        strcmp(npdf_name_cstr(type_v), "Page") == 0) {
+      if (doc->page_obj_count >= doc->page_obj_cap) {
+        size_t nc = doc->page_obj_cap ? doc->page_obj_cap * 2 : 16;
+        uint32_t *_Owned tmp = (uint32_t *)calloc(nc, sizeof(uint32_t));
+        if (!tmp) continue;
+        if (doc->page_obj_numbers) {
+          for (uint32_t i = 0; i < doc->page_obj_count && i < doc->page_obj_cap; ++i)
+            tmp[i] = doc->page_obj_numbers[i];
+          free(_Take(doc->page_obj_numbers));
+        }
+        doc->page_obj_cap = (uint32_t)nc;
+        doc->page_obj_numbers = tmp;
       }
-      if (doc->page_obj_numbers) {
-        for (uint32_t i = 0; i < doc->page_obj_count && i < doc->page_obj_cap; ++i)
-          tmp[i] = doc->page_obj_numbers[i];
-        free(_Take(doc->page_obj_numbers));
+      if (doc->page_obj_numbers && doc->page_obj_count < doc->page_obj_cap)
+        doc->page_obj_numbers[doc->page_obj_count++] = cur->object_number;
+      continue;
+    }
+    const npdf_value *kids_v = npdf_value_dict_get_const(cur, "Kids");
+    if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(kids_v);
+    for (size_t i = n; i > 0; --i) {
+      const npdf_value *kid = npdf_value_array_get_const(kids_v, i - 1);
+      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+      if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
+      if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) continue;
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) continue;
+      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+      if (!ro->success || ro->value.kind != NPDF_VALUE_DICT) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        continue;
       }
-      doc->page_obj_cap = (uint32_t)nc;
-      doc->page_obj_numbers = tmp;
+      if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+          !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+      }
     }
-    if (doc->page_obj_numbers && doc->page_obj_count < doc->page_obj_cap)
-      doc->page_obj_numbers[doc->page_obj_count++] = node->object_number;
-    return;
   }
-  const npdf_value *kids_v = npdf_value_dict_get_const(node, "Kids");
-  if (!kids_v || kids_v->kind != NPDF_VALUE_ARRAY) {
-    return;
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
   }
-  size_t n = npdf_value_array_length(kids_v);
-  for (size_t i = 0; i < n; ++i) {
-    const npdf_value *kid = npdf_value_array_get_const(kids_v, i);
-    if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
-      continue;
-    }
-    if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) {
-      continue;
-    }
-    npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0);
-    npdf_resolved_object ro;
-    npdf_document_load_object(
-        doc, kid->ref.object_number, kid->ref.generation, &ro);
-    if (!ro.success) {
-      npdf_resolved_object_destroy(&ro);
-      continue;
-    }
-    if (ro.value.kind == NPDF_VALUE_DICT) {
-      npdf_collect_page_objects(doc, &ro.value, depth + 1, visited);
-    }
-    npdf_resolved_object_destroy(&ro);
-  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 /* 0-based page index for a page object number, or 0xFFFFFFFF. */
@@ -3454,35 +3695,64 @@ static uint32_t npdf_named_dest_page(npdf_document *doc,
 
 /* The 0-based page of a destination: an array, a dictionary with one in /D, a name
  * if `named`, or a reference to any of these. 0xFFFFFFFF if there is none. */
-static uint32_t npdf_dest_page(npdf_document *doc, const npdf_value *_Nullable dest,
+__unsafe static uint32_t npdf_dest_page(npdf_document *doc, const npdf_value *_Nullable dest,
                                int named, int depth) {
+  (void)depth;
   uint32_t page = 0xFFFFFFFF;
-  if (!dest || depth > 8) return page;
-  if (dest->kind == NPDF_VALUE_REFERENCE) {
-    npdf_resolved_object ro;
-    npdf_document_load_object(doc, dest->ref.object_number, dest->ref.generation, &ro);
-    if (ro.success) page = npdf_dest_page(doc, &ro.value, named, depth + 1);
-    npdf_resolved_object_destroy(&ro);
-  } else if (dest->kind == NPDF_VALUE_DICT) {
-    page = npdf_dest_page(doc, npdf_value_dict_get_const(dest, "D"), named, depth + 1);
-  } else if (dest->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(dest) > 0) {
-    const npdf_value *first = npdf_value_array_get_const(dest, 0);
-    if (first && first->kind == NPDF_VALUE_REFERENCE) {
-      page = npdf_document_page_index_of_object(doc, first->ref.object_number);
-    } else if (first && first->kind == NPDF_VALUE_NUMBER) {
-      /* Meant for other files, but also written for the own one. */
-      int64_t n = npdf_value_as_integer(first);
-      if (n >= 0 && n < (int64_t)npdf_document_page_count(doc)) page = (uint32_t)n;
+  uint32_t visited = 0;
+  npdf_worklist cleanup;
+  npdf_worklist_init(&cleanup, 64);
+  const npdf_value *cur = dest;
+  while (cur && visited < 16) {
+    visited++;
+    if (cur->kind == NPDF_VALUE_REFERENCE) {
+      npdf_resolved_object *ro =
+          (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+      if (!ro) break;
+      npdf_document_load_object(doc, cur->ref.object_number, cur->ref.generation, ro);
+      if (!ro->success) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        break;
+      }
+      if (!npdf_worklist_push(&cleanup, (uintptr_t)ro)) {
+        npdf_resolved_object_destroy(ro);
+        free(ro);
+        break;
+      }
+      cur = &ro->value;
+      continue;
     }
-  } else if (named && dest->kind == NPDF_VALUE_STRING) {
-    size_t len = npdf_value_string_size(dest);
-    const uint8_t *_Nullable data = npdf_value_string_data(dest);
-    if (data) page = npdf_named_dest_page(doc, npdf_bytes_view(data, len), len);
-  } else if (named && dest->kind == NPDF_VALUE_NAME) {
-    const char *__null_terminated name = npdf_name_cstr(dest);
-    page = npdf_named_dest_page(
-        doc, (const uint8_t *)__null_terminated_to_indexable(name), strlen(name));
+    if (cur->kind == NPDF_VALUE_DICT) {
+      cur = npdf_value_dict_get_const(cur, "D");
+      continue;
+    }
+    if (cur->kind == NPDF_VALUE_ARRAY && npdf_value_array_length(cur) > 0) {
+      const npdf_value *first = npdf_value_array_get_const(cur, 0);
+      if (first && first->kind == NPDF_VALUE_REFERENCE) {
+        page = npdf_document_page_index_of_object(doc, first->ref.object_number);
+      } else if (first && first->kind == NPDF_VALUE_NUMBER) {
+        int64_t n = npdf_value_as_integer(first);
+        if (n >= 0 && n < (int64_t)npdf_document_page_count(doc)) page = (uint32_t)n;
+      }
+    } else if (named && cur->kind == NPDF_VALUE_STRING) {
+      size_t len = npdf_value_string_size(cur);
+      const uint8_t *_Nullable data = npdf_value_string_data(cur);
+      if (data) page = npdf_named_dest_page(doc, npdf_bytes_view(data, len), len);
+    } else if (named && cur->kind == NPDF_VALUE_NAME) {
+      const char *__null_terminated name = npdf_name_cstr(cur);
+      page = npdf_named_dest_page(
+          doc, (const uint8_t *)__null_terminated_to_indexable(name), strlen(name));
+    }
+    break;
   }
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&cleanup);
   return page;
 }
 
@@ -3791,59 +4061,71 @@ __unsafe static int npdf_named_dest_append(npdf_document *doc, const char *__nul
 
 /* Collect all [name, dest] pairs from a name-tree node (recursively). */
 __unsafe static void npdf_name_tree_collect(npdf_document *doc, const npdf_value *node,
-                                   int depth, npdf_imap *visited) {
-  if (!node || node->kind != NPDF_VALUE_DICT || depth > 64) {
-    return;
-  }
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  if (kids && kids->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
-        continue;
+                                    int depth, npdf_imap *visited) {
+  (void)depth;
+  if (!node) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)node)) goto done;
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (!cur || cur->kind != NPDF_VALUE_DICT) continue;
+    const npdf_value *kids = npdf_value_dict_get_const(cur, "Kids");
+    if (kids && kids->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(kids);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *kid = npdf_value_array_get_const(kids, i - 1);
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+        if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
+        if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) continue;
+        npdf_resolved_object *ro =
+            (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+        if (!ro) continue;
+        npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+        if (!ro->success || ro->value.kind != NPDF_VALUE_DICT) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+          continue;
+        }
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+            !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+        }
       }
-      /* Cycle / DAG-amplification defense. */
-      if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) {
-        continue;
-      }
-      npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0);
-      npdf_resolved_object ro;
-      npdf_document_load_object(
-          doc, kid->ref.object_number, kid->ref.generation, &ro);
-      if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
-        npdf_name_tree_collect(doc, &ro.value, depth + 1, visited);
-      }
-      npdf_resolved_object_destroy(&ro);
-    }
-    return;
-  }
-  const npdf_value *names = npdf_value_dict_get_const(node, "Names");
-  if (!names || names->kind != NPDF_VALUE_ARRAY) {
-    return;
-  }
-  size_t n = npdf_value_array_length(names);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    const npdf_value *name = npdf_value_array_get_const(names, i);
-    const npdf_value *dest = npdf_value_array_get_const(names, i + 1);
-    if (!name || name->kind != NPDF_VALUE_STRING) {
       continue;
     }
-    /* name is a byte string; treat as C string */
-    char buf[512];
-    size_t nl = npdf_value_string_size(name);
-    const uint8_t *_Nullable whole = npdf_value_string_data(name);
-    uint64_t hash = whole ? npdf_dest_name_hash(npdf_stream_bytes(whole, nl), nl)
-                          : npdf_dest_name_hash((const uint8_t *)buf, 0);
-    if (nl >= sizeof(buf)) {
-      nl = sizeof(buf) - 1;
+    const npdf_value *names = npdf_value_dict_get_const(cur, "Names");
+    if (!names || names->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(names);
+    for (size_t i = 0; i + 1 < n; i += 2) {
+      const npdf_value *name = npdf_value_array_get_const(names, i);
+      const npdf_value *dest = npdf_value_array_get_const(names, i + 1);
+      if (!name || name->kind != NPDF_VALUE_STRING) continue;
+      char buf[512];
+      size_t nl = npdf_value_string_size(name);
+      const uint8_t *_Nullable whole = npdf_value_string_data(name);
+      uint64_t hash = whole ? npdf_dest_name_hash(npdf_stream_bytes(whole, nl), nl)
+                            : npdf_dest_name_hash((const uint8_t *)buf, 0);
+      if (nl >= sizeof(buf)) nl = sizeof(buf) - 1;
+      { const uint8_t *__bidi_indexable sd =
+            npdf_stream_bytes(npdf_value_string_data(name), nl);
+        if (sd && nl > 0) npdf_memcpy_bytes(buf, sd, nl); }
+      buf[nl] = '\0';
+      npdf_named_dest_append(doc, buf, hash, dest);
     }
-    { const uint8_t *__bidi_indexable sd =
-          npdf_stream_bytes(npdf_value_string_data(name), nl);
-      if (sd && nl > 0) npdf_memcpy_bytes(buf, sd, nl); }
-    buf[nl] = '\0';
-    npdf_named_dest_append(doc, buf, hash, dest);
   }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 uint32_t npdf_document_named_destination_count(npdf_document *doc) {
@@ -3987,51 +4269,64 @@ __unsafe static int npdf_page_label_append(npdf_document *doc, uint32_t page_ind
   return 1;
 }
 
-static void npdf_number_tree_collect(npdf_document *doc, const npdf_value *node,
-                                     int depth, npdf_imap *visited) {
-  if (!node || node->kind != NPDF_VALUE_DICT || depth > 64) {
-    return;
-  }
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  if (kids && kids->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) {
-        continue;
+__unsafe static void npdf_number_tree_collect(npdf_document *doc, const npdf_value *node,
+                                      int depth, npdf_imap *visited) {
+  (void)depth;
+  if (!node) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)node)) goto done;
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (!cur || cur->kind != NPDF_VALUE_DICT) continue;
+    const npdf_value *kids = npdf_value_dict_get_const(cur, "Kids");
+    if (kids && kids->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(kids);
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *kid = npdf_value_array_get_const(kids, i - 1);
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+        if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
+        if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) continue;
+        npdf_resolved_object *ro =
+            (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+        if (!ro) continue;
+        npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+        if (!ro->success || ro->value.kind != NPDF_VALUE_DICT) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+          continue;
+        }
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+            !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+        }
       }
-      /* Cycle / DAG-amplification defense. */
-      if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) {
-        continue;
-      }
-      npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0);
-      npdf_resolved_object ro;
-      npdf_document_load_object(
-          doc, kid->ref.object_number, kid->ref.generation, &ro);
-      if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
-        npdf_number_tree_collect(doc, &ro.value, depth + 1, visited);
-      }
-      npdf_resolved_object_destroy(&ro);
-    }
-    return;
-  }
-  const npdf_value *nums = npdf_value_dict_get_const(node, "Nums");
-  if (!nums || nums->kind != NPDF_VALUE_ARRAY) {
-    return;
-  }
-  size_t n = npdf_value_array_length(nums);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    const npdf_value *idx = npdf_value_array_get_const(nums, i);
-    const npdf_value *dict = npdf_value_array_get_const(nums, i + 1);
-    if (!idx || idx->kind != NPDF_VALUE_NUMBER) {
       continue;
     }
-    int64_t page_index = npdf_value_as_integer(idx);
-    if (page_index < 0 || (uint64_t)page_index > UINT32_MAX) {
-      continue;
+    const npdf_value *nums = npdf_value_dict_get_const(cur, "Nums");
+    if (!nums || nums->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(nums);
+    for (size_t i = 0; i + 1 < n; i += 2) {
+      const npdf_value *idx = npdf_value_array_get_const(nums, i);
+      const npdf_value *dict = npdf_value_array_get_const(nums, i + 1);
+      if (!idx || idx->kind != NPDF_VALUE_NUMBER) continue;
+      int64_t page_index = npdf_value_as_integer(idx);
+      if (page_index < 0 || (uint64_t)page_index > UINT32_MAX) continue;
+      npdf_page_label_append(doc, (uint32_t)page_index, dict);
     }
-    npdf_page_label_append(doc, (uint32_t)page_index, dict);
   }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 uint32_t npdf_document_page_label_count(npdf_document *doc) {

@@ -7,6 +7,7 @@
  * clipping and blend modes are not yet handled.
  */
 #include "npdf-render.h"
+#include "npdf-worklist.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -649,40 +650,54 @@ __unsafe void npdf_render_context_destroy(npdf_render_context* _Owned c) {
 size_t npdf_render_context_cache_bytes(const npdf_render_context* c) {
   return c ? c->bytes : 0;
 }
-static size_t value_bytes(const npdf_value* v) {
+__unsafe static size_t value_bytes(const npdf_value *root) {
+  if (!root) return 0;
   size_t n = 0;
-  switch (v->kind) {
-    case NPDF_VALUE_STRING:
-      return v->str.size + 1;
-    case NPDF_VALUE_NAME:
-      return v->name ? strlen(v->name) + 1 : 0;
-    case NPDF_VALUE_ARRAY: {
-      n = v->array.capacity * sizeof(npdf_value);
-      const npdf_value *_Nullable __bidi_indexable items = v->array.items;
-      if (items) {
-        for (size_t i = 0; i < v->array.count; i++)
-          n += value_bytes(&items[i]);
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 20);
+  if (!npdf_worklist_push(&work, (uintptr_t)root)) {
+    npdf_worklist_destroy(&work);
+    return 0;
+  }
+  while (work.count) {
+    const npdf_value *v =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&work));
+    switch (v->kind) {
+      case NPDF_VALUE_STRING:
+        n += v->str.size + 1;
+        break;
+      case NPDF_VALUE_NAME:
+        if (v->name) n += strlen(v->name) + 1;
+        break;
+      case NPDF_VALUE_ARRAY: {
+        n += v->array.capacity * sizeof(npdf_value);
+        const npdf_value *_Nullable __bidi_indexable items = v->array.items;
+        if (items) {
+          for (size_t i = v->array.count; i > 0; i--)
+            (void)npdf_worklist_push(&work, (uintptr_t)&items[i - 1]);
+        }
+        break;
       }
-      break;
-    }
-    case NPDF_VALUE_DICT:
-      n = v->dict.capacity * sizeof(npdf_dict_entry);
-      {
+      case NPDF_VALUE_DICT: {
+        n += v->dict.capacity * sizeof(npdf_dict_entry);
         const npdf_dict_entry *_Nullable __bidi_indexable de = v->dict.entries;
         if (de) {
-          for (size_t i = 0; i < v->dict.count; i++)
-            if (de[i].key)
-              n += strlen(de[i].key) + 1 + value_bytes(&de[i].value);
+          for (size_t i = v->dict.count; i > 0; i--) {
+            if (de[i - 1].key) n += strlen(de[i - 1].key) + 1;
+            (void)npdf_worklist_push(&work, (uintptr_t)&de[i - 1].value);
+          }
         }
+        break;
       }
-      break;
-    case NPDF_VALUE_STREAM:
-      n = v->stream.size + sizeof(npdf_value);
-      if (v->stream.dict) n += value_bytes(v->stream.dict);
-      break;
-    default:
-      break;
+      case NPDF_VALUE_STREAM:
+        n += v->stream.size + sizeof(npdf_value);
+        if (v->stream.dict) (void)npdf_worklist_push(&work, (uintptr_t)v->stream.dict);
+        break;
+      default:
+        break;
+    }
   }
+  npdf_worklist_destroy(&work);
   return n;
 }
 __unsafe static size_t font_bytes(const npdf_cached_font* f) {
@@ -983,32 +998,61 @@ static void npdf_ud(npdf_renderer* r, double ux, double uy, double* dx,
 /* Append a flattened cubic Bézier (device-space P0..P3) to the current
  * subpath, subdividing by flatness. P0 is the current point and is already
  * present; only interior + endpoint points are appended. */
-static void npdf_flatten_cubic(npdf_path* p, double x0, double y0, double x1,
-                               double y1, double x2, double y2, double x3,
-                               double y3, int depth) {
+typedef struct {
+  double x0, y0, x1, y1, x2, y2, x3, y3;
+  int depth;
+} npdf_cubic_piece;
+
+static void npdf_flatten_cubic(npdf_path *p, double x0, double y0, double x1,
+                                        double y1, double x2, double y2, double x3,
+                                        double y3, int depth) {
   if (p->count == 0) return;
   npdf_subpath *_Nullable __bidi_indexable items = npdf_path_items(p);
   if (!items) return;
-  npdf_subpath* sp = &items[p->count - 1];
-  if (depth > 18) {
-    npdf_subpath_add(sp, x3, y3);
-    return;
+  npdf_subpath *sp = &items[p->count - 1];
+  npdf_cubic_piece stack[32];
+  size_t sp_count = 0;
+  stack[sp_count].x0 = x0; stack[sp_count].y0 = y0;
+  stack[sp_count].x1 = x1; stack[sp_count].y1 = y1;
+  stack[sp_count].x2 = x2; stack[sp_count].y2 = y2;
+  stack[sp_count].x3 = x3; stack[sp_count].y3 = y3;
+  stack[sp_count].depth = depth;
+  sp_count++;
+  while (sp_count) {
+    npdf_cubic_piece piece = stack[--sp_count];
+    if (piece.depth > 18) {
+      npdf_subpath_add(sp, piece.x3, piece.y3);
+      continue;
+    }
+    double d1 = npdf_pt_line_dist(piece.x1, piece.y1, piece.x0, piece.y0, piece.x3, piece.y3);
+    double d2 = npdf_pt_line_dist(piece.x2, piece.y2, piece.x0, piece.y0, piece.x3, piece.y3);
+    if (d1 < NPDF_FLATNESS && d2 < NPDF_FLATNESS) {
+      npdf_subpath_add(sp, piece.x3, piece.y3);
+      continue;
+    }
+    double x01 = (piece.x0 + piece.x1) * 0.5, y01 = (piece.y0 + piece.y1) * 0.5;
+    double x12 = (piece.x1 + piece.x2) * 0.5, y12 = (piece.y1 + piece.y2) * 0.5;
+    double x23 = (piece.x2 + piece.x3) * 0.5, y23 = (piece.y2 + piece.y3) * 0.5;
+    double x012 = (x01 + x12) * 0.5, y012 = (y01 + y12) * 0.5;
+    double x123 = (x12 + x23) * 0.5, y123 = (y12 + y23) * 0.5;
+    double x0123 = (x012 + x123) * 0.5, y0123 = (y012 + y123) * 0.5;
+    if (sp_count + 2 > sizeof(stack) / sizeof(stack[0])) {
+      npdf_subpath_add(sp, piece.x3, piece.y3);
+      continue;
+    }
+    stack[sp_count].x0 = x0123; stack[sp_count].y0 = y0123;
+    stack[sp_count].x1 = x123; stack[sp_count].y1 = y123;
+    stack[sp_count].x2 = x23; stack[sp_count].y2 = y23;
+    stack[sp_count].x3 = piece.x3; stack[sp_count].y3 = piece.y3;
+    stack[sp_count].depth = piece.depth + 1;
+    sp_count++;
+    stack[sp_count].x0 = piece.x0; stack[sp_count].y0 = piece.y0;
+    stack[sp_count].x1 = x01; stack[sp_count].y1 = y01;
+    stack[sp_count].x2 = x012; stack[sp_count].y2 = y012;
+    stack[sp_count].x3 = x0123; stack[sp_count].y3 = y0123;
+    stack[sp_count].depth = piece.depth + 1;
+    sp_count++;
   }
-  double d1 = npdf_pt_line_dist(x1, y1, x0, y0, x3, y3);
-  double d2 = npdf_pt_line_dist(x2, y2, x0, y0, x3, y3);
-  if (d1 < NPDF_FLATNESS && d2 < NPDF_FLATNESS) {
-    npdf_subpath_add(sp, x3, y3);
-    return;
-  }
-  /* De Casteljau subdivision. */
-  double x01 = (x0 + x1) * 0.5, y01 = (y0 + y1) * 0.5;
-  double x12 = (x1 + x2) * 0.5, y12 = (y1 + y2) * 0.5;
-  double x23 = (x2 + x3) * 0.5, y23 = (y2 + y3) * 0.5;
-  double x012 = (x01 + x12) * 0.5, y012 = (y01 + y12) * 0.5;
-  double x123 = (x12 + x23) * 0.5, y123 = (y12 + y23) * 0.5;
-  double x0123 = (x012 + x123) * 0.5, y0123 = (y012 + y123) * 0.5;
-  npdf_flatten_cubic(p, x0, y0, x01, y01, x012, y012, x0123, y0123, depth + 1);
-  npdf_flatten_cubic(p, x0123, y0123, x123, y123, x23, y23, x3, y3, depth + 1);
 }
 
 /* Append a curve as it is, for npdf_vector_path. */
@@ -1089,22 +1133,22 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
     }
   }
 
-  npdf_renderer r;
-  npdf_memset_bytes(&r, 0, sizeof(r));
-  npdf_gstate_default(&r.gs);
-  npdf_path_init(&r.path);
-  r.doc = doc;
-  r.context = context;
-  npdf_matrix_identity(r.text_matrix);
-  r.gs.text_hscale = 1;
-  npdf_value_init(&r.pending_cs_obj);
+  npdf_renderer *_Owned _Nullable r = (npdf_renderer *)calloc(1, sizeof(*r));
+  if (!r) return 0;
+  npdf_gstate_default(&r->gs);
+  npdf_path_init(&r->path);
+  r->doc = doc;
+  r->context = context;
+  npdf_matrix_identity(r->text_matrix);
+  r->gs.text_hscale = 1;
+  npdf_value_init(&r->pending_cs_obj);
   /* Cached standard device color spaces. */
-  r.cs_gray = npdf_cs_register(&r, npdf_color_resolve_name(doc, "DeviceGray"));
-  r.cs_rgb = npdf_cs_register(&r, npdf_color_resolve_name(doc, "DeviceRGB"));
-  r.cs_cmyk = npdf_cs_register(&r, npdf_color_resolve_name(doc, "DeviceCMYK"));
+  r->cs_gray = npdf_cs_register(r, npdf_color_resolve_name(doc, "DeviceGray"));
+  r->cs_rgb = npdf_cs_register(r, npdf_color_resolve_name(doc, "DeviceRGB"));
+  r->cs_cmyk = npdf_cs_register(r, npdf_color_resolve_name(doc, "DeviceCMYK"));
   /* Default color spaces: DeviceGray for both fill and stroke. */
-  r.gs.fill_cs = r.cs_gray;
-  r.gs.stroke_cs = r.cs_gray;
+  r->gs.fill_cs = r->cs_gray;
+  r->gs.stroke_cs = r->cs_gray;
   /* page resources (resolve a reference if needed) */
   npdf_value res_owned;
   int res_owned_used = 0;
@@ -1117,12 +1161,12 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
           doc, res->ref.object_number, res->ref.generation, &ro);
       if (ro.success && ro.value.kind == NPDF_VALUE_DICT) {
         npdf_value_move(&res_owned, &ro.value);
-        r.resources = &res_owned;
+        r->resources = &res_owned;
         res_owned_used = 1;
       }
       npdf_resolved_object_destroy(&ro);
     } else if (res && res->kind == NPDF_VALUE_DICT) {
-      r.resources = res;
+      r->resources = res;
     }
   }
 
@@ -1134,88 +1178,90 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
   if (rotation < 0) rotation += 360;
   double pw = mb[2] - mb[0], ph = mb[3] - mb[1];
   if (rotation == 90) {
-    r.gs.a = 0;
-    r.gs.b = -1;
-    r.gs.c = 1;
-    r.gs.d = 0;
-    r.gs.e = -mb[1];
-    r.gs.f = mb[2];
+    r->gs.a = 0;
+    r->gs.b = -1;
+    r->gs.c = 1;
+    r->gs.d = 0;
+    r->gs.e = -mb[1];
+    r->gs.f = mb[2];
   } else if (rotation == 180) {
-    r.gs.a = -1;
-    r.gs.d = -1;
-    r.gs.e = mb[2];
-    r.gs.f = mb[3];
+    r->gs.a = -1;
+    r->gs.d = -1;
+    r->gs.e = mb[2];
+    r->gs.f = mb[3];
   } else if (rotation == 270) {
-    r.gs.a = 0;
-    r.gs.b = 1;
-    r.gs.c = -1;
-    r.gs.d = 0;
-    r.gs.e = mb[3];
-    r.gs.f = -mb[0];
+    r->gs.a = 0;
+    r->gs.b = 1;
+    r->gs.c = -1;
+    r->gs.d = 0;
+    r->gs.e = mb[3];
+    r->gs.f = -mb[0];
   } else {
-    r.gs.e = -mb[0];
-    r.gs.f = -mb[1];
+    r->gs.e = -mb[0];
+    r->gs.f = -mb[1];
   }
   mb[0] = mb[1] = 0;
   mb[2] = (rotation == 90 || rotation == 270) ? ph : pw;
   mb[3] = (rotation == 90 || rotation == 270) ? pw : ph;
-  r.view.x0 = mb[0];
-  r.view.y0 = mb[1];
-  r.view.x1 = mb[2];
-  r.view.y1 = mb[3];
-  r.view.scale = scale;
+  r->view.x0 = mb[0];
+  r->view.y0 = mb[1];
+  r->view.x1 = mb[2];
+  r->view.y1 = mb[3];
+  r->view.scale = scale;
   /* Clamp the pixel dimensions; NaN / huge / negative media boxes must not
    * produce out-of-range float->uint32 conversions or wrapped sizes. */
-  if (!npdf_double_to_uint32(ceil((mb[2] - mb[0]) * scale), &r.view.fw) ||
-      !npdf_double_to_uint32(ceil((mb[3] - mb[1]) * scale), &r.view.fh) ||
-      r.view.fw == 0 || r.view.fh == 0 || r.view.fw > NPDF_FB_MAX_DIM ||
-      r.view.fh > NPDF_FB_MAX_DIM) {
-    npdf_renderer_release(&r);
+  if (!npdf_double_to_uint32(ceil((mb[2] - mb[0]) * scale), &r->view.fw) ||
+      !npdf_double_to_uint32(ceil((mb[3] - mb[1]) * scale), &r->view.fh) ||
+      r->view.fw == 0 || r->view.fh == 0 || r->view.fw > NPDF_FB_MAX_DIM ||
+      r->view.fh > NPDF_FB_MAX_DIM) {
+    npdf_renderer_release(r);
     if (res_owned_used) npdf_value_destroy(&res_owned);
+    free(r);
     return 0;
   }
 
   if (vec) {
-    r.vec = vec;
-    r.fb.w = r.view.fw;
-    r.fb.h = r.view.fh;
-    r.fb.channels = 3;
+    r->vec = vec;
+    r->fb.w = r->view.fw;
+    r->fb.h = r->view.fh;
+    r->fb.channels = 3;
   }
   if (vec ? !npdf_vector_init(vec, options, mb[2] * scale, mb[3] * scale)
-          : !npdf_fb_prepare(&r.fb, r.view.fw, r.view.fh, (uint32_t)format, storage,
+          : !npdf_fb_prepare(&r->fb, r->view.fw, r->view.fh, (uint32_t)format, storage,
                              storage_capacity)) {
-    npdf_renderer_release(&r);
+    npdf_renderer_release(r);
     if (res_owned_used) npdf_value_destroy(&res_owned);
+    free(r);
     return 0;
   }
   if (context) {
-    r.font_cache = _Take(context->fonts);
+    r->font_cache = _Take(context->fonts);
     context->bytes = 0;
   }
-  const npdf_gstate initial_gs = r.gs;
-  const double page_base[6] = {r.gs.a, r.gs.b, r.gs.c, r.gs.d, r.gs.e, r.gs.f};
-  for (int i = 0; i < 6; ++i) r.pattern_base[i] = page_base[i];
-  r.pattern_base_set = 1;
+  const npdf_gstate initial_gs = r->gs;
+  const double page_base[6] = {r->gs.a, r->gs.b, r->gs.c, r->gs.d, r->gs.e, r->gs.f};
+  for (int i = 0; i < 6; ++i) r->pattern_base[i] = page_base[i];
+  r->pattern_base_set = 1;
   npdf_decoded_stream contents;
   if (npdf_page_decode_contents(doc, page_dict, &contents, NULL))
-    npdf_render_process(&r, contents.data, contents.size, r.resources, 0);
+    npdf_render_process(r, contents.data, contents.size, r->resources, 0);
   npdf_decoded_stream_destroy(&contents);
 
-  npdf_render_annotations(&r, doc, page_dict, &initial_gs);
+  npdf_render_annotations(r, doc, page_dict, &initial_gs);
 
-  *out = r.fb.pixels;
-  *out_width = r.fb.w;
-  *out_height = r.fb.h;
+  *out = r->fb.pixels;
+  *out_width = r->fb.w;
+  *out_height = r->fb.h;
   size_t out_bytes;
-  if (!npdf_size_mul3((size_t)r.fb.w, (size_t)r.fb.h, r.fb.channels,
+  if (!npdf_size_mul3((size_t)r->fb.w, (size_t)r->fb.h, r->fb.channels,
                       &out_bytes)) {
     out_bytes = 0;
   }
   *out_size = out_bytes;
   if (context &&
       context->budget >= NPDF_FONT_CACHE_CAP * sizeof(npdf_cached_font)) {
-    npdf_render_stash_current_font(&r);
-    npdf_cached_font *_Nullable __bidi_indexable fcv = npdf_cached_fonts(&r);
+    npdf_render_stash_current_font(r);
+    npdf_cached_font *_Nullable __bidi_indexable fcv = npdf_cached_fonts(r);
     if (fcv) {
       size_t retained = NPDF_FONT_CACHE_CAP * sizeof(npdf_cached_font);
       for (size_t i = 0; i < NPDF_FONT_CACHE_CAP; i++) {
@@ -1226,12 +1272,13 @@ __unsafe static int npdf_page_render_impl(npdf_render_context* context,
         else
           retained += bytes;
       }
-      context->fonts = _Take(r.font_cache);
+      context->fonts = _Take(r->font_cache);
       context->bytes = retained;
     }
   }
-  npdf_renderer_release(&r);
+  npdf_renderer_release(r);
   if (res_owned_used) npdf_value_destroy(&res_owned);
+  free(r);
   return 1;
 }
 
@@ -2444,21 +2491,23 @@ __unsafe static void npdf_vec_tiling(npdf_renderer* r, const double box[4],
   const int across = npdf_tile_copies(w, xstep);
   const int down = npdf_tile_copies(h, ystep);
   for (int i = 0; i < across * down; ++i) {
-    npdf_renderer tr;
-    npdf_tile_renderer(&tr, r, resources, uncolored);
-    tr.vec = r->vec;
-    tr.view.x0 = box[0] + i % across * xstep;
-    tr.view.y1 = box[3] - i / across * ystep;
-    tr.view.scale = 1;
-    tr.fb.w = tr.view.fw = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(xstep));
-    tr.fb.h = tr.view.fh = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(ystep));
+    npdf_renderer *tr = (npdf_renderer *)calloc(1, sizeof(*tr));
+    if (!tr) continue;
+    npdf_tile_renderer(tr, r, resources, uncolored);
+    tr->vec = r->vec;
+    tr->view.x0 = box[0] + i % across * xstep;
+    tr->view.y1 = box[3] - i / across * ystep;
+    tr->view.scale = 1;
+    tr->fb.w = tr->view.fw = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(xstep));
+    tr->fb.h = tr->view.fh = (uint32_t)fmin(NPDF_FB_MAX_DIM, ceil(ystep));
     const double x = -(i % across) * xstep, y = -(i / across) * ystep;
     const double edge[4] = {fmax(0, x), fmax(0, y), fmin(xstep, x + w), fmin(ystep, y + h)};
     if (edge[0] > 0 || edge[1] > 0 || edge[2] < xstep || edge[3] < ystep)
-      npdf_vec_set_clip(&tr, npdf_vector_clip_box(tr.vec, edge, 0), 1, edge);
+      npdf_vec_set_clip(tr, npdf_vector_clip_box(tr->vec, edge, 0), 1, edge);
     if (edge[2] > edge[0] && edge[3] > edge[1])
-      npdf_render_process(&tr, content, size, tr.resources, 0);
-    npdf_renderer_release(&tr);
+      npdf_render_process(tr, content, size, tr->resources, 0);
+    npdf_renderer_release(tr);
+    free(tr);
   }
   npdf_vector_pattern_end(r->vec, id, &cell);
   npdf_vector_end(r->vec, 0, &object);
@@ -2641,7 +2690,39 @@ static void npdf_render_sheet_forget(npdf_renderer* r) {
   r->sheet_key.pattern.valid = 0;
 }
 
+__unsafe static void npdf_render_draw_image_inner(npdf_renderer* r, const npdf_value* xo,
+                                   const npdf_value* resources);
+
 __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* xo,
+                                   const npdf_value* resources) {
+  const npdf_value* dict = npdf_value_stream_dict((npdf_value*)xo);
+  if (!dict) return;
+  const npdf_value* imv = npdf_value_dict_get_const(dict, "ImageMask");
+  int is_imagemask =
+      imv && ((imv->kind == NPDF_VALUE_BOOL && imv->boolean) ||
+              (imv->kind == NPDF_VALUE_NUMBER && npdf_value_as_integer(imv) != 0));
+  if (!is_imagemask || !r->gs.fill_pattern.valid) {
+    npdf_render_draw_image_inner(r, xo, resources);
+    return;
+  }
+  const npdf_gstate saved_gs = r->gs;
+  npdf_vec_shape shape;
+  if (r->vec) {
+    if (!npdf_vec_shape_begin(r, &shape)) return;
+    r->gs.fill_pattern.valid = 0;
+    npdf_render_draw_image_inner(r, xo, resources);
+    r->gs = saved_gs;
+    npdf_vec_shape_end(r, &shape, 0);
+  } else {
+    npdf_render_sheet_begin(r);
+    r->gs.fill_pattern.valid = 0;
+    npdf_render_draw_image_inner(r, xo, resources);
+    r->sheet_on = 0;
+    r->gs = saved_gs;
+  }
+}
+
+__unsafe static void npdf_render_draw_image_inner(npdf_renderer* r, const npdf_value* xo,
                                    const npdf_value* resources) {
   const npdf_value* dict = npdf_value_stream_dict((npdf_value*)xo);
   const npdf_value* w_v = npdf_value_dict_get_const(dict, "Width");
@@ -2671,22 +2752,6 @@ __unsafe static void npdf_render_draw_image(npdf_renderer* r, const npdf_value* 
   if (is_imagemask) bpc = 1; /* the entry is optional then */
   if (bpc <= 0 || bpc > 16) return;
   if (iw == 0 || ih == 0 || (int64_t)iw * ih > 50000000) return;
-  if (is_imagemask && r->gs.fill_pattern.valid) {
-    const npdf_gstate saved_gs = r->gs;
-    npdf_vec_shape shape;
-    if (r->vec) {
-      if (!npdf_vec_shape_begin(r, &shape)) return;
-      npdf_render_draw_image(r, xo, resources);
-      npdf_vec_shape_end(r, &shape, 0);
-    } else {
-      npdf_render_sheet_begin(r);
-      npdf_render_draw_image(r, xo, resources);
-      r->sheet_on = 0;
-    }
-    r->gs = saved_gs;
-    return;
-  }
-
   /* Resolve visibility before decoding. It avoids touching compressed data for
    * clipped/off-page images and gives DCTDecode an output-resolution target. */
   double corner_x[4], corner_y[4];
@@ -3503,7 +3568,9 @@ static void npdf_mesh_paint_patch(npdf_mesh_ctx* m, const npdf_mesh_patch* p) {
    * conversion (UB). NaN fails the >= test and takes the minimum. */
   double cells = ceil(extent / 3.0);
   int n = !(cells >= 2.0) ? 2 : (cells > 64.0 ? 64 : (int)cells);
-  npdf_mesh_vertex grid[65 * 65];
+  npdf_mesh_vertex *grid =
+      (npdf_mesh_vertex *)calloc(65 * 65, sizeof(npdf_mesh_vertex));
+  if (!grid) return;
   for (int iu = 0; iu <= n; iu++) {
     double u = (double)iu / n;
     for (int iv = 0; iv <= n; iv++) {
@@ -3536,6 +3603,7 @@ static void npdf_mesh_paint_patch(npdf_mesh_ctx* m, const npdf_mesh_patch* p) {
       npdf_mesh_triangle(m, v00, v10, v11);
       npdf_mesh_triangle(m, v00, v11, v01);
     }
+  free(grid);
 }
 
 /* Paint shading types 4-7 from the stream `shading` (dict = its dictionary). */
@@ -4135,28 +4203,30 @@ __unsafe static uint8_t* _Owned _Nullable npdf_render_tile(
   }
   npdf_memset_bytes(white, 255, bytes);
   for (int i = 0; i < count * 2; ++i) {
-    npdf_renderer tr;
-    npdf_tile_renderer(&tr, r, resources, uncolored);
+    npdf_renderer *tr = (npdf_renderer *)calloc(1, sizeof(*tr));
+    if (!tr) continue;
+    npdf_tile_renderer(tr, r, resources, uncolored);
     const int column = i % count % across, row = i % count / across;
-    tr.view.x0 = box[0] + column * xstep;
-    tr.view.y1 = box[3] - row * ystep;
-    tr.view.x1 = tr.view.x0 + key->w / key->scale;
-    tr.view.y0 = tr.view.y1 - key->h / key->scale;
-    tr.view.scale = key->scale;
-    tr.fb.w = tr.view.fw = key->w;
-    tr.fb.h = tr.view.fh = key->h;
+    tr->view.x0 = box[0] + column * xstep;
+    tr->view.y1 = box[3] - row * ystep;
+    tr->view.x1 = tr->view.x0 + key->w / key->scale;
+    tr->view.y0 = tr->view.y1 - key->h / key->scale;
+    tr->view.scale = key->scale;
+    tr->fb.w = tr->view.fw = key->w;
+    tr->fb.h = tr->view.fh = key->h;
     uint8_t* __bidi_indexable to = npdf_mut_bytes_view(i < count ? white : black, bytes);
-    tr.fb.size = bytes;
-    tr.fb.pixels = to;
+    tr->fb.size = bytes;
+    tr->fb.pixels = to;
     if (count > 1) { /* the cell ends within the neighbor */
-      const double right = ceil((box[2] - tr.view.x0) * key->scale - 0.5);
-      const double bottom = ceil((tr.view.y1 - box[1]) * key->scale - 0.5);
-      tr.clip_mask = npdf_clip_create(pixels);
-      for (size_t p = 0; tr.clip_mask && p < pixels; ++p)
-        tr.clip_mask->pixels[p] = p % key->w < right && p / key->w < bottom ? 255 : 0;
+      const double right = ceil((box[2] - tr->view.x0) * key->scale - 0.5);
+      const double bottom = ceil((tr->view.y1 - box[1]) * key->scale - 0.5);
+      tr->clip_mask = npdf_clip_create(pixels);
+      for (size_t p = 0; tr->clip_mask && p < pixels; ++p)
+        tr->clip_mask->pixels[p] = p % key->w < right && p / key->w < bottom ? 255 : 0;
     }
-    npdf_render_process(&tr, content, size, tr.resources, 0);
-    npdf_renderer_release(&tr);
+    npdf_render_process(tr, content, size, tr->resources, 0);
+    npdf_renderer_release(tr);
+    free(tr);
   }
   npdf_unmix(npdf_bytes_view(white, bytes), npdf_bytes_view(black, bytes),
              npdf_mut_bytes_view(rgba, pixels * 4), pixels);
@@ -4981,6 +5051,7 @@ __unsafe static void npdf_render_text_clear_all_fonts(npdf_renderer* r) {
 }
 
 __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
+  for (;;) {
   if (!r->font_valid) {
     npdf_render_text_clear_font(r);
     return;
@@ -5036,7 +5107,8 @@ __unsafe static void npdf_render_stash_current_font(npdf_renderer* r) {
   npdf_memmove_bytes(fcache, fcache + 1,
                      (NPDF_FONT_CACHE_CAP - 1) * sizeof(*fcache));
   npdf_memset_bytes(&fcache[NPDF_FONT_CACHE_CAP - 1], 0, sizeof(*fcache));
-  npdf_render_stash_current_font(r);
+  continue;
+  }
 }
 
 __unsafe static int npdf_render_restore_cached_font(npdf_renderer* r, const char* name) {

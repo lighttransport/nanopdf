@@ -10,7 +10,7 @@
 /* Safe-C has no ownership rule for pointer-to-pointer parameters; out-parameters
  * that transfer pointers are passed through small _View structs instead. */
 typedef struct {
-  const uint8_t* _Unchecked __counted_by(n) p;
+  const uint8_t* _Unchecked _Nullable __counted_by_or_null(n) p;
   size_t n;
 } jpx_const_bytes;
 typedef struct {

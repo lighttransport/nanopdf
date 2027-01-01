@@ -2,6 +2,7 @@
  * npdf-function.c — Pure C11 PDF Function objects (see npdf-function.h).
  */
 #include "npdf-function.h"
+#include "npdf-worklist.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -94,9 +95,124 @@ static npdf_function *_Nullable _Owned alloc_fn(void) {
 #define NPDF_FUNCTION_MAX_COUNT 4096
 
 /* `budget` counts the functions still allowed: stitching functions may refer
- * to themselves, many times over. */
+ * to themselves, many times over. Parsing one function never recurses: type 3
+ * children are queued on the heap worklist and attached by the driver below. */
+typedef struct fn_pending_task {
+  int kind; /* 0 = parse child, 1 = finalize type 3 parent */
+  npdf_value fn;
+  struct npdf_function *_Unchecked _Nullable parent;
+  int index;
+  int depth;
+} fn_pending_task;
+
+__unsafe static void fn_task_free(fn_pending_task *task) {
+  if (!task) return;
+  npdf_value_destroy(&task->fn);
+  free(task);
+}
+
+__unsafe static void fn_pending_cleanup(npdf_worklist *_Empties pending) {
+  while (pending->count) {
+    fn_pending_task *task = __unsafe_forge_single(
+        fn_pending_task *, (void *)npdf_worklist_pop(pending));
+    fn_task_free(task);
+  }
+  npdf_worklist_destroy(pending);
+}
+
+__unsafe static int fn_push_pending(npdf_worklist *pending, const npdf_function *parent,
+                                    int index, int depth, const npdf_value *value) {
+  fn_pending_task *task = (fn_pending_task *)calloc(1, sizeof(*task));
+  if (!task) return 0;
+  task->kind = 0;
+  npdf_value_init(&task->fn);
+  if (!npdf_value_copy(&task->fn, value)) {
+    npdf_value_destroy(&task->fn);
+    free(task);
+    return 0;
+  }
+  task->parent = (struct npdf_function *)parent;
+  task->index = index;
+  task->depth = depth;
+  if (!npdf_worklist_push(pending, (uintptr_t)task)) {
+    npdf_value_destroy(&task->fn);
+    free(task);
+    return 0;
+  }
+  return 1;
+}
+
+__unsafe static int fn_push_finalize(npdf_worklist *pending,
+                                     const npdf_function *parent) {
+  fn_pending_task *task = (fn_pending_task *)calloc(1, sizeof(*task));
+  if (!task) return 0;
+  task->kind = 1;
+  npdf_value_init(&task->fn);
+  task->parent = (struct npdf_function *)parent;
+  if (!npdf_worklist_push(pending, (uintptr_t)task)) {
+    npdf_value_destroy(&task->fn);
+    free(task);
+    return 0;
+  }
+  return 1;
+}
+
+static void fn_attach_child(npdf_function *parent, int index,
+                            npdf_function *_Owned _Nullable child) {
+  if (!parent || !parent->subs || index < 0 || index >= parent->n_subs) {
+    if (child) npdf_function_destroy(child);
+    return;
+  }
+  parent->subs[index] = child;
+}
+
+static int fn_finalize_type3(npdf_function *f) {
+  if (!f || f->type != 3) return 1;
+  npdf_function *sub0 = NULL;
+  if (f->n_subs > 0 && f->subs) sub0 = f->subs[0];
+  if (sub0) {
+    int so = sub0->n_out;
+    if (f->range && f->n_out != so) return 0;
+    if (!f->range) {
+      double *_Owned _Nullable r2 =
+          (double *)malloc((size_t)so * 2 * sizeof(double));
+      if (!r2) return 0;
+      for (int i = 0; i < so; ++i) {
+        r2[2 * i] = 0.0;
+        r2[2 * i + 1] = 1.0;
+      }
+      if (f->c0) {
+        free(_Take(r2));
+        return 0;
+      }
+      if (f->c1) {
+        free(_Take(r2));
+        return 0;
+      }
+      if (f->decode) {
+        free(_Take(r2));
+        return 0;
+      }
+      f->range = _Take(r2);
+      f->n_out = so;
+      f->c0 = NULL;
+      f->c1 = NULL;
+      f->decode = NULL;
+    }
+  }
+  if (f->n_subs <= 0 || !f->subs || !f->encode3 ||
+      (f->n_subs > 1 && f->n_bounds != f->n_subs - 1))
+    return 0;
+  for (int i = 0; i < f->n_subs; ++i) {
+    npdf_function *sf2 = f->subs[i];
+    if (!sf2 || sf2->n_out != f->n_out) return 0;
+  }
+  return 1;
+}
+
 static npdf_function *_Nullable _Owned npdf_function_parse_nested(
-    npdf_document *_Nullable doc, const npdf_value *fn, int depth, int *budget) {
+    npdf_document *_Nullable doc, const npdf_value *fn, int depth, int *budget,
+    npdf_worklist *pending) {
   if (!fn || depth > NPDF_FUNCTION_MAX_DEPTH || --*budget < 0) return NULL;
   npdf_value scratch;
   npdf_value_init(&scratch);
@@ -362,10 +478,10 @@ static npdf_function *_Nullable _Owned npdf_function_parse_nested(
       subs = (npdf_function **)calloc((size_t)ns, sizeof(npdf_function *));
       if (!subs) goto parse_fail;
       n_subs = ns;
-      for (int i = 0; i < ns; ++i) {
+      if (!fn_push_finalize(pending, f)) goto parse_fail;
+      for (int i = ns - 1; i >= 0; --i) {
         const npdf_value *sf = npdf_value_array_get_const(funcs, (size_t)i);
-        subs[i] = npdf_function_parse_nested(doc, sf, depth + 1, budget);
-        if (!subs[i]) goto parse_fail;
+        if (!sf || !fn_push_pending(pending, f, i, depth + 1, sf)) goto parse_fail;
       }
     }
     double bbuf[64];
@@ -396,29 +512,8 @@ static npdf_function *_Nullable _Owned npdf_function_parse_nested(
       domain = d1;
       n_in = 1;
     }
-    npdf_function *sub0 = NULL;
-    if (n_subs > 0 && subs) sub0 = subs[0];
-    if (sub0) {
-      int so = sub0->n_out;
-      if (range && n_out != so) goto parse_fail; /* malformed: /Range mismatch */
-      if (!range) {
-        double *_Owned _Nullable r2 =
-            (double *)malloc((size_t)so * 2 * sizeof(double));
-        if (!r2) goto parse_fail;
-        for (int i = 0; i < so; ++i) {
-          r2[2 * i] = 0.0;
-          r2[2 * i + 1] = 1.0;
-        }
-        range = r2;
-      }
-      n_out = so;
-    }
-    if (n_subs <= 0 || !subs || !encode3 ||
-        (n_subs > 1 && n_bounds != n_subs - 1)) goto parse_fail;
-    for (int i = 0; i < n_subs; ++i) {
-      npdf_function *_Nullable sf2 = subs[i];
-      if (!sf2 || sf2->n_out != n_out) goto parse_fail;
-    }
+    /* Subfunction count/range validation runs after the deferred children
+     * have been parsed (fn_finalize_type3). */
   } else if (type == 4) {
     if (v->kind == NPDF_VALUE_STREAM) {
       if (doc) {
@@ -526,27 +621,90 @@ parse_fail:
 npdf_function *_Nullable _Owned npdf_function_parse(npdf_document *_Nullable doc,
                                                     const npdf_value *fn) {
   int budget = NPDF_FUNCTION_MAX_COUNT;
-  return npdf_function_parse_nested(doc, fn, 0, &budget);
+  npdf_worklist pending;
+  npdf_worklist_init(&pending, (size_t)NPDF_FUNCTION_MAX_COUNT);
+  npdf_function *_Owned _Nullable root =
+      npdf_function_parse_nested(doc, fn, 0, &budget, &pending);
+  if (!root) {
+    fn_pending_cleanup(&pending);
+    return NULL;
+  }
+  while (pending.count) {
+    fn_pending_task *task = NULL;
+    __unsafe {
+      task = __unsafe_forge_single(fn_pending_task *,
+                                   (void *)npdf_worklist_pop(&pending));
+    }
+    if (!task) continue;
+    if (task->kind == 1) {
+      int fok = 0;
+      if (task->parent) {
+        __unsafe { fok = fn_finalize_type3((npdf_function *)task->parent); }
+      }
+      if (!fok) {
+        fn_task_free(task);
+        fn_pending_cleanup(&pending);
+        npdf_function_destroy(root);
+        return NULL;
+      }
+      fn_task_free(task);
+      continue;
+    }
+    npdf_function *_Owned _Nullable child =
+        npdf_function_parse_nested(doc, &task->fn, task->depth, &budget, &pending);
+    if (!child) {
+      fn_task_free(task);
+      fn_pending_cleanup(&pending);
+      npdf_function_destroy(root);
+      return NULL;
+    }
+    if (!task->parent) {
+      npdf_function_destroy(_Take(child));
+      fn_task_free(task);
+      fn_pending_cleanup(&pending);
+      npdf_function_destroy(root);
+      return NULL;
+    }
+    __unsafe {
+      fn_attach_child((npdf_function *)task->parent, task->index, _Take(child));
+    }
+    fn_task_free(task);
+  }
+  npdf_worklist_destroy(&pending);
+  return root;
 }
 
-__unsafe void npdf_function_destroy(npdf_function *_Owned fn) {
+__unsafe __unsafe void npdf_function_destroy(npdf_function *_Owned fn) {
   if (!fn) return;
-  free(fn->domain);
-  free(fn->range);
-  free(fn->c0);
-  free(fn->c1);
-  free(fn->size);
-  free(fn->decode);
-  free(fn->encode);
-  free(fn->samples);
-  if (fn->subs) {
-    for (int i = 0; i < fn->n_subs; ++i) npdf_function_destroy(fn->subs[i]);
-    free(fn->subs);
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 16);
+  if (!npdf_worklist_push(&work, (uintptr_t)fn)) {
+    npdf_worklist_destroy(&work);
+    return;
   }
-  free(fn->bounds);
-  free(fn->encode3);
-  free(fn->ps);
-  free(fn);
+  while (work.count) {
+    npdf_function *cur =
+        __unsafe_forge_single(npdf_function *, (void *)npdf_worklist_pop(&work));
+    free(cur->domain);
+    free(cur->range);
+    free(cur->c0);
+    free(cur->c1);
+    free(cur->size);
+    free(cur->decode);
+    free(cur->encode);
+    free(cur->samples);
+    if (cur->subs) {
+      for (int i = 0; i < cur->n_subs; ++i) {
+        if (cur->subs[i]) (void)npdf_worklist_push(&work, (uintptr_t)cur->subs[i]);
+      }
+      free(_Take(cur->subs));
+    }
+    free(cur->bounds);
+    free(cur->encode3);
+    free(cur->ps);
+    free(cur);
+  }
+  npdf_worklist_destroy(&work);
 }
 
 int npdf_function_input_count(const npdf_function *fn) { return fn ? fn->n_in : 0; }
@@ -898,7 +1056,8 @@ static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
                                   int start, ps_stack *st, int depth) {
   if (depth > 32) return count;
   int i = start;
-  ps_token tmp[256];
+  ps_token *tmp = (ps_token *)calloc(256, sizeof(ps_token));
+  if (!tmp) return count;
   int proc_true = -1, proc_false = -1;
   while (i < count) {
     const ps_token *t = &toks[i];
@@ -1093,6 +1252,7 @@ static int ps_eval_block(const ps_token *__counted_by(count) toks, int count,
     }
     i++;
   }
+  free(tmp);
   return count;
 }
 
@@ -1101,7 +1261,8 @@ static void eval_type4(const npdf_function *f,
                                 double *__counted_by(n_out) out, size_t n_out) {
   (void)n_in;
   (void)n_out;
-  ps_token toks[512];
+  ps_token *toks = (ps_token *)calloc(512, sizeof(ps_token));
+  if (!toks) return;
   int n = ps_tokenize(npdf_chars_view(f->ps, f->ps_len ? f->ps_len : 1),
                       f->ps_len, toks, 512);
   ps_stack st;
@@ -1117,17 +1278,21 @@ static void eval_type4(const npdf_function *f,
     ps_push(&st, v);
   }
   if (n == 1 && toks[0].is_proc) {
-    ps_token body[512];
-    const char *body_text;
-    __unsafe { body_text = toks[0].text; }
-    int bn = ps_tokenize(
-        npdf_chars_view((const void * _Unchecked)body_text,
-                        (size_t)toks[0].len ? (size_t)toks[0].len : 1),
-        (size_t)toks[0].len, body, 512);
-    ps_eval_block(body, bn, 0, &st, 0);
+    ps_token *body = (ps_token *)calloc(512, sizeof(ps_token));
+    if (body) {
+      const char *body_text;
+      __unsafe { body_text = toks[0].text; }
+      int bn = ps_tokenize(
+          npdf_chars_view((const void * _Unchecked)body_text,
+                          (size_t)toks[0].len ? (size_t)toks[0].len : 1),
+          (size_t)toks[0].len, body, 512);
+      ps_eval_block(body, bn, 0, &st, 0);
+      free(body);
+    }
   } else {
     ps_eval_block(toks, n, 0, &st, 0);
   }
+  free(toks);
   double *sbuf = st.s;
   for (int j = 0; j < f->n_out; ++j) {
     int base = st.top >= f->n_out ? st.top - f->n_out : 0;

@@ -445,26 +445,51 @@ static int collection_of(npdf_document* doc, const npdf_value* cid) {
 /* Read an encoding that is a stream, and what it is based on, into f->cmap. */
 static void embedded_cmap(npdf_document* doc, const npdf_value* stream, npdf_font* f,
                           int depth) {
-  const npdf_value* dict = npdf_value_stream_dict_const(stream);
-  if (!dict) return;
-  npdf_value base;
-  npdf_value_init(&base);
-  const npdf_value* use = npdf_value_dict_get_const(dict, "UseCMap");
-  if (depth < 4 && use && npdf_resolve_copy(doc, use, &base)) {
-    const char *_Nullable __null_terminated name =
-        base.kind == NPDF_VALUE_NAME ? npdf_value_name(&base) : NULL;
-    if (name)
-      npdf_cmap_predefined(name, &f->cmap);
-    else if (base.kind == NPDF_VALUE_STREAM)
-      embedded_cmap(doc, &base, f, depth + 1);
+  (void)depth;
+  npdf_value chain[4];
+  int count = 0;
+  for (int i = 0; i < 4; ++i) npdf_value_init(&chain[i]);
+  if (!stream || stream->kind != NPDF_VALUE_STREAM ||
+      !npdf_value_copy(&chain[0], stream))
+    return;
+  count = 1;
+  for (int i = 0; i < 4 && i < count; ++i) {
+    const npdf_value* dict = npdf_value_stream_dict_const(&chain[i]);
+    if (!dict) continue;
+    const npdf_value* use = npdf_value_dict_get_const(dict, "UseCMap");
+    if (!use) break;
+    npdf_value base;
+    npdf_value_init(&base);
+    if (!npdf_resolve_copy(doc, use, &base)) {
+      npdf_value_destroy(&base);
+      break;
+    }
+    if (base.kind == NPDF_VALUE_NAME) {
+      const char *_Nullable __null_terminated name = npdf_value_name(&base);
+      if (name) npdf_cmap_predefined(name, &f->cmap);
+      npdf_value_destroy(&base);
+      break;
+    }
+    if (base.kind == NPDF_VALUE_STREAM && count < 4) {
+      npdf_value_move(&chain[count++], &base);
+      continue;
+    }
+    npdf_value_destroy(&base);
+    break;
   }
-  npdf_value_destroy(&base);
-  npdf_decoded_stream d;
-  npdf_document_decode_stream(doc, stream, stream->object_number, stream->generation, &d);
-  if (d.success && d.data) npdf_cmap_parse(d.data, d.size, &f->cmap);
-  npdf_decoded_stream_destroy(&d);
-  const double mode = npdf_dict_number(dict, "WMode", -1);
-  if (mode >= 0) f->cmap.vertical = mode == 1;
+  for (int i = count - 1; i >= 0; --i) {
+    npdf_value *s = &chain[i];
+    npdf_decoded_stream d;
+    npdf_document_decode_stream(doc, s, s->object_number, s->generation, &d);
+    if (d.success && d.data) npdf_cmap_parse(d.data, d.size, &f->cmap);
+    npdf_decoded_stream_destroy(&d);
+    const npdf_value* dict = npdf_value_stream_dict_const(s);
+    if (dict) {
+      const double mode = npdf_dict_number(dict, "WMode", -1);
+      if (mode >= 0) f->cmap.vertical = mode == 1;
+    }
+  }
+  for (int i = 0; i < count; ++i) npdf_value_destroy(&chain[i]);
   f->vertical = f->cmap.vertical;
   f->has_cmap = f->cmap.layer_count > 0 || (f->cmap.identity && f->cmap.space_count > 0);
 }

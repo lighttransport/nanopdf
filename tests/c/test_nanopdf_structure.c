@@ -127,10 +127,13 @@ int main(int argc, char **argv) {
   npdf_value entry = {0}, attrs = {0};
   CHECK(npdf_document_struct_parent(doc, 0, &entry));
   CHECK(npdf_value_array_length(&entry) == 3);
+  npdf_value_destroy(&entry);
   CHECK(npdf_document_struct_parent(doc, 1, &entry) && entry.kind == NPDF_VALUE_DICT);
+  npdf_value_destroy(&entry);
   CHECK(!npdf_document_struct_parent(doc, 2, &entry));
   static const uint8_t binary_id[] = {'x', 0, 'y'};
   CHECK(npdf_document_struct_id(doc, binary_id, 3, &entry));
+  npdf_value_destroy(&entry);
   CHECK(!npdf_document_struct_id(doc, binary_id, 1, &entry));
   CHECK(npdf_document_struct_id(doc, (const uint8_t *)"doc1", 4, &entry));
   CHECK(npdf_document_struct_attributes(doc, &entry, &attrs));

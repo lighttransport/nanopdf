@@ -38,7 +38,7 @@ if get_option('pure_c')
   install_headers('npdf/npdf.h', 'npdf/npdf-rag.h', 'npdf/npdf-signing.h', subdir: 'nanopdf')
   install_headers(import('fs').read('npdf/headers.txt').strip().split('\n'), subdir: 'nanopdf/internal')
   if get_option('build_tests')
-    foreach name : ['core', 'vertical_text', 'render', 'text_render', 'color_function', 'writer', 'rag', 'pages', 'attachments', 'structure', 'jbig2', 'jpx', 'certify']
+    foreach name : ['core', 'hardening', 'vertical_text', 'render', 'text_render', 'color_function', 'writer', 'rag', 'pages', 'attachments', 'structure', 'jbig2', 'jpx', 'certify']
       libs = name == 'certify' ? [signing, crypto, core] : [core]
       exe = executable('test_c11_' + name, 'tests/c/test_nanopdf_' + name + '.c',
         include_directories: inc, link_with: libs, dependencies: math)

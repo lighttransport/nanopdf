@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "npdf-safec.h"
+#include "npdf-codec.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +22,14 @@ extern "C" {
 uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
     npdf_jpeg_decode(const uint8_t *__counted_by(size) data, size_t size, int reduction,
                      size_t *out_size, int *width, int *height, int *channels);
+
+/* Allocator-aware variant. With NULL allocator this behaves like
+ * npdf_jpeg_decode (libc). With a custom allocator, the returned pixel buffer
+ * is owned by that allocator and must be released with its free hook. */
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+    npdf_jpeg_decode_alloc(const npdf_codec_allocator *_Nullable allocator,
+                           const uint8_t *__counted_by(size) data, size_t size, int reduction,
+                           size_t *out_size, int *width, int *height, int *channels);
 
 #ifdef __cplusplus
 }

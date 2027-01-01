@@ -110,7 +110,7 @@ int npdf_decode_ascii85(const uint8_t *__counted_by(size) data, size_t size,
       while (out_pos + 4 > cap) {
         cap = cap * 2;
         uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-        if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+        if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
         output = tmp;
       }
       output[out_pos++] = 0;
@@ -138,7 +138,7 @@ int npdf_decode_ascii85(const uint8_t *__counted_by(size) data, size_t size,
       while (out_pos + 4 > cap) {
         cap = cap * 2;
         uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-        if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+        if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
         output = tmp;
       }
       output[out_pos++] = (uint8_t)((value >> 24) & 0xFF);
@@ -158,7 +158,7 @@ int npdf_decode_ascii85(const uint8_t *__counted_by(size) data, size_t size,
     while (out_pos + 4 > cap) {
       cap = cap * 2;
       uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-      if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+      if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
       output = tmp;
     }
     if (count > 1) output[out_pos++] = (uint8_t)((value >> 24) & 0xFF);
@@ -210,7 +210,7 @@ int npdf_decode_asciihex(const uint8_t *__counted_by(size) data, size_t size,
       while (out_pos + 1 > cap) {
         cap = cap * 2;
         uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-        if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+        if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
         output = tmp;
       }
       output[out_pos++] = (uint8_t)((high_nibble << 4) | value);
@@ -222,7 +222,7 @@ int npdf_decode_asciihex(const uint8_t *__counted_by(size) data, size_t size,
     while (out_pos + 1 > cap) {
       cap = cap * 2;
       uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-      if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+      if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
       output = tmp;
     }
     output[out_pos++] = (uint8_t)(high_nibble << 4);
@@ -271,7 +271,7 @@ int npdf_decode_runlength(const uint8_t *__counted_by(size) data, size_t size,
         }
         cap = cap * 2;
         uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-        if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+        if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
         output = tmp;
       }
       npdf_memcpy_bytes(&output[out_pos], &data[pos], count);
@@ -291,7 +291,7 @@ int npdf_decode_runlength(const uint8_t *__counted_by(size) data, size_t size,
         }
         cap = cap * 2;
         uint8_t *_Owned tmp = (uint8_t *)realloc(output, cap);
-        if (!tmp) { npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
+        if (!tmp) { free(_Take(output)); npdf_make_result(out, NULL, 0, 0, "out of memory"); return out->success; }
         output = tmp;
       }
       npdf_memset_bytes(&output[out_pos], byte, count);
@@ -495,6 +495,7 @@ int npdf_decode_lzw(const uint8_t *__counted_by(size) data, size_t size,
         for (int j = 0; j < next_code && j < MAX_CODES; ++j) free(_Take(dict[j]));
         free(_Take(dict));
         free(_Take(dict_len));
+        free(_Take(output));
         { uint8_t *_Owned _Nullable t = _Take(special_tmp); free(t); }
         error_result.error = "out of memory";
         return npdf_move_result(out, &error_result);

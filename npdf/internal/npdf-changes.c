@@ -6,6 +6,7 @@
  * as a whole. An object that is reached in several ways counts as the worst of them.
  */
 #include "npdf-changes.h"
+#include "npdf-worklist.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -153,32 +154,36 @@ static int key_is(const npdf_dict_entry *e, const char *__null_terminated _Noesc
   return e->key && strcmp(e->key, key) == 0;
 }
 
-static int same(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind, int depth);
+typedef enum {
+  SAME_COMPARE,
+  SAME_ARRAY,
+  SAME_DICT,
+  SAME_STREAM_BYTES
+} same_frame_kind;
 
-static int same_dict(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind,
-                     int depth, int is_stream) {
-  const size_t n = npdf_value_dict_length(a), m = npdf_value_dict_length(b);
-  const npdf_dict_entry *_Nullable __bidi_indexable x = npdf_value_dict_entries(a);
-  const npdf_dict_entry *_Nullable __bidi_indexable y = npdf_value_dict_entries(b);
-  for (size_t i = 0; x && i < n; ++i) {
-    if (is_stream && key_is(&x[i], "Length")) continue;
-    const npdf_value *other = entry_of(b, &x[i]);
-    if (other ? !same(c, &x[i].value, other, kind, depth) : !is_null(before(c), &x[i].value))
-      return 0;
-  }
-  for (size_t i = 0; y && i < m; ++i)
-    if (!(is_stream && key_is(&y[i], "Length")) && !entry_of(a, &y[i]) &&
-        !is_null(after(c), &y[i].value))
-      return 0;
-  return 1;
-}
+typedef struct same_frame {
+  same_frame_kind type;
+  const npdf_value *_Unchecked _Nullable a;
+  const npdf_value *_Unchecked _Nullable b;
+  unsigned kind;
+  int depth; /* depth for child comparisons of ARRAY/DICT frames */
+  int is_stream;
+  int phase;
+  size_t index;
+  size_t n;
+} same_frame;
 
-static int same_stream(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind,
-                       int depth) {
-  const npdf_value *x = npdf_value_stream_dict_const(a), *y = npdf_value_stream_dict_const(b);
-  if (!x || !y || !same_dict(c, x, y, kind, depth, 1)) return 0;
-  if (same_bytes(npdf_value_stream_data(a), npdf_value_stream_size(a), npdf_value_stream_data(b),
-                 npdf_value_stream_size(b)))
+typedef struct same_owned {
+  npdf_value a;
+  npdf_value b;
+  struct same_owned *_Unchecked _Nullable next;
+} same_owned;
+
+/* Compare the raw byte payloads of two streams, after their dictionaries
+ * matched. Encrypted streams are decrypted before comparing. */
+static int same_stream_bytes(comparison *c, const npdf_value *a, const npdf_value *b) {
+  if (same_bytes(npdf_value_stream_data(a), npdf_value_stream_size(a),
+                 npdf_value_stream_data(b), npdf_value_stream_size(b)))
     return 1;
   /* An encrypted stream looks different each time it is written. */
   if (!npdf_document_is_encrypted(before(c))) return 0;
@@ -193,59 +198,349 @@ static int same_stream(comparison *c, const npdf_value *a, const npdf_value *b, 
 }
 
 /* Whether `a`, from the signed state, and `b` are the same, apart from the objects that
- * they refer to: those are put on the list, as changes of this kind if they differ. */
-static int same(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind, int depth) {
-  if (depth > MAX_DEPTH) return 0;
-  if (is_reference(a) && is_reference(b)) {
-    if (a->ref.object_number != b->ref.object_number || a->ref.generation != b->ref.generation)
-      return is_null(before(c), a) && is_null(after(c), b);
-    if (npdf_imap_contains(&c->apart, a->ref.object_number)) return 1;
-    if (!item_push(&c->rest, a->ref.object_number, a->ref.generation, kind)) c->failed = 1;
-    return 1;
+ * they refer to: those are put on the list, as changes of this kind if they differ.
+ * Explicit frames keep traversal order identical to the former recursive walk while
+ * bounding stack use by the heap. */
+__unsafe static int same(comparison *c, const npdf_value *a, const npdf_value *b, unsigned kind,
+                         int depth) {
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, 64);
+  same_frame *fr = NULL;
+  same_frame *child = NULL;
+  same_owned *_Nullable owned = NULL;
+  same_frame *root = (same_frame *)calloc(1, sizeof(*root));
+  if (!root) {
+    npdf_worklist_destroy(&stack);
+    return 0;
   }
-  if (is_reference(a) || is_reference(b)) {
-    npdf_value x, y;
-    npdf_value_init(&x);
-    npdf_value_init(&y);
-    const int is = npdf_resolve_copy(before(c), a, &x) && npdf_resolve_copy(after(c), b, &y) &&
-                   same(c, &x, &y, kind, depth + 1);
-    npdf_value_destroy(&x);
-    npdf_value_destroy(&y);
-    return is;
+  root->type = SAME_COMPARE;
+  root->a = a;
+  root->b = b;
+  root->kind = kind;
+  root->depth = depth;
+  if (!npdf_worklist_push(&stack, (uintptr_t)root)) {
+    free(root);
+    npdf_worklist_destroy(&stack);
+    return 0;
   }
-  if (a->kind != b->kind) return 0;
-  switch (a->kind) {
-    case NPDF_VALUE_NULL:
-      return 1;
-    case NPDF_VALUE_BOOL:
-      return !a->boolean == !b->boolean;
-    case NPDF_VALUE_NUMBER:
-      return npdf_value_as_real(a) == npdf_value_as_real(b);
-    case NPDF_VALUE_STRING:
-      return same_bytes(npdf_value_string_data(a), npdf_value_string_size(a),
-                        npdf_value_string_data(b), npdf_value_string_size(b));
-    case NPDF_VALUE_NAME: {
-      const char *_Nullable __null_terminated x = npdf_value_name(a);
-      const char *_Nullable __null_terminated y = npdf_value_name(b);
-      return x && y && strcmp(x, y) == 0;
-    }
-    case NPDF_VALUE_ARRAY: {
-      const size_t n = npdf_value_array_length(a);
-      if (n != npdf_value_array_length(b)) return 0;
-      for (size_t i = 0; i < n; ++i) {
-        const npdf_value *x = npdf_value_array_get_const(a, i);
-        const npdf_value *y = npdf_value_array_get_const(b, i);
-        if (!x || !y || !same(c, x, y, kind, depth + 1)) return 0;
+  int ok = 1;
+  while (ok && stack.count) {
+    fr = __unsafe_forge_single(same_frame *, (void *)npdf_worklist_pop(&stack));
+    if (!fr) continue;
+    if (fr->type == SAME_ARRAY) {
+      const npdf_value *fa = __unsafe_forge_single(const npdf_value *, (void *)fr->a);
+      const npdf_value *fb = __unsafe_forge_single(const npdf_value *, (void *)fr->b);
+      if (fr->index >= fr->n) {
+        free(fr);
+        fr = NULL;
+        continue;
       }
-      return 1;
+      size_t i = fr->index++;
+      const npdf_value *x = npdf_value_array_get_const(fa, i);
+      const npdf_value *y = npdf_value_array_get_const(fb, i);
+      if (!x || !y) {
+        ok = 0;
+        goto fail;
+      }
+      child = (same_frame *)calloc(1, sizeof(*child));
+      if (!child) {
+        ok = 0;
+        goto fail;
+      }
+      child->type = SAME_COMPARE;
+      child->a = x;
+      child->b = y;
+      child->kind = fr->kind;
+      child->depth = fr->depth;
+      if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+        ok = 0;
+        goto fail;
+      }
+      fr = NULL;
+      if (!npdf_worklist_push(&stack, (uintptr_t)child)) {
+        ok = 0;
+        goto fail;
+      }
+      child = NULL;
+      continue;
     }
-    case NPDF_VALUE_DICT:
-      return same_dict(c, a, b, kind, depth + 1, 0);
-    case NPDF_VALUE_STREAM:
-      return same_stream(c, a, b, kind, depth + 1);
-    default:
-      return 0;
+    if (fr->type == SAME_DICT) {
+      const npdf_value *fa = __unsafe_forge_single(const npdf_value *, (void *)fr->a);
+      const npdf_value *fb = __unsafe_forge_single(const npdf_value *, (void *)fr->b);
+      const npdf_dict_entry *_Nullable __bidi_indexable x = npdf_value_dict_entries(fa);
+      const npdf_dict_entry *_Nullable __bidi_indexable y = npdf_value_dict_entries(fb);
+      int pushed_child = 0;
+      if (fr->phase == 0) {
+        const size_t n = npdf_value_dict_length(fa);
+        while (x && fr->index < n) {
+          size_t i = fr->index++;
+          if (fr->is_stream && key_is(&x[i], "Length")) continue;
+          const npdf_value *other = entry_of(fb, &x[i]);
+          if (other) {
+            child = (same_frame *)calloc(1, sizeof(*child));
+            if (!child) {
+              ok = 0;
+              goto fail;
+            }
+            child->type = SAME_COMPARE;
+            child->a = &x[i].value;
+            child->b = other;
+            child->kind = fr->kind;
+            child->depth = fr->depth;
+            pushed_child = 1;
+            break;
+          }
+          if (!is_null(before(c), &x[i].value)) {
+            ok = 0;
+            goto fail;
+          }
+        }
+        if (!pushed_child) {
+          fr->phase = 1;
+          fr->index = 0;
+        }
+      }
+      if (!pushed_child && fr->phase == 1) {
+        const size_t m = npdf_value_dict_length(fb);
+        while (y && fr->index < m) {
+          size_t i = fr->index++;
+          if (fr->is_stream && key_is(&y[i], "Length")) continue;
+          if (!entry_of(fa, &y[i]) && !is_null(after(c), &y[i].value)) {
+            ok = 0;
+            goto fail;
+          }
+        }
+      }
+      if (pushed_child) {
+        if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+          ok = 0;
+          goto fail;
+        }
+        fr = NULL;
+        if (!npdf_worklist_push(&stack, (uintptr_t)child)) {
+          ok = 0;
+          goto fail;
+        }
+        child = NULL;
+        continue;
+      }
+      free(fr);
+      fr = NULL;
+      continue;
+    }
+    if (fr->type == SAME_STREAM_BYTES) {
+      const npdf_value *fa = __unsafe_forge_single(const npdf_value *, (void *)fr->a);
+      const npdf_value *fb = __unsafe_forge_single(const npdf_value *, (void *)fr->b);
+      if (!same_stream_bytes(c, fa, fb)) {
+        ok = 0;
+        goto fail;
+      }
+      free(fr);
+      fr = NULL;
+      continue;
+    }
+    /* SAME_COMPARE */
+    if (fr->depth > MAX_DEPTH) {
+      ok = 0;
+      goto fail;
+    }
+    const npdf_value *fa = __unsafe_forge_single(const npdf_value *, (void *)fr->a);
+    const npdf_value *fb = __unsafe_forge_single(const npdf_value *, (void *)fr->b);
+    unsigned fk = fr->kind;
+    int fd = fr->depth;
+    if (is_reference(fa) && is_reference(fb)) {
+      if (fa->ref.object_number != fb->ref.object_number ||
+          fa->ref.generation != fb->ref.generation) {
+        if (!is_null(before(c), fa)) {
+          ok = 0;
+          goto fail;
+        }
+        if (!is_null(after(c), fb)) {
+          ok = 0;
+          goto fail;
+        }
+      } else if (!npdf_imap_contains(&c->apart, fa->ref.object_number)) {
+        if (!item_push(&c->rest, fa->ref.object_number, fa->ref.generation, fk))
+          c->failed = 1;
+      }
+      free(fr);
+      fr = NULL;
+      continue;
+    }
+    if (is_reference(fa) || is_reference(fb)) {
+      same_owned *pair = (same_owned *)calloc(1, sizeof(*pair));
+      if (!pair) {
+        ok = 0;
+        goto fail;
+      }
+      npdf_value_init(&pair->a);
+      npdf_value_init(&pair->b);
+      if (!npdf_resolve_copy(before(c), fa, &pair->a) ||
+          !npdf_resolve_copy(after(c), fb, &pair->b)) {
+        npdf_value_destroy(&pair->a);
+        npdf_value_destroy(&pair->b);
+        free(pair);
+        ok = 0;
+        goto fail;
+      }
+      pair->next = owned;
+      owned = pair;
+      fr->a = &pair->a;
+      fr->b = &pair->b;
+      fr->depth = fd + 1;
+      if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+        ok = 0;
+        goto fail;
+      }
+      fr = NULL;
+      continue;
+    }
+    if (fa->kind != fb->kind) {
+      ok = 0;
+      goto fail;
+    }
+    switch (fa->kind) {
+      case NPDF_VALUE_NULL:
+        free(fr);
+        fr = NULL;
+        continue;
+      case NPDF_VALUE_BOOL:
+        if ((!fa->boolean) != (!fb->boolean)) {
+          ok = 0;
+          goto fail;
+        }
+        free(fr);
+        fr = NULL;
+        continue;
+      case NPDF_VALUE_NUMBER:
+        if (npdf_value_as_real(fa) != npdf_value_as_real(fb)) {
+          ok = 0;
+          goto fail;
+        }
+        free(fr);
+        fr = NULL;
+        continue;
+      case NPDF_VALUE_STRING:
+        if (!same_bytes(npdf_value_string_data(fa), npdf_value_string_size(fa),
+                        npdf_value_string_data(fb), npdf_value_string_size(fb))) {
+          ok = 0;
+          goto fail;
+        }
+        free(fr);
+        fr = NULL;
+        continue;
+      case NPDF_VALUE_NAME: {
+        const char *_Nullable __null_terminated x = npdf_value_name(fa);
+        const char *_Nullable __null_terminated y = npdf_value_name(fb);
+        if (!x || !y || strcmp(x, y) != 0) {
+          ok = 0;
+          goto fail;
+        }
+        free(fr);
+        fr = NULL;
+        continue;
+      }
+      case NPDF_VALUE_ARRAY: {
+        const size_t n = npdf_value_array_length(fa);
+        if (n != npdf_value_array_length(fb)) {
+          ok = 0;
+          goto fail;
+        }
+        fr->type = SAME_ARRAY;
+        fr->index = 0;
+        fr->n = n;
+        fr->depth = fd + 1;
+        if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+          ok = 0;
+          goto fail;
+        }
+        fr = NULL;
+        continue;
+      }
+      case NPDF_VALUE_DICT:
+        fr->type = SAME_DICT;
+        fr->is_stream = 0;
+        fr->phase = 0;
+        fr->index = 0;
+        fr->depth = fd + 1;
+        if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+          ok = 0;
+          goto fail;
+        }
+        fr = NULL;
+        continue;
+      case NPDF_VALUE_STREAM: {
+        const npdf_value *x = npdf_value_stream_dict_const(fa);
+        const npdf_value *y = npdf_value_stream_dict_const(fb);
+        if (!x || !y) {
+          ok = 0;
+          goto fail;
+        }
+        child = (same_frame *)calloc(1, sizeof(*child));
+        if (!child) {
+          ok = 0;
+          goto fail;
+        }
+        child->type = SAME_DICT;
+        child->a = x;
+        child->b = y;
+        child->kind = fk;
+        child->depth = fd + 1;
+        child->is_stream = 1;
+        child->phase = 0;
+        child->index = 0;
+        fr->type = SAME_STREAM_BYTES;
+        if (!npdf_worklist_push(&stack, (uintptr_t)fr)) {
+          ok = 0;
+          goto fail;
+        }
+        fr = NULL;
+        if (!npdf_worklist_push(&stack, (uintptr_t)child)) {
+          ok = 0;
+          goto fail;
+        }
+        child = NULL;
+        continue;
+      }
+      default:
+        ok = 0;
+        goto fail;
+    }
   }
+  if (fr) {
+    free(fr);
+    fr = NULL;
+  }
+  if (child) {
+    free(child);
+    child = NULL;
+  }
+  while (owned) {
+    same_owned *next = owned->next;
+    npdf_value_destroy(&owned->a);
+    npdf_value_destroy(&owned->b);
+    free(owned);
+    owned = next;
+  }
+  npdf_worklist_destroy(&stack);
+  return ok;
+
+fail:
+  if (fr) free(fr);
+  if (child) free(child);
+  while (stack.count) {
+    same_frame *f = __unsafe_forge_single(same_frame *, (void *)npdf_worklist_pop(&stack));
+    free(f);
+  }
+  npdf_worklist_destroy(&stack);
+  while (owned) {
+    same_owned *next = owned->next;
+    npdf_value_destroy(&owned->a);
+    npdf_value_destroy(&owned->b);
+    free(owned);
+    owned = next;
+  }
+  return 0;
 }
 
 /* The objects that differ only matter once they are all known to be reachable, the worst
@@ -533,26 +828,59 @@ static int is_locked(comparison *c, const npdf_value *field) {
 
 /* ---- finding the parts ---- */
 
-static void find_fields(comparison *c, const npdf_value *list, int depth) {
-  if (depth > MAX_DEPTH) return;
-  for (size_t i = 0; i < npdf_value_array_length(list); ++i) {
-    const npdf_value *ref = npdf_value_array_get_const(list, i);
-    if (!is_reference(ref) || !ref || !add_part(c, ref, PART_FIELD)) continue;
-    npdf_value field, more;
-    npdf_value_init(&field);
-    npdf_value_init(&more);
-    if (npdf_resolve_copy(before(c), ref, &field) && field.kind == NPDF_VALUE_DICT) {
-      if (get(before(c), &field, "V", &more) && more.kind == NPDF_VALUE_DICT &&
-          has_range(c, &more))
-        read_signature(c, &more);
-      npdf_value_destroy(&more);
-      npdf_value_init(&more);
-      if (get(before(c), &field, "Kids", &more) && more.kind == NPDF_VALUE_ARRAY)
-        find_fields(c, &more, depth + 1);
-    }
-    npdf_value_destroy(&more);
-    npdf_value_destroy(&field);
+__unsafe static void find_fields(comparison *c, const npdf_value *list, int depth) {
+  (void)depth;
+  if (!list || list->kind != NPDF_VALUE_ARRAY) return;
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 18);
+  npdf_value *root = (npdf_value *)calloc(1, sizeof(npdf_value));
+  if (!root) {
+    npdf_worklist_destroy(&stack);
+    return;
   }
+  npdf_value_init(root);
+  if (!npdf_value_copy(root, list) ||
+      !npdf_worklist_push(&stack, (uintptr_t)root)) {
+    npdf_value_destroy(root);
+    free(root);
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  while (stack.count) {
+    npdf_value *cur =
+        __unsafe_forge_single(npdf_value *, (void *)npdf_worklist_pop(&stack));
+    size_t n = npdf_value_array_length(cur);
+    for (size_t i = 0; i < n; ++i) {
+      const npdf_value *ref = npdf_value_array_get_const(cur, i);
+      if (!is_reference(ref) || !ref || !add_part(c, ref, PART_FIELD)) continue;
+      npdf_value field, more;
+      npdf_value_init(&field);
+      npdf_value_init(&more);
+      if (npdf_resolve_copy(before(c), ref, &field) && field.kind == NPDF_VALUE_DICT) {
+        if (get(before(c), &field, "V", &more) && more.kind == NPDF_VALUE_DICT &&
+            has_range(c, &more))
+          read_signature(c, &more);
+        npdf_value_destroy(&more);
+        npdf_value_init(&more);
+        if (get(before(c), &field, "Kids", &more) && more.kind == NPDF_VALUE_ARRAY) {
+          npdf_value *kids = (npdf_value *)calloc(1, sizeof(npdf_value));
+          if (kids) {
+            npdf_value_init(kids);
+            npdf_value_move(kids, &more);
+            if (!npdf_worklist_push(&stack, (uintptr_t)kids)) {
+              npdf_value_destroy(kids);
+              free(kids);
+            }
+          }
+        }
+      }
+      npdf_value_destroy(&more);
+      npdf_value_destroy(&field);
+    }
+    npdf_value_destroy(cur);
+    free(cur);
+  }
+  npdf_worklist_destroy(&stack);
 }
 
 static void find_pages(comparison *c) {

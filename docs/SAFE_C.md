@@ -148,3 +148,76 @@ are wrapped in `#pragma clang safe_c legacy` (guarded by `#ifdef __SAFE_C__`).
 4. New input-facing code (decoders, parsers) needs a fuzz harness and seeds;
    the replay ctests run them under Safe-C's runtime checks. See
    [FUZZING.md](FUZZING.md).
+
+## Iterative traversals, bounded stack, and OOM paths
+
+Untrusted PDFs can contain deeply nested arrays, dictionaries, page trees,
+layer orders, and structure trees. All unbounded recursive walks in the pure-C
+library have been replaced with explicit heap worklists or fixed-size frame
+stacks (`npdf/internal/npdf-worklist.h`):
+
+- `npdf_value_copy`/`npdf_value_destroy` walk the value tree with a heap
+  worklist, so programmatically built values and parsed objects do not consume
+  C stack proportional to depth.
+- The object parser keeps open containers in a heap frame stack capped at
+  `NPDF_MAX_PARSE_DEPTH`; exceeding the limit fails cleanly instead of
+  recursing.
+- Page/content/name/number trees, form fields, XFDF values, form
+  serialization, page-tree repair/recounting and bookmark walks, attachments,
+  structure elements and structure lookup trees, layer order/visibility
+  expressions, PDF/A checks and color spaces, shrinker references, security
+  string trees, redaction polygons and line clipping, and content filters use
+  the same worklist pattern with node/depth caps.
+- Color-space resolution and Type 1 subroutine calls are iterative (fixed-size
+  explicit frames) rather than recursive.
+- PDF function parsing queues type 3 children and finalize tasks on a heap
+  worklist (depth cap 8, total budget 4096), and structural comparison runs on
+  heap comparison frames (depth cap 64).
+- JBIG2 arithmetic integer decoding and cmap `usecmap` handling are loops /
+  bounded single substitutions. The remaining recursive helpers all have
+  explicit small depth caps: Type 1 charstring trimming subroutine walk (10),
+  PostScript type-4 function block evaluation (32), redaction form resource
+  scan (28), FDF field collection (64), and SFNT composite glyph outlines (8).
+
+Large per-call structures previously allocated on the C stack were moved to
+the heap or eliminated: the page renderer and tile renderers, annotation
+appearance font tables, fallback font paths, log buffers, writer formatting
+buffers, CFF string renumbering tables, CFF FD lookup tables, the page copier
+state, PDF/A graphics-state stacks, SFNT cmap pair buffers, text query buffers,
+mesh shading grids, and PostScript/type-4 function token buffers. Checked
+functions in the core and codec modules stay below a 4 KB stack frame (a
+`-Wframe-larger-than=4096` build reports no remaining warnings in the audited
+modules). The `nanopdf_c11_hardening` test exercises a 10,000-level
+value tree, a 100,000-entry wide array (copy and destroy), parser depth limits
+at the boundary, malformed nesting, a 100-level nested Indexed color-space chain, 100-level
+stitching-function nesting, a malformed type 3 range/output mismatch, and
+custom allocator tracking through the JPEG and CCITT allocator-aware entry
+points. Value copy/destroy worklists are not
+artificially depth-capped and grow with overflow checks, so large flat
+containers are handled iteratively as well.
+
+Allocation failures are checked and release partially built state before
+returning an error. Reallocation failures in the filter and codec layers free
+the transferred buffer rather than leaking it.
+
+## Freestanding boundaries
+
+The image codecs (`npdf-jpeg.c`, `npdf-ccitt.c`, `npdf-jbig2.c`,
+`npdf-jpx.c`) use the pluggable `npdf_codec_allocator` from `npdf-codec.h` for
+every allocation; none of them contains a direct libc
+`malloc`/`calloc`/`realloc`/`free` call. `npdf_jpeg_decode_alloc` and
+`npdf_ccitt_decode_alloc` accept a caller allocator, while the original
+`npdf_jpeg_decode`/`npdf_ccitt_decode` entry points are libc-backed wrappers.
+JBIG2's MMR path passes its context allocator into CCITT and frees the result
+with the same allocator. `npdf-jpx.c`
+was audited end to end: typed setters, scratch buffers, output reset, header
+tables, tag trees and code-block coefficient buffers all allocate and free
+through the supplied allocator (no libc `malloc`/`calloc`/`free` calls remain).
+`npdf_codec_realloc` consumes its input on failure, so an embedder allocator
+never leaks on OOM. `npdf-image.c` no longer includes `<stdio.h>` (its string
+copies are bounded local loops) and `npdf-jpx.c` uses integer rounding instead
+of `lrintf`, removing the `<stdio.h>` and `<math.h>` links from the pure
+image-decode path. The generic codec module compiles with `-ffreestanding` when
+the embedding environment supplies `npdf_codec_ctx`/`npdf_codec_allocator`; the
+core object/parser modules still use a small libc surface (`malloc`/`free`,
+string functions, `snprintf`) isolated in the decoder APIs.

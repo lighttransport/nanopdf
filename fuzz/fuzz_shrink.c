@@ -20,7 +20,7 @@ __unsafe static uint32_t pages(const uint8_t *__counted_by(size) data, size_t si
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
-__unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
+int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   npdf_shrink_options opt = {0};
   opt.classic = size & 1;
   opt.image_dpi = size & 2 ? 20 : 0;

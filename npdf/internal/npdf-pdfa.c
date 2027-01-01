@@ -5,6 +5,7 @@
  * streams, since fonts and colors only count where they are used.
  */
 #include "npdf-pdfa.h"
+#include "npdf-worklist.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,9 +280,8 @@ static int pa_device_parts(const char *__null_terminated _Noescape name) {
 }
 
 static void pa_color_space(pa_check *c, const npdf_value *_Nullable resources,
-                           const npdf_value *_Nullable cs, int depth);
+                           const npdf_value *_Nullable given, int depth);
 
-/* A device color, unless the resources define a default space for it. */
 static void pa_use_device(pa_check *c, const npdf_value *_Nullable resources, int parts,
                           int depth) {
   npdf_value entry, chosen;
@@ -297,6 +297,103 @@ static void pa_use_device(pa_check *c, const npdf_value *_Nullable resources, in
     pa_device_color(c, parts);
   npdf_value_destroy(&chosen);
   npdf_value_destroy(&entry);
+}
+
+static void pa_color_name(pa_check *c, const npdf_value *_Nullable resources,
+                         const char *__null_terminated _Noescape name, int depth);
+static void pa_icc_space(pa_check *c, const npdf_value *_Nullable ref);
+
+typedef struct {
+  npdf_value value;
+  int depth;
+} pa_color_task;
+
+__unsafe static void pa_color_space(pa_check *c, const npdf_value *_Nullable resources,
+                           const npdf_value *_Nullable given, int depth) {
+  if (!given || depth > PA_MAX_DEPTH) return;
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 16);
+  pa_color_task *first = (pa_color_task *)calloc(1, sizeof(*first));
+  if (!first) {
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  npdf_value_init(&first->value);
+  pa_copy(c, given, &first->value);
+  first->depth = depth;
+  if (!npdf_worklist_push(&stack, (uintptr_t)first)) {
+    npdf_value_destroy(&first->value);
+    free(first);
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  while (stack.count) {
+    pa_color_task *task =
+        __unsafe_forge_single(pa_color_task *, (void *)npdf_worklist_pop(&stack));
+    npdf_value cs;
+    npdf_value_init(&cs);
+    npdf_value_move(&cs, &task->value);
+    const npdf_value *res = resources;
+    int dep = task->depth;
+    free(task);
+    if (dep > PA_MAX_DEPTH) {
+      npdf_value_destroy(&cs);
+      continue;
+    }
+    const char *_Nullable __null_terminated direct = npdf_value_name(&cs);
+    if (cs.kind == NPDF_VALUE_NAME && direct) {
+      pa_color_name(c, res, direct, dep);
+    } else if (cs.kind == NPDF_VALUE_ARRAY) {
+      npdf_value kind;
+      pa_copy(c, npdf_value_array_get_const(&cs, 0), &kind);
+      const npdf_value *second = npdf_value_array_get_const(&cs, 1);
+      const npdf_value *third = npdf_value_array_get_const(&cs, 2);
+      const char *_Nullable __null_terminated one = npdf_value_name(&kind);
+      if (pa_is_name(&kind, "ICCBased")) {
+        if (second &&
+            (second->kind != NPDF_VALUE_REFERENCE || pa_first(c, second->ref.object_number)))
+          pa_icc_space(c, second);
+      } else if (pa_is_name(&kind, "Indexed") || pa_is_name(&kind, "I") ||
+                 pa_is_name(&kind, "Pattern")) {
+        if (second) {
+          pa_color_task *next = (pa_color_task *)calloc(1, sizeof(*next));
+          if (next) {
+            npdf_value_init(&next->value);
+            pa_copy(c, second, &next->value);
+            next->depth = dep + 1;
+            if (!npdf_worklist_push(&stack, (uintptr_t)next)) {
+              npdf_value_destroy(&next->value);
+              free(next);
+            }
+          }
+        }
+      } else if (pa_is_name(&kind, "Separation") || pa_is_name(&kind, "DeviceN")) {
+        npdf_value names;
+        pa_copy(c, second, &names);
+        if (names.kind == NPDF_VALUE_ARRAY &&
+            npdf_value_array_length(&names) > (c->part == 1 ? 8u : 32u))
+          pa_issue(c, NPDF_PDFA_LIMIT, 0, "too many colorants in DeviceN");
+        npdf_value_destroy(&names);
+        if (third) {
+          pa_color_task *next = (pa_color_task *)calloc(1, sizeof(*next));
+          if (next) {
+            npdf_value_init(&next->value);
+            pa_copy(c, third, &next->value);
+            next->depth = dep + 1;
+            if (!npdf_worklist_push(&stack, (uintptr_t)next)) {
+              npdf_value_destroy(&next->value);
+              free(next);
+            }
+          }
+        }
+      } else if (kind.kind == NPDF_VALUE_NAME && one && pa_device_parts(one)) {
+        pa_color_name(c, res, one, dep);
+      }
+      npdf_value_destroy(&kind);
+    }
+    npdf_value_destroy(&cs);
+  }
+  npdf_worklist_destroy(&stack);
 }
 
 static void pa_color_name(pa_check *c, const npdf_value *_Nullable resources,
@@ -338,40 +435,7 @@ static void pa_icc_space(pa_check *c, const npdf_value *_Nullable ref) {
   npdf_value_destroy(&stream);
 }
 
-static void pa_color_space(pa_check *c, const npdf_value *_Nullable resources,
-                           const npdf_value *_Nullable given, int depth) {
-  if (!given || depth > PA_MAX_DEPTH) return;
-  npdf_value cs;
-  pa_copy(c, given, &cs);
-  const char *_Nullable __null_terminated direct = npdf_value_name(&cs);
-  if (cs.kind == NPDF_VALUE_NAME && direct) {
-    pa_color_name(c, resources, direct, depth);
-  } else if (cs.kind == NPDF_VALUE_ARRAY) {
-    npdf_value kind;
-    pa_copy(c, npdf_value_array_get_const(&cs, 0), &kind);
-    const npdf_value *second = npdf_value_array_get_const(&cs, 1);
-    const char *_Nullable __null_terminated one = npdf_value_name(&kind);
-    if (pa_is_name(&kind, "ICCBased")) {
-      if (second && (second->kind != NPDF_VALUE_REFERENCE || pa_first(c, second->ref.object_number)))
-        pa_icc_space(c, second);
-    } else if (pa_is_name(&kind, "Indexed") || pa_is_name(&kind, "I") ||
-               pa_is_name(&kind, "Pattern")) {
-      pa_color_space(c, resources, second, depth + 1);
-    } else if (pa_is_name(&kind, "Separation") || pa_is_name(&kind, "DeviceN")) {
-      npdf_value names;
-      pa_copy(c, second, &names);
-      if (names.kind == NPDF_VALUE_ARRAY &&
-          npdf_value_array_length(&names) > (c->part == 1 ? 8u : 32u))
-        pa_issue(c, NPDF_PDFA_LIMIT, 0, "too many colorants in DeviceN");
-      npdf_value_destroy(&names);
-      pa_color_space(c, resources, npdf_value_array_get_const(&cs, 2), depth + 1);
-    } else if (kind.kind == NPDF_VALUE_NAME && one && pa_device_parts(one)) {
-      pa_color_name(c, resources, one, depth);
-    }
-    npdf_value_destroy(&kind);
-  }
-  npdf_value_destroy(&cs);
-}
+
 
 /* ---- fonts ---- */
 
@@ -643,34 +707,63 @@ static void pa_group(pa_check *c, const npdf_value *v, uint32_t object,
 static void pa_image(pa_check *c, const npdf_value *image, uint32_t object,
                      const npdf_value *_Nullable resources, int is_inline, int is_mask,
                      int depth) {
-  if (pa_get(image, "Alternates")) pa_issue(c, NPDF_PDFA_IMAGE, object, "alternate images");
-  if (pa_get(image, "OPI")) pa_issue(c, NPDF_PDFA_IMAGE, object, "OPI information");
-  if (pa_entry_true(c, image, "Interpolate"))
-    pa_issue(c, NPDF_PDFA_IMAGE, object, "Interpolate is true");
-  npdf_value v;
-  pa_entry(c, image, "Intent", &v);
-  const char *_Nullable __null_terminated intent = npdf_value_name(&v);
-  if (v.kind == NPDF_VALUE_NAME && intent && !pa_listed(kIntents, intent))
-    pa_issue_name(c, NPDF_PDFA_IMAGE, object, "rendering intent ", intent);
-  npdf_value_destroy(&v);
-  if (!is_mask && !pa_entry_true(c, image, "ImageMask"))
-    pa_color_space(c, resources, pa_get(image, "ColorSpace"), depth + 1);
-  if (is_inline) {
-    /* /L, which the reader expands */
-    if (c->part == 4 &&
-        pa_entry_number(c, image, "Length", -1) != (double)npdf_value_stream_size(image))
-      pa_issue(c, NPDF_PDFA_IMAGE, object, "inline image without its length");
+  npdf_value owned;
+  npdf_value_init(&owned);
+  if (!image || !npdf_value_copy(&owned, image)) {
+    npdf_value_destroy(&owned);
     return;
   }
-  pa_entry(c, image, "SMask", &v);
-  if (v.kind != NPDF_VALUE_UNDEFINED && !pa_is_name(&v, "None")) {
-    pa_transparent(c, object, "image with a soft mask");
-    if (v.kind == NPDF_VALUE_STREAM && depth < PA_MAX_DEPTH && pa_first(c, v.object_number))
-      pa_image(c, &v, v.object_number, NULL, 0, 1, depth + 1);
+  const npdf_value *cur = &owned;
+  const npdf_value *cur_resources = resources;
+  uint32_t cur_object = object;
+  int cur_inline = is_inline, cur_mask = is_mask, cur_depth = depth;
+  for (;;) {
+    if (cur_depth > PA_MAX_DEPTH) break;
+    if (pa_get(cur, "Alternates")) pa_issue(c, NPDF_PDFA_IMAGE, cur_object, "alternate images");
+    if (pa_get(cur, "OPI")) pa_issue(c, NPDF_PDFA_IMAGE, cur_object, "OPI information");
+    if (pa_entry_true(c, cur, "Interpolate"))
+      pa_issue(c, NPDF_PDFA_IMAGE, cur_object, "Interpolate is true");
+    npdf_value v;
+    pa_entry(c, cur, "Intent", &v);
+    const char *_Nullable __null_terminated intent = npdf_value_name(&v);
+    if (v.kind == NPDF_VALUE_NAME && intent && !pa_listed(kIntents, intent))
+      pa_issue_name(c, NPDF_PDFA_IMAGE, cur_object, "rendering intent ", intent);
+    npdf_value_destroy(&v);
+    if (!cur_mask && !pa_entry_true(c, cur, "ImageMask"))
+      pa_color_space(c, cur_resources, pa_get(cur, "ColorSpace"), cur_depth + 1);
+    if (cur_inline) {
+      if (c->part == 4 &&
+          pa_entry_number(c, cur, "Length", -1) != (double)npdf_value_stream_size(cur))
+        pa_issue(c, NPDF_PDFA_IMAGE, cur_object, "inline image without its length");
+      break;
+    }
+    npdf_value smask;
+    pa_entry(c, cur, "SMask", &smask);
+    int recurse = smask.kind == NPDF_VALUE_STREAM && cur_depth < PA_MAX_DEPTH &&
+                  pa_first(c, smask.object_number);
+    if (smask.kind != NPDF_VALUE_UNDEFINED && !pa_is_name(&smask, "None")) {
+      pa_transparent(c, cur_object, "image with a soft mask");
+    }
+    if (recurse) {
+      uint32_t next_obj = smask.object_number;
+      npdf_value_destroy(&owned);
+      npdf_value_move(&owned, &smask);
+      cur = &owned;
+      cur_resources = NULL;
+      cur_object = next_obj;
+      cur_inline = 0;
+      cur_mask = 1;
+      cur_depth++;
+      if (pa_entry_number(c, cur, "SMaskInData", 0) != 0)
+        pa_transparent(c, cur_object, "image with a soft mask");
+      continue;
+    }
+    npdf_value_destroy(&smask);
+    if (pa_entry_number(c, cur, "SMaskInData", 0) != 0)
+      pa_transparent(c, cur_object, "image with a soft mask");
+    break;
   }
-  npdf_value_destroy(&v);
-  if (pa_entry_number(c, image, "SMaskInData", 0) != 0)
-    pa_transparent(c, object, "image with a soft mask");
+  npdf_value_destroy(&owned);
 }
 
 static void pa_xobject(pa_check *c, const npdf_value *_Nullable ref,
@@ -763,7 +856,8 @@ static void pa_run(pa_check *c, const uint8_t *__counted_by(size) data, size_t s
                    const npdf_value *_Nullable resources, uint32_t object, int depth) {
   npdf_parser p;
   npdf_parser_init(&p, data, size);
-  pa_text stack[PA_STACK] = {{{0}, 0}};
+  pa_text *_Owned _Nullable stack = (pa_text *)calloc(PA_STACK, sizeof(*stack));
+  if (!stack) return;
   int level = 0;
   npdf_imap done = {0}; /* resources checked, each once per stream */
   char name[64] = {0};
@@ -872,6 +966,7 @@ static void pa_run(pa_check *c, const uint8_t *__counted_by(size) data, size_t s
     npdf_content_token_destroy(&t);
   }
   npdf_imap_destroy(&done);
+  free(stack);
 }
 
 /* A form, pattern or glyph, with its own resources or else those given. */
@@ -1205,57 +1300,69 @@ static void pa_filters(pa_check *c, const npdf_value *stream, uint32_t object) {
     pa_issue(c, NPDF_PDFA_EXTERNAL_STREAM, object, "data in another file");
 }
 
-static void pa_walk(pa_check *c, const npdf_value *v, uint32_t object, int depth) {
-  if (depth > PA_MAX_DEPTH) return;
-  if (v->kind == NPDF_VALUE_NUMBER) {
-    if (v->is_integer && (v->integer > 2147483647 || v->integer < -2147483648LL))
-      pa_issue(c, NPDF_PDFA_LIMIT, object, "integer too large");
-    double real = v->is_integer ? 0 : npdf_value_as_real(v);
-    if (c->part == 1 && (real > 32767 || real < -32767))
-      pa_issue(c, NPDF_PDFA_LIMIT, object, "real number too large");
-  } else if (v->kind == NPDF_VALUE_STRING) {
-    if (npdf_value_string_size(v) > (c->part == 1 ? 65535u : 32767u))
-      pa_issue(c, NPDF_PDFA_LIMIT, object, "string too long");
-  } else if (v->kind == NPDF_VALUE_NAME) {
-    const char *_Nullable __null_terminated name = npdf_value_name(v);
-    if (name && strlen(name) > 127) pa_issue(c, NPDF_PDFA_LIMIT, object, "name too long");
-  } else if (v->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(v);
-    if (c->part == 1 && n > 8191) pa_issue(c, NPDF_PDFA_LIMIT, object, "array too long");
-    for (size_t i = 0; i < n; ++i) {
-      const npdf_value *item = npdf_value_array_get_const(v, i);
-      if (item) pa_walk(c, item, object, depth + 1);
-    }
-  } else if (v->kind == NPDF_VALUE_STREAM) {
-    pa_filters(c, v, object);
-    if (c->part == 1 &&
-        (pa_entry_is(c, v, "Type", "XRef") || pa_entry_is(c, v, "Type", "ObjStm")))
-      pa_issue(c, NPDF_PDFA_XREF_STREAM, object, "cross-reference or object stream");
-    if (pa_entry_is(c, v, "Subtype", "PS") && pa_entry_is(c, v, "Type", "XObject"))
-      pa_issue(c, NPDF_PDFA_XOBJECT, object, "PostScript");
-    const npdf_value *d = npdf_value_stream_dict_const(v);
-    if (d) pa_walk(c, d, object, depth + 1);
-  } else if (v->kind == NPDF_VALUE_DICT) {
-    size_t n = npdf_value_dict_length(v);
-    if (c->part == 1 && n > 4095) pa_issue(c, NPDF_PDFA_LIMIT, object, "dictionary too large");
-    pa_action(c, npdf_value_dict_get_const(v, "A"), object);
-    if (npdf_value_dict_get_const(v, "Next") && npdf_value_dict_get_const(v, "S"))
-      pa_action(c, npdf_value_dict_get_const(v, "Next"), object);
-    pa_action(c, npdf_value_dict_get_const(v, "OpenAction"), object);
-    if (npdf_value_dict_get_const(v, "AA")) pa_additional_actions(c, v, object);
-    if (npdf_value_dict_get_const(v, "AF")) c->associated = 1;
-    if (npdf_value_dict_get_const(v, "EF")) pa_embedded_file(c, v, object);
-    const npdf_value *lang = npdf_value_dict_get_const(v, "Lang");
-    if (c->level == 'A' && lang && lang->kind == NPDF_VALUE_STRING && !pa_language_ok(lang))
-      pa_issue(c, NPDF_PDFA_LANGUAGE, object, "language");
-    const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
-    for (size_t i = 0; e && i < n; ++i) {
-      const char *_Nullable __null_terminated key = NULL;
-      key = e[i].key;
-      if (key && strlen(key) > 127) pa_issue(c, NPDF_PDFA_LIMIT, object, "name too long");
-      pa_walk(c, &e[i].value, object, depth + 1);
+__unsafe static void pa_walk(pa_check *c, const npdf_value *v, uint32_t object, int depth) {
+  (void)depth;
+  if (!v) return;
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)v)) {
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (cur->kind == NPDF_VALUE_NUMBER) {
+      if (cur->is_integer && (cur->integer > 2147483647 || cur->integer < -2147483648LL))
+        pa_issue(c, NPDF_PDFA_LIMIT, object, "integer too large");
+      double real = cur->is_integer ? 0 : npdf_value_as_real(cur);
+      if (c->part == 1 && (real > 32767 || real < -32767))
+        pa_issue(c, NPDF_PDFA_LIMIT, object, "real number too large");
+    } else if (cur->kind == NPDF_VALUE_STRING) {
+      if (npdf_value_string_size(cur) > (c->part == 1 ? 65535u : 32767u))
+        pa_issue(c, NPDF_PDFA_LIMIT, object, "string too long");
+    } else if (cur->kind == NPDF_VALUE_NAME) {
+      const char *_Nullable __null_terminated name = npdf_value_name(cur);
+      if (name && strlen(name) > 127) pa_issue(c, NPDF_PDFA_LIMIT, object, "name too long");
+    } else if (cur->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(cur);
+      if (c->part == 1 && n > 8191) pa_issue(c, NPDF_PDFA_LIMIT, object, "array too long");
+      for (size_t i = n; i > 0; --i) {
+        const npdf_value *item = npdf_value_array_get_const(cur, i - 1);
+        if (item) (void)npdf_worklist_push(&stack, (uintptr_t)item);
+      }
+    } else if (cur->kind == NPDF_VALUE_STREAM) {
+      pa_filters(c, cur, object);
+      if (c->part == 1 &&
+          (pa_entry_is(c, cur, "Type", "XRef") || pa_entry_is(c, cur, "Type", "ObjStm")))
+        pa_issue(c, NPDF_PDFA_XREF_STREAM, object, "cross-reference or object stream");
+      if (pa_entry_is(c, cur, "Subtype", "PS") && pa_entry_is(c, cur, "Type", "XObject"))
+        pa_issue(c, NPDF_PDFA_XOBJECT, object, "PostScript");
+      const npdf_value *d = npdf_value_stream_dict_const(cur);
+      if (d) (void)npdf_worklist_push(&stack, (uintptr_t)d);
+    } else if (cur->kind == NPDF_VALUE_DICT) {
+      size_t n = npdf_value_dict_length(cur);
+      if (c->part == 1 && n > 4095) pa_issue(c, NPDF_PDFA_LIMIT, object, "dictionary too large");
+      pa_action(c, npdf_value_dict_get_const(cur, "A"), object);
+      if (npdf_value_dict_get_const(cur, "Next") && npdf_value_dict_get_const(cur, "S"))
+        pa_action(c, npdf_value_dict_get_const(cur, "Next"), object);
+      pa_action(c, npdf_value_dict_get_const(cur, "OpenAction"), object);
+      if (npdf_value_dict_get_const(cur, "AA")) pa_additional_actions(c, cur, object);
+      if (npdf_value_dict_get_const(cur, "AF")) c->associated = 1;
+      if (npdf_value_dict_get_const(cur, "EF")) pa_embedded_file(c, cur, object);
+      const npdf_value *lang = npdf_value_dict_get_const(cur, "Lang");
+      if (c->level == 'A' && lang && lang->kind == NPDF_VALUE_STRING && !pa_language_ok(lang))
+        pa_issue(c, NPDF_PDFA_LANGUAGE, object, "language");
+      const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(cur);
+      for (size_t i = n; e && i > 0; --i) {
+        const char *_Nullable __null_terminated key = NULL;
+        key = e[i - 1].key;
+        if (key && strlen(key) > 127) pa_issue(c, NPDF_PDFA_LIMIT, object, "name too long");
+        (void)npdf_worklist_push(&stack, (uintptr_t)&e[i - 1].value);
+      }
     }
   }
+  npdf_worklist_destroy(&stack);
 }
 
 /* ---- the document ---- */
@@ -1692,27 +1799,69 @@ static void pa_metadata(pa_check *c, const npdf_value *root, int readable, const
 }
 
 /* The layers an /Order array has, also in nested arrays. */
-static void pa_layer_order(pa_check *c, const npdf_value *_Nullable given, npdf_imap *found,
+__unsafe static void pa_layer_order(pa_check *c, const npdf_value *_Nullable given, npdf_imap *found,
                            int depth) {
-  npdf_value list;
-  pa_copy(c, given, &list);
-  for (size_t i = 0; list.kind == NPDF_VALUE_ARRAY && depth < PA_MAX_DEPTH &&
-                     i < npdf_value_array_length(&list);
-       ++i) {
-    const npdf_value *item = npdf_value_array_get_const(&list, i);
-    if (!item) continue;
-    if (item->kind == NPDF_VALUE_REFERENCE &&
-        !npdf_imap_contains(found, item->ref.object_number)) {
-      npdf_imap_set(found, item->ref.object_number, 1, 0);
-      npdf_value target;
-      pa_copy(c, item, &target);
-      if (target.kind == NPDF_VALUE_ARRAY) pa_layer_order(c, &target, found, depth + 1);
-      npdf_value_destroy(&target);
-    } else if (item->kind == NPDF_VALUE_ARRAY) {
-      pa_layer_order(c, item, found, depth + 1);
+  (void)depth;
+  if (!given) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 16);
+  npdf_worklist_init(&cleanup, (size_t)1 << 16);
+  npdf_value *root = (npdf_value *)calloc(1, sizeof(npdf_value));
+  if (!root) goto done;
+  npdf_value_init(root);
+  pa_copy(c, given, root);
+  if (!npdf_worklist_push(&cleanup, (uintptr_t)root) ||
+      !npdf_worklist_push(&stack, (uintptr_t)root)) {
+    npdf_value_destroy(root);
+    free(root);
+    goto done;
+  }
+  while (stack.count) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (cur->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(cur);
+    for (size_t i = n; i > 0; --i) {
+      const npdf_value *item = npdf_value_array_get_const(cur, i - 1);
+      if (!item) continue;
+      if (item->kind == NPDF_VALUE_ARRAY) {
+        npdf_value *copy = (npdf_value *)calloc(1, sizeof(npdf_value));
+        if (!copy) continue;
+        npdf_value_init(copy);
+        pa_copy(c, item, copy);
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)copy) ||
+            !npdf_worklist_push(&stack, (uintptr_t)copy)) {
+          npdf_value_destroy(copy);
+          free(copy);
+        }
+      } else if (item->kind == NPDF_VALUE_REFERENCE &&
+                 !npdf_imap_contains(found, item->ref.object_number)) {
+        npdf_imap_set(found, item->ref.object_number, 1, 0);
+        npdf_value *copy = (npdf_value *)calloc(1, sizeof(npdf_value));
+        if (!copy) continue;
+        npdf_value_init(copy);
+        pa_copy(c, item, copy);
+        if (copy->kind != NPDF_VALUE_ARRAY) {
+          npdf_value_destroy(copy);
+          free(copy);
+          continue;
+        }
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)copy) ||
+            !npdf_worklist_push(&stack, (uintptr_t)copy)) {
+          npdf_value_destroy(copy);
+          free(copy);
+        }
+      }
     }
   }
-  npdf_value_destroy(&list);
+done:
+  while (cleanup.count) {
+    npdf_value *v = __unsafe_forge_single(npdf_value *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_value_destroy(v);
+    free(v);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 /* A configuration's name must differ from the others; its order must have all layers. */

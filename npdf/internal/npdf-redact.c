@@ -9,6 +9,7 @@
  * rewritten without the replaced objects.
  */
 #include "npdf-redact.h"
+#include "npdf-worklist.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -745,37 +746,108 @@ static int cut(redactor *c, const path *in, path *out, int axis, double at, int 
 
 /* Write a polygon without its parts in the areas from `first` on: what is left of an area,
  * right of it, below and above. The pieces are one path, so no seams show. */
-static int put_polygon(redactor *c, npdf_buffer *b, const double back[6], const path *p,
+typedef struct {
+  path p;
+  size_t first;
+} npdf_poly_task;
+
+__unsafe static int npdf_poly_push(npdf_worklist *stack, path *p, size_t first) {
+  npdf_poly_task *task = (npdf_poly_task *)calloc(1, sizeof(*task));
+  if (!task) return 0;
+  task->p = *p;
+  p->count = 0;
+  p->cap = 0;
+  p->at = NULL;
+  task->first = first;
+  if (!npdf_worklist_push(stack, (uintptr_t)task)) {
+    drop_path(&task->p);
+    free(task);
+    return 0;
+  }
+  return 1;
+}
+
+__unsafe static int put_polygon(redactor *c, npdf_buffer *b, const double back[6], const path *p,
                                 size_t first) {
   if (p->count < 3) return 1;
-  size_t k = first;
-  box a = {0, 0, 0, 0}, all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 18);
+  path root = {0};
+  const step *__bidi_indexable src = steps_of(p);
   for (size_t i = 0; i < p->count; ++i) {
-    const step *s = &steps_of(p)[i];
-    all.x0 = fmin(all.x0, s->x[0]);
-    all.x1 = fmax(all.x1, s->x[0]);
-    all.y0 = fmin(all.y0, s->y[0]);
-    all.y1 = fmax(all.y1, s->y[0]);
+    if (!add_corner(c, &root, src[i].x[0], src[i].y[0])) {
+      drop_path(&root);
+      npdf_worklist_destroy(&stack);
+      return fail(c, "out of memory");
+    }
   }
-  for (; k < c->area_count; ++k) {
-    a = areas_of(c)[k];
-    if (meet(a, all)) break;
+  if (!npdf_poly_push(&stack, &root, first)) {
+    drop_path(&root);
+    npdf_worklist_destroy(&stack);
+    return fail(c, "out of memory");
   }
-  if (k == c->area_count) {
-    for (size_t i = 0; i < p->count; ++i)
-      put_point(b, back, steps_of(p)[i].x[0], steps_of(p)[i].y[0], i ? "l " : "m ");
-    npdf_buffer_puts(b, "h ");
-    return !b->failed || fail(c, "out of memory");
+  int ok = 1;
+  while (stack.count && ok) {
+    npdf_poly_task *task =
+        __unsafe_forge_single(npdf_poly_task *, (void *)npdf_worklist_pop(&stack));
+    path cur = task->p;
+    size_t k = task->first;
+    free(task);
+    if (cur.count < 3) {
+      drop_path(&cur);
+      continue;
+    }
+    box a = {0, 0, 0, 0}, all = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    const step *__bidi_indexable cs = steps_of(&cur);
+    for (size_t i = 0; i < cur.count; ++i) {
+      all.x0 = fmin(all.x0, cs[i].x[0]);
+      all.x1 = fmax(all.x1, cs[i].x[0]);
+      all.y0 = fmin(all.y0, cs[i].y[0]);
+      all.y1 = fmax(all.y1, cs[i].y[0]);
+    }
+    for (; k < c->area_count; ++k) {
+      a = areas_of(c)[k];
+      if (meet(a, all)) break;
+    }
+    if (k == c->area_count) {
+      const step *__bidi_indexable cs2 = steps_of(&cur);
+      for (size_t i = 0; i < cur.count; ++i)
+        put_point(b, back, cs2[i].x[0], cs2[i].y[0], i ? "l " : "m ");
+      npdf_buffer_puts(b, "h ");
+      if (!(!b->failed || fail(c, "out of memory"))) ok = 0;
+      drop_path(&cur);
+      continue;
+    }
+    path leftA = {0}, leftB = {0}, left = {0}, middle = {0}, low = {0}, high = {0};
+    int step_ok = cut(c, &cur, &leftA, 0, a.x0, 1) &&
+                  cut(c, &cur, &leftB, 0, a.x1, 0) &&
+                  cut(c, &cur, &left, 0, a.x0, 0) &&
+                  cut(c, &left, &middle, 0, a.x1, 1) &&
+                  cut(c, &middle, &low, 1, a.y0, 1) &&
+                  cut(c, &middle, &high, 1, a.y1, 0);
+    if (step_ok) {
+      /* Reverse push order so the stack pops leftA, leftB, low, high. */
+      step_ok = npdf_poly_push(&stack, &high, k + 1) &&
+                npdf_poly_push(&stack, &low, k + 1) &&
+                npdf_poly_push(&stack, &leftB, k + 1) &&
+                npdf_poly_push(&stack, &leftA, k + 1);
+    }
+    if (!step_ok) ok = 0;
+    drop_path(&cur);
+    drop_path(&leftA);
+    drop_path(&leftB);
+    drop_path(&left);
+    drop_path(&middle);
+    drop_path(&low);
+    drop_path(&high);
   }
-  path left = {0}, middle = {0}, piece = {0};
-  int ok = cut(c, p, &left, 0, a.x0, 1) && put_polygon(c, b, back, &left, k + 1) &&
-           cut(c, p, &left, 0, a.x1, 0) && put_polygon(c, b, back, &left, k + 1) &&
-           cut(c, p, &left, 0, a.x0, 0) && cut(c, &left, &middle, 0, a.x1, 1) &&
-           cut(c, &middle, &piece, 1, a.y0, 1) && put_polygon(c, b, back, &piece, k + 1) &&
-           cut(c, &middle, &piece, 1, a.y1, 0) && put_polygon(c, b, back, &piece, k + 1);
-  drop_path(&left);
-  drop_path(&middle);
-  drop_path(&piece);
+  while (stack.count) {
+    npdf_poly_task *task =
+        __unsafe_forge_single(npdf_poly_task *, (void *)npdf_worklist_pop(&stack));
+    drop_path(&task->p);
+    free(task);
+  }
+  npdf_worklist_destroy(&stack);
   return ok;
 }
 
@@ -801,23 +873,81 @@ typedef struct {
 } pen;
 
 /* Write a line without its parts in the areas from `k` on. */
-static void put_line(redactor *c, npdf_buffer *b, const double back[6], pen *at, double x0,
-                              double y0, double x1, double y1, size_t k) {
-  double t0 = 0, t1 = 0;
-  for (; k < c->area_count; ++k)
-    if (inside(areas_of(c)[k], x0, y0, x1, y1, &t0, &t1)) break;
-  if (k == c->area_count) {
-    if (!at->down || at->x != x0 || at->y != y0) put_point(b, back, x0, y0, "m ");
-    put_point(b, back, x1, y1, "l ");
-    at->x = x1;
-    at->y = y1;
-    at->down = 1;
+typedef struct {
+  double x0, y0, x1, y1;
+  size_t k;
+  int action; /* 0 segment, 1 reset pen */
+} npdf_line_task;
+
+__unsafe static void put_line(redactor *c, npdf_buffer *b, const double back[6], pen *at,
+                              double x0, double y0, double x1, double y1, size_t k) {
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 18);
+  npdf_line_task *first = (npdf_line_task *)malloc(sizeof(*first));
+  if (!first) {
+    npdf_worklist_destroy(&stack);
     return;
   }
-  const double dx = x1 - x0, dy = y1 - y0;
-  if (t0 > 0) put_line(c, b, back, at, x0, y0, x0 + dx * t0, y0 + dy * t0, k + 1);
-  at->down = 0;
-  if (t1 < 1) put_line(c, b, back, at, x0 + dx * t1, y0 + dy * t1, x1, y1, k + 1);
+  first->x0 = x0; first->y0 = y0; first->x1 = x1; first->y1 = y1;
+  first->k = k;
+  first->action = 0;
+  if (!npdf_worklist_push(&stack, (uintptr_t)first)) {
+    free(first);
+    npdf_worklist_destroy(&stack);
+    return;
+  }
+  while (stack.count) {
+    npdf_line_task *task =
+        __unsafe_forge_single(npdf_line_task *, (void *)npdf_worklist_pop(&stack));
+    double ax0 = task->x0, ay0 = task->y0, ax1 = task->x1, ay1 = task->y1;
+    size_t kk = task->k;
+    int action = task->action;
+    free(task);
+    if (action == 1) {
+      at->down = 0;
+      continue;
+    }
+    double t0 = 0, t1 = 0;
+    for (; kk < c->area_count; ++kk)
+      if (inside(areas_of(c)[kk], ax0, ay0, ax1, ay1, &t0, &t1)) break;
+    if (kk == c->area_count) {
+      if (!at->down || at->x != ax0 || at->y != ay0) put_point(b, back, ax0, ay0, "m ");
+      put_point(b, back, ax1, ay1, "l ");
+      at->x = ax1;
+      at->y = ay1;
+      at->down = 1;
+      continue;
+    }
+    const double dx = ax1 - ax0, dy = ay1 - ay0;
+    if (t1 < 1) {
+      npdf_line_task *right = (npdf_line_task *)malloc(sizeof(*right));
+      if (right) {
+        right->x0 = ax0 + dx * t1; right->y0 = ay0 + dy * t1;
+        right->x1 = ax1; right->y1 = ay1;
+        right->k = kk + 1;
+        right->action = 0;
+        if (!npdf_worklist_push(&stack, (uintptr_t)right)) free(right);
+      }
+    }
+    npdf_line_task *rst = (npdf_line_task *)malloc(sizeof(*rst));
+    if (rst) {
+      rst->x0 = rst->y0 = rst->x1 = rst->y1 = 0;
+      rst->k = 0;
+      rst->action = 1;
+      if (!npdf_worklist_push(&stack, (uintptr_t)rst)) free(rst);
+    }
+    if (t0 > 0) {
+      npdf_line_task *left = (npdf_line_task *)malloc(sizeof(*left));
+      if (left) {
+        left->x0 = ax0; left->y0 = ay0;
+        left->x1 = ax0 + dx * t0; left->y1 = ay0 + dy * t0;
+        left->k = kk + 1;
+        left->action = 0;
+        if (!npdf_worklist_push(&stack, (uintptr_t)left)) free(left);
+      }
+    }
+  }
+  npdf_worklist_destroy(&stack);
 }
 
 /* An edge that runs through an area, by the number of its end, and a point of it there. 0 if
@@ -1960,18 +2090,31 @@ static int redact_annotations(redactor *c, npdf_value *page) {
 /* --- the document --- */
 
 /* Take what was replaced off the parts of a structure element. Returns whether there was any. */
-static int drop_parts(redactor *c, npdf_value *v, unsigned depth) {
-  int found = 0;
-  if (v->kind == NPDF_VALUE_ARRAY && depth < 8) {
-    for (size_t i = 0; i < npdf_value_array_length(v); ++i) {
-      npdf_value *item = npdf_value_array_get(v, i);
-      if (item) found |= drop_parts(c, item, depth + 1);
-    }
-  } else if (v->kind == NPDF_VALUE_DICT) {
-    if (refers_to(v, "Obj", &c->replaced)) found = take_out(v, "Obj");
-    npdf_value *k = npdf_value_dict_get(v, "K");
-    if (k && depth < 8) found |= drop_parts(c, k, depth + 1);
+__unsafe static int drop_parts(redactor *c, npdf_value *v, int depth) {
+  (void)depth;
+  if (!v) return 0;
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 18);
+  if (!npdf_worklist_push(&work, (uintptr_t)v)) {
+    npdf_worklist_destroy(&work);
+    return 0;
   }
+  int found = 0;
+  while (work.count) {
+    npdf_value *cur =
+        __unsafe_forge_single(npdf_value *, (void *)npdf_worklist_pop(&work));
+    if (cur->kind == NPDF_VALUE_ARRAY) {
+      for (size_t i = npdf_value_array_length(cur); i > 0; --i) {
+        npdf_value *item = npdf_value_array_get(cur, i - 1);
+        if (item) (void)npdf_worklist_push(&work, (uintptr_t)item);
+      }
+    } else if (cur->kind == NPDF_VALUE_DICT) {
+      if (refers_to(cur, "Obj", &c->replaced)) found |= take_out(cur, "Obj");
+      npdf_value *k = npdf_value_dict_get(cur, "K");
+      if (k) (void)npdf_worklist_push(&work, (uintptr_t)k);
+    }
+  }
+  npdf_worklist_destroy(&work);
   return found;
 }
 

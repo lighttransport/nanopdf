@@ -67,3 +67,4 @@ npdf/internal/npdf-vector.h
 npdf/internal/npdf-writer.h
 npdf/internal/npdf-xml.h
 npdf/internal/npdf-xmp.h
+npdf/internal/npdf-worklist.h

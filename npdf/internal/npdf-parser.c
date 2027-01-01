@@ -17,8 +17,6 @@ const uint8_t *__bidi_indexable npdf_parser_bytes(const npdf_parser *p) {
   return npdf_parser_data(p);
 }
 
-static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out);
-
 static int npdf_is_whitespace_char(uint8_t c) {
   return c == ' ' || c == '\r' || c == '\n' || c == '\t' || c == '\f' ||
          c == '\0';
@@ -215,74 +213,47 @@ int npdf_parse_string(npdf_parser *p, npdf_value *out) {
 
   if (first_ch == '(') {
     /* Literal string with nested parens and escapes. */
-    size_t cap = 32;
-    size_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-      return 0;
-    }
+    npdf_buffer buf = {0};
     int depth = 1;
-
     for (;;) {
       uint8_t raw;
       if (!npdf_parser_read(p, &raw)) {
-        free(buf);
+        npdf_buffer_destroy(&buf);
         return 0;
       }
-
       if (raw == '\\') {
         uint8_t esc;
         if (!npdf_parser_read(p, &esc)) {
-          free(buf);
+          npdf_buffer_destroy(&buf);
           return 0;
         }
         if (esc == '\r' || esc == '\n') {
-          /* Line continuation. If CR followed by LF consume both. */
           if (esc == '\r') {
             uint8_t next;
-            if (npdf_parser_read(p, &next)) {
-              if (next != '\n') {
-                npdf_parser_unread(p, 1);
-              }
+            if (npdf_parser_read(p, &next) && next != '\n') {
+              npdf_parser_unread(p, 1);
             }
           }
           continue;
         }
+        uint8_t ch = esc;
         switch (esc) {
-          case 'n':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = '\n';
-            break;
-          case 'r':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = '\r';
-            break;
-          case 't':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = '\t';
-            break;
-          case 'b':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = '\b';
-            break;
-          case 'f':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = '\f';
-            break;
+          case 'n': ch = '\n'; break;
+          case 'r': ch = '\r'; break;
+          case 't': ch = '\t'; break;
+          case 'b': ch = '\b'; break;
+          case 'f': ch = '\f'; break;
           case '(':
           case ')':
           case '\\':
-            if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-            buf[len++] = esc;
+            ch = esc;
             break;
           default:
             if (esc >= '0' && esc <= '7') {
               int octal = esc - '0';
               for (int i = 0; i < 2; ++i) {
                 uint8_t next;
-                if (!npdf_parser_read(p, &next)) {
-                  break;
-                }
+                if (!npdf_parser_read(p, &next)) break;
                 if (next >= '0' && next <= '7') {
                   octal = (octal << 3) + (next - '0');
                 } else {
@@ -290,112 +261,73 @@ int npdf_parse_string(npdf_parser *p, npdf_value *out) {
                   break;
                 }
               }
-              if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-              buf[len++] = (uint8_t)(octal & 0xFF);
-            } else {
-              if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-              buf[len++] = esc;
+              ch = (uint8_t)(octal & 0xFF);
             }
             break;
         }
+        if (!npdf_buffer_append(&buf, &ch, 1)) {
+          npdf_buffer_destroy(&buf);
+          return 0;
+        }
         continue;
       }
-
       if (raw == '(') {
         depth++;
-        if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-        buf[len++] = raw;
       } else if (raw == ')') {
         depth--;
-        if (depth == 0) {
-          break;
-        }
-        if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-        buf[len++] = raw;
-      } else {
-        if (len + 1 >= cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); if (!buf) return 0; }
-        buf[len++] = raw;
+        if (depth == 0) break;
+      }
+      if (!npdf_buffer_append(&buf, &raw, 1)) {
+        npdf_buffer_destroy(&buf);
+        return 0;
       }
     }
-
-    if (!npdf_value_set_string(out, buf, len)) {
-      free(buf);
-      return 0;
-    }
-    free(buf);
-    return 1;
+    const uint8_t *data = npdf_bytes_view(buf.data, buf.size);
+    int rc = npdf_value_set_string(out, data, buf.size);
+    npdf_buffer_destroy(&buf);
+    return rc;
   }
 
   if (first_ch == '<') {
-    /* Hex string. */
-    size_t hex_cap = 32;
-    size_t hex_len = 0;
-    uint8_t *hex_buffer = (uint8_t *)malloc(hex_cap);
-    if (!hex_buffer) {
-      return 0;
-    }
-
+    /* Hex string; an odd final nibble is padded with zero. */
+    npdf_buffer buf = {0};
+    int have_nibble = 0;
+    uint8_t nibble = 0;
     for (;;) {
       uint8_t raw;
       if (!npdf_parser_read(p, &raw)) {
-        free(hex_buffer);
+        npdf_buffer_destroy(&buf);
         return 0;
       }
-      if (raw == '>') {
-        break;
-      }
-      if (npdf_is_whitespace_char(raw)) {
-        continue;
-      }
+      if (raw == '>') break;
+      if (npdf_is_whitespace_char(raw)) continue;
       int hv = npdf_hex_value(raw);
       if (hv < 0) {
-        free(hex_buffer);
+        npdf_buffer_destroy(&buf);
         return 0;
       }
-      if (hex_len + 1 >= hex_cap) {
-        size_t new_cap = hex_cap * 2;
-        uint8_t *tmp = (uint8_t *)malloc(new_cap);
-        if (!tmp) {
-          free(hex_buffer);
+      if (!have_nibble) {
+        nibble = (uint8_t)hv;
+        have_nibble = 1;
+      } else {
+        uint8_t byte = (uint8_t)((nibble << 4) | hv);
+        if (!npdf_buffer_append(&buf, &byte, 1)) {
+          npdf_buffer_destroy(&buf);
           return 0;
         }
-        npdf_memcpy_bytes(tmp, hex_buffer, hex_len);
-        free(hex_buffer);
-        hex_buffer = tmp;
-        hex_cap = new_cap;
+        have_nibble = 0;
       }
-      hex_buffer[hex_len++] = (uint8_t)hv;
     }
-
-    if (hex_len % 2 == 1) {
-      if (hex_len + 1 >= hex_cap) {
-        size_t new_cap = hex_cap * 2;
-        uint8_t *tmp = (uint8_t *)malloc(new_cap);
-        if (!tmp) {
-          free(hex_buffer);
-          return 0;
-        }
-        npdf_memcpy_bytes(tmp, hex_buffer, hex_len);
-        free(hex_buffer);
-        hex_buffer = tmp;
-        hex_cap = new_cap;
+    if (have_nibble) {
+      uint8_t byte = (uint8_t)(nibble << 4);
+      if (!npdf_buffer_append(&buf, &byte, 1)) {
+        npdf_buffer_destroy(&buf);
+        return 0;
       }
-      hex_buffer[hex_len++] = 0; /* Pad with zero nibble per PDF spec */
     }
-
-    size_t bytes_len = hex_len / 2;
-    uint8_t *bytes = (uint8_t *)malloc(bytes_len > 0 ? bytes_len : 1);
-    if (!bytes) {
-      free(hex_buffer);
-      return 0;
-    }
-    for (size_t i = 0; i < bytes_len; ++i) {
-      bytes[i] = (uint8_t)((hex_buffer[i * 2] << 4) | hex_buffer[i * 2 + 1]);
-    }
-    free(hex_buffer);
-
-    int rc = npdf_value_set_string(out, bytes, bytes_len);
-    free(bytes);
+    const uint8_t *data = npdf_bytes_view(buf.data, buf.size);
+    int rc = npdf_value_set_string(out, data, buf.size);
+    npdf_buffer_destroy(&buf);
     return rc;
   }
 
@@ -950,116 +882,366 @@ __unsafe int npdf_parse_stream(npdf_parser *p, npdf_value *out) {
   return 1;
 }
 
-int npdf_parse_object(npdf_parser *p, npdf_value *out) {
-  if (!out) {
-    return 0;
-  }
-  if (p->depth >= NPDF_MAX_PARSE_DEPTH) {
-    /* Deeply nested attacker input must fail instead of exhausting the stack. */
-    return 0;
-  }
-  p->depth++;
-  int rc = npdf_parse_object_impl(p, out);
-  p->depth--;
-  return rc;
-}
-
-static int npdf_parse_object_impl(npdf_parser *p, npdf_value *out) {
-  if (!npdf_parser_skip_whitespace(p)) {
-    return 0;
-  }
-
-  uint8_t ch;
-  if (!npdf_parser_read(p, &ch)) {
-    return 0;
-  }
-
+/* One scalar object. Called only by the iterative loop below. */
+static int npdf_parse_scalar(npdf_parser *p, uint8_t ch, npdf_value *out) {
   if (ch == '<') {
     uint8_t peek;
-    if (!npdf_parser_read(p, &peek)) {
-      return 0;
-    }
-    if (peek == '<') {
-      npdf_value_set_dict(out);
-      if (!npdf_parse_dictionary(p, out)) {
-        return 0;
-      }
-      size_t pos_after_dict = p->pos;
-      if (!npdf_parser_skip_whitespace(p)) {
-        return 0;
-      }
-      size_t stream_pos = p->pos;
-      int is_stream = 0;
-      if (p->size - stream_pos >= 6) {
-        is_stream = npdf_memcmp_bytes(npdf_parser_data(p) + stream_pos, "stream", 6) == 0;
-      }
-      p->pos = stream_pos;
-      if (is_stream) {
-        return npdf_parse_stream(p, out);
-      }
-      p->pos = pos_after_dict;
-      return 1;
-    } else {
+    if (!npdf_parser_read(p, &peek)) return 0;
+    if (peek != '<') {
       npdf_parser_unread(p, 2);
       return npdf_parse_string(p, out);
     }
+    /* Both '<' bytes are consumed; the caller opens a dictionary frame. */
+    return -1;
   } else if (ch == '(') {
     npdf_parser_unread(p, 1);
     return npdf_parse_string(p, out);
-  } else if (ch == '[') {
-    npdf_value_set_array(out);
-    return npdf_parse_array(p, out);
   } else if (ch == '/') {
     npdf_name_out name_out = {0};
     if (!npdf_parse_name(p, &name_out)) {
       { char *_Owned _Nullable tmp = _Take(name_out.name); free(tmp); }
       return 0;
     }
-    char *_Owned _Nullable __null_terminated name = NULL;
-    { name = _Take(name_out.name); }
+    char *_Owned _Nullable __null_terminated name = _Take(name_out.name);
     return npdf_value_set_name_owned(out, name);
   } else if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {
     npdf_parser_unread(p, 1);
     size_t saved_pos = p->pos;
-    if (npdf_parse_reference(p, out)) {
-      return 1;
-    }
+    if (npdf_parse_reference(p, out)) return 1;
     p->pos = saved_pos;
     return npdf_parse_number(p, out);
   } else if (ch == 't') {
-    if (!npdf_parser_consume_keyword(p, "rue")) {
-      return 0;
-    }
-    /* Ensure token delimiter. */
+    if (!npdf_parser_consume_keyword(p, "rue")) return 0;
     uint8_t d;
-    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) {
-      return 0;
-    }
+    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) return 0;
     npdf_value_set_bool(out, 1);
     return 1;
   } else if (ch == 'f') {
-    if (!npdf_parser_consume_keyword(p, "alse")) {
-      return 0;
-    }
+    if (!npdf_parser_consume_keyword(p, "alse")) return 0;
     uint8_t d;
-    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) {
-      return 0;
-    }
+    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) return 0;
     npdf_value_set_bool(out, 0);
     return 1;
   } else if (ch == 'n') {
-    if (!npdf_parser_consume_keyword(p, "ull")) {
-      return 0;
-    }
+    if (!npdf_parser_consume_keyword(p, "ull")) return 0;
     uint8_t d;
-    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) {
-      return 0;
-    }
+    if (npdf_parser_peek(p, &d) && !npdf_is_delimiter_char(d)) return 0;
     npdf_value_set_null(out);
     return 1;
   }
-
   return 0;
+}
+
+typedef struct {
+  npdf_value value;
+  char *_Nullable _Owned __null_terminated key;
+  npdf_dict_index idx;
+  int is_dict;
+  int expect_key;
+} npdf_parse_frame;
+
+static void npdf_parse_frame_clear(npdf_parse_frame *_Empties f) {
+  npdf_value_destroy(&f->value);
+  free(_Take(f->key));
+  free(_Take(f->idx.slots));
+  _Set(f->idx.slots, f->idx.capacity, NULL, 0);
+  f->is_dict = 0;
+  f->expect_key = 0;
+}
+
+/* Parse one complete object without recursion. Containers are held in a
+ * heap frame stack; the same grammar and stream handling as before. */
+int npdf_parse_object(npdf_parser *p, npdf_value *out) {
+  if (!p || !out) return 0;
+  if (p->depth >= NPDF_MAX_PARSE_DEPTH) return 0;
+  size_t depth_cap = NPDF_MAX_PARSE_DEPTH - p->depth;
+  size_t frame_bytes = depth_cap * sizeof(npdf_parse_frame);
+  uint8_t *_Owned _Nullable frame_raw = (uint8_t *)calloc(1, frame_bytes);
+  if (!frame_raw) return 0;
+  npdf_parse_frame *__bidi_indexable frames = NULL;
+  __unsafe {
+    frames = NPDF_VIEW(npdf_parse_frame *, frame_raw, depth_cap);
+  }
+  size_t nf = 0;
+  npdf_value result;
+  npdf_value_init(&result);
+  int have_result = 0;
+  int want_value = 0;
+  int ok = 1;
+
+  for (;;) {
+    int need_value =
+        !have_result &&
+        (nf == 0 || want_value ||
+         (frames[nf - 1].is_dict && !frames[nf - 1].expect_key));
+    if (ok && need_value) {
+      want_value = 0;
+      if (!npdf_parser_skip_whitespace(p)) {
+        ok = 0;
+      } else {
+        uint8_t ch = 0;
+        if (!npdf_parser_read(p, &ch)) {
+          ok = 0;
+        } else if (ch == '[') {
+          if (nf >= depth_cap) {
+            ok = 0;
+          } else {
+            npdf_parse_frame *f = &frames[nf++];
+            f->is_dict = 0;
+            f->expect_key = 0;
+            npdf_value_init(&f->value);
+            npdf_value_set_array(&f->value);
+            have_result = 0;
+          }
+        } else {
+          int rc = npdf_parse_scalar(p, ch, &result);
+          if (rc < 0) {
+            /* "<<" starts a dictionary frame. */
+            if (nf >= depth_cap) {
+              ok = 0;
+            } else {
+              npdf_parse_frame *f = &frames[nf++];
+            f->is_dict = 1;
+            f->expect_key = 1;
+              npdf_value_init(&f->value);
+              npdf_value_set_dict(&f->value);
+            }
+          } else if (rc == 0) {
+            ok = 0;
+          } else {
+            have_result = 1;
+          }
+        }
+      }
+    }
+
+    if (!ok) break;
+
+    if (have_result) {
+      if (nf == 0) {
+        npdf_value_move(out, &result);
+        ok = 1;
+        break;
+      }
+      npdf_parse_frame *f = &frames[nf - 1];
+      if (!f->is_dict) {
+        if (!npdf_value_array_push(&f->value, &result)) {
+          ok = 0;
+          break;
+        }
+        have_result = 0;
+      } else {
+        if (!f->key) {
+          ok = 0;
+          break;
+        }
+        /* Fast dictionary insert with a collision index, matching the
+         * recursive parser's duplicate handling. */
+        size_t count = npdf_value_dict_length(&f->value);
+        if (!f->idx.slots && count >= NPDF_PARSE_DICT_INDEX_THRESHOLD) {
+          size_t desired = count <= SIZE_MAX / 2 ? count * 2 : SIZE_MAX;
+          (void)npdf_parse_dict_index_rebuild(&f->idx, &f->value, desired);
+        }
+        char *_Owned _Nullable __null_terminated key = _Take(f->key);
+        if (!key) {
+          ok = 0;
+          break;
+        }
+        if (f->idx.slots) {
+          uint32_t hash = npdf_parse_dict_key_hash(key);
+          size_t existing = npdf_parse_dict_index_find(
+              f->idx.slots, f->idx.capacity, &f->value, key, hash);
+          if (existing != SIZE_MAX) {
+            if (!f->value.dict.entries) {
+              free(key);
+              npdf_value_destroy(&result);
+              have_result = 0;
+              continue;
+            }
+            npdf_value_destroy(&f->value.dict.entries[existing].value);
+            npdf_value_move(&f->value.dict.entries[existing].value, &result);
+            free(key);
+            f->expect_key = 1;
+            have_result = 0;
+            continue;
+          }
+          if (count + 1 > f->idx.capacity - f->idx.capacity / 4) {
+            size_t grown_capacity =
+                f->idx.capacity <= SIZE_MAX / 2 ? f->idx.capacity * 2 : SIZE_MAX;
+            if (grown_capacity == SIZE_MAX ||
+                !npdf_parse_dict_index_rebuild(&f->idx, &f->value, grown_capacity)) {
+              free(_Take(f->idx.slots));
+              _Set(f->idx.slots, f->idx.capacity, NULL, 0);
+            }
+          }
+          if (f->idx.slots) {
+            if (!npdf_value_dict_append_owned(&f->value, key, &result)) {
+              npdf_value_destroy(&result);
+              ok = 0;
+              break;
+            }
+            npdf_parse_dict_index_insert(f->idx.slots, f->idx.capacity, hash, count);
+            f->expect_key = 1;
+            have_result = 0;
+            continue;
+          }
+        }
+        if (!npdf_value_dict_set_owned(&f->value, key, &result)) {
+          npdf_value_destroy(&result);
+          ok = 0;
+          break;
+        }
+        f->expect_key = 1;
+        have_result = 0;
+      }
+      continue;
+    }
+
+    /* No result yet: advance the top container. */
+    if (nf == 0) {
+      /* initial state: parse a value */
+      continue;
+    }
+    npdf_parse_frame *f = &frames[nf - 1];
+    if (!f->is_dict) {
+      if (!npdf_parser_skip_whitespace(p)) {
+        ok = 0;
+        break;
+      }
+      uint8_t ch = 0;
+      if (!npdf_parser_read(p, &ch)) {
+        ok = 0;
+        break;
+      }
+      if (ch == ']') {
+        npdf_value_move(&result, &f->value);
+        npdf_parse_frame_clear(f);
+        have_result = 1;
+        nf--;
+      } else if (ch == '%') {
+        if (!npdf_parser_skip_until_newline(p)) {
+          ok = 0;
+          break;
+        }
+      } else {
+        npdf_parser_unread(p, 1);
+        want_value = 1;
+      }
+      continue;
+    }
+    /* dictionary */
+    if (f->expect_key) {
+      if (!npdf_parser_skip_whitespace(p)) {
+        ok = 0;
+        break;
+      }
+      uint8_t ch = 0;
+      if (!npdf_parser_read(p, &ch)) {
+        ok = 0;
+        break;
+      }
+      if (ch == '>') {
+        uint8_t next = 0;
+        if (!npdf_parser_read(p, &next) || next != '>') {
+          ok = 0;
+          break;
+        }
+        free(_Take(f->idx.slots));
+        npdf_value_move(&result, &f->value);
+        npdf_parse_frame_clear(f);
+        nf--;
+        /* A dictionary value may be followed by stream data. */
+        size_t pos_after_dict = p->pos;
+        if (!npdf_parser_skip_whitespace(p)) {
+          ok = 0;
+          break;
+        }
+        size_t stream_pos = p->pos;
+        int is_stream = 0;
+        if (p->size - stream_pos >= 6 &&
+            npdf_memcmp_bytes(npdf_parser_data(p) + stream_pos, "stream", 6) == 0) {
+          is_stream = 1;
+        }
+        p->pos = stream_pos;
+        if (is_stream) {
+          if (!npdf_parse_stream(p, &result)) {
+            ok = 0;
+            break;
+          }
+        } else {
+          p->pos = pos_after_dict;
+        }
+        have_result = 1;
+      } else if (ch == '%') {
+        if (!npdf_parser_skip_until_newline(p)) {
+          ok = 0;
+          break;
+        }
+      } else if (ch == '/') {
+        npdf_name_out key_out = {0};
+        if (!npdf_parse_name(p, &key_out) || !key_out.name) {
+          free(_Take(key_out.name));
+          ok = 0;
+          break;
+        }
+        free(_Take(f->key));
+        f->key = _Take(key_out.name);
+        f->expect_key = 0;
+      } else {
+        ok = 0;
+        break;
+      }
+      continue;
+    }
+    /* expect a dictionary value */
+    {
+      if (!npdf_parser_skip_whitespace(p)) {
+        ok = 0;
+        break;
+      }
+      uint8_t ch = 0;
+      if (!npdf_parser_read(p, &ch)) {
+        ok = 0;
+        break;
+      }
+      if (ch == '[') {
+        if (nf >= depth_cap) {
+          ok = 0;
+        } else {
+          npdf_parse_frame *g = &frames[nf++];
+            g->is_dict = 0;
+            g->expect_key = 0;
+          npdf_value_init(&g->value);
+          npdf_value_set_array(&g->value);
+        }
+      } else {
+        int rc = npdf_parse_scalar(p, ch, &result);
+        if (rc < 0) {
+          if (nf >= depth_cap) {
+            ok = 0;
+          } else {
+            npdf_parse_frame *g = &frames[nf++];
+            g->is_dict = 1;
+            g->expect_key = 1;
+            npdf_value_init(&g->value);
+            npdf_value_set_dict(&g->value);
+          }
+        } else if (rc == 0) {
+          ok = 0;
+        } else {
+          have_result = 1;
+          f->expect_key = 1;
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < depth_cap; ++i) {
+    npdf_parse_frame_clear(&frames[i]);
+  }
+  npdf_value_destroy(&result);
+  free(_Take(frame_raw));
+  return ok;
 }
 
 int npdf_parse_indirect_object(npdf_parser *p, npdf_value *out) {

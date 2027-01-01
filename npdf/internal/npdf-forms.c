@@ -2,6 +2,7 @@
  * npdf-forms.c — AcroForm read and fill (see npdf-forms.h).
  */
 #include "npdf-forms.h"
+#include "npdf-worklist.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,96 +83,150 @@ static void ser_string_literal(npdf_buffer *b, const npdf_value *v) {
 
 /* `numbers`, if given, maps references (number << 32 | generation) to new
  * object numbers; those it does not have become null. */
-static int ser_value(const npdf_value *v, npdf_buffer *b, int depth,
-                     const npdf_imap *_Nullable numbers) {
-  if (depth > NPDF_SERIALIZE_MAX_DEPTH) return 0;
-  switch (v->kind) {
-    case NPDF_VALUE_NULL:
-      npdf_buffer_puts(b, "null");
-      return 1;
-    case NPDF_VALUE_BOOL:
-      npdf_buffer_puts(b, v->boolean ? "true" : "false");
-      return 1;
-    case NPDF_VALUE_NUMBER: {
-      char num[64];
-      if (v->is_integer) {
-        snprintf(num, sizeof(num), "%lld", (long long)v->integer);
-      } else {
-        /* Fixed notation (PDF has no exponents), trailing zeros trimmed. */
-        double d = v->real;
-        if (!(d == d) || d > 1e15 || d < -1e15) d = 0;
-        /* as many decimals as a double is good for */
-        snprintf(num, sizeof(num), "%.*f", d < 1e4 && d > -1e4 ? 11 : 6, d);
-        size_t len = strlen(num);
-        while (len > 1 && num[len - 1] == '0') num[--len] = '\0';
-        if (len > 1 && num[len - 1] == '.') num[--len] = '\0';
-      }
-      npdf_buffer_puts(b, num);
-      return 1;
-    }
-    case NPDF_VALUE_STRING:
-      if (numbers)
-        ser_string_literal(b, v);
-      else
-        ser_string(b, v);
-      return 1;
-    case NPDF_VALUE_NAME: {
-      const char *_Nullable __null_terminated n = npdf_value_name(v);
-      if (n)
-        ser_name(b, n);
-      else
-        npdf_buffer_puts(b, "/");
-      return 1;
-    }
-    case NPDF_VALUE_ARRAY: {
-      npdf_buffer_puts(b, "[");
-      size_t n = npdf_value_array_length(v);
-      for (size_t i = 0; i < n; i++) {
-        const npdf_value *item = npdf_value_array_get_const(v, i);
-        if (!item) return 0;
-        if (i) npdf_buffer_puts(b, " ");
-        if (!ser_value(item, b, depth + 1, numbers)) return 0;
-      }
-      npdf_buffer_puts(b, "]");
-      return 1;
-    }
-    case NPDF_VALUE_DICT: {
-      npdf_buffer_puts(b, "<<");
-      size_t n = npdf_value_dict_length(v);
-      const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
-      for (size_t i = 0; i < n && e; i++) {
-        const char *_Nullable __null_terminated key = NULL;
-        key = e[i].key;
-        if (!key || (numbers && e[i].value.kind == NPDF_VALUE_NULL)) continue;
-        if (i) npdf_buffer_puts(b, " ");
-        ser_name(b, key);
-        npdf_buffer_puts(b, " ");
-        if (!ser_value(&e[i].value, b, depth + 1, numbers)) return 0;
-      }
-      npdf_buffer_puts(b, ">>");
-      return 1;
-    }
-    case NPDF_VALUE_REFERENCE: {
-      char ref[48];
-      uint32_t number = v->ref.object_number;
-      unsigned generation = v->ref.generation;
-      if (numbers) {
-        uint64_t key = (uint64_t)number << 32 | generation;
-        const npdf_imap_entry *found = npdf_imap_get(numbers, key);
-        number = found ? (uint32_t)found->v0 : 0;
-        generation = 0;
-        if (!number) {
-          npdf_buffer_puts(b, "null");
-          return 1;
-        }
-      }
-      snprintf(ref, sizeof(ref), "%u %u R", number, generation);
-      npdf_buffer_puts(b, ref);
-      return 1;
-    }
-    default:
-      return 0; /* streams and unknown kinds */
+typedef struct _View {
+  const npdf_value *v;
+  const char *key;
+  const char *lit;
+  int depth;
+  int kind; /* 0 value, 1 literal, 2 name */
+} ser_task;
+
+__unsafe static int ser_push(npdf_worklist *stack, const npdf_value *v, const char *__null_terminated key,
+                             const char *__null_terminated lit, int depth, int kind) {
+  ser_task *t = (ser_task *)calloc(1, sizeof(*t));
+  if (!t) return 0;
+  t->v = v;
+  t->key = key;
+  t->lit = lit;
+  t->depth = depth;
+  t->kind = kind;
+  if (!npdf_worklist_push(stack, (uintptr_t)t)) {
+    free(t);
+    return 0;
   }
+  return 1;
+}
+
+__unsafe static int ser_value(const npdf_value *root, npdf_buffer *b, int depth,
+                              const npdf_imap *_Nullable numbers) {
+  if (depth > NPDF_SERIALIZE_MAX_DEPTH) return 0;
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  if (!ser_push(&stack, root, NULL, NULL, depth, 0)) {
+    npdf_worklist_destroy(&stack);
+    return 0;
+  }
+  int ok = 1;
+  while (stack.count && ok) {
+    ser_task *t = __unsafe_forge_single(ser_task *, (void *)npdf_worklist_pop(&stack));
+    const npdf_value *v = t->v;
+    const char *key = t->key;
+    const char *lit = t->lit;
+    int dep = t->depth;
+    int kind = t->kind;
+    free(t);
+    if (kind == 1) {
+      npdf_buffer_puts(b, lit);
+      continue;
+    }
+    if (kind == 2) {
+      ser_name(b, key);
+      continue;
+    }
+    if (!v || dep > NPDF_SERIALIZE_MAX_DEPTH) {
+      ok = 0;
+      break;
+    }
+    switch (v->kind) {
+      case NPDF_VALUE_NULL:
+        npdf_buffer_puts(b, "null");
+        break;
+      case NPDF_VALUE_BOOL:
+        npdf_buffer_puts(b, v->boolean ? "true" : "false");
+        break;
+      case NPDF_VALUE_NUMBER: {
+        char num[64];
+        if (v->is_integer) {
+          snprintf(num, sizeof(num), "%lld", (long long)v->integer);
+        } else {
+          double d = v->real;
+          if (!(d == d) || d > 1e15 || d < -1e15) d = 0;
+          snprintf(num, sizeof(num), "%.*f", d < 1e4 && d > -1e4 ? 11 : 6, d);
+          size_t len = strlen(num);
+          while (len > 1 && num[len - 1] == '0') num[--len] = '\0';
+          if (len > 1 && num[len - 1] == '.') num[--len] = '\0';
+        }
+        npdf_buffer_puts(b, num);
+        break;
+      }
+      case NPDF_VALUE_STRING:
+        if (numbers)
+          ser_string_literal(b, v);
+        else
+          ser_string(b, v);
+        break;
+      case NPDF_VALUE_NAME: {
+        const char *_Nullable __null_terminated n = npdf_value_name(v);
+        if (n) ser_name(b, n);
+        else npdf_buffer_puts(b, "/");
+        break;
+      }
+      case NPDF_VALUE_ARRAY: {
+        npdf_buffer_puts(b, "[");
+        size_t n = npdf_value_array_length(v);
+        if (!ser_push(&stack, NULL, NULL, "]", dep, 1)) { ok = 0; break; }
+        for (size_t i = n; i > 0; --i) {
+          const npdf_value *item = npdf_value_array_get_const(v, i - 1);
+          if (!item) { ok = 0; break; }
+          if (!ser_push(&stack, item, NULL, NULL, dep + 1, 0)) { ok = 0; break; }
+          if (i > 1 && !ser_push(&stack, NULL, NULL, " ", dep, 1)) { ok = 0; break; }
+        }
+        break;
+      }
+      case NPDF_VALUE_DICT: {
+        npdf_buffer_puts(b, "<<");
+        size_t n = npdf_value_dict_length(v);
+        const npdf_dict_entry *__bidi_indexable e = npdf_value_dict_entries(v);
+        if (!ser_push(&stack, NULL, NULL, ">>", dep, 1)) { ok = 0; break; }
+        for (size_t i = n; i > 0 && e; --i) {
+          const npdf_dict_entry *ent = &e[i - 1];
+          if (!ent->key || (numbers && ent->value.kind == NPDF_VALUE_NULL)) continue;
+          if (!ser_push(&stack, &ent->value, NULL, NULL, dep + 1, 0)) { ok = 0; break; }
+          if (!ser_push(&stack, NULL, NULL, " ", dep, 1)) { ok = 0; break; }
+          if (!ser_push(&stack, NULL, ent->key, NULL, dep, 2)) { ok = 0; break; }
+          if (i > 1 && !ser_push(&stack, NULL, NULL, " ", dep, 1)) { ok = 0; break; }
+        }
+        break;
+      }
+      case NPDF_VALUE_REFERENCE: {
+        char ref[48];
+        uint32_t number = v->ref.object_number;
+        unsigned generation = v->ref.generation;
+        if (numbers) {
+          uint64_t k = (uint64_t)number << 32 | generation;
+          const npdf_imap_entry *found = npdf_imap_get(numbers, k);
+          number = found ? (uint32_t)found->v0 : 0;
+          generation = 0;
+          if (!number) {
+            npdf_buffer_puts(b, "null");
+            break;
+          }
+        }
+        snprintf(ref, sizeof(ref), "%u %u R", number, generation);
+        npdf_buffer_puts(b, ref);
+        break;
+      }
+      default:
+        ok = 0;
+        break;
+    }
+  }
+  while (stack.count) {
+    ser_task *t = __unsafe_forge_single(ser_task *, (void *)npdf_worklist_pop(&stack));
+    free(t);
+  }
+  npdf_worklist_destroy(&stack);
+  return ok;
 }
 
 int npdf_value_serialize(const npdf_value *v, npdf_buffer *out) {
@@ -275,8 +330,66 @@ static int form_fill_object(npdf_writer *wr, npdf_document *doc, uint32_t num,
                             const char *__null_terminated _Noescape type, uint32_t flags,
                             const npdf_value *value, form_look *look);
 
+typedef struct {
+  npdf_value node;
+  char name[512];
+  char ft[8];
+  uint32_t num;
+  uint32_t ff;
+  int depth;
+} form_visit_task;
+
+static void form_task_drop(form_visit_task *_Owned t) {
+  npdf_value_destroy(&t->node);
+  free(t);
+}
+
+__unsafe static int form_task_push(npdf_worklist *stack, const npdf_value *node, uint32_t num,
+                          const char *__null_terminated _Noescape parent,
+                          const char *__null_terminated _Noescape ft, uint32_t ff,
+                          int depth) {
+  form_visit_task *t = (form_visit_task *)calloc(1, sizeof(*t));
+  if (!t) return 0;
+  npdf_value_init(&t->node);
+  if (!npdf_value_copy(&t->node, node)) {
+    npdf_value_destroy(&t->node);
+    free(t);
+    return 0;
+  }
+  char partial[256];
+  char name_buf[512];
+  char ft_buf[8];
+  form_text(npdf_value_dict_get_const(node, "T"), partial, sizeof(partial));
+  if (partial[0] && parent[0])
+    snprintf(name_buf, sizeof(name_buf), "%s.%s", parent, partial);
+  else if (partial[0])
+    snprintf(name_buf, sizeof(name_buf), "%s", partial);
+  else
+    snprintf(name_buf, sizeof(name_buf), "%s", parent);
+  snprintf(ft_buf, sizeof(ft_buf), "%s", ft);
+  const npdf_value *ftv = npdf_value_dict_get_const(node, "FT");
+  if (ftv && ftv->kind == NPDF_VALUE_NAME) {
+    const char *_Nullable __null_terminated f = npdf_value_name(ftv);
+    if (f) snprintf(ft_buf, sizeof(ft_buf), "%s", f);
+  }
+  for (size_t i = 0; i < sizeof(t->name) && i < sizeof(name_buf); ++i) t->name[i] = name_buf[i];
+  t->name[sizeof(t->name) - 1] = 0;
+  for (size_t i = 0; i < sizeof(t->ft) && i < sizeof(ft_buf); ++i) t->ft[i] = ft_buf[i];
+  t->ft[sizeof(t->ft) - 1] = 0;
+  t->ff = ff;
+  const npdf_value *ffv = npdf_value_dict_get_const(node, "Ff");
+  if (ffv && ffv->kind == NPDF_VALUE_NUMBER) t->ff = (uint32_t)npdf_value_as_integer(ffv);
+  t->num = num;
+  t->depth = depth;
+  if (!npdf_worklist_push(stack, (uintptr_t)t)) {
+    form_task_drop(t);
+    return 0;
+  }
+  return 1;
+}
+
 /* Visit field dictionary `node` (object `num`, 0 when direct). */
-static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
+__unsafe static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
                        const char *__null_terminated _Noescape parent,
                        const char *__null_terminated _Noescape ft,
                        uint32_t ff, int depth, npdf_imap *visited, form_walk *w,
@@ -285,84 +398,100 @@ static void form_visit(npdf_document *doc, const npdf_value *node, uint32_t num,
                        form_look *_Nullable look,
                        const char *_Nullable __null_terminated want) {
   if (!node || node->kind != NPDF_VALUE_DICT || depth > NPDF_FORM_MAX_DEPTH || w->found) return;
-  char name[512];
-  char partial[256];
-  form_text(npdf_value_dict_get_const(node, "T"), partial, sizeof(partial));
-  if (partial[0] && parent[0])
-    snprintf(name, sizeof(name), "%s.%s", parent, partial);
-  else if (partial[0])
-    snprintf(name, sizeof(name), "%s", partial);
-  else
-    snprintf(name, sizeof(name), "%s", parent);
-
-  char my_ft[8];
-  snprintf(my_ft, sizeof(my_ft), "%s", ft);
-  const npdf_value *ftv = npdf_value_dict_get_const(node, "FT");
-  if (ftv && ftv->kind == NPDF_VALUE_NAME) {
-    const char *_Nullable __null_terminated f = npdf_value_name(ftv);
-    if (f) snprintf(my_ft, sizeof(my_ft), "%s", f);
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 18);
+  if (!form_task_push(&stack, node, num, parent, ft, ff, depth)) {
+    npdf_worklist_destroy(&stack);
+    return;
   }
-  uint32_t my_ff = ff;
-  const npdf_value *ffv = npdf_value_dict_get_const(node, "Ff");
-  if (ffv && ffv->kind == NPDF_VALUE_NUMBER) my_ff = (uint32_t)npdf_value_as_integer(ffv);
+  while (stack.count && !w->found) {
+    form_visit_task *t =
+        __unsafe_forge_single(form_visit_task *, (void *)npdf_worklist_pop(&stack));
+    npdf_value *node_v = &t->node;
+    char name[512];
+    char my_ft[8];
+    snprintf(name, sizeof(name), "%s", t->name);
+    snprintf(my_ft, sizeof(my_ft), "%s", t->ft);
+    uint32_t my_ff = t->ff;
+    int cur_depth = t->depth;
 
-  /* Children that are fields (carry /T); kids without /T are widgets. */
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  int has_field_kids = 0;
-  if (kids && kids->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n && !w->found; i++) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
-      npdf_resolved_object ro;
-      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
-      if (ro.success && ro.value.kind == NPDF_VALUE_DICT &&
-          npdf_value_dict_get_const(&ro.value, "T")) {
-        has_field_kids = 1;
-        uint64_t key = (uint64_t)kid->ref.object_number;
-        if (!npdf_imap_contains(visited, key)) {
-          npdf_imap_set(visited, key, 0, 0);
-          form_visit(doc, &ro.value, kid->ref.object_number, name, my_ft, my_ff, depth + 1,
-                     visited, w, writer, entries, look, want);
+    const npdf_value *kids = npdf_value_dict_get_const(node_v, "Kids");
+    int has_field_kids = 0;
+    if (kids && kids->kind == NPDF_VALUE_ARRAY && cur_depth <= NPDF_FORM_MAX_DEPTH) {
+      size_t n = npdf_value_array_length(kids);
+      const npdf_value *kid_refs = kids;
+      for (size_t i = 0; i < n && !w->found; i++) {
+        const npdf_value *kid = npdf_value_array_get_const(kid_refs, i);
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+        npdf_resolved_object ro;
+        npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
+        if (ro.success && ro.value.kind == NPDF_VALUE_DICT &&
+            npdf_value_dict_get_const(&ro.value, "T")) {
+          has_field_kids = 1;
+        }
+        npdf_resolved_object_destroy(&ro);
+      }
+      if (has_field_kids && cur_depth < NPDF_FORM_MAX_DEPTH) {
+        for (size_t i = n; i > 0 && !w->found; --i) {
+          const npdf_value *kid = npdf_value_array_get_const(kid_refs, i - 1);
+          if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+          uint64_t key = (uint64_t)kid->ref.object_number;
+          if (npdf_imap_contains(visited, key)) continue;
+          npdf_resolved_object ro;
+          npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
+          if (ro.success && ro.value.kind == NPDF_VALUE_DICT &&
+              npdf_value_dict_get_const(&ro.value, "T")) {
+            npdf_imap_set(visited, key, 0, 0);
+            (void)form_task_push(&stack, &ro.value, kid->ref.object_number, name, my_ft,
+                                 my_ff, cur_depth + 1);
+          }
+          npdf_resolved_object_destroy(&ro);
+        }
+        form_task_drop(t);
+        continue;
+      }
+    }
+    if (!has_field_kids && name[0] && !w->found) {
+      if (w->exporting) {
+        form_export(doc, node_v, name, my_ft, my_ff, w);
+      } else if (entries && writer && look) {
+        const npdf_value *value = form_values_get(entries, name);
+        if (value && t->num && form_fill_object(writer, doc, t->num, my_ft, my_ff, value, look))
+          w->filled++;
+      } else {
+        int match = 0;
+        if (w->target == UINT32_MAX - 1) {
+          match = want && strcmp(want, name) == 0;
+        } else {
+          match = w->counter == w->target;
+        }
+        if (match) {
+          size_t n2 = strlen(name);
+          if (n2 >= sizeof(w->info.name)) n2 = sizeof(w->info.name) - 1;
+          for (size_t k = 0; k < n2; ++k) w->info.name[k] = name[k];
+          w->info.name[n2] = 0;
+          size_t tl = strlen(my_ft);
+          if (tl >= sizeof(w->info.type)) tl = sizeof(w->info.type) - 1;
+          for (size_t k = 0; k < tl; ++k) w->info.type[k] = my_ft[k];
+          w->info.type[tl] = 0;
+          form_text(npdf_value_dict_get_const(node_v, "V"), w->info.value,
+                    sizeof(w->info.value));
+          w->info.object_number = t->num;
+          w->info.flags = my_ff;
+          w->found = 1;
+        } else if (w->counter < UINT32_MAX - 2) {
+          w->counter++;
         }
       }
-      npdf_resolved_object_destroy(&ro);
     }
+    form_task_drop(t);
   }
-  if (has_field_kids || w->found || !name[0]) return;
-  if (w->exporting) {
-    form_export(doc, node, name, my_ft, my_ff, w);
-    return;
+  while (stack.count) {
+    form_visit_task *t =
+        __unsafe_forge_single(form_visit_task *, (void *)npdf_worklist_pop(&stack));
+    form_task_drop(t);
   }
-  if (entries && writer && look) {
-    const npdf_value *value = form_values_get(entries, name);
-    if (value && num && form_fill_object(writer, doc, num, my_ft, my_ff, value, look))
-      w->filled++;
-    return;
-  }
-
-  int match = 0;
-  if (w->target == UINT32_MAX - 1) {
-    match = want && strcmp(want, name) == 0;
-  } else {
-    match = w->counter == w->target;
-  }
-  if (match) {
-    size_t nl = strlen(name);
-    if (nl >= sizeof(w->info.name)) nl = sizeof(w->info.name) - 1;
-    for (size_t k = 0; k < nl; ++k) w->info.name[k] = name[k];
-    w->info.name[nl] = 0;
-    size_t tl = strlen(my_ft);
-    if (tl >= sizeof(w->info.type)) tl = sizeof(w->info.type) - 1;
-    for (size_t k = 0; k < tl; ++k) w->info.type[k] = my_ft[k];
-    w->info.type[tl] = 0;
-    form_text(npdf_value_dict_get_const(node, "V"), w->info.value, sizeof(w->info.value));
-    w->info.object_number = num;
-    w->info.flags = my_ff;
-    w->found = 1;
-    return;
-  }
-  if (w->counter < UINT32_MAX - 2) w->counter++;
+  npdf_worklist_destroy(&stack);
 }
 
 /* Resolve catalog /AcroForm into `out`; sets *acro_num when indirect. */
@@ -1438,54 +1567,146 @@ static int fdf_read(const uint8_t *__counted_by(size) d, size_t size, form_value
 }
 
 /* Collect the values of the <field> elements in `parent` under their full names. */
-static int xfdf_collect(const npdf_xml *xml, uint32_t parent,
+typedef struct {
+  npdf_value list;
+  uint32_t parent;
+  int depth;
+  int finish;
+  char name[512];
+} xfdf_task;
+
+__unsafe static int xfdf_push(npdf_worklist *stack, uint32_t parent, int depth,
+                              const char *__null_terminated _Noescape name, int finish,
+                              npdf_value *list) {
+  xfdf_task *t = (xfdf_task *)calloc(1, sizeof(*t));
+  if (!t) return 0;
+  npdf_value_init(&t->list);
+  if (list) npdf_value_move(&t->list, list);
+  t->parent = parent;
+  t->depth = depth;
+  t->finish = finish;
+  if (name) {
+    const char *__bidi_indexable src = __null_terminated_to_indexable(name);
+    size_t n = strlen(name);
+    if (n >= sizeof(t->name)) n = sizeof(t->name) - 1;
+    char *__bidi_indexable dst = npdf_mut_chars_view(t->name, sizeof(t->name));
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+    dst[n] = 0;
+  }
+  if (!npdf_worklist_push(stack, (uintptr_t)t)) {
+    npdf_value_destroy(&t->list);
+    free(t);
+    return 0;
+  }
+  return 1;
+}
+
+/* Collect the values of the <field> elements in `parent` under their full names. */
+__unsafe static int xfdf_collect(const npdf_xml *xml, uint32_t parent,
                         const char *__null_terminated _Noescape above, int depth,
                         form_values *entries) {
   if (depth > NPDF_FORM_MAX_DEPTH) return 1;
+  npdf_worklist stack;
+  npdf_worklist_init(&stack, (size_t)1 << 16);
+  if (!xfdf_push(&stack, parent, depth, above, 0, NULL)) {
+    npdf_worklist_destroy(&stack);
+    return 0;
+  }
   int ok = 1;
-  npdf_value holder, list;
-  npdf_value_init(&holder);
-  npdf_value_init(&list);
-  npdf_value_set_dict(&holder);
-  npdf_value_set_array(&list);
-  for (uint32_t i = npdf_xml_at(xml, parent).child; ok && i != NPDF_XML_NONE;
-       i = npdf_xml_at(xml, i).next) {
-    if (npdf_xml_is(xml, i, XFDF_NS, "value") && above[0]) {
-      const char *__null_terminated text = npdf_xml_text(xml, npdf_xml_at(xml, i).text);
-      const npdf_value *v = NULL;
-      ok = npdf_dict_set_text(&holder, "V", text);
-      if (ok) v = npdf_value_dict_get_const(&holder, "V");
-      npdf_value copy;
-      npdf_value_init(&copy);
-      ok = v && npdf_value_copy(&copy, v) && npdf_value_array_push(&list, &copy);
-      npdf_value_destroy(&copy);
-    } else if (npdf_xml_is(xml, i, XFDF_NS, "field")) {
-      uint32_t a = npdf_xml_find(xml, i, "", "name");
-      const char *__null_terminated part =
-          npdf_xml_text(xml, a == NPDF_XML_NONE ? 0 : npdf_xml_at(xml, a).text);
-      char name[512];
-      if (above[0] && part[0])
-        snprintf(name, sizeof(name), "%s.%s", above, part);
-      else if (part[0])
-        snprintf(name, sizeof(name), "%s", part);
-      else
-        snprintf(name, sizeof(name), "%s", above);
-      ok = xfdf_collect(xml, i, name, depth + 1, entries);
+  while (stack.count && ok) {
+    xfdf_task *t = __unsafe_forge_single(xfdf_task *, (void *)npdf_worklist_pop(&stack));
+    uint32_t cur = t->parent;
+    int dep = t->depth;
+    int finish = t->finish;
+    char name[512];
+    snprintf(name, sizeof(name), "%s", t->name);
+    npdf_value holder;
+    npdf_value_init(&holder);
+    npdf_value list;
+    npdf_value_init(&list);
+    if (finish) {
+      npdf_value_move(&list, &t->list);
+      size_t n = npdf_value_array_length(&list);
+      if (n == 1) {
+        npdf_value one;
+        npdf_value_init(&one);
+        const npdf_value *v = npdf_value_array_get_const(&list, 0);
+        ok = v && npdf_value_copy(&one, v) && form_values_set(entries, name, &one);
+        npdf_value_destroy(&one);
+      } else if (n) {
+        ok = form_values_set(entries, name, &list);
+      }
+      npdf_value_destroy(&list);
+      free(t);
+      continue;
     }
+    npdf_value_set_dict(&holder);
+    npdf_value_set_array(&list);
+    uint32_t first_child = npdf_xml_at(xml, cur).child;
+    /* Collect <value> children in document order. */
+    for (uint32_t i = first_child; ok && i != NPDF_XML_NONE;
+         i = npdf_xml_at(xml, i).next) {
+      if (npdf_xml_is(xml, i, XFDF_NS, "value") && name[0]) {
+        const char *__null_terminated text = npdf_xml_text(xml, npdf_xml_at(xml, i).text);
+        const npdf_value *v = NULL;
+        ok = npdf_dict_set_text(&holder, "V", text);
+        if (ok) v = npdf_value_dict_get_const(&holder, "V");
+        npdf_value copy;
+        npdf_value_init(&copy);
+        ok = v && npdf_value_copy(&copy, v) && npdf_value_array_push(&list, &copy);
+        npdf_value_destroy(&copy);
+      }
+    }
+    if (ok) {
+      if (!xfdf_push(&stack, cur, dep, name, 1, &list)) ok = 0;
+    }
+    /* Build child task list in reverse so they run first in document order. */
+    if (ok) {
+      uint32_t *ids = NULL;
+      size_t n = 0, cap = 0;
+      for (uint32_t i = first_child; i != NPDF_XML_NONE && dep < NPDF_FORM_MAX_DEPTH;
+           i = npdf_xml_at(xml, i).next) {
+        if (!npdf_xml_is(xml, i, XFDF_NS, "field")) continue;
+        if (n == cap) {
+          size_t nc = cap ? cap * 2 : 16;
+          uint32_t *grown = (uint32_t *)realloc(ids, nc * sizeof(*ids));
+          if (!grown) {
+            free(ids);
+            ids = NULL;
+            n = 0;
+            break;
+          }
+          ids = grown;
+          cap = nc;
+        }
+        ids[n++] = i;
+      }
+      for (size_t k = n; k > 0 && ok; --k) {
+        uint32_t i = ids[k - 1];
+        uint32_t a = npdf_xml_find(xml, i, "", "name");
+        const char *__null_terminated part =
+            npdf_xml_text(xml, a == NPDF_XML_NONE ? 0 : npdf_xml_at(xml, a).text);
+        char child_name[512];
+        if (name[0] && part[0])
+          snprintf(child_name, sizeof(child_name), "%s.%s", name, part);
+        else if (part[0])
+          snprintf(child_name, sizeof(child_name), "%s", part);
+        else
+          snprintf(child_name, sizeof(child_name), "%s", name);
+        if (!xfdf_push(&stack, i, dep + 1, child_name, 0, NULL)) ok = 0;
+      }
+      free(ids);
+    }
+    npdf_value_destroy(&holder);
+    npdf_value_destroy(&list);
+    free(t);
   }
-  /* Several values are those of a list box. */
-  size_t n = npdf_value_array_length(&list);
-  if (ok && n == 1) {
-    npdf_value one;
-    npdf_value_init(&one);
-    const npdf_value *v = npdf_value_array_get_const(&list, 0);
-    ok = v && npdf_value_copy(&one, v) && form_values_set(entries, above, &one);
-    npdf_value_destroy(&one);
-  } else if (ok && n) {
-    ok = form_values_set(entries, above, &list);
+  while (stack.count) {
+    xfdf_task *t = __unsafe_forge_single(xfdf_task *, (void *)npdf_worklist_pop(&stack));
+    npdf_value_destroy(&t->list);
+    free(t);
   }
-  npdf_value_destroy(&list);
-  npdf_value_destroy(&holder);
+  npdf_worklist_destroy(&stack);
   return ok;
 }
 

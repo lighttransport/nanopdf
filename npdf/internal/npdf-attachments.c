@@ -14,6 +14,7 @@
 
 #include "npdf-imap.h"
 #include "npdf-object.h"
+#include "npdf-worklist.h"
 #include "npdf-text-util.h"
 
 #define NPDF_ATTACH_MAX_DEPTH 64
@@ -28,52 +29,80 @@ typedef struct {
   npdf_value filespec; /* copy of the value (dict or reference) */
 } npdf_attach_walk;
 
-static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int depth,
+__unsafe static void npdf_attach_visit(npdf_document *doc, const npdf_value *node, int depth,
                               npdf_imap *visited, npdf_attach_walk *w,
                               const char *_Nullable __null_terminated _Noescape name) {
-  if (!node || node->kind != NPDF_VALUE_DICT || depth > NPDF_ATTACH_MAX_DEPTH || w->found)
-    return;
-  const npdf_value *kids = npdf_value_dict_get_const(node, "Kids");
-  if (kids && kids->kind == NPDF_VALUE_ARRAY) {
-    size_t n = npdf_value_array_length(kids);
-    for (size_t i = 0; i < n && !w->found; ++i) {
-      const npdf_value *kid = npdf_value_array_get_const(kids, i);
-      if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
-      if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
-      if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) return;
-      npdf_resolved_object ro;
-      npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, &ro);
-      if (ro.success) npdf_attach_visit(doc, &ro.value, depth + 1, visited, w, name);
-      npdf_resolved_object_destroy(&ro);
-    }
-    return;
-  }
-  const npdf_value *names = npdf_value_dict_get_const(node, "Names");
-  if (!names || names->kind != NPDF_VALUE_ARRAY) return;
-  size_t n = npdf_value_array_length(names);
-  for (size_t i = 0; i + 1 < n; i += 2) {
-    const npdf_value *key = npdf_value_array_get_const(names, i);
-    const npdf_value *val = npdf_value_array_get_const(names, i + 1);
-    if (!key || key->kind != NPDF_VALUE_STRING || !val) continue;
-    if (name) {
-      size_t len = npdf_value_string_size(key);
-      char *_Owned _Nullable __null_terminated text =
-          npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(key), len), len);
-      int match = text && strcmp(name, text) == 0;
-      free(text);
-      if (match) {
-        w->found = 1;
-        return;
+  (void)depth;
+  if (!node || node->kind != NPDF_VALUE_DICT || w->found) return;
+  npdf_worklist stack, cleanup;
+  npdf_worklist_init(&stack, (size_t)1 << 20);
+  npdf_worklist_init(&cleanup, (size_t)1 << 20);
+  if (!npdf_worklist_push(&stack, (uintptr_t)node)) goto done;
+  while (stack.count && !w->found) {
+    const npdf_value *cur =
+        __unsafe_forge_single(const npdf_value *, (void *)npdf_worklist_pop(&stack));
+    if (!cur || cur->kind != NPDF_VALUE_DICT) continue;
+    const npdf_value *kids = npdf_value_dict_get_const(cur, "Kids");
+    if (kids && kids->kind == NPDF_VALUE_ARRAY) {
+      size_t n = npdf_value_array_length(kids);
+      for (size_t i = n; i > 0 && !w->found; --i) {
+        const npdf_value *kid = npdf_value_array_get_const(kids, i - 1);
+        if (!kid || kid->kind != NPDF_VALUE_REFERENCE) continue;
+        if (npdf_imap_contains(visited, (uint64_t)kid->ref.object_number)) continue;
+        if (!npdf_imap_set(visited, (uint64_t)kid->ref.object_number, 0, 0)) break;
+        npdf_resolved_object *ro =
+            (npdf_resolved_object *)malloc(sizeof(npdf_resolved_object));
+        if (!ro) continue;
+        npdf_document_load_object(doc, kid->ref.object_number, kid->ref.generation, ro);
+        if (!ro->success) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+          continue;
+        }
+        if (!npdf_worklist_push(&cleanup, (uintptr_t)ro) ||
+            !npdf_worklist_push(&stack, (uintptr_t)&ro->value)) {
+          npdf_resolved_object_destroy(ro);
+          free(ro);
+        }
       }
-    } else if (w->counter == w->target) {
-      npdf_value_copy(&w->key, key);
-      npdf_value_copy(&w->filespec, val);
-      w->found = 1;
-      return;
+      continue;
     }
-    if (w->counter == UINT32_MAX - 1) return;
-    w->counter++;
+    const npdf_value *names = npdf_value_dict_get_const(cur, "Names");
+    if (!names || names->kind != NPDF_VALUE_ARRAY) continue;
+    size_t n = npdf_value_array_length(names);
+    for (size_t i = 0; i + 1 < n && !w->found; i += 2) {
+      const npdf_value *key = npdf_value_array_get_const(names, i);
+      const npdf_value *val = npdf_value_array_get_const(names, i + 1);
+      if (!key || key->kind != NPDF_VALUE_STRING || !val) continue;
+      if (name) {
+        size_t len = npdf_value_string_size(key);
+        char *_Owned _Nullable __null_terminated text =
+            npdf_pdf_string(npdf_bytes_view(npdf_value_string_data(key), len), len);
+        int match = text && strcmp(name, text) == 0;
+        free(text);
+        if (match) {
+          w->found = 1;
+          break;
+        }
+      } else if (w->counter == w->target) {
+        npdf_value_copy(&w->key, key);
+        npdf_value_copy(&w->filespec, val);
+        w->found = 1;
+        break;
+      }
+      if (w->counter == UINT32_MAX - 1) break;
+      w->counter++;
+    }
   }
+done:
+  while (cleanup.count) {
+    npdf_resolved_object *ro =
+        __unsafe_forge_single(npdf_resolved_object *, (void *)npdf_worklist_pop(&cleanup));
+    npdf_resolved_object_destroy(ro);
+    free(ro);
+  }
+  npdf_worklist_destroy(&stack);
+  npdf_worklist_destroy(&cleanup);
 }
 
 /* Walk the tree; with target < count, w->filespec holds that entry. */

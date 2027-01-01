@@ -461,16 +461,18 @@ static void read_text(const npdf_value *v, code_points *out) {
 }
 
 static void load_stored(const npdf_value *resources, stored_fonts *out) {
-  npdf_font font = {0};
-  npdf_font_load(document_of(out), resources, "F", &font);
+  npdf_font *font = (npdf_font *)calloc(1, sizeof(*font));
+  if (!font) return;
+  npdf_font_load(document_of(out), resources, "F", font);
   for (uint32_t i = 0; i < 256; ++i) {
-    out->encoding[i] = font.encoding[i];
-    out->widths[i] = npdf_font_width(&font, i) / 1000;
+    out->encoding[i] = font->encoding[i];
+    out->widths[i] = npdf_font_width(font, i) / 1000;
   }
-  npdf_font_destroy(&font);
-  npdf_font_load(document_of(out), resources, "H", &font);
-  for (uint32_t i = 0; i < 256; ++i) out->plain_widths[i] = npdf_font_width(&font, i) / 1000;
-  npdf_font_destroy(&font);
+  npdf_font_destroy(font);
+  npdf_font_load(document_of(out), resources, "H", font);
+  for (uint32_t i = 0; i < 256; ++i) out->plain_widths[i] = npdf_font_width(font, i) / 1000;
+  npdf_font_destroy(font);
+  free(font);
   out->loaded = 1;
 }
 
@@ -1261,9 +1263,12 @@ int npdf_annot_appearance(npdf_document *doc, const npdf_value *annot,
                           const npdf_value *acroform,
                           npdf_measure_code_fn *measure, void *renderer,
                           npdf_buffer *content, npdf_value *resources) {
-  code_widths cw = {0};
-  for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
-  return draw(doc, annot, acroform, measure, renderer, &cw, content, resources);
+  code_widths *cw = (code_widths *)calloc(1, sizeof(*cw));
+  if (!cw) return 0;
+  for (int i = 0; i < 256; ++i) cw->advance[i] = -1;
+  int ok = draw(doc, annot, acroform, measure, renderer, cw, content, resources);
+  free(cw);
+  return ok;
 }
 
 /* Stored appearances measure with stored_fonts. */
@@ -1315,23 +1320,30 @@ static int stored_appearance(npdf_document *doc, npdf_writer *w, const npdf_valu
   npdf_value_init(resources);
   if (npdf_annot_numbers(doc, annot, "Rect", v, 4) != 4) return 0;
   box r = {fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
-  stored_fonts fonts = {0};
+  stored_fonts *fonts = (stored_fonts *)calloc(1, sizeof(*fonts));
+  code_widths *cw = (code_widths *)calloc(1, sizeof(*cw));
+  if (!fonts || !cw) {
+    free(fonts);
+    free(cw);
+    return 0;
+  }
   int unused = 0;
-  code_widths cw = {0};
-  for (int i = 0; i < 256; ++i) cw.advance[i] = -1;
-  fonts.writer = w;
-  fonts.doc = doc;
-  cw.stored = &fonts;
-  fonts.font = npdf_writer_form_font(w);
+  for (int i = 0; i < 256; ++i) cw->advance[i] = -1;
+  fonts->writer = w;
+  fonts->doc = doc;
+  cw->stored = fonts;
+  fonts->font = npdf_writer_form_font(w);
   int ok = 0;
   if (is_field) {
     npdf_value_set_dict(resources);
-    ok = draw_field(doc, content, no_measure, &unused, &cw, annot, acroform, r, resources);
+    ok = draw_field(doc, content, no_measure, &unused, cw, annot, acroform, r, resources);
   } else {
-    ok = draw(doc, annot, acroform, no_measure, &unused, &cw, content, resources);
+    ok = draw(doc, annot, acroform, no_measure, &unused, cw, content, resources);
   }
-  ok = ok && stored_resources(doc, w, &fonts, resources);
-  *missing = fonts.missing;
+  ok = ok && stored_resources(doc, w, fonts, resources);
+  *missing = fonts->missing;
+  free(cw);
+  free(fonts);
   return ok;
 }
 

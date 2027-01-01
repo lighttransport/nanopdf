@@ -156,8 +156,12 @@ int main(int argc, char** argv) {
           CHECK(npdf_render_context_page(
               context, 0, 1, 0, NPDF_PIXEL_FORMAT_RGB, &cached, &cw, &ch, &cn));
           CHECK(cw == wpx && ch == hpx && cn == px_size);
-          CHECK(cached && cn == px_size &&
-                bytes_equal_at(cached, 0, px, 0, cn));
+          if (!cached) {
+            CHECK(0 && "expected cached render pixels");
+          } else {
+            CHECK(cn == px_size);
+            if (cn == px_size) CHECK(bytes_equal_at(cached, 0, px, 0, cn));
+          }
           free(_Take(cached));
           CHECK(npdf_render_context_cache_bytes(context) <= 1024 * 1024);
         }
@@ -176,7 +180,9 @@ int main(int argc, char** argv) {
                                          NPDF_PIXEL_FORMAT_RGB, &region, &rw,
                                          &rh, &rn));
         CHECK(rw == 200 && rh == 120);
-        if (region && rw == 200 && rh == 120) {
+        if (!region) {
+          CHECK(0 && "expected region pixels");
+        } else if (rw == 200 && rh == 120) {
           for (uint32_t row = 0; row < rh; row++) {
             CHECK(bytes_equal_at(region, (size_t)row * rw * 3, px,
                                  ((size_t)(row + 50) * wpx + 25) * 3,

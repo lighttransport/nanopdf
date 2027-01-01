@@ -10,6 +10,7 @@
  * wired into the core target yet); AES-CBC and SHA-2 come from ncrypto.
  */
 #include "npdf-security.h"
+#include "npdf-worklist.h"
 #include "npdf-document-impl.h"
 
 #include <stdlib.h>
@@ -1198,44 +1199,62 @@ static int crypt_string(const npdf_security *sec, npdf_value *v,
   return ok;
 }
 
-/* Decrypts, or encrypts if `serial` is given. */
-static int crypt_strings(const npdf_security *sec, npdf_value *v, uint32_t obj_num,
+/* Decrypts, or encrypts if `serial` is given. Iterative over value trees. */
+__unsafe static int crypt_strings(const npdf_security *sec, npdf_value *v, uint32_t obj_num,
                          uint16_t gen, int depth, uint64_t *_Nullable serial) {
-  if (!sec->authenticated || sec->file_key_len == 0 || depth > 128) return 1;
-  if (v->kind == NPDF_VALUE_STRING) {
-    if (sec->dict.version < 4) return crypt_string(sec, v, obj_num, gen, "", serial);
-    if (!sec->dict.str_f[0]) return 1; /* /StrF defaults to Identity */
-    char str_f[sizeof(sec->dict.str_f)];
-    npdf_memcpy_bytes(str_f, sec->dict.str_f, sizeof(str_f));
-    return crypt_string(sec, v, obj_num, gen, str_f, serial);
+  if (!v || !sec->authenticated || sec->file_key_len == 0 || depth > 128) return 1;
+  npdf_worklist work;
+  npdf_worklist_init(&work, (size_t)1 << 20);
+  if (!npdf_worklist_push(&work, (uintptr_t)v)) {
+    npdf_worklist_destroy(&work);
+    return 0;
   }
-  if (v->kind == NPDF_VALUE_ARRAY) {
-    npdf_value *_Nullable __bidi_indexable items = v->array.items;
-    if (!items) return 1;
-    for (size_t i = 0; i < v->array.count; ++i)
-      if (!crypt_strings(sec, &items[i], obj_num, gen, depth + 1, serial))
-        return 0;
-    return 1;
-  }
-  if (v->kind == NPDF_VALUE_STREAM) {
-    npdf_value *_Nullable dict = npdf_value_stream_dict(v);
-    return !dict ||
-           crypt_strings(sec, dict, obj_num, gen, depth + 1, serial);
-  }
-  if (v->kind != NPDF_VALUE_DICT) return 1;
-  /* A signature's /Contents is stored as is. */
-  int signature = npdf_value_dict_get_const(v, "ByteRange") != NULL;
-  npdf_dict_entry *_Nullable __bidi_indexable entries = v->dict.entries;
-  if (!entries) return 1;
-  for (size_t i = 0; i < v->dict.count; ++i) {
-    if (signature) {
-      int contents = entries[i].key && strcmp(entries[i].key, "Contents") == 0;
-      if (contents) continue;
+  int ok = 1;
+  while (work.count && ok) {
+    npdf_value *cur = __unsafe_forge_single(npdf_value *, (void *)npdf_worklist_pop(&work));
+    if (cur->kind == NPDF_VALUE_STRING) {
+      if (sec->dict.version < 4) {
+        ok = crypt_string(sec, cur, obj_num, gen, "", serial);
+      } else if (sec->dict.str_f[0]) {
+        char str_f[sizeof(sec->dict.str_f)];
+        npdf_memcpy_bytes(str_f, sec->dict.str_f, sizeof(str_f));
+        ok = crypt_string(sec, cur, obj_num, gen, str_f, serial);
+      }
+      continue;
     }
-    if (!crypt_strings(sec, &entries[i].value, obj_num, gen, depth + 1, serial))
-      return 0;
+    if (cur->kind == NPDF_VALUE_ARRAY) {
+      npdf_value *_Nullable _Unchecked items = cur->array.items;
+      if (!items) continue;
+      for (size_t i = cur->array.count; i > 0; --i) {
+        if (!npdf_worklist_push(&work, (uintptr_t)&items[i - 1])) {
+          ok = 0;
+          break;
+        }
+      }
+      continue;
+    }
+    if (cur->kind == NPDF_VALUE_STREAM) {
+      npdf_value *_Nullable dict = npdf_value_stream_dict(cur);
+      if (dict && !npdf_worklist_push(&work, (uintptr_t)dict)) ok = 0;
+      continue;
+    }
+    if (cur->kind != NPDF_VALUE_DICT) continue;
+    int signature = npdf_value_dict_get_const(cur, "ByteRange") != NULL;
+    npdf_dict_entry *_Nullable _Unchecked entries = cur->dict.entries;
+    if (!entries) continue;
+    for (size_t i = cur->dict.count; i > 0; --i) {
+      if (signature && entries[i - 1].key &&
+          strcmp(entries[i - 1].key, "Contents") == 0) {
+        continue;
+      }
+      if (!npdf_worklist_push(&work, (uintptr_t)&entries[i - 1].value)) {
+        ok = 0;
+        break;
+      }
+    }
   }
-  return 1;
+  npdf_worklist_destroy(&work);
+  return ok;
 }
 
 int npdf_security_decrypt_strings(const npdf_security *sec, npdf_value *v,

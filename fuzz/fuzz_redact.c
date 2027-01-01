@@ -22,7 +22,7 @@ __unsafe static uint32_t pages_of(const uint8_t *__counted_by(size) data, size_t
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size);
-__unsafe int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
+int LLVMFuzzerTestOneInput(const uint8_t *__counted_by(size) data, size_t size) {
   uint8_t *__single _Owned _Nullable once = NULL;
   uint8_t *__single _Owned _Nullable twice = NULL;
   size_t n = 0, m = 0;

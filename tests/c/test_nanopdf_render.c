@@ -120,9 +120,9 @@ int main(int argc, char **argv) {
     CHECK(rgba_w == w && rgba_h == h, "RGBA dimensions differ from RGB");
     CHECK(rgba_size == (size_t)rgba_w * rgba_h * 4,
           "RGBA pixel buffer size mismatch");
-    if (rgba && rgba_w == w && rgba_h == h &&
-        rgba_size == (size_t)w * h * 4) {
-      uint8_t *__bidi_indexable rv = bytes_view(rgba, rgba_size);
+    if (rgba) {
+      if (rgba_w == w && rgba_h == h && rgba_size == (size_t)w * h * 4) {
+        uint8_t *__bidi_indexable rv = bytes_view(rgba, rgba_size);
       for (size_t i = 0; i < (size_t)w * h; ++i) {
         CHECK(rv[i * 4] == pv[i * 3] &&
               rv[i * 4 + 1] == pv[i * 3 + 1] &&
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
               "RGBA color differs from RGB");
         CHECK(rv[i * 4 + 3] == 255, "RGBA alpha must be opaque");
       }
-
+      {
       uint8_t *reused_storage = (uint8_t *)malloc(rgba_size);
       uint8_t *__single _Unchecked _Nullable reused_out = NULL;
       uint32_t reused_w = 0, reused_h = 0;
@@ -153,6 +153,8 @@ int main(int argc, char **argv) {
         }
         CHECK(same, "reused framebuffer pixels differ");
         free(reused_storage);
+      }
+      }
       }
     }
     free(_Take(rgba));

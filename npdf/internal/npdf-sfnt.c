@@ -128,14 +128,19 @@ int npdf_sfnt_add_cmap(const uint8_t *__counted_by(size) data, size_t size,
   size_t tables = get16(data + 4), dir_end = 12 + tables * 16;
   if (!tables || tables == 0xffff || dir_end > size || size > 0x7fffffffu)
     return 0;
-  cmap_pair pairs[512] = {{0, 0}};
-  size_t count = 0;
+  size_t cmap_off = 0, cmap_size = 0;
   for (size_t i = 0; i < tables; ++i) {
     const uint8_t *__bidi_indexable rec = data + 12 + i * 16;
     size_t off = get32(rec + 8), len = get32(rec + 12);
     if (off > size || len > size - off || (len && off < dir_end)) return 0;
-    if (get32(rec) == TAG_CMAP && !count) count = read_cmap(data + off, len, pairs);
+    if (get32(rec) == TAG_CMAP && !cmap_size) {
+      cmap_off = off;
+      cmap_size = len;
+    }
   }
+  cmap_pair *_Owned _Nullable pairs = (cmap_pair *)calloc(512, sizeof(*pairs));
+  if (!pairs) return 0;
+  size_t count = cmap_size ? read_cmap(data + cmap_off, cmap_size, pairs) : 0;
   if (!count) count = 1; /* U+0000 to .notdef: a cmap may not be empty here */
 
   /* One more directory entry moves every table by 16 bytes. */
@@ -143,7 +148,10 @@ int npdf_sfnt_add_cmap(const uint8_t *__counted_by(size) data, size_t size,
   size_t cmap_len = 28 + count * 12;
   size_t total = cmap_at + cmap_len;
   uint8_t *font = (uint8_t *)calloc(total, 1);
-  if (!font) return 0;
+  if (!font) {
+    free(pairs);
+    return 0;
+  }
   npdf_memcpy_bytes(font, data, 12);
   put16(font + 4, (uint32_t)tables + 1);
   /* First, so that it is found before a cmap the font already has. */
@@ -172,6 +180,7 @@ int npdf_sfnt_add_cmap(const uint8_t *__counted_by(size) data, size_t size,
     put32(t + 32 + i * 12, pairs[i].code);
     put32(t + 36 + i * 12, pairs[i].gid);
   }
+  free(pairs);
   free(_Take(out->data));
   out->size = total;
   out->data = font;

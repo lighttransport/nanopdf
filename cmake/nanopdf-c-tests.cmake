@@ -1,7 +1,7 @@
 # Tests and fuzz harnesses for the standalone C11 build.
 
 if(NANOPDF_BUILD_TESTS)
-foreach(test IN ITEMS core cmap vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write marks flate fallback_font encryption sfnt_cmap annot_render inline_type3 stroke_render softmask_layers split_contents smooth_text text_page font_embed pdfa shrink export patterns resolution_chart repair lost_font outline pages redact)
+foreach(test IN ITEMS core hardening cmap vertical_text render text_render color_function writer jbig2 jpx attachments structure lzw forms annot_write marks flate fallback_font encryption sfnt_cmap annot_render inline_type3 stroke_render softmask_layers split_contents smooth_text text_page font_embed pdfa shrink export patterns resolution_chart repair lost_font outline pages redact)
   add_executable(nanopdf_c11_${test} tests/c/test_nanopdf_${test}.c)
   target_link_libraries(nanopdf_c11_${test} PRIVATE nanopdf-c)
   target_include_directories(nanopdf_c11_${test} PRIVATE ${PROJECT_SOURCE_DIR}/npdf/internal ${PROJECT_SOURCE_DIR}/third_party/npdf)

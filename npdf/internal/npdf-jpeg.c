@@ -14,7 +14,6 @@
  */
 #include "npdf-jpeg.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "npdf-safec.h"
@@ -89,6 +88,58 @@ typedef struct {
 
   int jfif, rgb, app14_color_transform;
 } jpg_decoder;
+
+static const npdf_codec_allocator kDefaultAllocator = {NULL, NULL, NULL, NULL};
+
+static void jpg_free(const npdf_codec_allocator *_Nullable a,
+                     void *_Owned _Nullable p) {
+  npdf_codec_free(a ? a : &kDefaultAllocator, p);
+}
+
+__unsafe static void jpg_free_decoder(const npdf_codec_allocator *_Nullable a,
+                                      jpg_decoder *_Owned _Nullable p) {
+  npdf_codec_free(a ? a : &kDefaultAllocator, (void *)p);
+}
+
+__unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(count)
+jpg_alloc_bytes(const npdf_codec_allocator *_Nullable a, size_t count) {
+  __unsafe {
+    void *_Owned _Nullable __single raw = npdf_codec_alloc(a ? a : &kDefaultAllocator, count);
+    if (!raw) return NULL;
+    uint8_t *_Owned _Nullable __bidi_indexable p =
+        (uint8_t *_Owned __counted_by(count) __bidi_indexable)
+            __unsafe_forge_bidi_indexable(uint8_t *, raw, count);
+    npdf_memset_bytes(p, 0, count);
+    return p;
+  }
+}
+
+__unsafe static int16_t *_Owned _Nullable __counted_by_or_null(count)
+jpg_alloc_i16(const npdf_codec_allocator *_Nullable a, size_t count) {
+  __unsafe {
+    size_t bytes = count * sizeof(int16_t);
+    void *_Owned _Nullable __single raw = npdf_codec_alloc(a ? a : &kDefaultAllocator, bytes);
+    if (!raw) return NULL;
+    int16_t *_Owned _Nullable __bidi_indexable p =
+        (int16_t *_Owned __counted_by(count) __bidi_indexable)
+            __unsafe_forge_bidi_indexable(int16_t *, raw, bytes);
+    npdf_memset_bytes(p, 0, bytes);
+    return p;
+  }
+}
+
+__unsafe static jpg_decoder *_Owned _Nullable jpg_alloc_decoder(
+    const npdf_codec_allocator *_Nullable a) {
+  __unsafe {
+    void *_Owned _Nullable __single raw = npdf_codec_alloc(a ? a : &kDefaultAllocator, sizeof(jpg_decoder));
+    if (!raw) return NULL;
+    jpg_decoder *_Owned _Nullable __bidi_indexable p =
+        (jpg_decoder *_Owned __counted_by(1) __bidi_indexable)
+            __unsafe_forge_bidi_indexable(jpg_decoder *, raw, sizeof(jpg_decoder));
+    npdf_memset_bytes(p, 0, sizeof(jpg_decoder));
+    return p;
+  }
+}
 
 /* ---------------------------------------------------------------- input */
 
@@ -680,12 +731,13 @@ static int jpg_process_marker(jpg_decoder *j, unsigned m) {
   return 0;
 }
 
-static int jpg_alloc_component(jpg_component *cp, int progressive) {
+static int jpg_alloc_component(const npdf_codec_allocator *_Nullable a, jpg_component *cp,
+                               int progressive) {
   size_t plane = 0;
   if (!npdf_size_mul((size_t)cp->w2, (size_t)cp->h2, &plane) || plane == 0) return 0;
-  uint8_t *_Owned _Nullable p = calloc(plane, 1);
+  uint8_t *_Owned _Nullable p = jpg_alloc_bytes(a, plane);
   if (!p) return 0;
-  if (cp->plane) free(_Take(cp->plane));
+  if (cp->plane) jpg_free(a, _Take(cp->plane));
   cp->plane_len = plane;
   cp->plane = p;
   if (progressive) {
@@ -694,16 +746,16 @@ static int jpg_alloc_component(jpg_component *cp, int progressive) {
     if (!npdf_size_mul((size_t)cp->coeff_w, (size_t)ch, &blocks) ||
         !npdf_size_mul(blocks, 64u, &n) || n == 0)
       return 0;
-    int16_t *_Owned _Nullable c = calloc(n, sizeof(int16_t));
+    int16_t *_Owned _Nullable c = jpg_alloc_i16(a, n);
     if (!c) return 0;
-    if (cp->coeff) free(_Take(cp->coeff));
+    if (cp->coeff) jpg_free(a, _Take(cp->coeff));
     cp->coeff_len = n;
     cp->coeff = c;
   }
   return 1;
 }
 
-static int jpg_frame_header(jpg_decoder *j) {
+static int jpg_frame_header(jpg_decoder *j, const npdf_codec_allocator *_Nullable a) {
   if (j->frame_seen) return 0;
   j->frame_seen = 1;
   int Lf = (int)jpg_get16(j);
@@ -765,7 +817,7 @@ static int jpg_frame_header(jpg_decoder *j) {
     cp->w2 = j->mcu_x * cp->h * bs;
     cp->h2 = j->mcu_y * cp->v * bs;
     cp->coeff_w = j->mcu_x * cp->h;
-    if (!jpg_alloc_component(cp, j->progressive)) return 0;
+    if (!jpg_alloc_component(a, cp, j->progressive)) return 0;
   }
   return 1;
 }
@@ -816,7 +868,7 @@ static unsigned jpg_skip_junk(jpg_decoder *j) {
 
 static int jpg_is_sof(unsigned m) { return m == 0xc0 || m == 0xc1 || m == 0xc2; }
 
-static int jpg_decode_image(jpg_decoder *j) {
+static int jpg_decode_image(jpg_decoder *j, const npdf_codec_allocator *_Nullable a) {
   j->jfif = 0;
   j->app14_color_transform = -1;
   j->marker = JPG_MARKER_NONE;
@@ -832,7 +884,7 @@ static int jpg_decode_image(jpg_decoder *j) {
     }
   }
   j->progressive = m == 0xc2;
-  if (!jpg_frame_header(j)) return 0;
+  if (!jpg_frame_header(j, a)) return 0;
   m = jpg_get_marker(j);
   while (m != 0xd9) { /* EOI */
     if (m == 0xda) {
@@ -954,29 +1006,30 @@ static void jpg_line_fill(jpg_lines *l, int k, const jpg_component *cp, const jp
   if (k == 3 && l->b3) jpg_resample_row(cp, r, y_bot, l->b3, l->len);
 }
 
-static void jpg_lines_free(jpg_lines *_Empties l) {
-  if (l->b0) free(_Take(l->b0));
-  if (l->b1) free(_Take(l->b1));
-  if (l->b2) free(_Take(l->b2));
-  if (l->b3) free(_Take(l->b3));
+static void jpg_lines_free(const npdf_codec_allocator *_Nullable a, jpg_lines *_Empties l) {
+  if (l->b0) jpg_free(a, _Take(l->b0));
+  if (l->b1) jpg_free(a, _Take(l->b1));
+  if (l->b2) jpg_free(a, _Take(l->b2));
+  if (l->b3) jpg_free(a, _Take(l->b3));
 }
 
-static int jpg_lines_alloc(jpg_lines *l, size_t len) {
-  uint8_t *_Owned _Nullable a = calloc(len, 1);
-  uint8_t *_Owned _Nullable b = calloc(len, 1);
-  uint8_t *_Owned _Nullable c = calloc(len, 1);
-  uint8_t *_Owned _Nullable d = calloc(len, 1);
-  jpg_lines_free(l);
+static int jpg_lines_alloc(const npdf_codec_allocator *_Nullable a, jpg_lines *l, size_t len) {
+  uint8_t *_Owned _Nullable a0 = jpg_alloc_bytes(a, len);
+  uint8_t *_Owned _Nullable a1 = jpg_alloc_bytes(a, len);
+  uint8_t *_Owned _Nullable a2 = jpg_alloc_bytes(a, len);
+  uint8_t *_Owned _Nullable a3 = jpg_alloc_bytes(a, len);
+  jpg_lines_free(a, l);
   l->len = len;
-  l->b0 = a;
-  l->b1 = b;
-  l->b2 = c;
-  l->b3 = d;
+  l->b0 = a0;
+  l->b1 = a1;
+  l->b2 = a2;
+  l->b3 = a3;
   return l->b0 && l->b1 && l->b2 && l->b3;
 }
 
 static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
-    jpg_output(jpg_decoder *j, size_t *out_size, int *ow, int *oh, int *on) {
+    jpg_output(jpg_decoder *j, const npdf_codec_allocator *_Nullable a, size_t *out_size,
+               int *ow, int *oh, int *on) {
   *out_size = 0;
   int reduce = j->reduce;
   int output_x = (j->img_x + reduce - 1) / reduce;
@@ -999,14 +1052,14 @@ static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
     r->line0 = r->line1 = 0;
   }
   jpg_lines lines = {0};
-  int ok = jpg_lines_alloc(&lines, (size_t)output_x + 3);
+  int ok = jpg_lines_alloc(a, &lines, (size_t)output_x + 3);
   if (!ok) {
-    jpg_lines_free(&lines);
+    jpg_lines_free(a, &lines);
     return NULL;
   }
-  uint8_t *_Owned _Nullable output = calloc(total, 1);
+  uint8_t *_Owned _Nullable output = jpg_alloc_bytes(a, total);
   if (!output) {
-    jpg_lines_free(&lines);
+    jpg_lines_free(a, &lines);
     return NULL;
   }
   for (int y = 0; y < output_y; ++y) {
@@ -1062,7 +1115,7 @@ static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
       output[o + 2] = px[2];
     }
   }
-  jpg_lines_free(&lines);
+  jpg_lines_free(a, &lines);
   *out_size = total;
   *ow = output_x;
   *oh = output_y;
@@ -1072,27 +1125,28 @@ static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
 
 /* ---------------------------------------------------------------- API */
 
-static void jpg_destroy(jpg_decoder *_Empties j) {
+static void jpg_destroy(jpg_decoder *_Empties j, const npdf_codec_allocator *_Nullable a) {
   for (int i = 0; i < 4; ++i) {
-    if (j->comp[i].plane) free(_Take(j->comp[i].plane));
-    if (j->comp[i].coeff) free(_Take(j->comp[i].coeff));
+    if (j->comp[i].plane) jpg_free(a, _Take(j->comp[i].plane));
+    if (j->comp[i].coeff) jpg_free(a, _Take(j->comp[i].coeff));
   }
-  if (j->data) free(_Take(j->data));
+  if (j->data) jpg_free(a, _Take(j->data));
 }
 
-uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
-    npdf_jpeg_decode(const uint8_t *__counted_by(size) data, size_t size, int reduction,
-                     size_t *out_size, int *width, int *height, int *channels) {
+static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+    npdf_jpeg_decode_impl(const npdf_codec_allocator *_Nullable allocator,
+                          const uint8_t *__counted_by(size) data, size_t size, int reduction,
+                          size_t *out_size, int *width, int *height, int *channels) {
   *out_size = 0;
   *width = 0;
   *height = 0;
   *channels = 0;
   if (size == 0 || size > 0x7fffffff) return NULL;
-  jpg_decoder *_Owned _Nullable j = calloc(1, sizeof(jpg_decoder));
+  jpg_decoder *_Owned _Nullable j = jpg_alloc_decoder(allocator);
   if (!j) return NULL;
-  uint8_t *_Owned _Nullable copy = malloc(size);
+  uint8_t *_Owned _Nullable copy = jpg_alloc_bytes(allocator, size);
   if (!copy) {
-    free(j);
+    jpg_free_decoder(allocator, _Take(j));
     return NULL;
   }
   for (size_t i = 0; i < size; ++i) copy[i] = data[i];
@@ -1104,13 +1158,28 @@ uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
   uint8_t *_Owned _Nullable out = NULL;
   size_t n = 0;
   int w = 0, h = 0, c = 0;
-  if (jpg_decode_image(j) && j->img_n > 0) out = jpg_output(j, &n, &w, &h, &c);
-  jpg_destroy(j);
-  free(j);
+  if (jpg_decode_image(j, allocator) && j->img_n > 0)
+    out = jpg_output(j, allocator, &n, &w, &h, &c);
+  jpg_destroy(j, allocator);
+  jpg_free_decoder(allocator, _Take(j));
   if (!out) return NULL;
   *out_size = n;
   *width = w;
   *height = h;
   *channels = c;
   return out;
+}
+
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+    npdf_jpeg_decode_alloc(const npdf_codec_allocator *_Nullable allocator,
+                           const uint8_t *__counted_by(size) data, size_t size, int reduction,
+                           size_t *out_size, int *width, int *height, int *channels) {
+  return npdf_jpeg_decode_impl(allocator, data, size, reduction, out_size, width, height,
+                               channels);
+}
+
+uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
+    npdf_jpeg_decode(const uint8_t *__counted_by(size) data, size_t size, int reduction,
+                     size_t *out_size, int *width, int *height, int *channels) {
+  return npdf_jpeg_decode_impl(NULL, data, size, reduction, out_size, width, height, channels);
 }

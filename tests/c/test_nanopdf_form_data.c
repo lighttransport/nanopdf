@@ -477,7 +477,8 @@ static void check_page_geometry(const char *_Nullable dir) {
       }
       if (k == 0) {
         free(first);
-        first = _Take(pixels);
+        first = NULL;
+        if (pixels) first = _Take(pixels);
         first_size = n;
       }
       free(pixels);

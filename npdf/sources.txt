@@ -1,6 +1,7 @@
 READER_SOURCES_OWNED ncrypto/src/nc_aes.c
 READER_SOURCES_OWNED ncrypto/src/nc_hash.c
 READER_SOURCES_OWNED npdf/internal/npdf-log.c
+READER_SOURCES_OWNED npdf/internal/npdf-worklist.c
 READER_SOURCES_OWNED npdf/internal/npdf-stream.c
 READER_SOURCES_OWNED npdf/internal/npdf-imap.c
 READER_SOURCES_OWNED npdf/internal/npdf-object.c

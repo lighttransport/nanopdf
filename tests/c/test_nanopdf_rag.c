@@ -321,6 +321,12 @@ int main(void) {
   }
   npdf_metadata* __single _Owned _Nullable m = NULL;
   CHECK(npdf_document_get_metadata(doc, &m));
+  if (!m) {
+    CHECK(0 && "metadata missing");
+    npdf_document_close(doc);
+    free(_Take(bytes));
+    return 1;
+  }
   if (m) {
     CHECK(!strcmp(m->title, "Title & <test>"));
     CHECK(!strcmp(m->author, "Author"));

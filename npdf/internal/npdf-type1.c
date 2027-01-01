@@ -416,10 +416,17 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs, const uint8_t* cs,
 static int run_cs(t1_interp* ti, const t1_subr_span* subs,
                   const uint8_t* cs, uint32_t len, int depth) {
   if (depth > 10) return -1;
+  typedef struct {
+    const uint8_t *_Unchecked c;
+    size_t remaining;
+  } t1_cs_frame;
+  t1_cs_frame frames[11];
+  int depth_now = 0;
   __unsafe {
   const uint8_t* _Unchecked c =
       npdf_bytes_view(cs, len ? len : 1);
   const uint8_t* _Unchecked end = c + len;
+resume:
   while (c < end) {
     uint8_t b0 = *c++;
     if (b0 >= 32) {
@@ -427,13 +434,13 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       if (b0 <= 246) {
         val = (double)((int)b0 - 139);
       } else if (b0 <= 250) {
-        if (c >= end) return -1;
+        if (c >= end) goto cs_fail;
         val = (double)((int)b0 - 247) * 256 + *c++ + 108;
       } else if (b0 <= 254) {
-        if (c >= end) return -1;
+        if (c >= end) goto cs_fail;
         val = -(double)((int)b0 - 251) * 256 - *c++ - 108;
       } else { /* b0 == 255: 32-bit integer */
-        if (c + 3 >= end) return -1;
+        if (c + 3 >= end) goto cs_fail;
         int32_t v =
             (int32_t)(((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) |
                       ((uint32_t)c[2] << 8) | (uint32_t)c[3]);
@@ -444,7 +451,7 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       continue;
     }
     if (b0 == 28) {
-      if (c + 1 >= end) return -1;
+      if (c + 1 >= end) goto cs_fail;
       int16_t v = (int16_t)(((int)c[0] << 8) | c[1]);
       c += 2;
       if (ti->sp < kCSStackLimit) ti->stack[ti->sp++] = (double)v;
@@ -514,13 +521,20 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       int idx = clamp_int(ti->stack[--ti->sp], 1000000);
       if (idx >= 0 && (size_t)idx < subs->n && subs->p) {
         const t1_subr* sub = &subs->p[idx];
-        if (sub->data)
-          run_cs(ti, subs, sub->data, (uint32_t)sub->len, depth + 1);
+        if (sub->data && depth + depth_now < 10 && depth_now < 10) {
+          frames[depth_now].c = c;
+          frames[depth_now].remaining = (size_t)(end - c);
+          depth_now++;
+          uint32_t sub_len = (uint32_t)sub->len;
+          c = npdf_bytes_view(sub->data, sub_len ? sub_len : 1);
+          end = c + sub_len;
+          goto resume;
+        }
       }
     } else if (b0 == 11) { /* return */
-      return 0;
+      goto cs_return;
     } else if (b0 == 12) { /* escape */
-      if (c >= end) return -1;
+      if (c >= end) goto cs_fail;
       uint8_t b1 = *c++;
       if (b1 == 0) { /* dotsection */
         ti->sp = 0;
@@ -573,12 +587,12 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
         } else if (os == 0) {
           if (ti->flex_active && ti->flex_count >= 7) {
             if (!ti->started) {
-              if (ob_add(ti, ti->flex_x[0], ti->flex_y[0], 1) != 0) return -1;
+              if (ob_add(ti, ti->flex_x[0], ti->flex_y[0], 1) != 0) goto cs_fail;
               ti->started = 1;
             }
             for (int i = 1; i < 7; ++i)
               if (ob_add(ti, ti->flex_x[i], ti->flex_y[i], ti->flex_on[i]) != 0)
-                return -1;
+                goto cs_fail;
           }
           ti->flex_active = 0;
           ti->flex_count = 0;
@@ -614,7 +628,7 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
     } else if (b0 == 14) { /* endchar */
       close_contour(ti);
       ti->sp = 0;
-      return 0;
+      goto cs_return;
     } else if (b0 == 21) { /* rmoveto */
       if (!ti->width_set && ti->sp > 2) ti->width_set = 1;
       double dx = (ti->sp >= 2) ? ti->stack[ti->sp - 2] : 0;
@@ -671,9 +685,27 @@ static int run_cs(t1_interp* ti, const t1_subr_span* subs,
       ti->sp = 0;
     }
 
-  } /* __unsafe run_cs */
+  } /* while */
+  goto cs_return;
+cs_return:
+  if (depth_now == 0) return 0;
+  depth_now--;
+  {
+    size_t rem = frames[depth_now].remaining;
+    c = npdf_bytes_view(frames[depth_now].c, rem ? rem : 1);
+    end = c + rem;
   }
-  return 0;
+  goto resume;
+cs_fail:
+  if (depth_now == 0) return -1;
+  depth_now--;
+  {
+    size_t rem = frames[depth_now].remaining;
+    c = npdf_bytes_view(frames[depth_now].c, rem ? rem : 1);
+    end = c + rem;
+  }
+  goto resume;
+  } /* __unsafe run_cs */
 }
 
 /* ------------------------------------------------------------------ */
@@ -1218,23 +1250,56 @@ static int add_edge(t1_edge_list* el, double x0, double y0, double x1,
   return 1;
 }
 
+typedef struct {
+  double x0, y0, x1, y1, x2, y2, x3, y3;
+  int depth;
+} t1_cubic_piece;
+
 static int flatten_cubic(double x0, double y0, double x1, double y1, double x2,
-                         double y2, double x3, double y3, int depth,
-                         t1_edge_list* el) {
-  /* recursive subdivision until flat */
-  double mx = (x0 + x1) * 0.5, my = (y0 + y1) * 0.5;
-  double mmx = (x1 + x2) * 0.5, mmy = (y1 + y2) * 0.5;
-  double mx2 = (x2 + x3) * 0.5, my2 = (y2 + y3) * 0.5;
-  double cx = (mx + mmx) * 0.5, cy = (my + mmy) * 0.5;
-  double cx2 = (mmx + mx2) * 0.5, cy2 = (mmy + my2) * 0.5;
-  double ex = (cx + cx2) * 0.5, ey = (cy + cy2) * 0.5;
-  double dx = fabs(x0 - ex) + fabs(x1 - cx) + fabs(x2 - cx2) + fabs(x3 - ex);
-  double dy = fabs(y0 - ey) + fabs(y1 - cy) + fabs(y2 - cy2) + fabs(y3 - ey);
-  if (dx + dy < 1.0 || depth >= 16) {
-    return add_edge(el, x0, y0, x3, y3);
+                                  double y2, double x3, double y3, int depth,
+                                  t1_edge_list *el) {
+  t1_cubic_piece stack[24];
+  size_t n = 0;
+  stack[n].x0 = x0; stack[n].y0 = y0;
+  stack[n].x1 = x1; stack[n].y1 = y1;
+  stack[n].x2 = x2; stack[n].y2 = y2;
+  stack[n].x3 = x3; stack[n].y3 = y3;
+  stack[n].depth = depth;
+  n++;
+  while (n) {
+    t1_cubic_piece piece = stack[--n];
+    double mx = (piece.x0 + piece.x1) * 0.5, my = (piece.y0 + piece.y1) * 0.5;
+    double mmx = (piece.x1 + piece.x2) * 0.5, mmy = (piece.y1 + piece.y2) * 0.5;
+    double mx2 = (piece.x2 + piece.x3) * 0.5, my2 = (piece.y2 + piece.y3) * 0.5;
+    double cx = (mx + mmx) * 0.5, cy = (my + mmy) * 0.5;
+    double cx2 = (mmx + mx2) * 0.5, cy2 = (mmy + my2) * 0.5;
+    double ex = (cx + cx2) * 0.5, ey = (cy + cy2) * 0.5;
+    double dx = fabs(piece.x0 - ex) + fabs(piece.x1 - cx) + fabs(piece.x2 - cx2) +
+                fabs(piece.x3 - ex);
+    double dy = fabs(piece.y0 - ey) + fabs(piece.y1 - cy) + fabs(piece.y2 - cy2) +
+                fabs(piece.y3 - ey);
+    if (dx + dy < 1.0 || piece.depth >= 16) {
+      if (!add_edge(el, piece.x0, piece.y0, piece.x3, piece.y3)) return 0;
+      continue;
+    }
+    if (n + 2 > sizeof(stack) / sizeof(stack[0])) {
+      if (!add_edge(el, piece.x0, piece.y0, piece.x3, piece.y3)) return 0;
+      continue;
+    }
+    stack[n].x0 = ex; stack[n].y0 = ey;
+    stack[n].x1 = cx2; stack[n].y1 = cy2;
+    stack[n].x2 = mx2; stack[n].y2 = my2;
+    stack[n].x3 = piece.x3; stack[n].y3 = piece.y3;
+    stack[n].depth = piece.depth + 1;
+    n++;
+    stack[n].x0 = piece.x0; stack[n].y0 = piece.y0;
+    stack[n].x1 = mx; stack[n].y1 = my;
+    stack[n].x2 = cx; stack[n].y2 = cy;
+    stack[n].x3 = ex; stack[n].y3 = ey;
+    stack[n].depth = piece.depth + 1;
+    n++;
   }
-  return flatten_cubic(x0, y0, mx, my, cx, cy, ex, ey, depth + 1, el) &&
-         flatten_cubic(ex, ey, cx2, cy2, mx2, my2, x3, y3, depth + 1, el);
+  return 1;
 }
 
 typedef struct {

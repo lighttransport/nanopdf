@@ -4,6 +4,7 @@
 #include "npdf-log.h"
 
 #include <stdarg.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -68,13 +69,15 @@ __unsafe void npdf_log(npdf_log_level level,
                        const char *__null_terminated fmt, ...) {
   if (level > global_level) return;
 
-  char buffer[2048];
+  char *_Owned _Nullable buffer = (char *)malloc(2048);
+  if (!buffer) return;
   va_list args;
   va_start(args, fmt);
-  vsnprintf(buffer, sizeof(buffer), fmt, args);
+  vsnprintf(buffer, 2048, fmt, args);
   va_end(args);
 
   npdf_log_message(level, tag, buffer);
+  free(buffer);
 }
 
 static int str_ci_equal(const char *__null_terminated a,
