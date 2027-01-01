@@ -35,10 +35,10 @@ runtime bounds checks stay on.
 
 Without a `CMAKE_BUILD_TYPE`, pure-C builds default to `RelWithDebInfo`. CMake
 does not know safecc and leaves its per-build-type flags empty, so
-`cmake/npdf-pure.cmake` adds `-O2` for the library itself (except in `Debug`).
+`cmake/nanopdf-c.cmake` adds `-O2` for the library itself (except in `Debug`).
 Bounds checks still trap at `-O2`.
 
-In Safe-C mode, `cmake/npdf-pure.cmake` adds
+In Safe-C mode, `cmake/nanopdf-c.cmake` adds
 `-Wno-c23-extensions -Wno-nullability-extension`. Without them, `-Wpedantic`
 reports every Safe-C keyword (`_Owned`, `_Nullable`, `[[...]]` annotations) as
 a language extension: thousands of warnings that say nothing about safety. No

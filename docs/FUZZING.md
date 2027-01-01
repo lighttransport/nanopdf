@@ -29,7 +29,7 @@ Harnesses live in `fuzz/` and use the libFuzzer entry point
 With `NANOPDF_BUILD_TESTS=ON`, each harness is linked with
 `fuzz/replay_main.c` and registered as a ctest: all 18 of
 `npdf_fuzz_replay_{document,render,jbig2,jpx,jpeg,sfnt,fdf,pdfa,xmp,shrink,export,pages,redact,marks,changes,cms,revocation,pkcs12}`.
-`revocation` is skipped in Safe-C builds (plain C, `cmake/npdf-pure.cmake`).
+`revocation` is skipped in Safe-C builds (plain C, `cmake/nanopdf-c-tests.cmake`).
 The tests replay the seed corpus: the PDF seed set (`data/*.pdf`,
 `tests/fixtures/{visual,jbig2,jpx,forms}/*.pdf` and `fuzz/corpus/document/*`)
 feeds `document render pdfa shrink export pages redact marks changes` (with
@@ -84,7 +84,7 @@ needs long runs; the session that added it ran 10 minutes (about 12k inputs)
 clean after the four fixes below.
 
 Two UBSan checks (`shift-base`, `float-cast-overflow`) are off for the vendored
-stb_truetype only; see the comment in `cmake/npdf-pure.cmake`. `trace-cmp` value
+stb_truetype only; see the comment in `cmake/nanopdf-c-tests.cmake`. `trace-cmp` value
 profiling is off for vendored `miniz.c` in `nanopdf-c-fuzz` (edge coverage and
 ASan/UBSan stay on) because its LZ77 match loop otherwise spends most cycles in
 trace-cmp hooks on multi-MB streams.

@@ -7,6 +7,11 @@ font files. The C11 build is now the default in CMake (`NANOPDF_PURE_C=ON`) and 
 cmake -S . -B build-c11 -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-c11 -j
 ctest --test-dir build-c11 --output-on-failure
+# nanopdf-c only, native (libnanopdf-c.a) or WASM (nanopdf-c.js/.wasm):
+cmake -S . -B build-c11-only -DNANOPDF_C_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-c11-only --target nanopdf-c
+emcmake cmake -S . -B build-c11-wasm-only -DNANOPDF_C_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-c11-wasm-only --target nanopdf-c-wasm
 # Alternative native build:
 meson setup build-c11-meson -Dpure_c=true -Dbuild_tests=true
 meson compile -C build-c11-meson

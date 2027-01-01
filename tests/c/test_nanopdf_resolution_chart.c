@@ -179,7 +179,7 @@ int main(void) {
   FILE *f = fopen(CHART, "rb");
   if (!f) {
     printf("SKIP: no %s\n", CHART);
-    return 77; /* SKIP_RETURN_CODE in cmake/npdf-pure.cmake */
+    return 77; /* SKIP_RETURN_CODE in cmake/nanopdf-c.cmake */
   }
   enum { ROOM = 1 << 16 };
   uint8_t *data = (uint8_t *)malloc(ROOM);

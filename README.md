@@ -138,6 +138,7 @@ cmake -S . -B build-cpp -DNANOPDF_PURE_C=OFF -DCMAKE_BUILD_TYPE=Release && cmake
 | Flag | Default | Description |
 | --- | --- | --- |
 | `NANOPDF_PURE_C` | `ON` | Build only the C11 core and standalone profiles; OFF builds the C++17 core, C API bridge and C++ tests |
+| `NANOPDF_C_ONLY` | `OFF` | With `NANOPDF_PURE_C=ON`, build only the `nanopdf-c` target (native: `libnanopdf-c.a`; WASM: `nanopdf-c.js/.wasm`) |
 | `NANOPDF_USE_CCACHE` | `ON` | Use ccache for faster incremental builds |
 | `NANOPDF_USE_NANOSTL` | `OFF` | Use bundled nanostl instead of system STL |
 | `NANOPDF_USE_STB_TRUETYPE` | `ON` | Include stb_truetype for TrueType font parsing |
@@ -166,6 +167,11 @@ emcmake cmake -S . -B build_wasm -DNANOPDF_PURE_C=OFF -DNANOPDF_BUILD_WASM=ON -D
 cmake --build build_wasm --target nanopdf
 emcmake cmake -S . -B build_wasm_c -DNANOPDF_PURE_C=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build_wasm_c
+# nanopdf-c only (library native, module WASM):
+cmake -S . -B build-c-only -DNANOPDF_C_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-c-only --target nanopdf-c
+emcmake cmake -S . -B build_wasm_c_only -DNANOPDF_C_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build_wasm_c_only --target nanopdf-c-wasm
 ```
 
 `scripts/build-wasm-viewer.sh <folder>` builds both for the viewer. The GitHub Pages workflow
