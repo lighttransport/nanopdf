@@ -41,7 +41,9 @@
 #endif
 
 #if !defined(FPNGE_USE_PEXT)
-#if defined(__BMI2__) && defined(PLATFORM_AMD64) &&                            \
+// [nanopdf local addition] never in the pure-SSE2 path, also when the compiler
+// has BMI2 on by default.
+#if !defined(FPNGE_FORCE_SSE2) && defined(__BMI2__) && defined(PLATFORM_AMD64) &&                            \
     !defined(__tune_znver1__) && !defined(__tune_znver2__) &&                  \
     !defined(__tune_bdver4__)
 #define FPNGE_USE_PEXT 1

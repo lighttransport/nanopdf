@@ -539,7 +539,7 @@ elseif(NANOPDF_USE_FPNGE AND NOT NANOPDF_BUILD_WASM AND
   # Pure SSE2: explicitly disable everything above SSE2 so this object stays
   # runnable on the oldest x86-64 hardware even under a global -march=native.
   set_source_files_properties(${FPNGE_SSE2_SRC} PROPERTIES
-    COMPILE_OPTIONS "-msse2;-mno-ssse3;-mno-sse4.1;-mno-avx;-mno-avx2;-mno-pclmul")
+    COMPILE_OPTIONS "-msse2;-mno-ssse3;-mno-sse4.1;-mno-avx;-mno-avx2;-mno-bmi2;-mno-pclmul")
   target_include_directories(${BUILD_TARGET} PRIVATE ${FPNGE_DIR})
   target_compile_definitions(${BUILD_TARGET} PRIVATE "NANOPDF_USE_FPNGE"
     "NANOPDF_FPNGE_HAVE_AVX2" "NANOPDF_FPNGE_HAVE_SSE41" "NANOPDF_FPNGE_HAVE_SSE2")

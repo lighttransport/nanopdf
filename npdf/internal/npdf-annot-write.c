@@ -94,11 +94,13 @@ static int annot_page(npdf_document *doc, uint32_t index, npdf_value *page,
       page->object_number == 0)
     return 0;
   const npdf_value *a = npdf_value_dict_get_const(page, "Annots");
-  if (a && a->kind == NPDF_VALUE_REFERENCE) *annots_num = a->ref.object_number;
   if (!a || !npdf_resolve_copy(doc, a, annots) || annots->kind != NPDF_VALUE_ARRAY) {
+    /* A new list, in the page: a wrong reference may name any object, even the page tree. */
     npdf_value_destroy(annots);
     npdf_value_init(annots);
     npdf_value_set_array(annots);
+  } else if (a->kind == NPDF_VALUE_REFERENCE) {
+    *annots_num = a->ref.object_number;
   }
   return 1;
 }
