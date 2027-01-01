@@ -8,6 +8,12 @@ option(NANOPDF_BUILD_WASM "Build standalone WASM modules" ${EMSCRIPTEN})
 option(NANOPDF_BUILD_TESTS "Build C11 tests" ${BUILD_TESTING})
 option(NANOPDF_SYNC_WASM_DEMO "Copy built WASM artifacts into the demo" OFF)
 option(NANOPDF_SAFE_C "Build the pure-C library with Safe-C (safecc) checks" OFF)
+option(NANOPDF_NO_RENDER "Leave out the page rasterizer and image codecs" OFF)
+option(NANOPDF_NO_EDIT "Leave out writer, redaction, forms and page-edit modules" OFF)
+option(NANOPDF_NO_PDFA "Leave out PDF/A validation" OFF)
+option(NANOPDF_NO_CMAP_COLLECTIONS "Leave out predefined CJK CMaps and glyph collections" OFF)
+option(NANOPDF_NO_JPX "Leave out the JPEG 2000 decoder" OFF)
+option(NANOPDF_NO_JBIG2 "Leave out the JBIG2 decoder" OFF)
 set(NPDF_HOST_C_COMPILER "" CACHE FILEPATH
   "Host C compiler for vendored third-party TUs when NANOPDF_SAFE_C=ON (safecc forces safe-c)")
 
@@ -47,6 +53,12 @@ function(npdf_configure_c target)
   endif()
   if(NOT MSVC)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    if(NOT NPDF_IS_SAFE_C)
+      target_compile_options(${target} PRIVATE -ffunction-sections -fdata-sections)
+      if(NOT EMSCRIPTEN AND NOT APPLE)
+        target_link_options(${target} PUBLIC -Wl,--gc-sections)
+      endif()
+    endif()
     if(NPDF_IS_SAFE_C)
       # Safe-C keywords (_Owned, _Nullable, [[...]] annotations) are reported as
       # dialect extensions under -Wpedantic; that is noise, not a safety signal.
@@ -150,6 +162,46 @@ function(npdf_add_plain_c_library target)
       ${PROJECT_SOURCE_DIR}/ncrypto/include ${PROJECT_SOURCE_DIR}/tests/c)
   endif()
 endfunction()
+
+if(NANOPDF_NO_RENDER)
+  list(REMOVE_ITEM NPDF_RASTER_SOURCES_EFFECTIVE
+    npdf/internal/npdf-ccitt.c npdf/internal/npdf-cff.c npdf/internal/npdf-image.c
+    npdf/internal/npdf-dct.c npdf/internal/npdf-jpeg.c npdf/internal/npdf-color.c
+    npdf/internal/npdf-function.c npdf/internal/npdf-type1.c npdf/internal/npdf-render.c
+    npdf/internal/npdf-sfnt.c npdf/internal/npdf-annot-appearance.c
+    npdf/internal/npdf-stroke.c npdf/internal/npdf-vector.c
+    npdf/internal/npdf-truetype.c npdf/internal/npdf-codec.c
+    npdf/internal/npdf-jbig2.c npdf/internal/npdf-jpx.c
+    third_party/npdf/ttf_parse.c third_party/npdf/rasterize.c)
+  add_compile_definitions(NPDF_NO_RENDER=1 NPDF_NO_IMAGES=1)
+endif()
+if(NANOPDF_NO_EDIT)
+  list(REMOVE_ITEM NPDF_READER_SOURCES_EFFECTIVE
+    npdf/internal/npdf-forms.c npdf/internal/npdf-annot-write.c
+    npdf/internal/npdf-dss.c npdf/internal/npdf-shrink.c
+    npdf/internal/npdf-jpeg-write.c npdf/internal/npdf-pages.c
+    npdf/internal/npdf-changes.c npdf/internal/npdf-redact.c)
+  list(REMOVE_ITEM NPDF_WRITER_SOURCES
+    npdf/internal/npdf-writer.c npdf/internal/npdf-font-subset.c
+    npdf/internal/npdf-type1-trim.c)
+  list(REMOVE_ITEM NPDF_RASTER_SOURCES_EFFECTIVE npdf/internal/npdf-annot-appearance.c)
+  add_compile_definitions(NPDF_NO_EDIT=1)
+endif()
+if(NANOPDF_NO_PDFA)
+  list(REMOVE_ITEM NPDF_READER_SOURCES_EFFECTIVE npdf/internal/npdf-pdfa.c)
+  add_compile_definitions(NPDF_NO_PDFA=1)
+endif()
+if(NANOPDF_NO_CMAP_COLLECTIONS)
+  add_compile_definitions(NPDF_NO_CMAP_COLLECTIONS=1)
+endif()
+if(NANOPDF_NO_JPX)
+  list(REMOVE_ITEM NPDF_RASTER_SOURCES_EFFECTIVE npdf/internal/npdf-jpx.c)
+  add_compile_definitions(NPDF_NO_JPX=1)
+endif()
+if(NANOPDF_NO_JBIG2)
+  list(REMOVE_ITEM NPDF_RASTER_SOURCES_EFFECTIVE npdf/internal/npdf-jbig2.c)
+  add_compile_definitions(NPDF_NO_JBIG2=1)
+endif()
 
 npdf_add_core(${NPDF_READER_SOURCES_EFFECTIVE} ${NPDF_RASTER_SOURCES_EFFECTIVE})
 add_library(nanopdf ALIAS nanopdf-c)

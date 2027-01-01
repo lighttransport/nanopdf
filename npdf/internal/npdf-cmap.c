@@ -14,7 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef NPDF_NO_CMAP_COLLECTIONS
 #include "npdf-cmap-data.h"
+#endif
 #include "npdf-content.h"
 #include "npdf-flate.h"
 #include "npdf-text-util.h"
@@ -47,6 +49,7 @@ void npdf_cmap_destroy(npdf_cmap *_Empties m) {
   m->identity = m->vertical = m->collection = 0;
 }
 
+#ifndef NPDF_NO_CMAP_COLLECTIONS
 static uint32_t take_number(const uint8_t *__counted_by(size) p, size_t size, size_t *at) {
   uint32_t n = 0;
   for (int shift = 0; shift < 32 && *at < size; shift += 7) {
@@ -62,7 +65,9 @@ static int inflate_entry(uint32_t at, uint32_t size, uint32_t full, npdf_flate_o
   return npdf_flate_inflate_with_context_hint(NULL, data + at, size, full, out) &&
          out->size == full;
 }
+#endif
 
+#ifndef NPDF_NO_CMAP_COLLECTIONS
 /* Add encoding `which`, on top of the ones that it is based on. */
 static int add_layers(npdf_cmap *m, int which) {
   int chain[NPDF_CMAP_LAYERS];
@@ -101,6 +106,13 @@ static int add_layers(npdf_cmap *m, int which) {
   }
   return 1;
 }
+#else
+static int add_layers(npdf_cmap *m, int which) {
+  (void)m;
+  (void)which;
+  return 0;
+}
+#endif
 
 int npdf_cmap_predefined(const char *__null_terminated _Noescape name, npdf_cmap *m) {
   npdf_cmap_destroy(m);
@@ -116,6 +128,10 @@ int npdf_cmap_predefined(const char *__null_terminated _Noescape name, npdf_cmap
   }
   const size_t length = strlen(name);
   if (!length) return 0;
+#ifdef NPDF_NO_CMAP_COLLECTIONS
+  (void)length;
+  return 0;
+#else
   const char *__bidi_indexable wanted = __null_terminated_to_indexable(name);
   for (int i = 0; i < (int)(sizeof(kCmaps) / sizeof(kCmaps[0])); ++i) {
     const npdf_cmap_entry *e = &kCmaps[i];
@@ -136,6 +152,7 @@ int npdf_cmap_predefined(const char *__null_terminated _Noescape name, npdf_cmap
     return 1;
   }
   return 0;
+#endif
 }
 
 static uint32_t value_of(const uint8_t *__counted_by(n) s, size_t n) {
@@ -347,18 +364,29 @@ int npdf_cmap_parse(const uint8_t *__counted_by(size) data, size_t size, npdf_cm
 
 int npdf_collection_find(const uint8_t *__counted_by(n) ordering, size_t n) {
   if (!n) return 0;
+#ifdef NPDF_NO_CMAP_COLLECTIONS
+  (void)ordering;
+  (void)n;
+  return 0;
+#else
   for (int i = 0; i < (int)(sizeof(kCollections) / sizeof(kCollections[0])); ++i) {
     const char *__bidi_indexable has = kCollections[i].name;
     if (n < sizeof(kCollections[i].name) && !npdf_memcmp_bytes(has, ordering, n) && !has[n])
       return i + 1;
   }
   return 0;
+#endif
 }
 
 int npdf_collection_load(int collection, npdf_collection_text *out) {
   if (out->data) free(_Take(out->data));
   out->size = 0;
   out->data = NULL;
+#ifdef NPDF_NO_CMAP_COLLECTIONS
+  (void)collection;
+  (void)out;
+  return 0;
+#else
   if (collection < 1 || collection > (int)(sizeof(kCollections) / sizeof(kCollections[0]))) return 0;
   const npdf_collection_entry *e = &kCollections[collection - 1];
   npdf_flate_out raw = {0};
@@ -381,6 +409,7 @@ int npdf_collection_load(int collection, npdf_collection_text *out) {
   out->size = size;
   out->data = data;
   return 1;
+#endif
 }
 
 size_t npdf_collection_get(const npdf_collection_text *t, uint32_t cid, char out[64]) {

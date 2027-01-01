@@ -146,7 +146,7 @@ static void npdf_zero_resolved_object(npdf_resolved_object *p) {
   npdf_value_init(&p->value);
   p->error = NULL;
 }
-#ifndef NPDF_NO_IMAGES
+#if !defined(NPDF_NO_IMAGES) && !defined(NPDF_NO_JBIG2)
 /* Ownership contract for the host-compiled JBIG2 codec: borrows data and the
  * params' globals, returns a malloc'd bitmap the caller frees. */
 __unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
@@ -160,7 +160,7 @@ npdf_jbig2_decode_owned(const uint8_t *__counted_by(size) data, size_t size,
 }
 #endif
 
-#ifndef NPDF_NO_IMAGES
+#if !defined(NPDF_NO_IMAGES) && !defined(NPDF_NO_JPX)
 /* Ownership contract for the host-compiled JPX codec: borrows data, returns
  * a malloc'd sample buffer the caller frees. */
 __unsafe static uint8_t *_Owned _Nullable __counted_by_or_null(*out_size)
@@ -1116,6 +1116,7 @@ static int npdf_apply_single_filter(
     return result->success;
 
   }
+#ifndef NPDF_NO_JBIG2
   else if (strcmp(filter_name, "JBIG2Decode") == 0) {
     size_t jb_size = 0;
     uint8_t *_Owned _Nullable bits =
@@ -1128,7 +1129,10 @@ static int npdf_apply_single_filter(
     }
     result->error = "JBIG2Decode: failed to decode JBIG2 data";
     return result->success;
-  } else if (strcmp(filter_name, "JPXDecode") == 0) {
+  }
+#endif
+#ifndef NPDF_NO_JPX
+  else if (strcmp(filter_name, "JPXDecode") == 0) {
     /* 8-bit interleaved samples; the component count comes from the
      * codestream (the image dictionary may omit ColorSpace/BitsPerComponent,
      * PDF 32000-1 7.4.9), so report the geometry like DCTDecode does. */
@@ -1144,6 +1148,7 @@ static int npdf_apply_single_filter(
     result->error = "JPXDecode: failed to decode JPEG 2000 data";
     return result->success;
   }
+#endif
 #endif
   else if (strcmp(filter_name, "Crypt") == 0) {
     /* Identity crypt filter (decryption is handled at the higher layer). */

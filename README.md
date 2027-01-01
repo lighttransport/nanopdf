@@ -139,6 +139,11 @@ cmake -S . -B build-cpp -DNANOPDF_PURE_C=OFF -DCMAKE_BUILD_TYPE=Release && cmake
 | --- | --- | --- |
 | `NANOPDF_PURE_C` | `ON` | Build only the C11 core and standalone profiles; OFF builds the C++17 core, C API bridge and C++ tests |
 | `NANOPDF_C_ONLY` | `OFF` | With `NANOPDF_PURE_C=ON`, build only the `nanopdf-c` target (native: `libnanopdf-c.a`; WASM: `nanopdf-c.js/.wasm`) |
+| `NANOPDF_NO_RENDER` | `OFF` | Leave out the rasterizer and image codecs (`NPDF_NO_RENDER`) |
+| `NANOPDF_NO_EDIT` | `OFF` | Leave out writer, redaction, forms and page-edit modules (`NPDF_NO_EDIT`) |
+| `NANOPDF_NO_PDFA` | `OFF` | Leave out PDF/A validation (`NPDF_NO_PDFA`) |
+| `NANOPDF_NO_CMAP_COLLECTIONS` | `OFF` | Leave out predefined CJK CMaps and glyph collections (`NPDF_NO_CMAP_COLLECTIONS`) |
+| `NANOPDF_NO_JPX` / `NANOPDF_NO_JBIG2` | `OFF` | Leave out the JPEG 2000 / JBIG2 decoders |
 | `NANOPDF_USE_CCACHE` | `ON` | Use ccache for faster incremental builds |
 | `NANOPDF_USE_NANOSTL` | `OFF` | Use bundled nanostl instead of system STL |
 | `NANOPDF_USE_STB_TRUETYPE` | `ON` | Include stb_truetype for TrueType font parsing |
