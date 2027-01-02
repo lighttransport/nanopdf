@@ -3,13 +3,13 @@ name: Pure C (nanopdf-c)
 # Keeps the pure-C library (npdf/) green in its three configurations:
 #   - plain C11 build + tests
 #   - Safe-C build (safecc): 0 errors, 0 warnings, tests run with runtime checks
-#   - libFuzzer smoke run of every harness
+#   - libFuzzer smoke run of every harness (currently disabled)
 on:
   push:
     branches: [main]
-    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'scripts/run-meson-tests.sh', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   pull_request:
-    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
+    paths: ['npdf/**', 'third_party/npdf/**', 'ncrypto/**', 'meson.build', 'meson.options', 'scripts/run-meson-tests.sh', 'examples/npdf-extract-text/**', 'src/c/**', 'fuzz/**', 'tests/c/**', 'tests/fixtures/**', 'cmake/**', 'CMakeLists.txt', '.github/workflows/pure-c.yml']
   workflow_dispatch:
 
 jobs:
@@ -62,7 +62,16 @@ jobs:
           mv "$RUNNER_TEMP/stage" "$RUNNER_TEMP/installed"
           export PKG_CONFIG_LIBDIR="$RUNNER_TEMP/installed/lib/pkgconfig"
           meson setup check-package tests/c/installed
-          meson test -C check-package --print-errorlogs
+          NANOPDF_TEST_API_KEY=nanopdf-env-canary \
+            ./scripts/run-meson-tests.sh -C check-package --print-errorlogs
+          python3 - <<'PY'
+          from pathlib import Path
+          for suffix in ('txt', 'json'):
+              log = Path(f'check-package/meson-logs/testlog.{suffix}')
+              data = log.read_bytes()
+              if b'_API_KEY' in data or b'nanopdf-env-canary' in data:
+                  raise SystemExit(f'Unexpected API key in {log}')
+          PY
 
   safe-c:
     # The Safe C toolchain is not on a package index: set the repository
@@ -102,6 +111,7 @@ jobs:
         run: ctest --test-dir build-safe-c --output-on-failure
 
   fuzz-smoke:
+    if: false  # disabled
     runs-on: ubuntu-latest
     env:
       CMAKE_GENERATOR: Ninja

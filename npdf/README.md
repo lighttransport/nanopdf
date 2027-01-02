@@ -15,8 +15,13 @@ cmake --build build-c11-wasm-only --target nanopdf-c-wasm
 # Alternative native build:
 meson setup build-c11-meson -Dpure_c=true -Dbuild_tests=true
 meson compile -C build-c11-meson
-meson test -C build-c11-meson
+scripts/run-meson-tests.sh -C build-c11-meson
 ```
+
+Meson writes the full inherited environment into `meson-logs/testlog.txt` and
+each `testlog.json` record. Use `scripts/run-meson-tests.sh` (not raw
+`meson test`) so only the minimal variables the tests need (`PATH`, `HOME`,
+`TMPDIR`) are exposed and secrets are not copied into the build directory.
 
 `nanopdf-extract-core` excludes rasterizers, image codecs, and the writer.
 `nanopdf-c` adds those components. Choose one library per executable. Both
